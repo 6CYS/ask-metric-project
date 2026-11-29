@@ -169,6 +169,12 @@ bound parameters. Line-side execution selects this dialect only when
 `QUERY_DATABASE_DIALECT=inceptor`. Coverage queries retain record-existence semantics;
 they do not silently inherit value cleaning or latest-batch ranking rules.
 
+Inceptor queries bind the authorized application `org_terms.org_code` directly to
+the configured fact-table organization field (`SIT_FACT_ORG_CODE_FIELD`). Confirm
+that both use the same organization code before deploying a data source. The source
+organization directory is read during catalog synchronization. A query with valid
+scope and no fact rows is recorded as a successful empty result.
+
 ## Rules requiring bank confirmation
 
 - whether the `etl_date, btch_seq_no` ordering is the authoritative latest-version

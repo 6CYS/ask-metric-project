@@ -27,7 +27,6 @@ from ask_metric.infrastructure.db.org_hierarchy import SqlAlchemyOrgHierarchyPro
 from ask_metric.infrastructure.db.organization_scope import SqlAlchemyOrganizationScopeProvider
 from ask_metric.infrastructure.db.session import (
     get_app_session_factory,
-    get_org_catalog_engine,
     get_query_engine,
 )
 from ask_metric.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
@@ -39,10 +38,6 @@ from ask_metric.infrastructure.model.provider import (
     credential_resolver_from_env_file,
 )
 from ask_metric.infrastructure.query.factory import create_data_source_adapter
-from ask_metric.infrastructure.query.organization_codes import (
-    OrganizationCodeMappingLoader,
-    OrganizationMappedDataSource,
-)
 from ask_metric.infrastructure.query.sql_builder import sql_builder_from_settings
 
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -162,13 +157,7 @@ def get_query_execution_service(request: Request) -> QueryExecutionApplicationSe
         settings.query_database_dialect, get_query_engine(),
         statement_timeout_ms=settings.query_statement_timeout_ms, **source_options,
     )
-    if settings.query_database_dialect == "inceptor":
-        data_source = OrganizationMappedDataSource(data_source, OrganizationCodeMappingLoader(
-            settings, create_data_source_adapter(
-                settings.query_database_dialect, get_org_catalog_engine(),
-                statement_timeout_ms=settings.query_statement_timeout_ms, **source_options,
-            ), get_app_session_factory(),
-        ))
+
     def validate_current_actor(actor: ActorContext) -> None:
         # 长查询发布前再次核对账号、角色和登录版本，不能只复用请求开始时的身份。
         if actor.authentication_method == "local_jwt":

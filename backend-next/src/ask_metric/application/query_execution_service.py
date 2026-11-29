@@ -46,7 +46,6 @@ from ask_metric.domain.task import (
 from ask_metric.domain.task_state_machine import InvalidTaskTransition, QueryTaskStateMachine
 from ask_metric.infrastructure.db.models import ChatMessage, QueryRun, QueryTask
 from ask_metric.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
-from ask_metric.infrastructure.query.organization_codes import OrganizationMappedDataSource
 from ask_metric.infrastructure.query.sql_builder import SqlBuilder
 from ask_metric.infrastructure.query.sql_safety import validate_readonly_sql
 
@@ -135,17 +134,25 @@ class QueryExecutionApplicationService:
         # 元数据事务已提交 RUNNING 状态并释放连接，再访问独立的业务查询数据库。
         sql_started = perf_counter()
         try:
-            if isinstance(self.data_source, OrganizationMappedDataSource):
-                execution = self.data_source.execute_readonly(
-                    sql=sql, parameters=plan.parameters,
-                    before_execute=lambda parameters, mapping: self._record_source_binding(
-                        command.task_id, run_id, parameters, mapping,
-                    ),
+            org_codes = set(plan.parameters.get("org_codes", []))
+            if plan.dialect == "inceptor" and (
+                not org_codes or plan.parameters.get("filter_orgs") is False
+            ):
+                raise ApplicationError(
+                    "PERMISSION_DENIED", "缺少本次取数的授权机构范围。", status_code=403,
                 )
-            else:
-                execution = self.data_source.execute_readonly(sql=sql, parameters=plan.parameters)
+            execution = self.data_source.execute_readonly(sql=sql, parameters=plan.parameters)
             timings_ms["sql_execution_ms"] = _elapsed_ms(sql_started)
             fetched_rows = list(execution.rows)
+            # 排名元数据和覆盖汇总可以无机构码，其余有机构码的行须属于本次授权条件。
+            if plan.dialect == "inceptor" and any(
+                row.get("org_code") not in (None, "") and row["org_code"] not in org_codes
+                for row in fetched_rows
+            ):
+                raise ApplicationError(
+                    "QUERY_RESULT_SCOPE_MISMATCH", "取数结果包含本次查询范围外的机构。",
+                    status_code=409,
+                )
             if any(row.get("rank_data_conflict") for row in fetched_rows):
                 raise ApplicationError("DATA_CONFLICT",
                                        "目标日期存在重复指标事实，无法确定排名，请核对数据版本。",
@@ -329,9 +336,6 @@ class QueryExecutionApplicationService:
                 "logical_dsl": plan.dsl,
                 "catalog": plan.catalog,
                 "template": plan.template.value,
-                **({"organization_mapping": execution.organization_mapping,
-                    "source_parameters": json_safe(execution.source_parameters)}
-                   if hasattr(execution, "organization_mapping") else {}),
                 "coverage_notice": coverage_notice,
                 "missing_metric_notice": missing_metric_notice,
                 "query_dates": _query_date_evidence(visible_rows, truncated=truncated),
@@ -410,18 +414,6 @@ class QueryExecutionApplicationService:
             expected_version=execution_version,
         )
         return result
-
-    def _record_source_binding(
-        self, task_id: str, run_id: int, parameters: dict[str, Any], mapping: dict[str, Any],
-    ) -> None:
-        # 映射已核验、尚未发出事实SQL；失败和超时同样能追溯实际参数。
-        with self.uow_factory() as uow:
-            run = uow.runs.get(run_id)
-            if run is None or run.task_id != task_id or run.status != "running":
-                raise RuntimeError("QueryRun is no longer available for source binding")
-            run.sql_params = json_safe(parameters)
-            run.query_plan = {**(run.query_plan or {}), "organization_mapping": mapping}
-            uow.commit()
 
     def _fail_unfinished_execution(
         self,
