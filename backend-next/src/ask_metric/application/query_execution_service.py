@@ -651,10 +651,13 @@ class QueryExecutionApplicationService:
                         scope=role.organization_scope, actor=actor,
                         organizations=organization_catalog, permissions=self.permission_service,
                         hierarchy=self.org_hierarchy_provider,
+                        expected_fingerprint=role.scope_fingerprint,
                     )
                     if resolved["scope_fingerprint"] != role.scope_fingerprint:
-                        raise ApplicationError("SCOPE_CHANGED", "机构范围已变化，请重新解析查询条件。",
-                                               status_code=409)
+                        raise ApplicationError(
+                            "SCOPE_CHANGED", "机构范围已变化，请重新解析查询条件。",
+                            status_code=409,
+                        )
                     codes = resolved["codes"]
                 else:
                     codes = role.org_codes
@@ -682,6 +685,7 @@ class QueryExecutionApplicationService:
             resolved = resolve_query_scope(
                 scope=scope, actor=actor, organizations=organization_catalog,
                 permissions=self.permission_service, hierarchy=self.org_hierarchy_provider,
+                expected_fingerprint=dsl.options.get("scope_fingerprint"),
             )
             if resolved["scope_fingerprint"] != dsl.options.get("scope_fingerprint"):
                 raise ApplicationError("SCOPE_CHANGED", "机构范围已变化，请重新解析查询条件。",
@@ -732,14 +736,22 @@ class QueryExecutionApplicationService:
             # 集合排名与结构化全省排名使用同一层级口径，只裁剪已授权候选、不扩权。
             # 法人行的“总行汇总”仍是一个可排名实体，不能按名称中的“汇总”一刀切。
             provider = self.org_hierarchy_provider
-            root = provider.root_code() if provider else None
-            if root is None:
-                raise UnsupportedQueryError(
-                    "Catalog ranking requires a governed root organization",
-                    public_message="机构排名范围尚未配置明确的省级根机构，暂时无法确定同层级排名范围。",
-                )
-            peers = set(provider.children_of(root)) - {root}
             authorized_codes = _resolve_source_org_codes(dsl.orgs, organization_catalog)
+            snapshot = provider.snapshot() if provider is not None else None
+            if snapshot is not None and any(node.hierarchy_level for node in snapshot.nodes):
+                members, _ = snapshot.query_members(
+                    parent_code=None, allowed=set(authorized_codes),
+                )
+                peers = set(members)
+            else:
+                # 旧渠道兼容完全没有正式层级的目录。
+                root = provider.root_code() if provider else None
+                if root is None:
+                    raise UnsupportedQueryError(
+                        "Catalog ranking requires a governed root organization",
+                        public_message="机构排名范围尚未配置明确的省级根机构，暂时无法确定同层级排名范围。",
+                    )
+                peers = set(provider.children_of(root)) - {root}
             dsl.orgs = [code for code in authorized_codes if code in peers]
             if not dsl.orgs:
                 raise UnsupportedQueryError(

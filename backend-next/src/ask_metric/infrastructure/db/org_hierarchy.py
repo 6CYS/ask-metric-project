@@ -1,7 +1,6 @@
 """机构层级只读实现。
 
-新查询仅调用 strict_snapshot：目录同步始终写入正式 parent_org_code/hierarchy_level，
-完整校验唯一根、层级及父链，配置不全时拒绝集合查询。
+集合查询读取正式 parent_org_code/hierarchy_level，由调用方按查询范围校验。
 
 children_of/root_code 仍供在用渠道的旧语义链路调用，保留历史名称回退规则；
 它们不参与新查询的集合解析或授权。待渠道迁移后才能删除这些兼容方法。
@@ -33,20 +32,22 @@ class SqlAlchemyOrgHierarchyProvider:
         self.root_level = root_level
         self.cohort_level = cohort_level
 
-    def strict_snapshot(self) -> OrganizationHierarchySnapshot:
-        """新集合查询仅采用完整正式层级；旧入口的回退逻辑不参与此调用。"""
+    def snapshot(self) -> OrganizationHierarchySnapshot:
         with _read_session(self.session_factory) as session:
             rows = session.execute(select(
                 OrgTerm.org_code, OrgTerm.org_name, OrgTerm.parent_org_code,
                 OrgTerm.hierarchy_level,
             ).where(OrgTerm.enabled.is_(True))).all()
-        snapshot = OrganizationHierarchySnapshot(
+        return OrganizationHierarchySnapshot(
             nodes=tuple(OrganizationHierarchyNode(
                 code=code, name=name, parent_code=(parent or "").strip() or None,
                 hierarchy_level=(level or "").strip() or None,
             ) for code, name, parent, level in rows),
             root_level=self.root_level, cohort_level=self.cohort_level,
         )
+
+    def strict_snapshot(self) -> OrganizationHierarchySnapshot:
+        snapshot = self.snapshot()
         snapshot.validated_root()
         return snapshot
 

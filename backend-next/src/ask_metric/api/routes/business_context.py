@@ -170,11 +170,11 @@ def resolve_scope(
     """模型声明范围类型；Agent 绑定原文，后端按正式层级和当前权限解析成员。"""
     with uow:
         organizations = uow.organization_catalog.list_enabled()
+        snapshot = hierarchy.snapshot()
     try:
         if payload.kind == "authorized_cohort":
             scope = AuthorizedCohortScope(kind=payload.kind, cohort=payload.cohort)
         else:
-            snapshot = hierarchy.strict_snapshot()
             allowed = permissions.authorized_org_codes(
                 actor=actor, available_org_codes={node.code for node in snapshot.nodes},
                 hierarchy_snapshot=snapshot,
@@ -188,7 +188,7 @@ def resolve_scope(
             scope = ChildrenOfScope(kind=payload.kind, parent_code=parent["value"]["codes"][0])
         return {"status": "resolved", "value": resolve_query_scope(
             scope=scope, actor=actor, organizations=organizations,
-            permissions=permissions, hierarchy=hierarchy,
+            permissions=permissions, hierarchy=hierarchy, snapshot=snapshot,
         )}
     except PermissionDeniedError as error:
         raise OrganizationScopeError("PERMISSION_DENIED", "无法确认当前账号的机构权限") from error

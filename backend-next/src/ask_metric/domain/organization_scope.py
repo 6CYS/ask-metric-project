@@ -1,4 +1,4 @@
-"""可执行机构范围及已校验的启用目录快照。"""
+"""可执行机构范围与启用机构的层级快照。"""
 
 import re
 import unicodedata
@@ -75,11 +75,57 @@ class OrganizationHierarchySnapshot:
     root_level: str = "1"
     cohort_level: str = "3"
 
+    def query_members(
+        self, *, parent_code: str | None, allowed: set[str],
+    ) -> tuple[list[str], set[str]]:
+        """只校验本次集合及其父链。未参与的目录记录不能阻断查询。"""
+        by_code = {node.code: node for node in self.nodes}
+        if parent_code is None:
+            roots = [node for node in self.nodes if node.hierarchy_level == self.root_level]
+            if self.root_level == self.cohort_level or len(roots) != 1:
+                raise _invalid_hierarchy()
+            parent = roots[0]
+            # 已标记为法人行但挂错上级的记录属于本次集合问题，不能从排名悄悄漏掉。
+            members = [
+                node for node in self.nodes if node.code in allowed
+                and (node.hierarchy_level == self.cohort_level
+                     or (node.parent_code == parent.code and not node.hierarchy_level))
+            ]
+            if any(node.parent_code != parent.code for node in members):
+                raise _invalid_hierarchy()
+        else:
+            parent = by_code.get(parent_code)
+            if parent is None or parent_code not in allowed:
+                raise OrganizationScopeError("PERMISSION_DENIED", "指定机构范围不可用")
+            members = [
+                node for node in self.nodes
+                if node.code in allowed and node.parent_code == parent_code
+            ]
+
+        validated: set[str] = set()
+        for node in [parent, *members]:
+            path: set[str] = set()
+            while node.code not in validated:
+                if node.code in path or not node.hierarchy_level:
+                    raise _invalid_hierarchy()
+                path.add(node.code)
+                if node.hierarchy_level == self.root_level:
+                    if node.parent_code:
+                        raise _invalid_hierarchy()
+                    break
+                ancestor = by_code.get(node.parent_code) if node.parent_code else None
+                if ancestor is None or (
+                    (ancestor.hierarchy_level == self.root_level)
+                    != (node.hierarchy_level == self.cohort_level)
+                ):
+                    raise _invalid_hierarchy()
+                node = ancestor
+            validated.update(path)
+        return sorted(node.code for node in members), validated
+
     def validated_root(self) -> str:
         def invalid() -> None:
-            raise OrganizationScopeError(
-                "CONFIGURATION_ERROR", "机构层级配置不完整或不一致，暂时无法确定查询范围"
-            )
+            raise _invalid_hierarchy()
 
         by_code = {node.code: node for node in self.nodes}
         if not by_code or len(by_code) != len(self.nodes):
@@ -123,3 +169,9 @@ class OrganizationHierarchySnapshot:
             } - allowed
             allowed.update(frontier)
         return allowed
+
+
+def _invalid_hierarchy() -> OrganizationScopeError:
+    return OrganizationScopeError(
+        "CONFIGURATION_ERROR", "机构层级配置不完整或不一致，暂时无法确定查询范围"
+    )

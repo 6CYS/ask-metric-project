@@ -321,26 +321,25 @@ class GeneralAnalysisService:
             raise ApplicationError(
                 "ANALYSIS_DATE_INVALID", "补查截至日不能晚于业务日期。", status_code=422
             )
+        org_codes = payload.org_codes or ([actor.org_id] if actor.org_id else [])
         with self.tasks.uow_factory() as uow:
             organizations = uow.organization_catalog.list_enabled()
-        org_names = {item.code: item.name for item in organizations}
-        org_codes = payload.org_codes or ([actor.org_id] if actor.org_id else [])
-        if payload.organization_scope:
-            resolved = resolve_query_scope(
-                scope=payload.organization_scope,
-                actor=actor,
-                organizations=organizations,
-                permissions=self.execution.permission_service,
-                # 权限范围提供器不一定提供正式层级；与基础查询使用同一可信快照。
-                hierarchy=(self.execution.organization_scope_provider
-                           if hasattr(self.execution.organization_scope_provider, "strict_snapshot")
-                           else self.execution.org_hierarchy_provider),
-            )
-            if resolved["scope_fingerprint"] != payload.scope_fingerprint or payload.org_codes:
-                raise ApplicationError(
-                    "ANALYSIS_SCOPE_CHANGED", "机构集合已变化，请重新解析范围。", status_code=409
+            if payload.organization_scope:
+                resolved = resolve_query_scope(
+                    scope=payload.organization_scope,
+                    actor=actor,
+                    organizations=organizations,
+                    permissions=self.execution.permission_service,
+                    hierarchy=self.execution.org_hierarchy_provider,
+                    expected_fingerprint=payload.scope_fingerprint,
                 )
-            org_codes = resolved["codes"]
+                if resolved["scope_fingerprint"] != payload.scope_fingerprint or payload.org_codes:
+                    raise ApplicationError(
+                        "ANALYSIS_SCOPE_CHANGED", "机构集合已变化，请重新解析范围。",
+                        status_code=409,
+                    )
+                org_codes = resolved["codes"]
+        org_names = {item.code: item.name for item in organizations}
         if not org_codes or set(org_codes) - org_names.keys():
             raise ApplicationError(
                 "ANALYSIS_ORG_INVALID", "缺少唯一默认机构，或机构不在正式目录。", status_code=422
