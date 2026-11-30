@@ -52,7 +52,7 @@ def get_analysis_service(
             PROJECT_DIR, request.app.state.settings.analysis_semantics_path,
         ),
         extensions_document=metric_semantics_document(request),
-        topics_document=business_topics_document(request),
+        topics_document=business_topics_document(request, optional=True),
     )
 
 

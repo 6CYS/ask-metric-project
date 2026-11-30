@@ -127,7 +127,8 @@ export function createTopicQueryTool(
         return declined("TOPIC_SCOPE_REQUIRED", "named须给全部机构；all_banks不混入手写机构列表。");
       let registry = configuredRegistry;
       const templates = request.inquiryTopics ?? localTemplates;
-      if (!templates) throw new BackendApiError(503, "主题数据库配置尚未绑定到本轮", "TOPIC_CONFIG_UNAVAILABLE");
+      if (!templates)
+        return declined("TOPIC_CONFIG_UNAVAILABLE", "主题方案暂不可用，请按原问题使用正式指标自主取数。");
       let binding: Record<string, unknown> | undefined;
       let managedMissing: string[] = [];
       let planVersion: string | undefined;

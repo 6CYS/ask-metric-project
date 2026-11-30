@@ -1,5 +1,6 @@
 """配置读写共用应用库；测试可注入专属仓库，不改变正式数据库连接设置。"""
 
+import logging
 from typing import TYPE_CHECKING
 
 from fastapi import Request
@@ -10,6 +11,7 @@ if TYPE_CHECKING:
         PromptConfigRepository,
     )
 
+from ask_metric.core.errors import ApplicationError
 from ask_metric.infrastructure.configuration_repository import DatabaseConfigRepository
 from ask_metric.infrastructure.db.session import get_app_engine
 
@@ -27,11 +29,20 @@ def metric_semantics_document(request: Request) -> dict | None:
     return None
 
 
-def business_topics_document(request: Request) -> dict | None:
+def business_topics_document(request: Request, *, optional: bool = False) -> dict | None:
     from ask_metric.application.database_runtime_configuration import read_business_topics
 
     if getattr(request.app.state.settings, "business_configuration_storage", "file") == "database":
-        return read_business_topics(shared_configuration(request))
+        try:
+            return read_business_topics(shared_configuration(request))
+        except ApplicationError as error:
+            if not optional or error.code not in {
+                "CONFIG_NOT_INITIALIZED", "CONFIG_STORAGE_UNAVAILABLE", "TOPIC_CONFIG_INVALID",
+            }:
+                raise
+            logging.getLogger(__name__).warning("business_topics_unavailable code=%s", error.code)
+            # 空目录显式禁止使用其他环境的本地主题定义。
+            return {}
     return None
 
 

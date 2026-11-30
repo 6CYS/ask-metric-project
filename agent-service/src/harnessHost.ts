@@ -34,7 +34,7 @@ import {
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { businessEvidences, currentTurnEvidence } from "./answerEvidence.js";
-import type { BackendClient, BackendUser } from "./backendClient.js";
+import { BackendApiError, type BackendClient, type BackendUser } from "./backendClient.js";
 import { orgCatalog } from "./business-context/orgCatalog.js";
 import { NativeBusinessResultStore, NativeFrameStore } from "./business-context/store.js";
 import {
@@ -1064,8 +1064,15 @@ export class HarnessHost {
 
   private async requestTopicSnapshot(backend: BackendClient, versionId?: string) {
     if (!this.options.getTopicSnapshot) return {};
-    const snapshot = await this.options.getTopicSnapshot(backend, versionId);
-    return { inquiryTopicVersion: snapshot.version_id, inquiryTopics: structuredClone(snapshot.registry) };
+    try {
+      const snapshot = await this.options.getTopicSnapshot(backend, versionId);
+      return { inquiryTopicVersion: snapshot.version_id, inquiryTopics: structuredClone(snapshot.registry) };
+    } catch (error) {
+      if (!(error instanceof BackendApiError) ||
+          !(error.status >= 500 || error.code === "CONFIG_VERSION_NOT_FOUND")) throw error;
+      console.warn(JSON.stringify({event: "inquiry_topic_unavailable", code: error.code, status: error.status}));
+      return {};
+    }
   }
 
   private async requestConfigurationSnapshot(backend: BackendClient, association?: Pick<RequestAssociation, "agentRuntimeVersion" | "businessSkillVersion" | "inquiryTopicVersion">) {
@@ -1075,20 +1082,26 @@ export class HarnessHost {
       this.requestSkillSnapshot(backend, association?.businessSkillVersion),
       this.options.getRuntimeSnapshot?.(backend, association?.agentRuntimeVersion),
     ]);
-    const topics = !runtime || runtime.document.topicQueryEnabled
+    const topics = (!runtime || runtime.document.topicQueryEnabled) &&
+        (!association || association.inquiryTopicVersion)
       ? await this.requestTopicSnapshot(backend, association?.inquiryTopicVersion) : {};
     return { ...skills, ...topics, ...(runtime ? { agentRuntime: runtime.document,
       agentRuntimeVersion: runtime.version_id } : {}) };
   }
 
   private runtimeConfig(request: AskMetricRequestContext): AgentServiceConfig {
-    return request.agentRuntime ? materializeAgentRuntime(this.config, request.agentRuntime) : this.config;
+    const runtime = request.agentRuntime ? materializeAgentRuntime(this.config, request.agentRuntime) : this.config;
+    return this.options.getTopicSnapshot && !request.inquiryTopics
+      ? { ...runtime, topicQueryEnabled: false } : runtime;
   }
 
   private async applyRuntime(hosted: HostedSession, request: AskMetricRequestContext, context: Context) {
-    if (request.agentRuntimeVersion && request.agentRuntimeVersion !== hosted.runtimeVersion) {
-      await hosted.configureRuntime?.(this.runtimeConfig(request), context);
-      hosted.runtimeVersion = request.agentRuntimeVersion;
+    if (!request.agentRuntimeVersion) return;
+    const runtime = this.runtimeConfig(request);
+    const runtimeVersion = `${request.agentRuntimeVersion}:${Boolean(runtime.topicQueryEnabled)}`;
+    if (runtimeVersion !== hosted.runtimeVersion) {
+      await hosted.configureRuntime?.(runtime, context);
+      hosted.runtimeVersion = runtimeVersion;
     }
   }
 

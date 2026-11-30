@@ -46,8 +46,9 @@ def import_runtime_configuration(
 
 
 def read_business_topics(repository: DatabaseConfigRepository) -> dict:
-    document = repository.read(TOPICS_RESOURCE).document()
+    snapshot = repository.read(TOPICS_RESOURCE)
     try:
+        document = snapshot.document()
         validate_business_topics(document)
     except (ValueError, KeyError, TypeError, ValidationError) as error:
         raise ApplicationError(
