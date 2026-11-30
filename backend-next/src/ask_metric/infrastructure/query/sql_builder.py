@@ -357,13 +357,26 @@ class _MySqlAdapter(_DialectAdapter):
             "mv.org_name",
             "mv.metric_value",
             "mv.stat_date",
+            "mv.fact_conflict",
         ]
+
+    def _facts(self, predicate: str | None) -> Select:
+        # MySQL 事实没有业务版本顺序，同一统计坐标内只合并数值一致的记录。
+        records = self._parse(
+            "SELECT metric_code, org_code, MIN(org_name) AS org_name, "
+            "MIN(metric_name) AS metric_name, MAX(metric_value) AS metric_value, stat_date, "
+            "CASE WHEN MIN(metric_value) <> MAX(metric_value) THEN 1 ELSE 0 END AS fact_conflict "
+            "FROM metric_values WHERE metric_code IN :metric_codes AND metric_value IS NOT NULL "
+            "AND " + self._org_filter("") + " GROUP BY metric_code, org_code, stat_date, "
+            "CASE WHEN org_code IS NULL OR org_code = '' THEN org_name ELSE '' END"
+        )
+        return records.where(predicate, dialect=self.read_dialect) if predicate else records
 
     def _value_from(self) -> Select:
         # 事实表左连目录表取正式名称；目录缺失不丢行。
         return (
             exp.select(*self._value_columns(), dialect=self.read_dialect)
-            .from_("metric_values AS mv", dialect=self.read_dialect)
+            .from_("facts AS mv", dialect=self.read_dialect)
             .join(
                 "metric_terms AS mt",
                 on="mt.metric_code = mv.metric_code",
@@ -374,14 +387,12 @@ class _MySqlAdapter(_DialectAdapter):
 
     def _flat_value(self, scenario: _Scenario, order_by: str) -> Select:
         # 单表取值骨架：日期谓词、排序与输出列由场景/方言参数化。
-        predicate = _date_predicate(scenario.time, "mv.stat_date")
+        predicate = _date_predicate(scenario.time, "stat_date")
         if predicate is None:  # 防御：FLAT 场景注册时必带日期谓词
             raise QueryPlanError(f"Scenario {scenario.shape.name} requires a date predicate")
         return (
             self._value_from()
-            .where("mv.metric_code IN :metric_codes", dialect=self.read_dialect)
-            .where(self._org_filter("mv."), dialect=self.read_dialect)
-            .where(predicate, dialect=self.read_dialect)
+            .with_("facts", as_=self._facts(predicate))
             .order_by(order_by, dialect=self.read_dialect)
             .limit(":limit")
         )
@@ -403,19 +414,13 @@ class _MySqlAdapter(_DialectAdapter):
             "org_name",
             "metric_value",
             "stat_date",
+            "fact_conflict",
             "ROW_NUMBER() OVER ("
             "PARTITION BY metric_code, org_code ORDER BY stat_date DESC"
             ") AS row_number",
             dialect=self.read_dialect,
-        ).from_("metric_values", dialect=self.read_dialect)
-        inner = inner.where("metric_code IN :metric_codes", dialect=self.read_dialect).where(
-            self._org_filter(""), dialect=self.read_dialect
-        ).where(
-            "metric_value IS NOT NULL", dialect=self.read_dialect,
-        )
+        ).from_("facts", dialect=self.read_dialect)
         predicate = _date_predicate(scenario.time, "stat_date")
-        if predicate is not None:
-            inner = inner.where(predicate, dialect=self.read_dialect)
         return (
             exp.select(
                 "ranked.metric_code",
@@ -424,8 +429,10 @@ class _MySqlAdapter(_DialectAdapter):
                 "ranked.org_name",
                 "ranked.metric_value",
                 "ranked.stat_date",
+                "ranked.fact_conflict",
                 dialect=self.read_dialect,
             )
+            .with_("facts", as_=self._facts(predicate))
             .from_(inner.subquery("ranked"))
             .join(
                 "metric_terms AS mt",
@@ -438,26 +445,20 @@ class _MySqlAdapter(_DialectAdapter):
             .limit(":limit")
         )
 
-    def _target_dates(self, predicate: str | None) -> Select:
+    def _target_dates(self) -> Select:
         # 每指标的命中日期：机构对比/排名先定位截止日内的最新数据日。
         target = (
             exp.select("metric_code", "MAX(stat_date) AS stat_date", dialect=self.read_dialect)
-            .from_("metric_values", dialect=self.read_dialect)
-            .where("metric_code IN :metric_codes", dialect=self.read_dialect)
-            .where(self._org_filter(""), dialect=self.read_dialect)
+            .from_("facts", dialect=self.read_dialect)
         )
-        if predicate is not None:
-            target = target.where(predicate, dialect=self.read_dialect)
         return target.group_by("metric_code", dialect=self.read_dialect)
 
     def compare(self, scenario: _Scenario) -> Select:
         # 机构对比：先按指标锁定最新数据日，再取该日全部机构行横向对比。
         return (
             self._value_from()
-            .with_(
-                "target_dates",
-                as_=self._target_dates(_date_predicate(scenario.time, "stat_date")),
-            )
+            .with_("facts", as_=self._facts(_date_predicate(scenario.time, "stat_date")))
+            .with_("target_dates", as_=self._target_dates())
             .join(
                 "target_dates AS td",
                 on="td.metric_code = mv.metric_code AND td.stat_date = mv.stat_date",
@@ -469,21 +470,13 @@ class _MySqlAdapter(_DialectAdapter):
         )
 
     def ranking(self, scenario: _Scenario) -> Select:
-        # 先在授权/日期范围内排除缺数，再按指标选择同一业务日；普通取值路径不变。
-        candidates = self._value_from().select(
-            "COUNT(*) OVER (PARTITION BY mv.metric_code, mv.org_code, mv.stat_date) "
-            "AS fact_count", dialect=self.read_dialect,
-        ).where("mv.metric_code IN :metric_codes", dialect=self.read_dialect).where(
-            self._org_filter("mv."), dialect=self.read_dialect,
-        ).where("mv.metric_value IS NOT NULL", dialect=self.read_dialect)
-        predicate = _date_predicate(scenario.time, "mv.stat_date")
-        if predicate is not None:
-            candidates = candidates.where(predicate, dialect=self.read_dialect)
+        facts = self._facts(_date_predicate(scenario.time, "stat_date"))
+        candidates = self._value_from()
         ranked_values = self._parse(
             "SELECT mv.*, ROW_NUMBER() OVER (PARTITION BY mv.metric_code "
             f"ORDER BY {_rank_order('mv.', scenario.direction)}) AS `rank`, "
             "COUNT(*) OVER (PARTITION BY mv.metric_code) AS rank_population, "
-            "MAX(CASE WHEN mv.fact_count > 1 THEN 1 ELSE 0 END) "
+            "MAX(mv.fact_conflict) "
             "OVER (PARTITION BY mv.metric_code) AS rank_data_conflict "
             "FROM candidate_values AS mv"
         )
@@ -491,7 +484,7 @@ class _MySqlAdapter(_DialectAdapter):
             "metric_code", "metric_name", "org_code", "org_name",
             "metric_value", "stat_date", "`rank`", "rank_population", "rank_data_conflict",
             dialect=self.read_dialect,
-        ).with_("candidate_values", as_=candidates)
+        ).with_("facts", as_=facts).with_("candidate_values", as_=candidates)
         if scenario.time is not _TimeKind.EXACT:
             ranked_values = ranked_values.join(
                 "target_dates AS td",
@@ -527,6 +520,7 @@ class _MySqlAdapter(_DialectAdapter):
                 "mv.org_name",
                 "mv.metric_value",
                 "mv.stat_date",
+                "mv.fact_conflict",
                 "ROW_NUMBER() OVER ("
                 "PARTITION BY periods.period_start, periods.period_end, "
                 "mv.metric_code, mv.org_code ORDER BY mv.stat_date DESC"
@@ -535,7 +529,7 @@ class _MySqlAdapter(_DialectAdapter):
             )
             .from_("requested_periods AS periods", dialect=self.read_dialect)
             .join(
-                "metric_values AS mv",
+                "facts AS mv",
                 on="mv.stat_date >= periods.period_start AND mv.stat_date <= periods.period_end",
                 dialect=self.read_dialect,
             )
@@ -545,6 +539,7 @@ class _MySqlAdapter(_DialectAdapter):
         selected_values = (
             exp.select(
                 "metric_code", "metric_name", "org_code", "org_name", "metric_value", "stat_date",
+                "fact_conflict",
                 dialect=self.read_dialect,
             )
             .distinct()
@@ -559,9 +554,14 @@ class _MySqlAdapter(_DialectAdapter):
                 "selected.org_name",
                 "selected.metric_value",
                 "selected.stat_date",
+                "selected.fact_conflict",
                 dialect=self.read_dialect,
             )
             .with_("requested_periods", as_=requested_periods)
+            .with_("facts", as_=self._facts(
+                "EXISTS (SELECT 1 FROM requested_periods WHERE "
+                "stat_date BETWEEN period_start AND period_end)"
+            ))
             .with_("ranked_values", as_=ranked_values)
             .with_("selected_values", as_=selected_values)
             .from_("selected_values AS selected", dialect=self.read_dialect)
@@ -595,9 +595,10 @@ class _MySqlAdapter(_DialectAdapter):
                 dialect=self.read_dialect,
             )
             .with_("requested_periods", as_=requested_periods)
+            .with_("facts", as_=self._facts(_date_predicate(_TimeKind.PERIOD_DATES, "stat_date")))
             .from_("requested_periods AS periods", dialect=self.read_dialect)
             .join(
-                "metric_values AS mv",
+                "facts AS mv",
                 on="mv.stat_date = periods.stat_date "
                 "AND mv.metric_code IN :metric_codes "
                 f"AND {self._org_filter('mv.')}",
@@ -666,6 +667,7 @@ class _InceptorAdapter(_DialectAdapter):
         "metric_value",
         "stat_date",
         "metric_increment",
+        "fact_conflict",
     )
 
     def required_params(self, template: QueryTemplateId, scenario: _Scenario) -> frozenset[str]:
@@ -678,9 +680,9 @@ class _InceptorAdapter(_DialectAdapter):
     def _date_field(self) -> str:
         return f"f.{self.variables['fact_data_date_field']}"
 
-    def _normalized(self, predicate: str | None, *, detect_conflicts: bool = False) -> Select:
+    def _normalized(self, predicate: str | None) -> Select:
         # 数据湖事实表清洗层：字符串数值白名单清洗（剔除 -999.999 缺失哨兵），
-        # 并按批次优先级 ROW_NUMBER 去重；标识符全部来自白名单标识符配置。
+        # 保留并列最新批次，随后同值去重、异值标记；标识符由配置白名单校验。
         v = self.variables
         metric = f"f.{v['fact_metric_code_field']}"
         org = f"f.{v['fact_org_code_field']}"
@@ -697,11 +699,10 @@ class _InceptorAdapter(_DialectAdapter):
             f"AND CAST({increment} AS DECIMAL(38, 10)) <> CAST(-999.999 AS DECIMAL(38, 10)) "
             f"THEN CAST({increment} AS DECIMAL(38, 10)) ELSE NULL END"
         )
-        version_function = "RANK" if detect_conflicts else "ROW_NUMBER"
         sql = (
             f"SELECT {metric} AS metric_code, {org} AS org_code, {data_date} AS stat_date, "
             f"{value_case} AS metric_value, {increment_case} AS metric_increment, "
-            f"{version_function}() OVER (PARTITION BY {org}, {metric}, {data_date} "
+            f"RANK() OVER (PARTITION BY {org}, {metric}, {data_date} "
             f"ORDER BY {v['batch_order']}) AS version_rank "
             f"FROM {v['fact_table']} AS f "
             f"WHERE {metric} IN :metric_codes "
@@ -714,8 +715,12 @@ class _InceptorAdapter(_DialectAdapter):
     def _facts(self) -> Select:
         # 清洗后的事实集：只保留最新批次且数值有效的行。
         return self._parse(
-            "SELECT metric_code, org_code, stat_date, metric_value, metric_increment "
-            "FROM normalized WHERE version_rank = 1 AND metric_value IS NOT NULL"
+            "SELECT metric_code, org_code, stat_date, MAX(metric_value) AS metric_value, "
+            "CASE WHEN MIN(metric_increment) = MAX(metric_increment) THEN MAX(metric_increment) "
+            "ELSE NULL END AS metric_increment, "
+            "CASE WHEN MIN(metric_value) <> MAX(metric_value) THEN 1 ELSE 0 END AS fact_conflict "
+            "FROM normalized WHERE version_rank = 1 AND metric_value IS NOT NULL "
+            "GROUP BY metric_code, org_code, stat_date"
         )
 
     def _query(self, predicate: str | None, final: Select) -> Select:
@@ -766,7 +771,7 @@ class _InceptorAdapter(_DialectAdapter):
         final = (
             exp.select(
                 "f.metric_code", "f.org_code", "f.metric_value", "f.stat_date",
-                "f.metric_increment",
+                "f.metric_increment", "f.fact_conflict",
                 dialect=self.read_dialect,
             )
             .from_("facts AS f", dialect=self.read_dialect)
@@ -789,7 +794,7 @@ class _InceptorAdapter(_DialectAdapter):
             "SELECT f.*, ROW_NUMBER() OVER ("
             f"PARTITION BY f.metric_code ORDER BY {_rank_order('f.', scenario.direction)}"
             ") AS `rank`, COUNT(*) OVER (PARTITION BY f.metric_code) AS rank_population, "
-            "MAX(CASE WHEN f.fact_count > 1 THEN 1 ELSE 0 END) "
+            "MAX(f.fact_conflict) "
             "OVER (PARTITION BY f.metric_code) AS rank_data_conflict "
             "FROM facts AS f "
             "JOIN target_dates AS t ON t.metric_code = f.metric_code "
@@ -807,17 +812,8 @@ class _InceptorAdapter(_DialectAdapter):
             .where("`rank` <= :limit", dialect=self.read_dialect)
             .order_by("metric_code, `rank`", dialect=self.read_dialect)
         )
-        # 最高有效批次仍有多条事实时标记整榜，不能用任意物理行决定名次。
-        facts = self._parse(
-            "SELECT metric_code, org_code, stat_date, MAX(metric_value) AS metric_value, "
-            "MAX(metric_increment) AS metric_increment, COUNT(*) AS fact_count "
-            "FROM normalized WHERE version_rank = 1 "
-            "GROUP BY metric_code, org_code, stat_date HAVING MAX(metric_value) IS NOT NULL"
-        )
         return (
-            final.with_("normalized", as_=self._normalized(
-                _date_predicate(scenario.time, self._date_field), detect_conflicts=True,
-            )).with_("facts", as_=facts)
+            self._query(_date_predicate(scenario.time, self._date_field), final)
             .with_("target_dates", as_=self._target_dates())
             .with_("ranked", as_=ranked)
         )
@@ -963,7 +959,7 @@ class SqlBuilder:
         """复用双方言的总体排序，只在窗口计算后筛关注对象。
 
         独立元数据行保留总体完整性证据：关注对象缺数时也不能误报总体为零，
-        未返回的其它机构存在重复事实时仍阻断整次位次查询。
+        未返回的其它机构存在异值重复时，该指标的位次仍标记为不可确认。
         """
         ranked_source = query.args["from_"].this.copy()
         with_clause = query.args.get("with_")

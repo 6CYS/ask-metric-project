@@ -10,6 +10,8 @@ from ask_metric.domain.query_execution import QueryExecutionPlan, json_safe
 def process_query_result(
     plan: QueryExecutionPlan,
     rows: list[dict[str, Any]],
+    *,
+    conflicts: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     # 新执行统一保留源数值，旧目录或 SQL 返回的单位不参与新结果；历史快照不经过此入口。
     rows = [{**{key: value for key, value in row.items() if key != "unit"},
@@ -20,7 +22,16 @@ def process_query_result(
     comparisons = []
     for operation in plan.result_operations:
         if operation.get("type") == "entity_compare":
-            comparisons.extend(_process_entity_compare(rows, operation, plan.parameters))
+            org_names = {
+                item["code"]: item["name"] for item in plan.catalog.get("organizations", [])
+            }
+            # 保留冲突参与者的位置，避免拿第三家替代无法确认的比较对象。
+            participants = rows + [
+                {**row, "org_name": row.get("org_name") or org_names.get(row.get("org_code")),
+                 "metric_value": None}
+                for row in conflicts or []
+            ]
+            comparisons.extend(_process_entity_compare(participants, operation, plan.parameters))
     # Persist unscaled, unrounded values for tables, downloads and fact audits.
     # Unit conversion and display precision belong exclusively to the answer renderer.
     return safe_rows, comparisons
@@ -97,6 +108,8 @@ def _process_entity_compare(
             continue
         left_name, right_name = ordered_names[:2]
         left_row = org_rows[left_name]
+        if left_row.get("metric_value") is None or org_rows[right_name].get("metric_value") is None:
+            continue
         left = Decimal(str(left_row["metric_value"]))
         right = Decimal(str(org_rows[right_name]["metric_value"]))
         ratio = None if right == 0 else left / right

@@ -304,6 +304,11 @@ def _empty_inquiry_narrative(service, actor, sources, coverages):
                 or set(orgs) - organizations.keys()
             ):
                 reject()
+            conflicts = result.evidence.get("data_conflict_notices", [])
+            if conflicts:
+                paragraphs.extend(conflicts)
+                read_tasks.add(task["task_id"])
+                continue
             days = (dsl.get("options") or {}).get("target_dates")
             start, end = period.get("start"), period.get("end")
             if not days and not (start and end):
@@ -793,11 +798,11 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     omitted_tables: list[ApplicationError] = []
     table_notice = "这张表未能核对数据来源，已核验的结果见数据明细。"
     empty_inquiry = (
-        request.fallback
+        (request.fallback or any(source.get("has_fact_conflicts") for source in sources))
         and any(source.get("execution_mode") == "inquiry" for source in sources)
         and not any(atom.get("type") in {"fact", "calculation"} for atom in atoms.values())
     )
-    if request.fallback:
+    if request.fallback or empty_inquiry:
         # 重写仍失败时只从已授权事实重建；不能拼接草稿残句改变原来的指代和因果。
         if empty_inquiry:
             summary = _empty_inquiry_narrative(service, actor, sources, verified_coverages)

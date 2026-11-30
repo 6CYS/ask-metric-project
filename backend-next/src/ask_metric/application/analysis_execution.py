@@ -462,16 +462,18 @@ class GeneralAnalysisService:
         )
         valid = query.status == "succeeded" and not query.truncated
         facts = [fact for fact in query.facts if fact.get("value") is not None] if valid else []
+        conflicts = query.evidence.get("fact_conflicts", []) if valid else []
         result = {
             "facts": facts,
             "tasks": [{"task_id": query.task_id, "status": query.status,
                        "request": spec.model_dump(mode="json"),
                        "truncated": query.truncated, "error_code": query.error_code}],
-            "gaps": []
+            "conflicts": conflicts,
+            "gaps": query.evidence.get("data_conflict_notices", [])
             if valid
             else [f"查询未取得完整可核验结果：{query.error_code or query.status}"],
         }
-        if valid and not facts:
+        if valid and not facts and not conflicts:
             period = (
                 "、".join(str(day) for day in sorted(set(dates)))
                 if selection == "exact" else "本次统计期"
@@ -596,7 +598,7 @@ class GeneralAnalysisService:
             day = date.fromisoformat(latest)
             checked = self._query(context, metric, [day])
             result["tasks"].extend(checked["tasks"])
-            if checked["facts"]:
+            if checked["facts"] or checked.get("conflicts"):
                 if attempt:
                     result["notices"].append(f"{metric['name']}较新记录无有效值，回查至{day}。")
                 return day
@@ -623,6 +625,7 @@ class GeneralAnalysisService:
             "tasks": [],
             "gaps": [],
             "notices": [],
+            "fact_conflicts": [],
         }
         payload, today = context["payload"], context["today"]
         for reference in step.metric_refs:
@@ -690,6 +693,9 @@ class GeneralAnalysisService:
                        for index in range(0, len(ordered), batch_size)]
             query = {name: [item for batch in batches for item in batch[name]]
                      for name in ("tasks", "gaps", "facts")}
+            conflicts = [item for batch in batches for item in batch.get("conflicts", [])]
+            conflict_coordinates = {(item["org_code"], item["stat_date"]) for item in conflicts}
+            result["fact_conflicts"].extend(conflicts)
             result["tasks"].extend(query["tasks"])
             result["gaps"].extend(query["gaps"])
             result["facts"].extend(
@@ -721,6 +727,9 @@ class GeneralAnalysisService:
                 for day in dates:
                     missing = set(context["org_codes"]) - {
                         fact["org_code"] for fact in current_facts if fact["date"] == str(day)
+                    } - {
+                        org for org, conflict_date in conflict_coordinates
+                        if conflict_date == str(day)
                     }
                     if missing:
                         result["gaps"].append(
@@ -732,6 +741,11 @@ class GeneralAnalysisService:
                         "排名需要明确多个机构或授权集合；当前只有单一机构，已展示取值。"
                     )
                 for day in dates:
+                    if any(item["stat_date"] == str(day) for item in conflicts):
+                        result["gaps"].append(
+                            f"{metric['name']}在{day}的比较范围内存在数值冲突，暂无法确认该指标的排名。"
+                        )
+                        continue
                     rows = [fact for fact in current_facts if fact["date"] == str(day)]
                     reverse = step.position == "top"
                     if is_ordinal_metric(metric):
@@ -773,9 +787,10 @@ class GeneralAnalysisService:
                         ]
                         base = comparison_facts.get((current["org_code"], str(base_day)))
                         if not base:
-                            result["gaps"].append(
-                                f"{metric['name']}缺少{base_day}比较基期，不能完成该项比较。"
-                            )
+                            if (current["org_code"], str(base_day)) not in conflict_coordinates:
+                                result["gaps"].append(
+                                    f"{metric['name']}缺少{base_day}比较基期，不能完成该项比较。"
+                                )
                             continue
                         calculation = self._calculate(context, metric, current, base, comparison)
                         if not calculation:
@@ -1071,6 +1086,9 @@ class GeneralAnalysisService:
                                 if item.get("request") and item.get("date_count") == 0
                                 and not item.get("dates") and not item.get("has_more")
                                 and not item.get("gaps")],
+            **({"has_fact_conflicts": True} if any(
+                step.get("fact_conflicts") for step in state["completed_steps"].values()
+            ) else {}),
             "requirement_dispositions": dispositions,
             "gaps": list(dict.fromkeys(gaps)),
             "limitations": limitations,

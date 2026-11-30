@@ -153,15 +153,23 @@ class QueryExecutionApplicationService:
                     "QUERY_RESULT_SCOPE_MISMATCH", "取数结果包含本次查询范围外的机构。",
                     status_code=409,
                 )
-            if any(row.get("rank_data_conflict") for row in fetched_rows):
-                raise ApplicationError("DATA_CONFLICT",
-                                       "目标日期存在重复指标事实，无法确定排名，请核对数据版本。",
-                                       status_code=409)
+            ranking_conflicts = {
+                row["metric_code"]: str(row["stat_date"]) for row in fetched_rows
+                if row.get("rank_data_conflict")
+            }
+            fact_conflicts = [
+                {key: row[key] for key in ("metric_code", "org_code", "org_name", "stat_date")
+                 if key in row}
+                for row in fetched_rows if row.get("fact_conflict")
+            ]
             ranking_evidence = []
             if plan.shape.value in {"metric_ranking", "metric_rank_position"}:
                 for metric in plan.dsl.get("metrics", []):
                     matching = [row for row in fetched_rows if row.get("metric_code") == metric]
-                    returned = [row for row in matching if not row.get("rank_metadata")]
+                    conflict = metric in ranking_conflicts
+                    returned = [] if conflict else [
+                        row for row in matching if not row.get("rank_metadata")
+                    ]
                     count = next((int(row["rank_population"]) for row in matching
                                   if row.get("rank_population") is not None), None)
                     if not matching:
@@ -176,6 +184,7 @@ class QueryExecutionApplicationService:
                         "without_data": (len(plan.parameters.get("org_codes", [])) - count
                                          if count is not None else None),
                         "returned": len(returned),
+                        **({"data_conflict": True} if conflict else {}),
                         "tie_policy": "row_number_then_org_code",
                         "sort": _ranking_sort(plan, metric),
                         **({
@@ -186,14 +195,25 @@ class QueryExecutionApplicationService:
                             "subject_codes": plan.parameters["rank_subject_codes"],
                             "subjects_without_data": [
                                 code for code in plan.parameters["rank_subject_codes"]
-                                if code not in {row.get("org_code") for row in returned}
+                                if not conflict
+                                and code not in {row.get("org_code") for row in returned}
                             ],
                         } if plan.shape.value == "metric_rank_position" else {}),
                     })
             # 内部完整性列用于校验与证据，不成为用户指标或可计算事实。
-            fetched_rows = [{key: value for key, value in row.items()
-                             if key not in {"rank_population", "rank_data_conflict", "rank_metadata"}}
-                            for row in fetched_rows if not row.get("rank_metadata")]
+            blocked_period_pairs = {
+                (row["metric_code"], row.get("org_code") or row.get("org_name"))
+                for row in fact_conflicts
+            } if plan.shape.value == "metric_period_compare" else set()
+            fetched_rows = [
+                {key: value for key, value in row.items() if key not in {
+                    "rank_population", "rank_data_conflict", "rank_metadata", "fact_conflict",
+                }}
+                for row in fetched_rows if not row.get("rank_metadata")
+                and not row.get("fact_conflict") and row.get("metric_code") not in ranking_conflicts
+                and (row.get("metric_code"), row.get("org_code") or row.get("org_name"))
+                not in blocked_period_pairs
+            ]
             truncated = (
                 plan.shape.value != "metric_ranking" and len(fetched_rows) > self.planner.max_limit
             )
@@ -201,7 +221,7 @@ class QueryExecutionApplicationService:
             if self.result_enricher is not None:
                 visible_rows = self.result_enricher.enrich(visible_rows)
             formatting_started = perf_counter()
-            rows, comparisons = process_query_result(plan, visible_rows)
+            rows, comparisons = process_query_result(plan, visible_rows, conflicts=fact_conflicts)
             timings_ms["result_formatting_ms"] = _elapsed_ms(formatting_started)
         except ApplicationError as exc:
             result = QueryExecutionResult(
@@ -294,13 +314,18 @@ class QueryExecutionApplicationService:
             plan,
             rows,
         )
-        missing_metric_notice = _missing_metric_notice(plan, visible_rows, truncated=truncated)
+        missing_metric_notice = _missing_metric_notice(
+            plan, [*visible_rows, *fact_conflicts], truncated=truncated,
+        )
+        conflict_notices = _data_conflict_notices(plan, fact_conflicts, ranking_conflicts)
         truncation_notice = (
             f"查询结果超过{self.planner.max_limit}行，本次仅展示前{self.planner.max_limit}行。"
             if truncated
             else None
         )
         message = _execution_message(plan, rows, coverage_notice=coverage_notice)
+        if not rows and conflict_notices:
+            message = "本次没有可确认的结果，涉及的重复记录如下。"
         message = _prepend_coverage_notice(message, truncation_notice)
         rendered_answer = None
         answer_blocks: list[dict[str, Any]] | None = None
@@ -324,6 +349,10 @@ class QueryExecutionApplicationService:
             message = f"{message}\n\n{missing_metric_notice}"
             if answer_blocks is not None:
                 answer_blocks.append(_notice_block(missing_metric_notice))
+        if conflict_notices:
+            message += "\n\n" + "\n\n".join(conflict_notices)
+            if answer_blocks is not None:
+                answer_blocks.extend(_notice_block(notice) for notice in conflict_notices)
         if answer_blocks is None:
             # 无结果行时也给单段落块，前端无需区分空态渲染。
             answer_blocks = [_notice_block(message)]
@@ -340,6 +369,10 @@ class QueryExecutionApplicationService:
                 "missing_metric_notice": missing_metric_notice,
                 "query_dates": _query_date_evidence(visible_rows, truncated=truncated),
                 **({"ranking": ranking_evidence} if ranking_evidence else {}),
+                **({"fact_conflicts": [
+                    {**item, "stat_date": str(item["stat_date"])} for item in fact_conflicts
+                ]} if fact_conflicts else {}),
+                **({"data_conflict_notices": conflict_notices} if conflict_notices else {}),
                 "response_kind": (
                     "availability" if plan.shape.value == "metric_availability" else "values"
                 ),
@@ -1320,6 +1353,28 @@ def _execution_message(
         period = "当前时间范围"
     metrics = "、".join(plan.display_metric_names) or "所选指标"
     return f"{period}，{orgs}在当前数据库未查询到{metrics}数据。"
+
+
+def _data_conflict_notices(
+    plan: QueryExecutionPlan, fact_conflicts: list[dict[str, Any]],
+    ranking_conflicts: dict[str, str],
+) -> list[str]:
+    metrics = {item["code"]: item["name"] for item in plan.catalog.get("metrics", [])}
+    orgs = {item["code"]: item["name"] for item in plan.catalog.get("organizations", [])}
+    notices = []
+    for row in fact_conflicts:
+        metric, org, day = row["metric_code"], row.get("org_code"), row["stat_date"]
+        org_name = orgs.get(org, row.get("org_name") or org or "所选机构")
+        notices.append(
+            f"{org_name}的{metrics.get(metric, metric)}在{day}"
+            "有多条数值不同的记录，该项数值暂无法确认。"
+        )
+    for metric, day in ranking_conflicts.items():
+        notices.append(
+            f"{metrics.get(metric, metric)}在{day}的比较范围内存在多条数值不同的记录，"
+            "暂无法确认该指标的排名。"
+        )
+    return notices
 
 
 def _missing_metric_notice(
