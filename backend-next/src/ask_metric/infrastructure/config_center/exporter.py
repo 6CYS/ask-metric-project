@@ -47,6 +47,7 @@ SECURITY = SENSITIVE | {
     "sso_user_info_url",
     "sso_timeout_seconds",
     "sso_source_system",
+    "sso_org_code_mapping",
     "jwt_algorithm",
     "jwt_expire_minutes",
     "jwt_issuer",
