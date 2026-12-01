@@ -71,7 +71,16 @@ export function createTopicQueryTool(
   configuredRegistry?: TopicRegistry,
   databaseConfiguration = false,
 ): AgentHarnessTool<AskMetricRequestContext> {
-  const localTemplates = configuredRegistry ?? (databaseConfiguration ? undefined : loadTopicRegistry());
+  let localTemplates = configuredRegistry;
+  if (!localTemplates && !databaseConfiguration) {
+    try {
+      localTemplates = loadTopicRegistry();
+    } catch (cause) {
+      console.warn(JSON.stringify({
+        event: "inquiry_topic_unavailable", error: cause instanceof Error ? cause.name : "UnknownError",
+      }));
+    }
+  }
   const parameters = Type.Object(
     {
       topic_id: configuredRegistry
@@ -157,13 +166,13 @@ export function createTopicQueryTool(
         } catch (cause) {
           if (
             !(cause instanceof BackendApiError) ||
-            cause.status !== 404 ||
+            (cause.status !== 404 && cause.status < 500) ||
             context.abortSignal?.aborted
           )
             throw cause;
           return declined(
             "TOPIC_NOT_AVAILABLE",
-            "该分析方案不存在、已停用或未开启批量取数，使用自主查询能力。不得改用内置同名方案。",
+            "该分析方案当前不可用，请保留原目标并按正式指标自主取数。",
           );
         }
       }
@@ -251,7 +260,7 @@ export function createTopicQueryTool(
       } catch (cause) {
         if (
           !(cause instanceof BackendApiError) ||
-          cause.status !== 404 ||
+          (cause.status !== 404 && cause.status < 500) ||
           context.abortSignal?.aborted
         )
           throw cause;
@@ -326,7 +335,9 @@ export function createTopicQueryTool(
               context.abortSignal,
             );
         } catch (cause) {
-          if (cause instanceof BackendApiError || context.abortSignal?.aborted) throw cause;
+          if (context.abortSignal?.aborted) throw cause;
+          if (cause instanceof BackendApiError && cause.status >= 500)
+            return declined("TOPIC_AVAILABILITY_UNAVAILABLE", "主题共同日期查询暂不可用，请按原目标自主取数。");
           if (!(cause instanceof Error) || cause.message !== "TOPIC_AVAILABILITY_BUDGET")
             throw cause;
           return declined(
