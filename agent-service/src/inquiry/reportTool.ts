@@ -357,6 +357,14 @@ async function prepareInquiryReport(
       ...[...referenced].filter((ref) => !historyAtoms.has(ref) && !covered.has(ref)),
     );
   }
+  const missingMetricLabels = [...new Set(usable.flatMap(({ evidence }) =>
+    (evidence as AnalysisEvidence & { unavailable_target_metrics?: string[] }).unavailable_target_metrics ?? []
+  ))];
+  const planningGaps = [
+    ...(missingMetricLabels.length ? [
+      `指标${missingMetricLabels.join("、")}的正式目录引用不可用，本轮未查这些指标。`,
+    ] : []),
+  ];
   // 服务端重读不可变运行并校验权限、来源、范围、数字、单位和日期。
   const payload = {
     run_refs: runRefs,
@@ -379,6 +387,7 @@ async function prepareInquiryReport(
         }
       : {}),
     ...(availability.length ? { availability_requests: availability } : {}),
+    ...(planningGaps.length ? { planning_gaps: planningGaps } : {}),
   };
   return {
     payload,

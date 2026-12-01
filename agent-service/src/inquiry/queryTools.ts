@@ -183,6 +183,7 @@ interface InquiryEvidence extends AnalysisEvidence {
   resolved_query_key?: string;
   inquiry_date?: QueryDate;
   inquiry_scope?: ResolvedOrganizations;
+  unavailable_target_metrics?: string[];
   actual_dates?: string[];
   time_variants?: TimeAlternative[];
   inquiry_target?: {
@@ -826,7 +827,8 @@ async function acceptedMetricRefs(
         }),
       )),
     );
-  if (matches.some((item) => !item))
+  const missingCodes = codes.filter((_, index) => !matches[index]);
+  if (missingCodes.length === codes.length)
     return error(
       "INQUIRY_TARGET_METRIC_UNAVAILABLE",
       "已确认指标未取得当前正式目录引用，请核对目录状态，不能换用相似指标或旧绑定。",
@@ -834,10 +836,13 @@ async function acceptedMetricRefs(
       ["target_ref"],
       { target_ref: target.targetRef },
     );
-  catalogBindingView(request, { items: matches });
-  return codes.map(
-    (code) => analysisCandidates(request).find((item) => item.code === code)!.binding_ref,
-  );
+  catalogBindingView(request, { items: matches.filter((item) => item !== undefined) });
+  return {
+    refs: codes.filter((_, index) => matches[index]).map(
+      (code) => analysisCandidates(request).find((item) => item.code === code)!.binding_ref,
+    ),
+    missingCodes,
+  };
 }
 function reused(source: EvidenceReference, primary = false, requestedMetricCodes?: string[], metadataBlockers?: InquiryMetadataBlocker[]) {
   const topicCompleted = record(record(source.evidence).topic_execution).completed === true;
@@ -1305,10 +1310,19 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           const receipts = await laneEvidence(request, messages);
           const target = acceptedQueryTarget(request, input, receipts);
           if (target && "isError" in target) return target;
+          let missingTargetCodes: string[] = [];
+          let missingTargetLabels: string[] = [];
           if (target) {
             const metricRefs = await acceptedMetricRefs(request, target, context.abortSignal);
-            if (!Array.isArray(metricRefs)) return metricRefs;
-            input = { ...input, target_ref: target.targetRef, metric_refs: metricRefs };
+            if ("isError" in metricRefs) return metricRefs;
+            if (metricRefs.missingCodes.length && input.method === "structure")
+              return error("ANALYSIS_RELATION_REQUIRED", "结构分析的正式指标引用不完整，请先用observe获取可查询的指标。");
+            missingTargetCodes = metricRefs.missingCodes;
+            missingTargetLabels = missingTargetCodes.map(code => {
+              const name = target.metrics!.names[target.metrics!.codes.indexOf(code)];
+              return name && name !== code ? `${name}（${code}）` : code;
+            });
+            input = { ...input, target_ref: target.targetRef, metric_refs: metricRefs.refs };
             if (target.operation) {
               delete input.comparisons;
               delete input.relation_id;
@@ -1524,8 +1538,12 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           }
           if (!date)
             return error("ANALYSIS_DATE_AMBIGUOUS", "当前统计期间未确定，不能改为默认最新日期。");
-          const topicReuse = reusableTopicObservations(current, request, refs, orgs, date, input);
-          const metadataReuse = reusableMetadataBlockers(current, request, refs.filter(ref => !topicReuse?.refs.includes(ref)), orgs, date, input);
+          const topicReuse = missingTargetCodes.length
+            ? undefined : reusableTopicObservations(current, request, refs, orgs, date, input);
+          const metadataReuse = reusableMetadataBlockers(
+            missingTargetCodes.length ? [] : current,
+            request, refs.filter(ref => !topicReuse?.refs.includes(ref)), orgs, date, input,
+          );
           const initialSources = [...new Set([...(topicReuse?.sources ?? []), ...metadataReuse.sources])];
           const batches = chunks(refs.filter(ref => !topicReuse?.refs.includes(ref) && !metadataReuse.refs.includes(ref)), PLAN_METRIC_LIMIT);
           if (!batches.length && initialSources.length === 1)
@@ -1550,7 +1568,10 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                 .filter((_, index) => batch.includes(refs[index]!))
                 .map((item) => item.code),
             );
-            const queryKey = queryIdentity(request, batch, orgs, date, input);
+            const baseKey = queryIdentity(request, batch, orgs, date, input);
+            const queryKey = missingTargetCodes.length
+              ? createHash("sha256").update(JSON.stringify([baseKey, missingTargetCodes])).digest("hex")
+              : baseKey;
             const existing = current.find((item) => {
               const evidence = item.evidence as InquiryEvidence;
               return evidence.query_key === queryKey || evidence.resolved_query_key === queryKey;
@@ -1560,7 +1581,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               continue;
             }
             const subset =
-              batches.length === 1
+              batches.length === 1 && !missingTargetCodes.length
                 ? reusableObserveSubset(current, request, batch, orgs, date, input)
                 : undefined;
             if (subset) {
@@ -1624,6 +1645,14 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                 query_key: queryKey,
                 inquiry_date: date,
                 inquiry_scope: orgs,
+                ...(missingTargetCodes.length ? {
+                  unavailable_target_metrics: missingTargetLabels,
+                  gaps: [
+                    ...(Array.isArray(result.gaps) ? result.gaps : []),
+                    ...missingTargetLabels.map(label => `指标${label}的正式目录引用不可用，本轮未查该项。`),
+                  ],
+                  complete: false,
+                } : {}),
                 ...(input.independent ? { inquiry_scope_role: "reference" } : {}),
                 ...bindingSnapshot(request),
               };
@@ -1720,11 +1749,13 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           );
           const progress = {
             target_ref: target?.targetRef,
-            requested_metric_codes: [...metricCodes],
+            requested_metric_codes: [...metricCodes, ...missingTargetCodes],
             completed_metric_codes: [...completedCodes],
-            pending_metric_codes: [...metricCodes].filter((code) => !completedCodes.has(code)),
+            pending_metric_codes: [...metricCodes, ...missingTargetCodes]
+              .filter((code) => !completedCodes.has(code)),
           };
-          const status = failure ? (received.length ? "partial" : "failed") : "succeeded";
+          const status = failure || missingTargetCodes.length
+            ? (received.length ? "partial" : "failed") : "succeeded";
           const reuse =
             !results.length && !failure
               ? {
@@ -1793,8 +1824,8 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           if (target && "isError" in target) return target;
           if (target) {
             const metricRefs = await acceptedMetricRefs(request, target, context.abortSignal);
-            if (!Array.isArray(metricRefs)) return metricRefs;
-            input = { ...input, target_ref: target.targetRef, metric_refs: metricRefs };
+            if ("isError" in metricRefs) return metricRefs;
+            input = { ...input, target_ref: target.targetRef, metric_refs: metricRefs.refs };
           }
           const bindings = catalogBindingState(request),
             candidates = analysisCandidates(request);

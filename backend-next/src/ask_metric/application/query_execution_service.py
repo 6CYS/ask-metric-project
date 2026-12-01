@@ -133,6 +133,7 @@ class QueryExecutionApplicationService:
     ) -> QueryExecutionResult:
         # 元数据事务已提交 RUNNING 状态并释放连接，再访问独立的业务查询数据库。
         sql_started = perf_counter()
+        scope_gap = plan.dsl.get("options", {}).get("_scope_gap")
         try:
             org_codes = set(plan.parameters.get("org_codes", []))
             if plan.dialect == "inceptor" and (
@@ -163,7 +164,7 @@ class QueryExecutionApplicationService:
                 for row in fetched_rows if row.get("fact_conflict")
             ]
             ranking_evidence = []
-            if plan.shape.value in {"metric_ranking", "metric_rank_position"}:
+            if not scope_gap and plan.shape.value in {"metric_ranking", "metric_rank_position"}:
                 for metric in plan.dsl.get("metrics", []):
                     matching = [row for row in fetched_rows if row.get("metric_code") == metric]
                     conflict = metric in ranking_conflicts
@@ -208,7 +209,7 @@ class QueryExecutionApplicationService:
             fetched_rows = [
                 {key: value for key, value in row.items() if key not in {
                     "rank_population", "rank_data_conflict", "rank_metadata", "fact_conflict",
-                }}
+                } and (key != "rank" or not scope_gap)}
                 for row in fetched_rows if not row.get("rank_metadata")
                 and not row.get("fact_conflict") and row.get("metric_code") not in ranking_conflicts
                 and (row.get("metric_code"), row.get("org_code") or row.get("org_name"))
@@ -353,6 +354,10 @@ class QueryExecutionApplicationService:
             message += "\n\n" + "\n\n".join(conflict_notices)
             if answer_blocks is not None:
                 answer_blocks.extend(_notice_block(notice) for notice in conflict_notices)
+        if scope_gap:
+            message += "\n\n" + scope_gap
+            if answer_blocks is not None:
+                answer_blocks.append(_notice_block(scope_gap))
         if answer_blocks is None:
             # 无结果行时也给单段落块，前端无需区分空态渲染。
             answer_blocks = [_notice_block(message)]
@@ -368,6 +373,7 @@ class QueryExecutionApplicationService:
                 "coverage_notice": coverage_notice,
                 "missing_metric_notice": missing_metric_notice,
                 "query_dates": _query_date_evidence(visible_rows, truncated=truncated),
+                **({"scope_gap": scope_gap} if scope_gap else {}),
                 **({"ranking": ranking_evidence} if ranking_evidence else {}),
                 **({"fact_conflicts": [
                     {**item, "stat_date": str(item["stat_date"])} for item in fact_conflicts
@@ -669,6 +675,7 @@ class QueryExecutionApplicationService:
     ) -> tuple[LogicalDSL, list[Any], list[Any]]:
         # 执行前按当前权限和正式目录再校验一次；历史保存的 DSL 不能直接当作授权。
         dsl = LogicalDSL.model_validate(logical_dsl)
+        dsl.options.pop("_scope_gap", None)
         organization_catalog = uow.organization_catalog.list_enabled()
         if any(operation.get("type") == "rank_position" for operation in dsl.ops):
             if dsl.options.get("query_scope") is not None:
@@ -692,6 +699,8 @@ class QueryExecutionApplicationService:
                             status_code=409,
                         )
                     codes = resolved["codes"]
+                    if resolved.get("scope_gap"):
+                        dsl.options["_scope_gap"] = resolved["scope_gap"]
                 else:
                     codes = role.org_codes
                 known = {item.code for item in organization_catalog}
@@ -728,6 +737,8 @@ class QueryExecutionApplicationService:
                 raise ApplicationError("SCOPE_CHANGED", "机构范围已变化，请重新解析查询条件。",
                                        status_code=409)
             dsl.orgs = resolved["codes"]
+            if resolved.get("scope_gap"):
+                dsl.options["_scope_gap"] = resolved["scope_gap"]
         authorized = self.permission_service.authorize_logical_dsl(
             actor=actor,
             logical_dsl=dsl.model_dump(mode="json"),
@@ -772,10 +783,12 @@ class QueryExecutionApplicationService:
             authorized_codes = _resolve_source_org_codes(dsl.orgs, organization_catalog)
             snapshot = provider.snapshot() if provider is not None else None
             if snapshot is not None and any(node.hierarchy_level for node in snapshot.nodes):
-                members, _ = snapshot.query_members(
+                members, _, excluded = snapshot.query_members(
                     parent_code=None, allowed=set(authorized_codes),
                 )
                 peers = set(members)
+                if excluded:
+                    dsl.options["_scope_gap"] = snapshot.member_gap(excluded)
             else:
                 # 旧渠道兼容完全没有正式层级的目录。
                 root = provider.root_code() if provider else None

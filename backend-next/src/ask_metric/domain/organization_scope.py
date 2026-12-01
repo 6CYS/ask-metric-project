@@ -77,7 +77,7 @@ class OrganizationHierarchySnapshot:
 
     def query_members(
         self, *, parent_code: str | None, allowed: set[str],
-    ) -> tuple[list[str], set[str]]:
+    ) -> tuple[list[str], set[str], list[OrganizationHierarchyNode]]:
         """只校验本次集合及其父链。未参与的目录记录不能阻断查询。"""
         by_code = {node.code: node for node in self.nodes}
         if parent_code is None:
@@ -91,8 +91,6 @@ class OrganizationHierarchySnapshot:
                 and (node.hierarchy_level == self.cohort_level
                      or (node.parent_code == parent.code and not node.hierarchy_level))
             ]
-            if any(node.parent_code != parent.code for node in members):
-                raise _invalid_hierarchy()
         else:
             parent = by_code.get(parent_code)
             if parent is None or parent_code not in allowed:
@@ -103,7 +101,7 @@ class OrganizationHierarchySnapshot:
             ]
 
         validated: set[str] = set()
-        for node in [parent, *members]:
+        def validate_path(node: OrganizationHierarchyNode) -> None:
             path: set[str] = set()
             while node.code not in validated:
                 if node.code in path or not node.hierarchy_level:
@@ -121,7 +119,26 @@ class OrganizationHierarchySnapshot:
                     raise _invalid_hierarchy()
                 node = ancestor
             validated.update(path)
-        return sorted(node.code for node in members), validated
+
+        validate_path(parent)
+        codes, excluded = [], []
+        for node in members:
+            try:
+                if parent_code is None and node.parent_code != parent.code:
+                    raise _invalid_hierarchy()
+                validate_path(node)
+            except OrganizationScopeError:
+                excluded.append(node)
+            else:
+                codes.append(node.code)
+        return sorted(codes), validated, excluded
+
+    @staticmethod
+    def member_gap(excluded: list[OrganizationHierarchyNode]) -> str:
+        names = "、".join(f"{node.name}（{node.code}）" for node in sorted(
+            excluded, key=lambda item: item.code,
+        ))
+        return f"{names}的机构层级配置异常，未纳入本次集合，无法确认完整范围的排名。"
 
     def validated_root(self) -> str:
         def invalid() -> None:

@@ -41,7 +41,7 @@ def resolve_query_scope(
         )
     except PermissionDeniedError as error:
         raise OrganizationScopeError("PERMISSION_DENIED", "无法确认当前账号的机构权限") from error
-    codes, path_codes = snapshot.query_members(
+    codes, path_codes, excluded = snapshot.query_members(
         parent_code=scope.parent_code if scope.kind == "children_of" else None, allowed=allowed,
     )
     if not codes:
@@ -62,8 +62,9 @@ def resolve_query_scope(
     fingerprint = _fingerprint({
         **fingerprint_data, "definition": "query-organization-scope/v2",
         "catalog": _catalog_entries(by_code[code] for code in path_codes),
+        **({"excluded": _catalog_entries(excluded)} if excluded else {}),
     })
-    if expected_fingerprint is not None and expected_fingerprint != fingerprint:
+    if not excluded and expected_fingerprint is not None and expected_fingerprint != fingerprint:
         # 仍接受升级前已保存、范围一致的计划。新计划只记录本次范围的指纹。
         legacy_fingerprint = _fingerprint({
             **fingerprint_data, "definition": "root-direct-legal-entities/v1",
@@ -74,6 +75,7 @@ def resolve_query_scope(
     return {
         "codes": codes, "names": [catalog[code] for code in codes],
         "scope": normalized, "scope_fingerprint": fingerprint,
+        **({"scope_gap": snapshot.member_gap(excluded)} if excluded else {}),
     }
 
 

@@ -162,9 +162,20 @@ class GeneralAnalysisService:
             topics_document=self.topics_document,
         )
 
-    def validate_plan(self, plan, actor, question="", *, require_all_explicit=True):
+    def validate_plan(self, plan, actor, question="", *, require_all_explicit=True, gaps=None):
         semantics = self.semantics(actor)
-        bindings = {ref: semantics.resolve(ref) for step in plan.steps for ref in step.metric_refs}
+        bindings, unavailable = {}, {}
+        for ref in dict.fromkeys(ref for step in plan.steps for ref in step.metric_refs):
+            try:
+                bindings[ref] = semantics.resolve(ref)
+            except ApplicationError as error:
+                if gaps is None or error.code not in {
+                    "ANALYSIS_BINDING_INVALID", "ANALYSIS_METADATA_CHANGED",
+                }:
+                    raise
+                unavailable[ref] = error
+        if unavailable and not bindings:
+            raise next(iter(unavailable.values()))
         explicit = explicit_catalog_references(
             question,
             metrics=list(semantics.items.values()),
@@ -179,6 +190,19 @@ class GeneralAnalysisService:
                 status_code=422,
             )
         for step in plan.steps:
+            if gaps is not None:
+                for index, ref in enumerate(step.metric_refs, 1):
+                    if ref not in unavailable:
+                        continue
+                    error = unavailable[ref]
+                    code = (error.details or {}).get("metric_code")
+                    metric = semantics.items.get(code)
+                    label = metric.name if metric else (
+                        f"指标{code}" if code else f"步骤{step.id}第{index}项指标"
+                    )
+                    gaps.setdefault(step.id, []).append(
+                        f"{label}的正式引用失效，本轮未取得该指标的数据。"
+                    )
             if step.method == "structure":
                 relation = next(
                     (
@@ -189,8 +213,13 @@ class GeneralAnalysisService:
                     None,
                 )
                 if not relation or not {relation["parent"], *relation["children"]} <= {
-                    bindings[ref]["code"] for ref in step.metric_refs
+                    bindings[ref]["code"] for ref in step.metric_refs if ref in bindings
                 }:
+                    if gaps is not None:
+                        gaps.setdefault(step.id, []).append(
+                            "结构分析缺少审核通过的分母或分项关系，本次只交付可核验的指标取值。"
+                        )
+                        continue
                     raise ApplicationError(
                         "ANALYSIS_RELATION_REQUIRED",
                         "结构分析缺少审核后的完整分母与分项绑定，不能根据名称推断。",
@@ -240,7 +269,7 @@ class GeneralAnalysisService:
             record.payload = {**state, "updated_at": datetime.now(UTC).isoformat()}
             uow.commit()
 
-    def _claim(self, payload, actor, key, org_codes):
+    def _claim(self, payload, actor, key, org_codes, *, ignored_refs, scope_gap, step_gaps):
         run_id = "analysis:" + digest({"actor": actor.user_id or actor.subject, "key": key})[:56]
         fingerprint = digest(payload.model_dump(mode="json"))
         lease = uuid4().hex
@@ -264,6 +293,13 @@ class GeneralAnalysisService:
                         )
                     if state["status"] == "completed":
                         return run_id, None, state
+                    if (state.get("ignored_metric_refs", []) != ignored_refs
+                            or state.get("step_gaps", {}) != step_gaps):
+                        raise ApplicationError(
+                            "ANALYSIS_METADATA_CHANGED",
+                            "指标可用范围已变更，请重新检索后发起查询。",
+                            status_code=409,
+                        )
                     if (
                         state["status"] == "running"
                         and (
@@ -294,6 +330,9 @@ class GeneralAnalysisService:
                         "query_results": {},
                         "query_count": 0,
                         "request": payload.model_dump(mode="json"),
+                        "ignored_metric_refs": ignored_refs,
+                        "scope_gap": scope_gap,
+                        "step_gaps": step_gaps,
                     }
                     uow.session.add(
                         ChatMessage(
@@ -313,9 +352,11 @@ class GeneralAnalysisService:
         return run_id, lease, state
 
     def execute(self, payload: AnalysisRequest, actor, key):
+        step_gaps = {} if payload.execution_mode == "inquiry" else None
         semantics, bindings = self.validate_plan(
             payload.plan, actor, payload.calculation_context.user_question,
             require_all_explicit=payload.execution_mode != "inquiry",
+            gaps=step_gaps,
         )
         today = self.execution.today_provider()
         if payload.anchor_date and payload.anchor_date > today:
@@ -323,6 +364,7 @@ class GeneralAnalysisService:
                 "ANALYSIS_DATE_INVALID", "补查截至日不能晚于业务日期。", status_code=422
             )
         org_codes = payload.org_codes or ([actor.org_id] if actor.org_id else [])
+        scope_gap = None
         with self.tasks.uow_factory() as uow:
             organizations = uow.organization_catalog.list_enabled()
             if payload.organization_scope:
@@ -340,13 +382,20 @@ class GeneralAnalysisService:
                         status_code=409,
                     )
                 org_codes = resolved["codes"]
+                scope_gap = resolved.get("scope_gap")
         org_names = {item.code: item.name for item in organizations}
         if not org_codes or set(org_codes) - org_names.keys():
             raise ApplicationError(
                 "ANALYSIS_ORG_INVALID", "缺少唯一默认机构，或机构不在正式目录。", status_code=422
             )
         self._authorize(actor, org_codes)
-        run_id, lease, state = self._claim(payload, actor, key, org_codes)
+        run_id, lease, state = self._claim(
+            payload, actor, key, org_codes,
+            ignored_refs=sorted({ref for step in payload.plan.steps for ref in step.metric_refs}
+                                - bindings.keys()),
+            scope_gap=scope_gap,
+            step_gaps=step_gaps or {},
+        )
         if lease is None:
             return self.authorized_evidence(actor, run_id)
         deadline = time.monotonic() + 120
@@ -635,8 +684,13 @@ class GeneralAnalysisService:
             "fact_conflicts": [],
         }
         payload, today = context["payload"], context["today"]
+        result["gaps"].extend(context["state"].get("step_gaps", {}).get(step.id, []))
+        if context["state"].get("scope_gap"):
+            result["gaps"].append(context["state"]["scope_gap"])
         for reference in step.metric_refs:
-            metric = context["bindings"][reference]
+            metric = context["bindings"].get(reference)
+            if metric is None:
+                continue
             if time.monotonic() >= context["deadline"]:
                 result["gaps"].append(f"{metric['name']}：执行时间预算已用尽。")
                 continue
@@ -749,12 +803,13 @@ class GeneralAnalysisService:
                         ranking_notice = (
                             "排名仅覆盖实际有数据的机构。"
                             if step.method == "ranking" and day not in truncated_dates
+                            and not context["state"].get("scope_gap")
                             else ""
                         )
                         result["gaps"].append(
                             f"{metric['name']}在{day}有{len(missing)}家机构未取得有效值。{ranking_notice}"
                         )
-            if step.method == "ranking":
+            if step.method == "ranking" and not context["state"].get("scope_gap"):
                 if len(context["org_codes"]) < 2:
                     result["gaps"].append(
                         "排名需要明确多个机构或授权集合；当前只有单一机构，已展示取值。"
@@ -851,11 +906,15 @@ class GeneralAnalysisService:
                             }
                         )
         if step.method == "structure":
-            relation = next(
+            relation = next((
                 item
                 for item in context["semantics"].relations(list(context["bindings"].values()))
                 if item["id"] == step.relation_id
-            )
+            ), None)
+            selected = {context["bindings"][ref]["code"] for ref in step.metric_refs
+                        if ref in context["bindings"]}
+            if not relation or not {relation["parent"], *relation["children"]} <= selected:
+                return result
             structure_facts = {
                 (fact["metric_code"], fact["org_code"], fact["date"]): fact
                 for fact in result["facts"]
@@ -1147,8 +1206,9 @@ class GeneralAnalysisService:
         # 旧长签名含检索词，同一指标可在不同步骤使用不同合法引用。
         # result 的目录按编码去重，补齐计划引用时仍逐一复核签名及原始版本。
         descriptors = {metric["code"]: metric for metric in evidence["metric_descriptors"]}
+        ignored = set(state.get("ignored_metric_refs", []))
         plan_refs = {ref for step in state["request"]["plan"]["steps"]
-                     for ref in step["metric_refs"]}
+                     for ref in step["metric_refs"]} - ignored
         for reference in plan_refs - bindings.keys():
             try:
                 resolved = semantics.resolve(reference)
@@ -1219,7 +1279,7 @@ class GeneralAnalysisService:
         payload = AnalysisRequest.model_validate(state["request"])
         for step in payload.plan.steps:
             step.metric_refs = list(dict.fromkeys(
-                bindings[ref]["binding_ref"] for ref in step.metric_refs
+                bindings[ref]["binding_ref"] for ref in step.metric_refs if ref not in ignored
             ))
         result = self._finish({
             "state": state, "payload": payload, "run_id": evidence["run_ref"],

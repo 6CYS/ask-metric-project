@@ -334,13 +334,21 @@ class MetricSemantics:
                 if not hmac.compare_digest(signature, self._signature(body)):
                     raise ValueError("signature")
                 payload = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
-            descriptor = self.descriptor(payload["c"])
         except (ValueError, KeyError, TypeError, UnicodeDecodeError) as exc:
             raise ApplicationError(
                 "ANALYSIS_BINDING_INVALID",
                 "指标引用无效、已停用或不属于当前用户，请重新检索正式目录。",
                 status_code=422,
             ) from exc
+        code = payload.get("c")
+        if not isinstance(code, str) or code not in self.items:
+            raise ApplicationError(
+                "ANALYSIS_BINDING_INVALID",
+                "指标引用无效、已停用或不属于当前用户，请重新检索正式目录。",
+                status_code=422,
+                details={"metric_code": code} if isinstance(code, str) else None,
+            )
+        descriptor = self.descriptor(code)
         if descriptor["metadata_version"] != payload.get("v"):
             raise ApplicationError(
                 "ANALYSIS_METADATA_CHANGED",
