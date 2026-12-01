@@ -15,6 +15,27 @@ export const REPORT_VALIDATION_FAILURE = "已查询的数据暂未能完成交�
 const evidenceErrors = new Set(["ANALYSIS_REPORT_EVIDENCE", "ANALYSIS_REPORT_REFERENCE", "ANALYSIS_REPORT_SCOPE",
   "ANALYSIS_REPORT_COVERAGE", "ANALYSIS_RUN_NOT_FOUND", "ANALYSIS_FORBIDDEN"]);
 
+export function inquiryBatchGaps(messages: readonly AgentMessage[], operationId: string): string[] {
+  const failed = new Map<string, string[]>();
+  for (const message of currentTurnMessages([...messages])) {
+    if (message.role !== "toolResult" || !["metric_query", "topic_query"].includes(message.toolName))
+      continue;
+    for (const evidence of businessEvidences(message.details)) {
+      const result = evidence as {
+        status?: string; execution_turn_id?: string; query_key?: string;
+        requested_metric_codes?: string[]; requested_metric_names?: string[];
+      };
+      if (result.execution_turn_id !== operationId || !result.query_key) continue;
+      if (result.status === "succeeded") failed.delete(result.query_key);
+      if (result.status === "failed")
+        failed.set(result.query_key, result.requested_metric_names?.length
+          ? result.requested_metric_names : result.requested_metric_codes ?? []);
+    }
+  }
+  const names = [...new Set([...failed.values()].flat())];
+  return names.length ? [`${names.join("、")}的查询未完成，暂无法确认这些指标的结果。`] : [];
+}
+
 /** 同一回合未解决的证据错误不能通过丢弃原请求、重新选择事实来转成成功。 */
 export function hasUnresolvedReportEvidenceError(messages: readonly AgentMessage[]): boolean {
   const unresolved = new Set<string>();
@@ -76,7 +97,8 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
     description: "内部交付动作：模型异常、纠错或调用预算用尽后，重新授权当前回合证据并呈现已有事实，明确分析未完成。",
     execute: async (_id, input, _update, request, _invocation, context) => {
       try {
-        if (hasUnresolvedReportEvidenceError(await request.turnMessages?.() ?? [])) throw new Error("REPORT_EVIDENCE_UNRESOLVED");
+        const messages = await request.turnMessages?.() ?? [];
+        if (hasUnresolvedReportEvidenceError(messages)) throw new Error("REPORT_EVIDENCE_UNRESOLVED");
         const sources = (await request.answerEvidence?.() ?? []).filter(item => item.evidence.status === "succeeded"
           && ["business_overview", "analysis_evidence"].includes(item.evidence.kind)
           && (request.executionFlow !== "inquiry_v1" || item.evidence.kind === "analysis_evidence"
@@ -90,7 +112,17 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
           : sources.every(item => item.evidence.kind === "analysis_evidence") ? reportSelection(request, runRefs) : undefined;
         if (focused) {
           // 恢复仍核验本轮查询或追问已绑定的范围，不铺开上一轮整个经营报告。
-          const details = await request.backend.analysisReport({...focused, fallback: true}, {signal: context.abortSignal});
+          const scopeNotice = [...new Set(sources.flatMap(({evidence}) => {
+            const notice = (evidence as {unresolved_org_notice?: string}).unresolved_org_notice;
+            return notice ? [notice] : [];
+          }))].join(" ");
+          const gaps = [
+            ...inquiryBatchGaps(messages, request.operationId),
+            ...(scopeNotice ? [scopeNotice] : []),
+          ];
+          const details = await request.backend.analysisReport({
+            ...focused, fallback: true, ...(gaps.length ? { planning_gaps: gaps } : {}),
+          }, {signal: context.abortSignal});
           if (details.kind !== "business_report" || details.status !== "succeeded" || typeof details.public_answer !== "string") throw new Error("INVALID_ANALYSIS_REPORT");
           const partial = markPartialAnalysisReport(details, input.reason);
           return {content: [{type: "text", text: partial.public_answer as string}], details: partial, terminate: true};

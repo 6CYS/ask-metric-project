@@ -2161,6 +2161,27 @@ describe("机构阈值筛选", () => {
     expect(f.backend.analysisExecute).toHaveBeenCalledTimes(1);
   });
 
+  it.each([false, true])("有未解析机构时，筛选不能将已确认子集的命中数当成全范围（显式选子集=%s）", async (subset) => {
+    const f = fixture();
+    f.request.originalMessage = "这两家机构中，余额超过300亿的有几家？";
+    f.request.inquiryTargetContext = {version: 1};
+    const names = ["3200", "待确认机构"];
+    f.resolveOrganizations.mockImplementation(values => Promise.resolve(values.includes("待确认机构")
+      ? {status: "ambiguous", metadata: {partialMembers: {codes: ["3200"], names: ["3200"]},
+        issues: [{rawValue: "待确认机构"}]}}
+      : {status: "resolved", value: {codes: values, names: values}}));
+    await discoverBoth(f);
+    const initial = await f.call("metric_query", {...query, org_names: names, date: "2026-07-31",
+      target_change: {mode: "new", topic: "门槛筛选", organizations: {mode: "replace", scope: "named", names},
+        time: {expression: "2026-07-31"}}});
+    expect(initial.details).toMatchObject({complete: false, unresolved_org_notice: expect.stringContaining("待确认机构")});
+    const result = await f.call("metric_query", {...query, org_names: subset ? ["3200"] : names,
+      date: "2026-07-31", method: "filter", criteria: [balance]});
+    expect(result.details).toMatchObject({status: "error", code: "ANALYSIS_SCOPE_UNRESOLVED",
+      resolution: {unresolved_names: ["待确认机构"]}});
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(1);
+  });
+
   it("阈值不能来自模型目的或日期中的数字", async () => {
     const f = fixture();
     f.request.originalMessage = "7月31日存款超5亿且不良率低于2%的机构";

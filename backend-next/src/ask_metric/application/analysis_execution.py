@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError, TimeoutError as DatabaseTimeout
 
 from ask_metric.application.analysis_filter import filter_organizations
 from ask_metric.application.catalog_references import explicit_catalog_references
@@ -61,7 +61,7 @@ class AnalysisRequest(BaseModel):
     )
     start: date | None = None
     end: date | None = None
-    dates: list[date] | None = Field(default=None, max_length=36)
+    dates: list[date] | None = Field(default=None, max_length=100)
     anchor_date: date | None = None
     conversation_id: str = Field(min_length=1, max_length=128)
     calculation_context: CalculationScope
@@ -84,6 +84,8 @@ class AnalysisRequest(BaseModel):
             or self.dates[-1] != self.end
         ):
             raise ValueError("离散日期必须升序去重且与起止日一致")
+        if self.execution_mode == "planned" and self.dates and len(self.dates) > 36:
+            raise ValueError("分析计划最多支持36个离散日期")
         return self
 
 
@@ -439,13 +441,45 @@ class GeneralAnalysisService:
             self._save(run_id, lease, state)
             raise
 
-    def _coverage(self, context, code, start, end):
+    def _read_coverage(self, context, spec, result):
+        code = spec.metric_codes[0]
+        name = context["semantics"].items[code].name
+        transient = (TimeoutError, ConnectionError, DatabaseTimeout)
+        recoverable = (*transient, DBAPIError)
+        try:
+            if time.monotonic() >= context["deadline"]:
+                raise TimeoutError
+            for attempt in range(2):
+                try:
+                    return execute_availability(
+                        spec, context["actor"], self.execution, self.execution.planner.dialect,
+                        {code: name}, context["org_names"],
+                    )
+                except (*recoverable, RuntimeError) as error:
+                    if (attempt or context["payload"].execution_mode != "inquiry"
+                            or not (isinstance(error, transient)
+                                    or isinstance(error.__cause__, transient))
+                            or time.monotonic() >= context["deadline"]):
+                        raise
+        except (*recoverable, RuntimeError) as error:
+            # Inceptor 将驱动异常保存在 cause；其他运行时异常仍走整轮故障路径。
+            if (context["payload"].execution_mode != "inquiry"
+                    or not isinstance(error, recoverable)
+                    and not isinstance(error.__cause__, recoverable)):
+                raise
+            period = f"{spec.start}至{spec.end}" if spec.start else f"截至{spec.end}"
+            result["gaps"].append(f"{name}在{period}的日期覆盖查询未完成，暂无法确认剩余日期。")
+            result["inquiry_issues"].append({
+                "stage": "coverage", "status": "unfinished", "request": spec.model_dump(mode="json"),
+            })
+            return None
+
+    def _coverage(self, context, code, start, end, step_result):
         state = context["state"]
         signature = digest({"code": code, "orgs": context["org_codes"], "start": start, "end": end})
         if signature not in state["coverage"]:
-            if time.monotonic() >= context["deadline"]:
-                return None
-            result = execute_availability(
+            result = self._read_coverage(
+                context,
                 AvailabilityRequest(
                     metric_codes=[code],
                     org_codes=context["org_codes"],
@@ -453,12 +487,10 @@ class GeneralAnalysisService:
                     end=end,
                     page_size=1,
                 ),
-                context["actor"],
-                self.execution,
-                self.execution.planner.dialect,
-                {code: context["semantics"].items[code].name},
-                context["org_names"],
+                step_result,
             )
+            if result is None:
+                return None
             state["coverage"][signature] = {**result["groups"][0], "request": result["request"]}
             self._save(context["run_id"], context["lease"], state)
         return state["coverage"][signature].get("latest")
@@ -558,12 +590,15 @@ class GeneralAnalysisService:
             if time.monotonic() >= context["deadline"]:
                 gaps.append("区间记录的覆盖检查达到时间预算，仅分析已取得的日期。")
                 break
-            checked = execute_availability(
+            page_result = self._read_coverage(
+                context,
                 AvailabilityRequest(metric_codes=[metric["code"]], org_codes=context["org_codes"],
                                     start=start, end=end, page=page, page_size=50),
-                context["actor"], self.execution, self.execution.planner.dialect,
-                {metric["code"]: metric["name"]}, context["org_names"],
+                result,
             )
+            if page_result is None:
+                return [date.fromisoformat(day) for day in sorted(days)]
+            checked = page_result
             coverage = checked["groups"][0]
             days.update(coverage["dates"])
             if not coverage["has_more"]:
@@ -579,7 +614,7 @@ class GeneralAnalysisService:
         return [date.fromisoformat(day) for day in sorted(days)]
 
     def _calculate(self, context, metric, current, base, label, *, share=False,
-                   snapshots=False, scope_policy=None, request_key=None):
+                   snapshots=False, scope_policy=None, request_key=None, step_result=None):
         if not comparison_encoding_confirmed(metric):
             return None
         expressions = [
@@ -610,32 +645,37 @@ class GeneralAnalysisService:
                     display="percent",
                 )
             )
-        response = self.calculation.calculate(
-            CalculationRequest(
-                conversation_id=context["payload"].conversation_id,
-                scope_id=context["payload"].calculation_context.scope_id,
-                source_policy="conversation_snapshots" if snapshots else "current_scope",
-                user_question=(context["payload"].calculation_context.user_question
-                               if snapshots else None),
-                scope_policy=scope_policy or ("same_org_date" if share else "cross_date"),
-                expressions=expressions,
-                bindings={
-                    "current": FactBinding(fact_id=current["fact_id"]),
-                    "base": FactBinding(fact_id=base["fact_id"]),
-                },
-            ),
-            context["actor"],
-            request_key or digest(
-                {
-                    "run": context["run_id"],
-                    "current": current["fact_id"],
-                    "base": base["fact_id"],
-                    "share": share,
-                }
-            ),
-            comparable_metric_codes=(frozenset([current["metric_code"], base["metric_code"]])
-                                     if share else frozenset()),
+        calculation_request = CalculationRequest(
+            conversation_id=context["payload"].conversation_id,
+            scope_id=context["payload"].calculation_context.scope_id,
+            source_policy="conversation_snapshots" if snapshots else "current_scope",
+            user_question=(context["payload"].calculation_context.user_question
+                           if snapshots else None),
+            scope_policy=scope_policy or ("same_org_date" if share else "cross_date"),
+            expressions=expressions,
+            bindings={
+                "current": FactBinding(fact_id=current["fact_id"]),
+                "base": FactBinding(fact_id=base["fact_id"]),
+            },
         )
+        key = request_key or digest(
+            {"run": context["run_id"], "current": current["fact_id"],
+             "base": base["fact_id"], "share": share}
+        )
+        try:
+            response = self.calculation.calculate(
+                calculation_request, context["actor"], key,
+                comparable_metric_codes=(frozenset([current["metric_code"], base["metric_code"]])
+                                         if share else frozenset()),
+            )
+        except ApplicationError as error:
+            if (step_result is None or context["payload"].execution_mode != "inquiry"
+                    or error.code != "CALCULATION_INVALID"):
+                raise
+            step_result["gaps"].append(
+                f"{current['org_name']}的{metric['name']}在{current['date']}的计算未通过核验，已保留原始取值。"
+            )
+            return None
         difference = next(
             (item for item in response["results"] if item["name"] == "difference"), None
         )
@@ -654,7 +694,7 @@ class GeneralAnalysisService:
     def _latest_valid_date(self, context, metric, start, end, result):
         """覆盖只说明存在记录；有限回查实际数值，精确日期不会进入本方法。"""
         for attempt in range(5):
-            latest = self._coverage(context, metric["code"], start, end)
+            latest = self._coverage(context, metric["code"], start, end, result)
             if not latest:
                 return None
             day = date.fromisoformat(latest)
@@ -669,6 +709,10 @@ class GeneralAnalysisService:
                 item["status"] != "succeeded" or item["truncated"] for item in checked["tasks"]
             ):
                 result["gaps"].extend(checked["gaps"])
+                result["inquiry_issues"].append({
+                    "stage": "query", "status": "unfinished", "metric_code": metric["code"],
+                    "dates": [day.isoformat()],
+                })
                 return None
             end = date.fromordinal(day.toordinal() - 1)
             if start and end < start:
@@ -688,12 +732,16 @@ class GeneralAnalysisService:
             "gaps": [],
             "notices": [],
             "fact_conflicts": [],
+            "inquiry_issues": (
+                [{"stage": "catalog", "status": "source_changed"}]
+                if context["state"].get("ignored_metric_refs") else []
+            ),
         }
         payload, today = context["payload"], context["today"]
         result["gaps"].extend(context["state"].get("step_gaps", {}).get(step.id, []))
         if context["state"].get("scope_gap"):
             result["gaps"].append(context["state"]["scope_gap"])
-        if self.extensions_unavailable or context["semantics"].extensions_unavailable:
+        if self.extensions_unavailable or getattr(context["semantics"], "extensions_unavailable", False):
             result["gaps"].append(
                 "指标扩展语义配置暂不可用，取值依据正式指标目录，涉及扩展口径的结论须另行核对。"
             )
@@ -704,6 +752,9 @@ class GeneralAnalysisService:
                 continue
             if time.monotonic() >= context["deadline"]:
                 result["gaps"].append(f"{metric['name']}：执行时间预算已用尽。")
+                result["inquiry_issues"].append({
+                    "stage": "execution", "status": "unfinished", "metric_code": metric["code"],
+                })
                 continue
             gap_count = len(result["gaps"])
             end = min(payload.end or payload.anchor_date or today, today)
@@ -773,17 +824,22 @@ class GeneralAnalysisService:
             verified_dates = set(query_dates)
             for index in range(0, len(ordered), batch_size):
                 days = ordered[index:index + batch_size]
+                complete = True
                 for codes in org_batches:
                     batch = self._query({**context, "org_codes": codes}, metric, days)
                     batches.append(batch)
                     tasks = batch["tasks"]
                     if any(task.get("truncated") for task in tasks):
                         truncated_dates.update(days)
-                    if step.method == "filter" and (
-                        not tasks or any(task.get("status") != "succeeded"
-                                         or task.get("truncated") is not False for task in tasks)
-                    ):
-                        verified_dates.difference_update(days)
+                    if not tasks or any(task.get("status") != "succeeded"
+                                        or task.get("truncated") is not False for task in tasks):
+                        complete = False
+                if not complete:
+                    verified_dates.difference_update(days)
+                    result["inquiry_issues"].append({
+                        "stage": "query", "status": "unfinished", "metric_code": metric["code"],
+                        "dates": [day.isoformat() for day in days],
+                    })
             if step.method == "filter":
                 verified_filter_dates[reference] = {str(day) for day in verified_dates}
             query = {name: [item for batch in batches for item in batch[name]]
@@ -899,11 +955,15 @@ class GeneralAnalysisService:
                                     f"{metric['name']}缺少{base_day}比较基期，不能完成该项比较。"
                                 )
                             continue
-                        calculation = self._calculate(context, metric, current, base, comparison)
+                        gap_count = len(result["gaps"])
+                        calculation = self._calculate(
+                            context, metric, current, base, comparison, step_result=result,
+                        )
                         if not calculation:
-                            result["gaps"].append(
-                                f"{metric['name']}单位或百分比数值编码不明，未计算差额或变化率。"
-                            )
+                            if len(result["gaps"]) == gap_count:
+                                result["gaps"].append(
+                                    f"{metric['name']}单位或百分比数值编码不明，未计算差额或变化率。"
+                                )
                             continue
                         result["calculations"].append(calculation)
                         difference = next(
@@ -972,7 +1032,7 @@ class GeneralAnalysisService:
                         item for item in context["bindings"].values() if item["code"] == child_code
                     )
                     calculation = self._calculate(
-                        context, metric, child, parent, "share", share=True
+                        context, metric, child, parent, "share", share=True, step_result=result,
                     )
                     if calculation:
                         result["calculations"].append(calculation)
@@ -1213,6 +1273,10 @@ class GeneralAnalysisService:
             ) else {}),
             "requirement_dispositions": dispositions,
             "gaps": list(dict.fromkeys(gaps)),
+            **({"inquiry_issues": issues} if (issues := [
+                issue for step in state["completed_steps"].values()
+                for issue in step.get("inquiry_issues", [])
+            ]) else {}),
             "limitations": limitations,
             "complete": all(item["status"] == "completed" for item in dispositions),
             "query_count": state["query_count"],
@@ -1389,7 +1453,15 @@ class GeneralAnalysisService:
         attach_analysis_findings(result)
         return result
 
-    def authorized_evidence(self, actor, run_ref):
+    def report_evidence(self, actor, run_ref):
+        try:
+            return self.authorized_evidence(actor, run_ref)
+        except ApplicationError as error:
+            if error.code not in {"ANALYSIS_METADATA_CHANGED", "ANALYSIS_BINDING_INVALID"} or not error.details:
+                raise
+        return self.authorized_evidence(actor, run_ref, allow_partial=True)
+
+    def authorized_evidence(self, actor, run_ref, *, allow_partial=False):
         state = self._read_run(actor, run_ref)
         if state["status"] != "completed":
             raise ApplicationError(
@@ -1401,8 +1473,25 @@ class GeneralAnalysisService:
         semantics = self.semantics(actor, metric_codes={
             metric["code"] for metric in evidence["metric_descriptors"]
         })
-        bindings = {metric["binding_ref"]: semantics.refresh_snapshot_descriptor(metric)
-                    for metric in evidence["metric_descriptors"]}
+        bindings, withdrawn = {}, {}
+        for metric in evidence["metric_descriptors"]:
+            try:
+                bindings[metric["binding_ref"]] = semantics.refresh_snapshot_descriptor(metric)
+            except ApplicationError as error:
+                details = error.details if isinstance(error.details, dict) else {}
+                codes = details.get("metric_codes", [details.get("metric_code")])
+                if (not allow_partial or evidence.get("execution_mode") != "inquiry"
+                        or error.code not in {"ANALYSIS_METADATA_CHANGED", "ANALYSIS_BINDING_INVALID"}
+                        or metric["code"] not in codes):
+                    raise
+                withdrawn[metric["code"]] = metric["name"]
+        if withdrawn:
+            # 正文引用必须保持原身份。混合口径变化时撤下待刷新项，避免旧格式重新进入正文。
+            withdrawn.update({
+                metric["code"]: metric["name"] for ref, metric in bindings.items()
+                if ref != metric["binding_ref"]
+            })
+            return _project_current_metric_evidence(evidence, withdrawn)
         if any(ref != metric["binding_ref"] for ref, metric in bindings.items()):
             return self._refresh_evidence(actor, state, semantics, bindings)
         return evidence
@@ -1417,3 +1506,57 @@ class GeneralAnalysisService:
         if state["status"] == "completed":
             return {"status": "succeeded", "evidence": self.authorized_evidence(actor, run_id)}
         return {"status": state["status"], "run_ref": run_id}
+
+
+def _project_current_metric_evidence(evidence, withdrawn):
+    """复核后只投影仍可使用的事实和完整依据链，旧事实引用不重新编号。"""
+    atoms = evidence["evidence_items"]
+    facts = [atom for atom in atoms if atom["type"] == "fact"]
+    fact_ids = {fact["fact_id"] for fact in facts if fact["metric_code"] not in withdrawn}
+    observations = {
+        item["ref"]: item for item in evidence["observations"]
+        if item.get("metric") not in withdrawn
+        and set(item.get("fact_refs", [])) <= fact_ids
+        and set(item.get("comparison_fact_refs", [])) <= fact_ids
+    }
+    kept = {
+        atom["ref"]: atom for atom in atoms
+        if atom.get("metric_code") not in withdrawn
+        and set(atom.get("input_fact_refs", [])) <= fact_ids
+        and atom["type"] != "gap"
+        and (atom["type"] != "observation" or atom["ref"] in observations)
+    }
+    while dangling := {
+        ref for ref, atom in kept.items() if set(atom.get("input_refs", [])) - kept.keys()
+    }:
+        for ref in dangling:
+            del kept[ref]
+    rows = [
+        row for atom, row in zip(facts, evidence["rows"], strict=True)
+        if atom["ref"] in kept
+    ]
+    dates = sorted({row["stat_date"] for row in rows if row["value_role"] == "分析时点"})
+    notice = f"{'、'.join(withdrawn.values())}的正式口径或目录已变更，本轮无法复核相关数据和结论。"
+
+    def unaffected(item):
+        return not withdrawn.keys() & set(item.get("request", {}).get("metric_codes", []))
+
+    return {
+        **evidence,
+        "evidence_items": list(kept.values()),
+        "withdrawn_refs": sorted({atom["ref"] for atom in atoms} - kept.keys()),
+        "observations": [item for ref, item in observations.items() if ref in kept],
+        "metric_descriptors": [
+            metric for metric in evidence["metric_descriptors"] if metric["code"] not in withdrawn
+        ],
+        "tasks": [task for task in evidence["tasks"] if unaffected(task)],
+        "coverage_checks": [item for item in evidence.get("coverage_checks", []) if unaffected(item)],
+        "empty_coverages": [item for item in evidence.get("empty_coverages", []) if unaffected(item)],
+        "inquiry_issues": [*evidence.get("inquiry_issues", []), {
+            "stage": "evidence", "status": "source_changed", "metric_codes": sorted(withdrawn),
+        }],
+        "rows": rows, "row_count": len(rows), "actual_dates": dates,
+        "analysis_date": max(dates, default=None), "complete": False,
+        # 旧缺口没有逐项身份，不能直接当成变更后的缺数证据。
+        "gaps": [notice],
+    }

@@ -446,6 +446,7 @@ function queryIdentity(
         ...(input.target_ref ? { target: input.target_ref } : {}),
         metrics: [...refs].sort(),
         orgs: [...orgs.codes].sort(),
+        ...(orgs.unresolved_names?.length ? { unresolved_orgs: [...orgs.unresolved_names].sort() } : {}),
         scope: orgs.scope ?? null,
         fingerprint: orgs.scope_fingerprint ?? null,
         date,
@@ -735,6 +736,16 @@ async function queryOrganizations(
           { signal },
         );
   const value = resolved.value as ResolvedOrganizations | undefined;
+  if (input.scope === "named" && resolved.status !== "resolved") {
+    const partial = record(resolved.metadata?.partialMembers);
+    const codes = strings(partial.codes);
+    const names = strings(partial.names);
+    const unresolved = records(resolved.metadata?.issues)
+      .map(issue => issue.rawValue)
+      .filter((name): name is string => typeof name === "string" && input.org_names!.includes(name));
+    if (codes.length && codes.length === names.length && unresolved.length)
+      return { codes, names, unresolved_names: [...new Set(unresolved)] };
+  }
   return resolved.status === "resolved" && value?.codes?.length
     ? value
     : error(
@@ -825,7 +836,14 @@ async function acceptedMetricRefs(
     matches.push(
       ...(await Promise.all(
         group.map(async (code) => {
-          const catalog = await request.backend.analysisCatalog(code, 1, 30, { signal });
+          let catalog;
+          try {
+            catalog = await request.backend.analysisCatalog(code, 1, 30, { signal });
+          } catch (cause) {
+            if (signal?.aborted || !(cause instanceof BackendApiError) || cause.status < 500)
+              throw cause;
+            return undefined;
+          }
           const items = Array.isArray(catalog.items)
             ? catalog.items
                 .map(record)
@@ -911,7 +929,9 @@ async function executeWithInquiryTarget(
   request: AskMetricRequestContext,
   signal: AbortSignal | undefined,
   execute: (
-    conditions?: Pick<InquiryTargetSnapshot, "organizations" | "time" | "parentRef" | "topic">,
+    conditions?: Pick<InquiryTargetSnapshot, "organizations" | "time" | "parentRef" | "topic"> & {
+      unresolvedTargetNames?: string[];
+    },
     timeAlternative?: TimeAlternative,
   ) => Promise<AgentToolResult<unknown>>,
 ): Promise<AgentToolResult<unknown>> {
@@ -1039,7 +1059,8 @@ async function executeWithInquiryTarget(
   try {
     // 主目标用于连续追问；本次取数可以聚焦其中的机构或另一个期间，不反写主目标。
     const defaultRankingCohort = input.method === "ranking" && input.scope === undefined &&
-      input.org_names === undefined && target.organizations.codes.length === 1 && !target.organizations.scope;
+      input.org_names === undefined && target.organizations.codes.length === 1 &&
+      !target.organizations.scope && !target.organizations.unresolved_names?.length;
     const organizations =
       input.scope !== undefined || input.org_names !== undefined
         ? await queryOrganizations(input, request, signal)
@@ -1063,7 +1084,8 @@ async function executeWithInquiryTarget(
           ? await resolveTime(input.date, input.date_calendar)
           : target.time;
       result = await execute(
-        { organizations, time, topic: target.topic, ...(target.parentRef ? {parentRef: target.parentRef} : {}) },
+        { organizations, time, topic: target.topic, ...(target.parentRef ? {parentRef: target.parentRef} : {}),
+          ...(target.organizations.unresolved_names?.length ? {unresolvedTargetNames: target.organizations.unresolved_names} : {}) },
         request.timeOverride ? undefined : timeAlternative,
       );
     }
@@ -1336,8 +1358,6 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                 { target_ref: target.targetRef, missing_metric_codes: metricRefs.missingCodes },
                 ["target_ref"], { target_ref: target.targetRef },
               );
-            if (metricRefs.missingCodes.length && input.method === "structure")
-              return error("ANALYSIS_RELATION_REQUIRED", "结构分析的正式指标引用不完整，请先用observe获取可查询的指标。");
             missingTargetCodes = metricRefs.missingCodes;
             missingTargetLabels = missingTargetCodes.map(code => {
               const name = target.metrics!.names[target.metrics!.codes.indexOf(code)];
@@ -1457,6 +1477,27 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               target?.comparisonOrganizations ?? target?.organizations,
             ));
           if ("isError" in orgs) return orgs;
+          if (input.method === "filter") {
+            // 明细允许局部取数；筛选计数还须覆盖主目标中未能解析的机构。
+            const unresolved = [...new Set([
+              ...(orgs.unresolved_names ?? []),
+              ...(queryConditions?.unresolvedTargetNames ?? target?.organizations?.unresolved_names ?? []),
+            ])];
+            if (unresolved.length)
+              return error(
+                "ANALYSIS_SCOPE_UNRESOLVED", "部分机构的身份或权限尚未确认，无法确定所问范围的筛选名单和家数。",
+                {status: "needs_confirmation", unresolved_names: unresolved}, ["scope", "org_names"],
+              );
+          }
+          const scopeGap = orgs.unresolved_names?.length
+            ? `${orgs.unresolved_names.join("、")}的机构身份或权限尚无法确认，本轮仅查询已确认机构。` +
+              (input.method === "ranking" ? "比较范围不完整，暂无法确认所请求的排名。" : "")
+            : undefined;
+          if (scopeGap && input.method === "ranking") {
+            input = { ...input, method: "observe" };
+            delete input.top_n;
+            delete input.position;
+          }
           if (
             target?.comparisonOrganizations &&
             target.organizations?.codes.some((code) => !orgs.codes.includes(code))
@@ -1607,7 +1648,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           const received: EvidenceReference[] = [...initialSources];
           const results: InquiryEvidence[] = [];
           let reusedSubset = false;
-          let failure: Record<string, unknown> | undefined;
+          const failures: Record<string, unknown>[] = [];
           const evidenceOffset = ((await request.answerEvidence?.()) ?? []).length;
           const ordinaryQuestion = target
             ? undefined
@@ -1702,11 +1743,13 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                 query_key: queryKey,
                 inquiry_date: date,
                 inquiry_scope: orgs,
-                ...(missingTargetCodes.length ? {
+                ...(scopeGap || missingTargetCodes.length ? {
                   unavailable_target_metrics: missingTargetLabels,
+                  ...(scopeGap ? { unresolved_org_notice: scopeGap } : {}),
                   gaps: [
                     ...(Array.isArray(result.gaps) ? result.gaps : []),
                     ...missingTargetLabels.map(label => `指标${label}的正式目录引用不可用，本轮未查该项。`),
+                    ...(scopeGap ? [scopeGap] : []),
                   ],
                   complete: false,
                 } : {}),
@@ -1762,7 +1805,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                   }),
                 );
               // 已完成批次必须随失败一起落入工具回执；后续调用只恢复剩余批次。
-              failure = {
+              failures.push({
                 kind: "analysis_evidence",
                 status: "failed",
                 execution_turn_id: request.operationId,
@@ -1774,10 +1817,16 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                 ...(cause instanceof BackendApiError ? { http_status: cause.status } : {}),
                 query_key: queryKey,
                 requested_metric_codes: [...batchCodes],
+                requested_metric_names: analysisCandidates(request)
+                  .filter(item => batchCodes.has(item.code)).map(item => item.name || item.code),
                 notice:
                   "本批查询未完成，已取得的其他批次证据保留。重试会复用已完成批次，不能将当前结果视为目标全部完成。",
-              };
-              break;
+              });
+              // 目录口径和服务暂不可用只影响这个独立批次；未知错误仍保留断点。
+              if (!(cause instanceof BackendApiError) ||
+                  (cause.status < 500 && ![
+                    "ANALYSIS_METADATA_CHANGED", "ANALYSIS_BINDING_INVALID",
+                  ].includes(cause.code ?? ""))) break;
             }
           }
           if (batches.length === 1 && !initialSources.length) {
@@ -1811,10 +1860,10 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
             pending_metric_codes: [...metricCodes, ...missingTargetCodes]
               .filter((code) => !completedCodes.has(code)),
           };
-          const status = failure || missingTargetCodes.length
+          const status = failures.length || missingTargetCodes.length
             ? (received.length ? "partial" : "failed") : "succeeded";
           const reuse =
-            !results.length && !failure
+            !results.length && !failures.length
               ? {
                   reused: true,
                   no_new_evidence: true,
@@ -1838,7 +1887,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                       ? { kind: "inquiry_query_reuse", status: "succeeded", no_new_evidence: true, evidence_ref: item.ref,
                           run_ref: (item.evidence as AnalysisEvidence).run_ref, notice: "已完成部分沿用原引用，本次只查询剩余指标。" }
                       : inquiryEvidenceView({ ...item.evidence }, item.ref)),
-                    ...(failure ? [failure] : []),
+                    ...failures,
                   ],
                 }),
               },
@@ -1855,7 +1904,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                   }
                 : {}),
               query_progress: progress,
-              results: [...results, ...(failure ? [failure] : [])],
+              results: [...results, ...failures],
             },
           };
         },

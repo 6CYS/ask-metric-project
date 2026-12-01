@@ -130,6 +130,29 @@ def test_conflict_without_facts_uses_authorized_query_disclosure(method, fallbac
     assert result["partial_analysis"]
 
 
+@pytest.mark.parametrize("method", ["observe", "filter"])
+def test_verified_empty_task_and_unfinished_task_keep_both_outcomes(method):
+    from test_inquiry_empty_delivery import empty_delivery
+
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    source, service, request, _ = empty_delivery()
+    source["plan"]["steps"][0]["method"] = method
+    source["tasks"].append({"task_id": "task-2", "status": "failed"})
+    source["inquiry_issues"] = [{"stage": "query", "status": "unfinished"}]
+    source["gaps"] = ["其余机构取数未完成。"]
+    request.fallback = False
+    request.summary = "0家符合。"
+
+    actor = object()
+    result = compose_analysis_report(service, actor, request)
+    service.tasks.get_task_result.assert_called_once_with("task-1", actor, limit=1)
+    assert "没有查到记录" in result["public_answer"]
+    assert source["gaps"][0] in result["public_answer"]
+    assert "0家符合" not in result["public_answer"]
+    assert result["partial_analysis"]
+
+
 def test_finished_filter_judgment_links_the_accepted_and_rejected_facts():
     from test_analysis_comparison_calculation import comparison_fixture
 

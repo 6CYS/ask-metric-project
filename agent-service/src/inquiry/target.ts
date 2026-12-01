@@ -155,6 +155,7 @@ const snapshotSchema = Type.Object(
         ]),
       ),
       scope_fingerprint: Type.Optional(Type.String()),
+      unresolved_names: Type.Optional(names),
     }),
     time_request: Type.Optional(timeRequestSchema),
     time: Type.Object({
@@ -478,6 +479,10 @@ export async function resolveInquiryTarget(
       "INQUIRY_TARGET_SCOPE_CHANGED",
       "原目标机构未能完整重新核验，不能缩小或替换后继续。",
     );
+  const unresolved = [...new Set([
+    ...(!selection || selection.mode === "add" ? prior?.unresolved_names ?? [] : []),
+    ...selected.unresolved_names ?? [],
+  ])];
   let organizations = selected;
   if (selection?.mode === "add" && prior) {
     // 追加前重验原对象，旧快照不提供当前访问许可。
@@ -491,6 +496,7 @@ export async function resolveInquiryTarget(
     selected.codes.forEach((code, index) => members.set(code, selected.names[index]!));
     organizations = { codes: [...members.keys()], names: [...members.values()] };
   }
+  if (unresolved.length) organizations = { ...organizations, unresolved_names: unresolved };
   let time = hasTime
     ? await context.resolveTime(change.time?.expression ?? "latest", change.time?.calendar)
     : change.date

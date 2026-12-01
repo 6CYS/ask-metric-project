@@ -238,10 +238,11 @@ def _empty_inquiry_narrative(service, actor, sources, coverages):
     paragraphs, read_tasks = [], set()
     for source in sources:
         empty_coverages = source.get("empty_coverages", [])
+        has_issues = bool(source.get("inquiry_issues"))
         if (
             source.get("execution_mode") != "inquiry"
             or not source["tasks"]
-            and not empty_coverages
+            and not empty_coverages and not has_issues
             or any(atom.get("type") in {"fact", "calculation"} for atom in source["evidence_items"])
         ):
             reject()
@@ -277,6 +278,8 @@ def _empty_inquiry_narrative(service, actor, sources, coverages):
             paragraphs.append(f"{scope}的{names}{period}没有查到记录，暂时无法提供该期间的结果。")
         for task in source["tasks"]:
             if task["status"] != "succeeded":
+                if has_issues:
+                    continue
                 reject()
             if task["task_id"] in read_tasks:
                 continue
@@ -288,6 +291,8 @@ def _empty_inquiry_narrative(service, actor, sources, coverages):
                     "无权读取查询结果。",
                     status_code=403,
                 ) from exc
+            if has_issues and task.get("truncated") and result.truncated:
+                continue
             if (
                 result.status != "succeeded"
                 or result.truncated
@@ -341,7 +346,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             "正文预览只接受原始正文，不执行报告恢复或章节交付。",
             status_code=422,
         )
-    sources = [service.authorized_evidence(actor, reference) for reference in request.run_refs]
+    read_source = getattr(service, "report_evidence", service.authorized_evidence)
+    sources = [read_source(actor, reference) for reference in request.run_refs]
     # 跨轮追问只能显式带入已重新鉴权的同会话背景；计算仍受原scope约束。
     context_refs = set(request.context_run_refs)
     current = [source for source in sources if source["run_ref"] not in context_refs]
@@ -391,6 +397,15 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             "报告来源的会话、回合或统计范围不匹配。",
             status_code=422,
         )
+    if current and not request.preview and any("withdrawn_refs" in source for source in sources):
+        # 正文、格式和额外计算可能包含撤下的事实。保留仍有效的焦点，按重新核验的快照交付。
+        withdrawn = {ref for source in sources for ref in source.get("withdrawn_refs", [])}
+        request = request.model_copy(update={
+            "fallback": True, "summary": "", "sections": [], "fact_bindings": [],
+            "calculation_refs": [], "value_formats": [],
+            "focus_refs": [ref for ref in request.focus_refs if ref not in withdrawn],
+            "availability_requests": [],
+        })
     # 预览只复核本轮来源及必要映射依赖；最终交付保留完整目录，供未查询的
     # 规划缺口与正式指标名称转换使用，不把正文匹配规则带进目录取数。
     semantics = (
@@ -804,14 +819,15 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     omitted_tables: list[ApplicationError] = []
     table_notice = "这张表未能核对数据来源，已核验的结果见数据明细。"
     has_fact_conflicts = any(source.get("has_fact_conflicts") for source in sources)
+    execution_uncertain = any(source.get("inquiry_issues") for source in sources)
     empty_inquiry = (
-        (request.fallback or has_fact_conflicts)
+        (request.fallback or execution_uncertain or has_fact_conflicts)
         and any(source.get("execution_mode") == "inquiry" for source in sources)
         and not any(atom.get("type") in {"fact", "calculation"} for atom in atoms.values())
     )
     included_filter_rows = None
-    # 全部事实因冲突被排除时，先从已授权的原始任务披露原因。
-    if filter_source is not None and not (empty_inquiry and has_fact_conflicts):
+    # 没有可用事实且存在冲突或取数异常时，按原始任务区分已查空和未完成。
+    if filter_source is not None and not (empty_inquiry and (has_fact_conflicts or execution_uncertain)):
         filter_paragraphs, included_filter_rows = filter_narrative(filter_source)
         summary = "\n\n".join(item["text"] for item in filter_paragraphs)
         sections = []
@@ -1131,7 +1147,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     if repaired:
         replaced = set(repaired["replaced_gaps"])
         visible_gaps = [gap for gap in gaps if gap not in replaced] + repaired["coverage"]
-    if filter_source is None and (
+    if filter_source is None and not execution_uncertain and (
         empty_inquiry or all(
             source.get("execution_mode") == "inquiry"
             and not any(
@@ -1141,7 +1157,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         )
     ):
         # 无数值的问数由已核验正文解释，覆盖计数留在回执中；部分有值的缺口仍照常披露。
-        visible_gaps = []
+        visible_gaps = [gap for gap in visible_gaps if gap in request.planning_gaps]
     missing_gaps = [gap for gap in dict.fromkeys(visible_gaps) if gap not in visible_body]
     if missing_gaps:
         summary = "\n\n".join(
@@ -1170,6 +1186,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         "analysis_protocol": "general-analysis-v1",
         "public_answer": answer,
         "partial_analysis": bool(request.fallback and current and context_refs)
+        or execution_uncertain
         or bool(omitted_tables)
         or bool(request.planning_gaps)
         or bool(unconfirmed_codes)

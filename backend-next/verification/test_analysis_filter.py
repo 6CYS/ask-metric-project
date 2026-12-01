@@ -229,6 +229,9 @@ def test_incomplete_org_batch_retains_rows_and_never_issues_a_partial_count(meth
     filters = [obs for obs in result["observations"] if obs["type"] == "filter"]
     first_day = [row for row in result["facts"] if row["date"] == str(days[0])]
     assert "本批数据未查完。" in result["gaps"]
+    assert result["inquiry_issues"] == [
+        {"stage": "query", "status": "unfinished", "metric_code": "M", "dates": [str(days[0])]},
+    ]
     if method == "filter":
         assert calls == [(codes, [day]) for day in days for codes in [["A", "B"], ["C"]]]
         assert len(filters) == 1 and filters[0]["date"] == str(DAY)
