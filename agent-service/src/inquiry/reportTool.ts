@@ -1,6 +1,6 @@
 import type { AnswerStreamPreview } from "../answerStream.js";
 import { selectReportSources } from "../analysis/reportSources.js";
-import { markPartialAnalysisReport } from "../tools/partialAnalysis.js";
+import { inquiryBatchGaps, markPartialAnalysisReport } from "../tools/partialAnalysis.js";
 import { Type, type Static } from "@earendil-works/pi-ai";
 import type { AgentHarnessTool, AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AskMetricRequestContext } from "../requestContext.js";
@@ -362,7 +362,13 @@ async function prepareInquiryReport(
   const missingMetricLabels = [...new Set(usable.flatMap(({ evidence }) =>
     (evidence as AnalysisEvidence & { unavailable_target_metrics?: string[] }).unavailable_target_metrics ?? []
   ))];
+  const scopeNotice = [...new Set(usable.flatMap(({ evidence }) => {
+    const notice = (evidence as { unresolved_org_notice?: string }).unresolved_org_notice;
+    return notice ? [notice] : [];
+  }))].join(" ");
   const planningGaps = [
+    ...inquiryBatchGaps(messages, request.operationId),
+    ...(scopeNotice ? [scopeNotice] : []),
     ...(missingMetricLabels.length ? [
       `指标${missingMetricLabels.join("、")}的正式目录引用不可用，本轮未查这些指标。`,
     ] : []),

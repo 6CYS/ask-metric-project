@@ -1418,7 +1418,15 @@ class GeneralAnalysisService:
         attach_analysis_findings(result)
         return result
 
-    def authorized_evidence(self, actor, run_ref):
+    def report_evidence(self, actor, run_ref):
+        try:
+            return self.authorized_evidence(actor, run_ref)
+        except ApplicationError as error:
+            if error.code not in {"ANALYSIS_METADATA_CHANGED", "ANALYSIS_BINDING_INVALID"} or not error.details:
+                raise
+        return self.authorized_evidence(actor, run_ref, allow_partial=True)
+
+    def authorized_evidence(self, actor, run_ref, *, allow_partial=False):
         state = self._read_run(actor, run_ref)
         if state["status"] != "completed":
             raise ApplicationError(
@@ -1430,8 +1438,25 @@ class GeneralAnalysisService:
         semantics = self.semantics(actor, metric_codes={
             metric["code"] for metric in evidence["metric_descriptors"]
         })
-        bindings = {metric["binding_ref"]: semantics.refresh_snapshot_descriptor(metric)
-                    for metric in evidence["metric_descriptors"]}
+        bindings, withdrawn = {}, {}
+        for metric in evidence["metric_descriptors"]:
+            try:
+                bindings[metric["binding_ref"]] = semantics.refresh_snapshot_descriptor(metric)
+            except ApplicationError as error:
+                details = error.details if isinstance(error.details, dict) else {}
+                codes = details.get("metric_codes", [details.get("metric_code")])
+                if (not allow_partial or evidence.get("execution_mode") != "inquiry"
+                        or error.code not in {"ANALYSIS_METADATA_CHANGED", "ANALYSIS_BINDING_INVALID"}
+                        or metric["code"] not in codes):
+                    raise
+                withdrawn[metric["code"]] = metric["name"]
+        if withdrawn:
+            # 正文引用必须保持原身份。混合口径变化时撤下待刷新项，避免旧格式重新进入正文。
+            withdrawn.update({
+                metric["code"]: metric["name"] for ref, metric in bindings.items()
+                if ref != metric["binding_ref"]
+            })
+            return _project_current_metric_evidence(evidence, withdrawn)
         if any(ref != metric["binding_ref"] for ref, metric in bindings.items()):
             return self._refresh_evidence(actor, state, semantics, bindings)
         return evidence
@@ -1446,3 +1471,57 @@ class GeneralAnalysisService:
         if state["status"] == "completed":
             return {"status": "succeeded", "evidence": self.authorized_evidence(actor, run_id)}
         return {"status": state["status"], "run_ref": run_id}
+
+
+def _project_current_metric_evidence(evidence, withdrawn):
+    """复核后只投影仍可使用的事实和完整依据链，旧事实引用不重新编号。"""
+    atoms = evidence["evidence_items"]
+    facts = [atom for atom in atoms if atom["type"] == "fact"]
+    fact_ids = {fact["fact_id"] for fact in facts if fact["metric_code"] not in withdrawn}
+    observations = {
+        item["ref"]: item for item in evidence["observations"]
+        if item.get("metric") not in withdrawn
+        and set(item.get("fact_refs", [])) <= fact_ids
+        and set(item.get("comparison_fact_refs", [])) <= fact_ids
+    }
+    kept = {
+        atom["ref"]: atom for atom in atoms
+        if atom.get("metric_code") not in withdrawn
+        and set(atom.get("input_fact_refs", [])) <= fact_ids
+        and atom["type"] != "gap"
+        and (atom["type"] != "observation" or atom["ref"] in observations)
+    }
+    while dangling := {
+        ref for ref, atom in kept.items() if set(atom.get("input_refs", [])) - kept.keys()
+    }:
+        for ref in dangling:
+            del kept[ref]
+    rows = [
+        row for atom, row in zip(facts, evidence["rows"], strict=True)
+        if atom["ref"] in kept
+    ]
+    dates = sorted({row["stat_date"] for row in rows if row["value_role"] == "分析时点"})
+    notice = f"{'、'.join(withdrawn.values())}的正式口径或目录已变更，本轮无法复核相关数据和结论。"
+
+    def unaffected(item):
+        return not withdrawn.keys() & set(item.get("request", {}).get("metric_codes", []))
+
+    return {
+        **evidence,
+        "evidence_items": list(kept.values()),
+        "withdrawn_refs": sorted({atom["ref"] for atom in atoms} - kept.keys()),
+        "observations": [item for ref, item in observations.items() if ref in kept],
+        "metric_descriptors": [
+            metric for metric in evidence["metric_descriptors"] if metric["code"] not in withdrawn
+        ],
+        "tasks": [task for task in evidence["tasks"] if unaffected(task)],
+        "coverage_checks": [item for item in evidence.get("coverage_checks", []) if unaffected(item)],
+        "empty_coverages": [item for item in evidence.get("empty_coverages", []) if unaffected(item)],
+        "inquiry_issues": [*evidence.get("inquiry_issues", []), {
+            "stage": "evidence", "status": "source_changed", "metric_codes": sorted(withdrawn),
+        }],
+        "rows": rows, "row_count": len(rows), "actual_dates": dates,
+        "analysis_date": max(dates, default=None), "complete": False,
+        # 旧缺口没有逐项身份，不能直接当成变更后的缺数证据。
+        "gaps": [notice],
+    }
