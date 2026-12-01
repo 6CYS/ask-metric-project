@@ -226,7 +226,7 @@ describe("显式分组柱图", () => {
     const input = source();
     const refs = selection().evidence_refs;
     expect(
-      buildReportChart([input], undefined, "", refs).charts.map((chart) => chart.type),
+      buildReportChart([input], undefined, refs).charts.map((chart) => chart.type),
     ).toEqual(["bar", "bar"]);
     expect(
       buildReportChart([input], { type: "bar", evidence_refs: refs }).charts.map(

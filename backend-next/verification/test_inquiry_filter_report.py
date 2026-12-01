@@ -90,6 +90,21 @@ def test_single_filter_delivers_executed_members_with_their_values(fallback):
     assert "| 甲行 |" in summary and "| 乙行 |" not in summary
 
 
+@pytest.mark.parametrize("both_match", [False, True])
+def test_filtered_rows_keep_the_signed_facts_of_distinct_same_name_organizations(both_match):
+    source = filtered_source()
+    source["org_names"] = ["同名支行", "同名支行"]
+    for atom, row in zip(source["evidence_items"][:2], source["rows"], strict=True):
+        atom["org_name"] = row["org_name"] = "同名支行"
+    if both_match:
+        source["observations"][0].update(matched_org_codes=["A", "B"], count=2)
+        source["evidence_items"][1].update(value="18", display="18元")
+        source["rows"][1]["metric_value"] = "18元"
+    result = report("筛选结果{{matched|cite}}。", source=source)
+    expected_values = ["20元", "18元"] if both_match else ["20元"]
+    assert [row["metric_value"] for row in result["rows"]] == expected_values
+
+
 def test_incomplete_filter_cannot_publish_definitive_zero():
     result = report("0家符合。{{B|cite}}", source=filtered_source(with_result=False))
     assert "0家符合" not in result["public_answer"]

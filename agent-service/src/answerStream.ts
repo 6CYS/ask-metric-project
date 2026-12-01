@@ -65,6 +65,7 @@ export class AnswerStreamProjector {
   private stream: AnswerStreamMode | undefined;
   private source = "";
   private pending = "";
+  private automaticCharts = false;
   private processed = "";
   private sent = "";
   private sentCharts: string | undefined;
@@ -82,6 +83,7 @@ export class AnswerStreamProjector {
     private readonly render: (
       body: string,
       signal: AbortSignal,
+      automaticCharts: boolean,
     ) => Promise<AnswerStreamPreview | null | undefined>,
     private readonly compileDraft?: (
       arguments_: Record<string, unknown>,
@@ -137,6 +139,8 @@ export class AnswerStreamProjector {
     }
     const body = typeof call.arguments.body === "string" ? call.arguments.body : "";
     const ended = event.type === "message_end";
+    // 工具参数结束前，正文后面仍可能出现显式选图或空图集。
+    this.automaticCharts = ended && call.arguments.chart === undefined && call.arguments.charts === undefined;
     const revision = ++this.draftRevision,
       generation = this.generation;
     if (call.arguments.report !== undefined && this.compileDraft) {
@@ -236,7 +240,7 @@ export class AnswerStreamProjector {
     this.inFlight = true;
     this.processed = body;
     try {
-      const preview = await this.render(body, controller.signal);
+      const preview = await this.render(body, controller.signal, this.automaticCharts);
       if (this.closed || generation !== this.generation || controller.signal.aborted) return;
       this.transientFailures = 0;
       // 历史回答的标题可能先于引用到达；等待依据，不把未完整的前缀永久判错。

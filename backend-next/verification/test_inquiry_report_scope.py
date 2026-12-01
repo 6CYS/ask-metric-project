@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from test_analysis_comparison_calculation import comparison_fixture
 from test_analysis_report_claims import evidence
 
 from ask_metric.application.analysis_report import (
@@ -12,7 +13,79 @@ from ask_metric.application.analysis_report import (
     ReportFactBinding,
     compose_analysis_report,
 )
+from ask_metric.application.analysis_report_view import focused_sources, report_rows
 from ask_metric.core.errors import ApplicationError
+
+
+def same_name_observation(second_value):
+    service, context, _, facts, _ = comparison_fixture(
+        "100", second_value, unit="元", encoding=None)
+    context["org_codes"] = ["A", "B"]
+    context["org_names"] = {"A": "同名行", "B": "同名行"}
+    context["payload"].plan.steps[0].method = "observe"
+    context["payload"].plan.steps[0].comparisons = []
+    for code, fact in zip(context["org_codes"], facts, strict=True):
+        fact.update(org_code=code, org_name="同名行", role="current", date=facts[0]["date"])
+    context["state"]["completed_steps"]["s1"] = {
+        "step_id": "s1", "answers": ["q1"], "facts": facts, "calculations": [],
+        "observations": [], "tasks": [{"task_id": "test-task"}], "gaps": [],
+    }
+    return service._finish(context)
+
+
+@pytest.mark.parametrize("second_value", ["100", "120"])
+def test_observation_and_focused_rows_keep_the_signed_institution_code(second_value):
+    source = same_name_observation(second_value)
+    values = {"A": "100", "B": second_value}
+    assert [row.get("org_code") for row in source["rows"]] == ["A", "B"]
+    rows = report_rows([source])
+    assert {row["org_code"]: row["raw_value"] for row in rows} == values
+    for atom in source["evidence_items"]:
+        if atom["type"] == "fact":
+            view = focused_sources([source], [atom["ref"]])
+            assert [(r["org_code"], r["raw_value"]) for r in report_rows(view)] == [
+                (atom["org_code"], values[atom["org_code"]])]
+
+
+@pytest.mark.parametrize("second_value", ["100", "120"])
+def test_legacy_same_name_rows_only_follow_an_unambiguous_fact(second_value):
+    source = same_name_observation(second_value)
+    for row in source["rows"]:
+        row.pop("org_code", None)
+        row.pop("metric_code", None)
+    atom = next(atom for atom in source["evidence_items"] if atom.get("org_code") == "A")
+    selected = focused_sources([source], [atom["ref"]])[0]
+    assert [row["metric_value"] for row in selected["rows"]] == (
+        [] if second_value == "100" else [atom["display"]])
+    assert selected["analysis_date"] == atom["date"]
+    all_rows = report_rows([source])
+    assert {row.get("org_code"): row.get("raw_value") for row in all_rows} == (
+        {} if second_value == "100" else {"A": "100", "B": "120"})
+
+
+def test_legacy_row_keeps_its_distinct_display_for_a_single_possible_owner():
+    source = same_name_observation("120")
+    source["org_names"][1] = "另一家行"
+    atom = next(atom for atom in source["evidence_items"] if atom.get("org_code") == "A")
+    for row, fact in zip(source["rows"], source["evidence_items"], strict=True):
+        row.pop("org_code")
+        row.pop("metric_code")
+        row["org_name"] = fact["org_name"] = "同名行" if fact["org_code"] == "A" else "另一家行"
+    source["rows"][0]["metric_value"] = "100元"
+    view = focused_sources([source], [atom["ref"]])
+    assert [row["metric_value"] for row in report_rows(view)] == ["100元"]
+    assert "raw_value" not in report_rows(view)[0]
+
+
+def test_legacy_unbound_row_is_not_attributed_to_the_only_remaining_fact():
+    source = same_name_observation("120")
+    for row in source["rows"]:
+        row.pop("org_code")
+        row.pop("metric_code")
+    source["evidence_items"] = source["evidence_items"][:1]
+    atom = source["evidence_items"][0]
+    selected = focused_sources([source], [atom["ref"]])[0]
+    assert [row["metric_value"] for row in selected["rows"]] == [atom["display"]]
 
 
 def setup_sources():
@@ -224,6 +297,21 @@ def test_inquiry_combines_same_turn_batches_for_different_organizations():
     assert result["report"]["presentation"]["scope"] == "测试机构、对比机构 · 2026-08-27"
 
 
+def test_one_metric_time_series_keeps_requested_period_and_observation_dates():
+    current, _, service, request = setup_sources()
+    current.update(date_selection="all_in_range", requested_start="2026-07-01",
+                   requested_end="2026-08-31", actual_dates=["2026-07-31", "2026-08-27"])
+    fact = next(atom for atom in current["evidence_items"] if atom["ref"] == "total")
+    current["evidence_items"].append({**fact, "ref": "july", "date": "2026-07-31"})
+    request.run_refs, request.context_run_refs = ["current"], []
+    request.summary = "7月31日的存款为{{july}}，8月27日为{{total}}。"
+    result = compose_analysis_report(service, object(), request)
+    scope = result["report"]["presentation"]["scope"]
+    assert "查询期间：2026-07-01至2026-08-31" in scope
+    assert "实际数据日期：2026-07-31、2026-08-27" in scope
+    assert "统计日不同" not in scope
+
+
 def test_same_turn_sources_can_describe_their_different_actual_periods():
     current, followup, service, request = setup_sources()
     current.update(date_selection="latest_snapshot", requested_start=None, requested_end=None)
@@ -240,7 +328,7 @@ def test_same_turn_sources_can_describe_their_different_actual_periods():
     request.summary = "截至2026-08-27存款为{{total}}；2026-07-31存款为{{old.total}}，统计日期不同。"
     result = compose_analysis_report(service, object(), request)
     assert result["status"] == "succeeded"
-    assert "各指标截至日不同" in result["public_answer"]
+    assert "各项数据的统计日不同" in result["public_answer"]
     assert "2026-08-27存款为100元" in result["public_answer"]
     assert "2026-07-31存款为100元" in result["public_answer"]
 
@@ -401,7 +489,7 @@ def test_same_turn_separate_metrics_keep_their_individual_confirmed_dates(select
     )
     result = compose_analysis_report(service, object(), request)
     assert result["status"] == "succeeded"
-    assert "各指标截至日不同" in result["public_answer"]
+    assert "各项数据的统计日不同" in result["public_answer"]
     assert "查询期间：2026-08-27至2026-08-27" not in result["public_answer"]
     other.update(
         actual_dates=[],
@@ -418,3 +506,26 @@ def test_same_turn_separate_metrics_keep_their_individual_confirmed_dates(select
     with pytest.raises(ApplicationError) as caught:
         compose_analysis_report(service, object(), request)
     assert caught.value.code == "ANALYSIS_REPORT_SCOPE"
+
+
+def test_mixed_query_periods_only_label_their_shared_actual_dates():
+    current, other, service, request = setup_sources()
+    other.update(scope_id=current["scope_id"], requested_start="2026-05-01",
+                 requested_end="2026-06-30", date_selection="all_in_range",
+                 actual_dates=["2026-05-31", "2026-06-30"], analysis_date="2026-06-30")
+    for atom in other["evidence_items"]:
+        atom["date"] = "2026-06-30"
+    request.context_run_refs = []
+    request.summary = "两期存款分别为{{old.total}}、{{total}}。"
+    scope = compose_analysis_report(service, object(), request)["report"]["presentation"]["scope"]
+    assert "查询期间：2026-08-27至2026-08-27" not in scope
+    assert "实际数据日期：2026-05-31、2026-06-30、2026-08-27" in scope
+
+
+def test_shared_observation_day_does_not_inherit_the_first_sources_wider_period():
+    current, other, service, request = setup_sources()
+    current.update(requested_start="2026-08-01", date_selection="all_in_range")
+    other.update(scope_id=current["scope_id"])
+    request.context_run_refs = []
+    scope = compose_analysis_report(service, object(), request)["report"]["presentation"]["scope"]
+    assert scope == "测试机构 · 2026-08-27"

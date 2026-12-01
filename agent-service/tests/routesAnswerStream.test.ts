@@ -11,6 +11,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BackendApiError, BackendClient } from "../src/backendClient.js";
 import { loadConfig } from "../src/config.js";
+import {createSessionEvaluationClient} from "../src/evaluation/sessionClient.js";
 import type {
   AdmitOutcome,
   DriveOutcomeResult,
@@ -19,7 +20,8 @@ import type {
 } from "../src/harnessHost.js";
 import type { NativeSessionStore } from "../src/nativeSessions.js";
 import type { AskMetricRequestContext } from "../src/requestContext.js";
-import { createApp } from "../src/routes.js";
+import { createApp, createHistoryAuthorizer, redactInaccessibleHistory } from "../src/routes.js";
+import type {ProjectedMessage} from "../src/sessionProjection.js";
 import { MemoryCommandBridge, TEST_ACTOR, testRequestContext } from "../src/tools/testUtils.js";
 
 const preview = vi.hoisted(() =>
@@ -489,6 +491,113 @@ describe("正文 SSE 的观察边界", () => {
     }
   });
 
+  it("失败 SQL 只能投影已核实的执行状态，后续同一任务的事实、结果引用与撤权均重新复核", async () => {
+    const backend = new BackendClient("https://unused.invalid", "user", 1000);
+    const failed = {task_id: "failed", version: 1, status: "FAILED" as const, conversation_id: "session-1", result: null};
+    const getTask = vi.spyOn(backend, "getTask").mockResolvedValue(failed);
+    vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({
+      status: "resolved", value: {codes: ["org"]},
+    });
+    const authorize = createHistoryAuthorizer(backend);
+    const details = {kind: "analysis_evidence", status: "succeeded", org_codes: ["org"],
+      tasks: [{task_id: "failed", status: "failed"}], rows: [], row_count: 0, evidence_items: []};
+    const receipt = (value: unknown): ProjectedMessage => ({role: "tool", entry_id: "t", timestamp: 0, tool: "read",
+      tool_call_id: "call", is_error: false, details: value});
+    const answer: ProjectedMessage = {role: "assistant", entry_id: "a", timestamp: 0, text: "伪造的正文", tools: []};
+    const independent = receipt({kind: "metric_read", status: "succeeded", task_id: "s", result_id: "r"});
+    getTask.mockImplementation(id => Promise.resolve(id === "failed" ? failed
+      : {...failed, task_id: "s", status: "SUCCEEDED", result: {result_id: "r"}}));
+    const delivery = receipt({kind: "runtime_delivery", status: "delivered", answer: "伪造的正文",
+      history_sources: {tasks: [{task_id: "failed"}, {task_id: "s", result_id: "r"}], organizationScopes: [["org"]]}});
+    const safe = await redactInaccessibleHistory([receipt(details), independent, delivery, answer], authorize);
+    expect(JSON.stringify(safe)).toContain("QUERY_EXECUTION_FAILED");
+    expect(safe[1]).toEqual(independent);
+    expect(JSON.stringify(safe)).not.toContain("history_redacted");
+    expect(JSON.stringify(safe)).not.toContain("伪造的正文");
+    for (const fake of [
+      {...details, tasks: [{task_id: "failed", status: "failed", result_id: "invented"}]},
+      {...details, rows: [{value: "9"}], row_count: 1},
+      {...details, evidence_items: [{type: "fact", fact_id: "fact:failed:0:value", value: "9"}]},
+      {kind: "metric_read", status: "succeeded", task_id: "failed", result_id: "invented"},
+    ]) await expect(authorize([receipt(fake)])).rejects.toMatchObject({code: "HISTORY_SCOPE_UNAVAILABLE"});
+    getTask.mockResolvedValue({...failed, result: {result_id: "unexpected"}});
+    await expect(authorize([receipt(details)])).rejects.toMatchObject({code: "HISTORY_SCOPE_UNAVAILABLE"});
+    getTask.mockResolvedValue({...failed, status: "SUCCEEDED", result: {result_id: "unexpected"}});
+    const contradict = receipt({kind: "metric_read", status: "succeeded", task_id: "failed", result_id: "unexpected"});
+    await expect(authorize([receipt(details), contradict])).rejects.toMatchObject({code: "HISTORY_SCOPE_UNAVAILABLE"});
+    await expect(authorize([receipt({...details, tasks: [{task_id: "failed", status: "failed", result_id: "unexpected"}]})]))
+      .rejects.toMatchObject({code: "HISTORY_SCOPE_UNAVAILABLE"});
+    getTask.mockRejectedValue(new BackendApiError(403, "denied"));
+    await expect(authorize([receipt(details)])).rejects.toMatchObject({code: "HISTORY_PERMISSION_DENIED"});
+  });
+
+  it.each(["GET", "POST"] as const)("%s 核验失败 SQL 的无结果状态，独立成功任务仍可见，终态不携带原始正文", async method => {
+    const getTask = vi.spyOn(BackendClient.prototype, "getTask").mockImplementation(task_id => Promise.resolve({
+      task_id, version: 1, conversation_id: "session-1", status: task_id === "failed" ? "FAILED" : "SUCCEEDED",
+      result: task_id === "failed" ? null : {task_id, result_id: "own-result"},
+    }));
+    vi.spyOn(BackendClient.prototype, "resolveBusinessField").mockResolvedValue({
+      status: "resolved", value: {codes: ["org"]},
+    });
+    const test = fixture();
+    const response = await test.open(method);
+    const evaluationResponse = method === "POST" ? response.clone() : undefined;
+    const body = response.text();
+    const emitReceipt = (details: Record<string, unknown>) => test.emit({
+      type: "tool_end", lane: "main", runId: "op-1", turnId: "turn-1",
+      toolCallId: "read", toolName: String(details.kind), isError: false, terminate: false,
+      result: {content: [], details},
+    });
+    await emitReceipt({kind: "analysis_evidence", status: "succeeded", tasks: [{task_id: "failed", status: "failed"}],
+      org_codes: ["org"], rows: [], row_count: 0, evidence_items: [{ref: "g1", type: "gap", display: "不可信错误正文"}]});
+    await emitReceipt({kind: "conversation_reply", status: "answered", answer: "不可信错误正文",
+      history_sources: {tasks: [], organizationScopes: []}});
+    await emitReceipt({kind: "metric_read", status: "succeeded", task_id: "independent", result_id: "own-result", rows: [], public_answer: "独立回执未绑定的附带正文"});
+    await emitReceipt({kind: "analysis_evidence", status: "succeeded", org_codes: ["org"],
+      tasks: [{task_id: "separate-analysis", status: "succeeded"}], rows: [], row_count: 0, public_answer: "另一份附带正文"});
+    await test.finish();
+    const text = await body;
+    expect(getTask).toHaveBeenCalledWith("failed");
+    expect(text).toContain("separate-analysis");
+    expect(text).not.toContain("另一份附带正文");
+    expect(text).toContain("QUERY_EXECUTION_FAILED");
+    expect(text).toContain("own-result");
+    expect(text).not.toContain("不可信错误正文");
+    expect(text).not.toContain("独立回执未绑定的附带正文");
+    expect(text).toContain("event: run_terminal");
+    expect(snapshots(text)).toContainEqual(expect.objectContaining({running: false}));
+    if (evaluationResponse) {
+      const cancel = vi.fn(async () => {});
+      const client = createSessionEvaluationClient(() => Promise.resolve(evaluationResponse));
+      expect(await client.executeTurn({token: "current-token", sessionId: "session-1", requestId: "req-1",
+        question: "查询指标", signal: new AbortController().signal, cancel})).toMatchObject({
+        status: "failed", operation_id: "op-1", answer_status: "failed", error_code: "QUERY_EXECUTION_FAILED",
+      });
+      expect(cancel).not.toHaveBeenCalled();
+    }
+  });
+
+  it("最终快照才遇到权限服务异常时仍交付无正文快照和真实终态", async () => {
+    vi.spyOn(BackendClient.prototype, "getTask").mockRejectedValue(new BackendApiError(503, "未脱敏诊断"));
+    const test = fixture();
+    const response = await test.open("POST");
+    const body = response.text();
+    await test.ready;
+    test.snapshot.transcript.push({id: "user", parentId: null, seq: 1, timestamp: 0, type: "message",
+      message: {role: "user", content: "查询指标", timestamp: 0}},
+    {id: "tool", parentId: "user", seq: 2, timestamp: 0, type: "message", message: {role: "toolResult",
+      toolCallId: "q", toolName: "metric_read", timestamp: 0, isError: false, content: [],
+      details: {kind: "metric_read", status: "succeeded", task_id: "private-task", result_id: "private-result"}}});
+    await test.finish();
+    const text = await body;
+    expect(snapshots(text)).toContainEqual(expect.objectContaining({running: false,
+      messages: [{entry_id: "user", role: "user", timestamp: 0, text: "查询指标"}]}));
+    expect(text).toContain("event: run_terminal");
+    expect(text).toContain("HISTORY_AUTHORIZATION_UNAVAILABLE");
+    expect(text).not.toContain("private-result");
+    expect(text).not.toContain("未脱敏诊断");
+  });
+
   it("正式回执先复核来源权限，失败后不发送 message_done 正文", async () => {
     vi.spyOn(BackendClient.prototype, "resolveBusinessField").mockRejectedValue(
       new BackendApiError(403, "当前身份无权访问", "FORBIDDEN"),
@@ -520,5 +629,10 @@ describe("正文 SSE 的观察边界", () => {
     expect(text).toContain("event: error");
     expect(text).not.toContain("event: message_done");
     expect(text).not.toContain("不可泄露的正文");
+    const terminal = text.split("\n\n").find(frame => frame.startsWith("event: run_terminal\n"));
+    expect(terminal).toContain('"business_tasks":[]');
+    expect(terminal).toContain('"answer_status":"failed"');
+    expect(terminal).not.toContain("隔离测试完成");
+    expect(snapshots(text)).toContainEqual(expect.objectContaining({running: false}));
   });
 });

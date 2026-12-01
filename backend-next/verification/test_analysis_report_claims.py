@@ -83,7 +83,10 @@ def evidence(comparison="3", personal_comparison=None):
     )
 
 
-def report(body, *, source=None, sections=None, fallback=False, organizations=(), bindings=None):
+def report(
+    body, *, source=None, sections=None, fallback=False, organizations=(), bindings=None,
+    explicit_comparison_values=False, value_formats=(),
+):
     source = source or evidence()
     semantics = SimpleNamespace(
         resolve=lambda _ref: None,
@@ -108,6 +111,8 @@ def report(body, *, source=None, sections=None, fallback=False, organizations=()
             fact_bindings=bindings or [],
             sections=sections or [],
             fallback=fallback,
+            explicit_comparison_values=explicit_comparison_values,
+            value_formats=list(value_formats),
         ),
     )
 
@@ -464,3 +469,159 @@ def test_section_heading_rejects_conflicting_duplicate_display():
             "evidence_refs": ["personal"],
         }])
     assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
+
+
+@pytest.mark.parametrize(("value", "direction"), [
+    ("-3", "减少3元"), ("3", "增加3元"), ("0", "持平"),
+])
+def test_comparison_reference_explicitly_selects_change_or_signed_value(value, direction):
+    body = "较上月{{total_mom|change}}，有符号差额为{{total_mom|signed}}。"
+    result = report(body, source=evidence(value))
+    assert result["report"]["summary"] == f"较上月{direction}，有符号差额为{value}元。"
+
+
+def test_balance_is_not_a_comparison_even_if_its_value_is_negative():
+    with pytest.raises(ApplicationError) as caught:
+        report("期末余额{{total|change}}。")
+    assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
+
+
+@pytest.mark.parametrize("body", ["较上月少了{{total_mom}}。", "较上月缩水了{{total_mom}}。"])
+def test_negative_comparison_requires_explicit_presentation_in_current_prose(body):
+    with pytest.raises(ApplicationError) as caught:
+        report(body, source=evidence("-3"), explicit_comparison_values=True)
+    assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
+
+
+def test_signed_comparison_table_remains_valid_without_prose_modifiers():
+    body = "| 指标 | 环比差额 |\n|---|---|\n| 余额 | {{total_mom}} |"
+    result = report(body, source=evidence("-3"), explicit_comparison_values=True)
+    assert "| 余额 | -3元 |" in result["report"]["summary"]
+
+
+@pytest.mark.parametrize(("value", "display", "direction"), [
+    ("-3", "-3元", "减少3元"), ("3", "+3元", "增加3元"), ("0", "0元", "持平"),
+])
+def test_fallback_renders_direction_from_the_same_verified_value(value, display, direction):
+    source = evidence(value)
+    atom = next(item for item in source["evidence_items"] if item["ref"] == "total_mom")
+    atom["display"] = display
+    result = report("", source=source, fallback=True, explicit_comparison_values=True)
+    assert direction in result["report"]["summary"]
+    assert "total_mom" in {ref for block in result["report"]["body_evidence"]
+                           for ref in block["evidence_refs"]}
+
+
+@pytest.mark.parametrize(("value", "magnitude"), [("-0.013", "0.013"), ("-0.000001", "小于0.0001")])
+def test_formal_ratio_change_uses_unsigned_magnitude_and_keeps_ratio_scale(value, magnitude):
+    source = evidence(value)
+    metric = next(item for item in source["metric_descriptors"] if item["code"] == "total_mom")
+    metric.update(value_policy="source_raw_v1", source_value_encoding="ratio")
+    result = report(
+        "{{total_mom|change}}。", source=source,
+        value_formats=[{"ref": "total_mom", "kind": "ratio"}],
+    )
+    assert result["report"]["summary"] == f"减少比值{magnitude}。"
+
+
+def test_formatted_comparison_attached_amount_must_match_its_presentation():
+    source = evidence("-20752300.7399978640")
+    atom = next(item for item in source["evidence_items"] if item["ref"] == "total_mom")
+    atom["value_policy"] = "source_raw_v1"
+    kwargs = dict(source=source, value_formats=[{"ref": "total_mom", "kind": "money"}])
+    good = report("变化额为{{total_mom|signed}}（即约-2,075.23万元）。", **kwargs)
+    assert good["report"]["summary"] == "变化额为-2,075.23万元。"
+    with pytest.raises(ApplicationError) as caught:
+        report("变化额为{{total_mom|signed}}（即约-2,075.24万元）。", **kwargs)
+    assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
+    assert "按原口径" in report("变化额为{{total_mom|signed}}（按原口径）。", **kwargs)["public_answer"]
+
+
+@pytest.mark.parametrize("unit", ["家", "人", "户"])
+def test_inline_reference_owns_its_formatted_count_unit(unit):
+    source = evidence("3")
+    atom = next(item for item in source["evidence_items"] if item["ref"] == "total")
+    atom["value_policy"] = "source_raw_v1"
+    result = report("数量为{{total}}" + unit + "，逐家家访。", source=source,
+                    value_formats=[{"ref": "total", "kind": "count", "unit": unit}])
+    assert result["report"]["summary"] == f"数量为100{unit}，逐家家访。"
+
+
+def test_raw_ratio_preserves_all_returned_digits_and_does_not_assume_percent():
+    source = evidence("-0.0591469949")
+    atom = next(item for item in source["evidence_items"] if item["ref"] == "total_mom")
+    atom["value_policy"] = "source_raw_v1"
+    result = report("同比原值为{{total_mom|signed}}。", source=source,
+                    value_formats=[{"ref": "total_mom", "kind": "raw"}])
+    assert "-0.0591469949" in result["report"]["summary"]
+    assert "%" not in result["report"]["summary"]
+
+
+def test_historical_converted_value_cannot_be_labeled_as_the_source_raw_value():
+    with pytest.raises(ApplicationError) as caught:
+        report("原值{{total}}。", value_formats=[{"ref": "total", "kind": "raw"}])
+    assert caught.value.code == "ANALYSIS_REPORT_FORMAT"
+
+@pytest.mark.parametrize(("mode", "signed_value", "target"), [
+    ("signed", "-2,075.23万元", "-2,075.23万元"),
+    ("change", "2,075.23万元", "减少2,075.23万元"),
+])
+@pytest.mark.parametrize("as_table", [False, True])
+def test_each_adjacent_comparison_amount_must_agree_with_the_formatted_value(
+    mode, signed_value, target, as_table,
+):
+    source = evidence("-20752300.7399978640")
+    atom = next(item for item in source["evidence_items"] if item["ref"] == "total_mom")
+    atom["value_policy"] = "source_raw_v1"
+    kwargs = dict(source=source, explicit_comparison_values=True,
+                  value_formats=[{"ref": "total_mom", "kind": "money"}])
+    prefix = "| 指标 | 较上月 |\n|---|---|\n| 余额 | " if as_table else "变化为"
+    end = " |" if as_table else "。"
+    ref = "{{total_mom|" + mode + "}}"
+    attached = ref + "（即约" + signed_value + "）"
+    valid = prefix + attached + " (≈" + signed_value + ")（按原口径）" + end
+    assert report(valid, **kwargs)["report"]["summary"] == prefix + target + "（按原口径）" + end
+    for value in ("3,333.33万元", "-3,333.33万元"):
+        with pytest.raises(ApplicationError) as caught:
+            report(prefix + attached + "（即约" + value + "）" + end, **kwargs)
+        assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
+
+@pytest.mark.parametrize(("encoding", "suffix"), [
+    (None, "%"), ("ratio", "％"), ("ratio", " **万元**"), ("percent", "个百分点"),
+])
+def test_raw_reference_cannot_acquire_a_different_unit_from_the_adjacent_text(encoding, suffix):
+    source = evidence("-0.0591469949")
+    metric = next(item for item in source["metric_descriptors"] if item["code"] == "total_mom")
+    metric.update(value_policy="source_raw_v1", source_value_encoding=encoding)
+    with pytest.raises(ApplicationError) as caught:
+        report("原值为**{{total_mom|signed}}**" + suffix + "。", source=source,
+               value_formats=[{"ref": "total_mom", "kind": "raw"}])
+    assert caught.value.code == "ANALYSIS_REPORT_FORMAT"
+
+
+@pytest.mark.parametrize(("encoding", "tail"), [("percent", "％"), ("ratio", "（沿用来源编码）")])
+def test_raw_reference_preserves_a_confirmed_unit_or_explanatory_text(encoding, tail):
+    source = evidence("-0.0591469949")
+    metric = next(item for item in source["metric_descriptors"] if item["code"] == "total_mom")
+    metric.update(value_policy="source_raw_v1", source_value_encoding=encoding)
+    result = report("原值为{{total_mom|signed}}" + tail + "。", source=source,
+                    value_formats=[{"ref": "total_mom", "kind": "raw"}])
+    assert result["report"]["summary"] == "原值为-0.0591469949" + tail + "。"
+
+
+def test_literal_before_signed_reference_does_not_authorize_a_second_amount_or_bare_direction():
+    source = evidence("-3")
+    for body in ("-3元（{{total_mom|signed}}）（999元）。", "较上月减少-3元（{{total_mom}}）。"):
+        with pytest.raises(ApplicationError) as caught:
+            report(body, source=source, explicit_comparison_values=True)
+        assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
+
+def test_raw_amount_accepts_its_proven_source_scale_only():
+    source = evidence()
+    metric = next(item for item in source["metric_descriptors"] if item["code"] == "total")
+    metric.update(value_policy="source_raw_v1", base_name="存款余额", value_basis="当日数")
+    options = dict(source=source, value_formats=[{"ref": "total", "kind": "raw"}])
+    assert report("原值{{total}}元。", **options)["report"]["summary"] == "原值100元。"
+    with pytest.raises(ApplicationError) as caught:
+        report("原值{{total}}万元。", **options)
+    assert caught.value.code == "ANALYSIS_REPORT_FORMAT"

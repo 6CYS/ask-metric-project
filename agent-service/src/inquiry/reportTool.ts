@@ -1,6 +1,6 @@
 import type { AnswerStreamPreview } from "../answerStream.js";
 import { selectReportSources } from "../analysis/reportSources.js";
-import { inquiryBatchGaps, markPartialAnalysisReport } from "../tools/partialAnalysis.js";
+import { inquiryBatchGaps, inquirySourceGaps, markPartialAnalysisReport } from "../tools/partialAnalysis.js";
 import { Type, type Static } from "@earendil-works/pi-ai";
 import type { AgentHarnessTool, AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AskMetricRequestContext } from "../requestContext.js";
@@ -41,7 +41,7 @@ const parameters = Type.Object(
         // 旧正文传输边界保持兼容；模板附表另有独立预算。
         maxLength: 24000,
         description:
-          "自然回答原问题。数值用受控引用：{{e1.v1|format=money}}金额（新查询原值默认元，正文统一转换为万元，最多2位），{{e1.v1|format=count|unit=户}}计数（支持个户人笔家张台次天），{{e1.v1|format=ranking}}名次，{{e1.v1|format=ratio}}比例，{{e1.v1|format=number}}其他或平均值。同指标格式一致；引用已含完整单位和口径说明，不再加元/%/第/名；不添加“约”，正文及补充说明都沿用万元，不另写亿元、万亿元等换算数值。比例由来源编码确定：percent最多2位，ratio原值不乘100最多4位，未知编码注明待确认且不加%；工具增幅按已确认百分数最多2位。旧数据库单位不使用，不能从大小猜源单位。格式化保留源精度，不代替业务计算。{{e1.v1|format=money|cite}}关联已写明且与确定展示一致的数值；优先占位符。机构、指标、日期按引用归属表述。先给结论，用关键数据说明；缺数如实说明，口径未确认的比例暂不用于分析。",
+          "自然回答原问题。数值用受控引用：{{e1.v1|format=money}}金额（新查询原值默认元，正文统一转换为万元，最多2位），{{e1.v1|format=count|unit=户}}计数（支持个户人笔家张台次天），{{e1.v1|format=ranking}}名次，{{e1.v1|format=ratio}}比例，{{e1.v1|format=number}}其他或平均值。明确要来源原值时用{{e1.v1|format=raw}}保留全部精度。同指标格式一致；引用已含完整单位和口径说明，不再加元/%/第/名；不添加“约”，正文及补充说明都沿用万元，不另写亿元、万亿元等换算数值。比例由来源编码确定：percent最多2位，ratio原值不乘100最多4位，未知编码注明待确认且不加%；工具增幅按已确认百分数最多2位。旧数据库单位不使用，不能从大小猜源单位。格式化保留源精度，不代替业务计算。正文比较用{{e1.v1|change}}生成完整方向和幅度，或用{{e1.v1|signed}}展示有符号值；可与format组合。{{e1.v1|format=money|cite}}关联已写明且与确定展示一致的数值；优先占位符。机构、指标、日期按引用归属表述。先给结论，用关键数据说明；缺数如实说明，口径未确认的比例暂不用于分析。",
       }),
     ),
     report: Type.Optional(structuredReportSchema),
@@ -50,7 +50,7 @@ const parameters = Type.Object(
       Type.Array(reportChartSchema, {
         maxItems: 12,
         description:
-          "按分析内容选择多张图，每张只引用真实数据。图表自动放在对应证据段落后；多个机构的多个指标会拆成独立小图。省略时按正文自动配图，空数组表示不配图。与旧chart参数二选一。",
+          "按分析内容选择多张图，每张只引用真实数据。图表自动放在对应证据段落后；多个机构的多个指标会拆成独立小图。按本轮意图选择：仅文字或表格时传空数组；局部需图时只选对应证据；省略时按正文自动配图。与旧chart参数二选一。",
       }),
     ),
   },
@@ -289,11 +289,12 @@ async function prepareInquiryReport(
   }> = [];
   const valueFormats: Array<{ref: string; kind: string; unit?: string}> = [];
   const summary = narrative.summary.replace(/\{\{([^{}]+)\}\}/gu, (_full, value: string) => {
-    const { ref, citation, binding, format } = parseNarrativeReference(value);
+    const { ref, citation, binding, format, comparison } = parseNarrativeReference(value);
     if (binding) factBindings.push({ ...binding, ref: rawRef(ref) });
     if (format && !valueFormats.some(item => item.ref === rawRef(ref)
       && item.kind === format.kind && item.unit === format.unit)) valueFormats.push({ref: rawRef(ref), ...format});
-    return `{{${rawRef(ref)}${citation ? "|cite" : ""}}}`;
+    const modifier = citation ? "cite" : comparison;
+    return `{{${rawRef(ref)}${modifier ? "|" + modifier : ""}}}`;
   });
   const availability = preview
     ? []
@@ -359,19 +360,9 @@ async function prepareInquiryReport(
       ...[...referenced].filter((ref) => !historyAtoms.has(ref) && !covered.has(ref)),
     );
   }
-  const missingMetricLabels = [...new Set(usable.flatMap(({ evidence }) =>
-    (evidence as AnalysisEvidence & { unavailable_target_metrics?: string[] }).unavailable_target_metrics ?? []
-  ))];
-  const scopeNotice = [...new Set(usable.flatMap(({ evidence }) => {
-    const notice = (evidence as { unresolved_org_notice?: string }).unresolved_org_notice;
-    return notice ? [notice] : [];
-  }))].join(" ");
   const planningGaps = [
     ...inquiryBatchGaps(messages, request.operationId),
-    ...(scopeNotice ? [scopeNotice] : []),
-    ...(missingMetricLabels.length ? [
-      `指标${missingMetricLabels.join("、")}的正式目录引用不可用，本轮未查这些指标。`,
-    ] : []),
+    ...inquirySourceGaps(usable),
     ...(request.businessSkillUnavailable ? [
       "业务 Skill 暂不可用，已按正式指标和查询证据作答，依赖该方法的结论待核对。",
     ] : []),
@@ -386,6 +377,7 @@ async function prepareInquiryReport(
     focus_refs: reuseOnly ? focusRefs : fallbackFocus,
     summary,
     fact_bindings: factBindings,
+    explicit_comparison_values: true,
     ...(valueFormats.length ? {value_formats: valueFormats} : {}),
     sections: narrative.sections,
     ...(selectedCalculations.length
@@ -483,6 +475,7 @@ export function createInquiryReportPreview() {
     body: string,
     request: AskMetricRequestContext,
     signal?: AbortSignal,
+    automaticCharts = true,
   ): Promise<AnswerStreamPreview | null | undefined> => {
     try {
       signal?.throwIfAborted();
@@ -530,7 +523,7 @@ export function createInquiryReportPreview() {
               ]
             : undefined;
         let result: AnswerStreamPreview = text;
-        if (bodyEvidence) {
+        if (automaticCharts && bodyEvidence) {
           const report = { summary: text, body_evidence: bodyEvidence };
           const generated = await buildInquiryChart(
             usable,
@@ -543,7 +536,7 @@ export function createInquiryReportPreview() {
             reportPlan,
           );
           result = { text, charts: layoutReportCharts(presentReportCharts(generated.charts, details.value_presentations), report, true) };
-        } else if (previous?.bodyEvidence) {
+        } else if (automaticCharts && previous?.bodyEvidence) {
           // 映射中途不可用时明确撤下旧图，避免旧图继续附着于无法定位的新正文。
           result = { text, charts: [] };
         }

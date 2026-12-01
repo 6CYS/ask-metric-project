@@ -68,6 +68,18 @@ describe("部分交付保留报告证据边界", () => {
     expect(payloads).toHaveLength(1);
   });
 
+  it("自动部分报告保留普通取数发现的目标指标缺口", async () => {
+    const {request, payloads} = setup();
+    const original = await request.answerEvidence!();
+    request.executionFlow = "inquiry_v1";
+    const partialSources = original.map(source => ({...source, evidence: {
+      ...source.evidence, unavailable_target_metrics: ["测试收入（M2）"],
+    }}));
+    request.answerEvidence = () => Promise.resolve(partialSources);
+    await runTool(createPartialAnalysisTool(), {reason: "model_failure"}, request);
+    expect(payloads[0]).toMatchObject({run_refs:["run-1"], planning_gaps:[expect.stringContaining("测试收入（M2）")]});
+  });
+
   it("上一轮失败不污染当前轮的部分交付", async () => {
     const {request, payloads} = setup([receipt("ANALYSIS_REPORT_REFERENCE"),
       {role: "user", content: "重新看存款情况", timestamp: 1}]);

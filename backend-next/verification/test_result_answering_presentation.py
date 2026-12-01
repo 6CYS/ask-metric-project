@@ -8,6 +8,7 @@ import pytest
 
 from ask_metric.application.calculation_service import build_calculation_facts
 from ask_metric.application.result_answering import flatten_blocks, render_fact_answer
+from ask_metric.application.result_processing import process_query_result
 from ask_metric.domain.query_execution import QueryExecutionPlan
 from ask_metric.domain.value_presentation import money_reply_fields
 
@@ -16,6 +17,26 @@ def value_plan():
     return QueryExecutionPlan(
         shape="metric_value", template="metric_value_exact", dialect="mysql", dsl={},
     )
+
+
+def test_period_comparisons_preserve_same_named_organization_codes_in_rows_and_answer():
+    plan = QueryExecutionPlan(shape="metric_period_compare", template="metric_period_compare",
+                              dialect="inceptor", dsl={})
+    rows = [
+        {"metric_code": "m", "metric_name": "余额", "org_code": code, "org_name": name,
+         "stat_date": day, "period": period, "metric_value": value}
+        for code, name, base, current in [("o1", "同名行", 5, 8), ("o2", "同名行", 9, 4),
+                                          ("o3", "唯一行", 1, 2)]
+        for period, day, value in [("base", "2026-06-30", base), ("current", "2026-07-31", current)]
+    ]
+    result, comparisons = process_query_result(plan, rows)
+    assert [(row.get("org_code"), row["org_name"], row["difference"]) for row in result] == [
+        ("o1", "同名行", "3"), ("o2", "同名行", "-5"), ("o3", "唯一行", "1"),
+    ]
+    answer = render_fact_answer(plan, result, comparisons)
+    for rendered in (answer.message, flatten_blocks(answer.blocks)):
+        assert "同名行（o1）" in rendered and "同名行（o2）" in rendered
+        assert "唯一行" in rendered and "o3" not in rendered
 
 
 def render_row(**changes):

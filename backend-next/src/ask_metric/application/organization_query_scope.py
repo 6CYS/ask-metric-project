@@ -48,9 +48,19 @@ def resolve_query_scope(
         raise OrganizationScopeError(
             "EMPTY_AUTHORIZED_SCOPE", "该机构范围内没有当前账号可查看的机构"
         )
+    normalized = scope.model_dump()
+    if scope.kind == "authorized_cohort" and scope.exclude_codes:
+        omissions = set(scope.exclude_codes)
+        if not omissions.issubset(codes):
+            raise OrganizationScopeError(
+                "SCOPE_EXCLUSION_UNRESOLVED", "待排除机构未能在当前授权集合内完整确认"
+            )
+        normalized["exclude_codes"] = sorted(omissions)
+        codes = [code for code in codes if code not in omissions]
+        if not codes:
+            raise OrganizationScopeError("EMPTY_QUERY_SCOPE", "扣除指定机构后没有可查询的成员")
     if any(catalog.get(code) != by_code[code].name for code in path_codes):
         raise OrganizationScopeError("CONFIGURATION_ERROR", "机构目录正在变更，请稍后重新查询")
-    normalized = scope.model_dump()
     fingerprint_data = {
         "root_level": snapshot.root_level, "cohort_level": snapshot.cohort_level,
         "scope": normalized, "codes": codes,
@@ -75,7 +85,8 @@ def resolve_query_scope(
     return {
         "codes": codes, "names": [catalog[code] for code in codes],
         "scope": normalized, "scope_fingerprint": fingerprint,
-        **({"scope_gap": snapshot.member_gap(excluded)} if excluded else {}),
+        **({"scope_gap": snapshot.member_gap(excluded),
+            "scope_gap_org_codes": sorted(node.code for node in excluded)} if excluded else {}),
     }
 
 

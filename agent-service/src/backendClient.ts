@@ -440,7 +440,9 @@ export class BackendClient {
   resolveOrganizationScope(scope: import("./business-context/types.js").OrganizationScopeInput, options?: CallOptions): Promise<import("./business-context/types.js").FieldResolution> {
     return this.request("/api/v1/business-context/resolve-scope", {
       method: "POST", body: JSON.stringify({kind: scope.kind, source_text: scope.sourceText,
-        ...(scope.kind === "authorized_cohort" ? {cohort: scope.cohort} : {parent_name: scope.parentName})}),
+        ...(scope.kind === "authorized_cohort"
+          ? {cohort: scope.cohort, ...(scope.exclude_codes?.length ? {exclude_codes: scope.exclude_codes} : {})}
+          : {parent_name: scope.parentName})}),
     }, options);
   }
 

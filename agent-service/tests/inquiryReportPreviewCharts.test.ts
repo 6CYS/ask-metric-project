@@ -54,6 +54,22 @@ const response = (metric: string, title: string) => ({
 });
 
 describe("已核验预览图表", () => {
+  it.each(["money", "raw"])("预览保留比较展示语义并解析同一事实的别名 %s", async (format) => {
+    const test = fixture();
+    test.analysisReport.mockResolvedValue(response("M1", "变动"));
+    await test.preview(`变化{{e1.v1|change|format=${format}}}，差额{{e1.v1|signed}}。`, test.request);
+    expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({
+      summary: "变化{{M1.A|change}}，差额{{M1.A|signed}}。",
+      value_formats: [{ref: "M1.A", kind: format}], explicit_comparison_values: true,
+    });
+  });
+
+  it("选图参数尚未确定时照常预览正文，暂不自动配图", async () => {
+    const test = fixture();
+    test.analysisReport.mockResolvedValue(response("M1", "规模"));
+    expect(await test.preview(first, test.request, undefined, false)).toEqual(response("M1", "规模").preview_text);
+  });
+
   it("首个章节核验后即可配图，未进入正文的指标不提前展示", async () => {
     const test = fixture();
     test.analysisReport.mockResolvedValue(response("M1", "规模"));

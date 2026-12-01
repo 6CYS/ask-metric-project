@@ -131,10 +131,7 @@ def inspect_business_goal(
     return inspect_goal(payload.question, payload.business_date, metrics, [item for item in organizations if item.code in allowed], reference_year=payload.reference_year)
 
 
-class ResolveCohortRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    kind: Literal["authorized_cohort"]
-    cohort: Literal["rural_commercial_banks"]
+class ResolveCohortRequest(AuthorizedCohortScope):
     source_text: RawName
 
 
@@ -173,7 +170,8 @@ def resolve_scope(
         snapshot = hierarchy.snapshot()
     try:
         if payload.kind == "authorized_cohort":
-            scope = AuthorizedCohortScope(kind=payload.kind, cohort=payload.cohort)
+            scope = AuthorizedCohortScope(kind=payload.kind, cohort=payload.cohort,
+                                          exclude_codes=payload.exclude_codes)
         else:
             allowed = permissions.authorized_org_codes(
                 actor=actor, available_org_codes={node.code for node in snapshot.nodes},

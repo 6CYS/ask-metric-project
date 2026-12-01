@@ -7,8 +7,8 @@ from typing import Any
 
 # 捕获整个数值词元，避免把非法符号、科学计数或错误分组的尾部当作合法值。
 _NUMBER = r"[+-]*\d(?:[\d.,，eE/+-]*\d)?"
-_UNITS = r"(?:个百分点|亿元|万元|元|[%％]|名|户|笔|倍|家|位|个|人|张|台|次|天)"
-QUANTITY_PATTERN = rf"{_NUMBER}[ \t]*{_UNITS}"
+QUANTITY_UNIT_PATTERN = r"(?:个百分点|亿元|万元|元|[%％]|名|户|笔|倍|家|位|个|人|张|台|次|天)"
+QUANTITY_PATTERN = rf"{_NUMBER}[ \t]*{QUANTITY_UNIT_PATTERN}"
 
 
 @dataclass(frozen=True)
@@ -20,7 +20,7 @@ class Quantity:
 def parse_quantity(text: str) -> Quantity | None:
     """只识别明确的十进制数值及单位，不猜测近似精度或业务含义。"""
     match = re.fullmatch(
-        rf"([+-]?(?:\d{{1,3}}(?:[,，]\d{{3}})+|\d+)(?:\.\d+)?)[ \t]*({_UNITS})",
+        rf"([+-]?(?:\d{{1,3}}(?:[,，]\d{{3}})+|\d+)(?:\.\d+)?)[ \t]*({QUANTITY_UNIT_PATTERN})",
         text.strip(),
     )
     if match is None:

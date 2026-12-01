@@ -17,12 +17,12 @@ from ask_metric.application.metric_relationships import project_topic_relationsh
 from ask_metric.core.errors import ApplicationError
 from ask_metric.core.runtime_resources import runtime_config_dir
 from ask_metric.domain.metric_relationships import MetricRelation
+from ask_metric.domain.metric_value_semantics import COMPARISON_PERIODS, is_raw_amount_base
 
 CONFIG_DIR = runtime_config_dir()
 METHOD_VERSION = "general-analysis-v1"
 DISCOVERY_RELATION_LIMIT = 8
 DISCOVERY_RELATED_METRIC_LIMIT = 24
-_COMPARISON_PERIODS = {"较同期": "yoy", "较上月": "mom", "较年初": "ytd"}
 
 
 class MetricExtension(BaseModel):
@@ -80,6 +80,10 @@ class MetricSemantics:
                 "ANALYSIS_CONFIGURATION_ERROR", "指标绑定配置缺失。", status_code=503
             )
         self.items = {item.code: item for item in catalog}
+        self.source_bases: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for item in self.items.values():
+            if item.value_basis == "当日数" and item.source_metric_code and item.base_name:
+                self.source_bases[item.source_metric_code, item.base_name].append(item.code)
         self.secret = secret.encode()
         self.actor_id = actor_id
         path = semantics_path or CONFIG_DIR / "analysis-semantics.json"
@@ -232,6 +236,12 @@ class MetricSemantics:
             value["limitations"].append(
                 "统计频率未审核，历史取值比较不等于单月发生额或完整月度增速。"
             )
+        if raw and item.value_basis in COMPARISON_PERIODS:
+            bases = self.source_bases.get((item.source_metric_code or "", item.base_name or ""), [])
+            value["source_amount_base_code"] = (
+                bases[0] if len(bases) == 1 and is_raw_amount_base(self.descriptor(bases[0]))
+                else None
+            )
         value["metadata_version"] = self._metadata_version(value)
         return value
 
@@ -306,12 +316,12 @@ class MetricSemantics:
         comparison_codes = defaultdict(list)
         for item in self.items.values():
             identity = (item.source_metric_code, item.base_name, item.unit)
-            if identity in identities and item.value_basis in _COMPARISON_PERIODS:
+            if identity in identities and item.value_basis in COMPARISON_PERIODS:
                 comparison_codes[identity, item.value_basis].append(item.code)
 
         hints = []
         for base_code, identity in base_keys.items():
-            for basis, period in _COMPARISON_PERIODS.items():
+            for basis, period in COMPARISON_PERIODS.items():
                 candidates = comparison_codes.get((identity, basis), [])
                 if len(candidates) != 1:
                     continue
@@ -360,6 +370,14 @@ class MetricSemantics:
                 details={"metric_code": code} if isinstance(code, str) else None,
             )
         descriptor = self.descriptor(code)
+        if (descriptor["metadata_version"] != payload.get("v")
+                and "source_amount_base_code" in descriptor):
+            # 旧签名未包含差额的量纲依据。其余元数据仍须完全相同，执行使用当前目录重新确认的依据。
+            old = {k: v for k, v in descriptor.items() if k not in {
+                "metadata_version", "source_amount_base_code",
+            }}
+            if self._metadata_version(old) == payload.get("v"):
+                descriptor["metadata_version"] = payload["v"]
         if descriptor["metadata_version"] != payload.get("v"):
             raise ApplicationError(
                 "ANALYSIS_METADATA_CHANGED",

@@ -106,6 +106,33 @@ def test_unknown_or_incompatible_units_do_not_generate_matches(criterion, overri
     assert not rows and gaps
 
 
+@pytest.mark.parametrize(("base_source", "difference_metadata", "expected"), [
+    ("profit", {}, ["A"]),
+    ("foreign", {}, None),
+    ("profit", {"source_metric_code": None}, None),
+    ("profit", {"value_basis": "较同期增幅"}, None),
+    ("profit", {"base_name": "另一个金额"}, None),
+    ("profit", {"analysis_hint": {"comparison_role": "rate"}}, None),
+])
+def test_filter_uses_same_source_amount_basis_for_reported_difference(
+    base_source, difference_metadata, expected,
+):
+    cash = {**METRICS["cash"], "name": "营业利润金额当日数", "base_name": "营业利润金额",
+            "source_metric_code": base_source}
+    delta = {**cash, "code": "D", "name": "营业利润金额较同期", "value_basis": "较同期",
+             "source_metric_code": "profit", **difference_metadata}
+    criteria = [{**MONEY, "value": "1"},
+                {"metric_ref": "delta", "value": "-1", "unit": "万元", "operator": "lt"}]
+    rows, gaps = execute(criteria, {"M": [("A", "100000001"), ("B", "90000000"),
+                                          ("C", "100000001")],
+                                    "D": [("A", "-10001"), ("B", "-20000"), ("C", "-9999")]},
+                         metrics={"cash": cash, "delta": delta})
+    if expected is None:
+        assert not rows and gaps
+    else:
+        assert rows and rows[0]["matched_org_codes"] == expected
+
+
 def test_query_contract_rejects_unbound_or_irrelevant_criteria():
     with pytest.raises(ValidationError):
         AnalysisStep(id="s", method="filter", metric_refs=["cash"], criteria=[RISK],

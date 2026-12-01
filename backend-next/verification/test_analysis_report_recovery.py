@@ -7,7 +7,9 @@ import pytest
 from test_analysis_report_claims import evidence, report
 
 from ask_metric.application.analysis_report import AnalysisReportRequest, compose_analysis_report
+from ask_metric.application.metric_semantics import MetricSemantics
 from ask_metric.core.errors import ApplicationError
+from ask_metric.domain.semantics import MetricCatalogItem
 
 
 def test_recovery_rebuilds_facts_without_orphaned_explanations_or_subjective_claims():
@@ -26,6 +28,45 @@ def test_recovery_does_not_repeat_direction_after_its_comparison_values():
     summary = report("各类均增长。", fallback=True)["report"]["summary"]
     assert summary.count("较上月增加") == 1
     assert "较上月增加3元" in summary
+
+
+@pytest.mark.parametrize("base_code", ["balance", None])
+def test_recovery_formats_a_difference_only_with_a_confirmed_amount_base(base_code):
+    source = evidence("-1580140.5000000000")
+    metric = source["metric_descriptors"][1]
+    metric.update(value_policy="source_raw_v1", source_metric_code="balance_source",
+                  base_name="各项存款余额", source_amount_base_code=base_code)
+    fact = next(atom for atom in source["evidence_items"] if atom["ref"] == metric["code"])
+    fact.update(display=fact["value"], value_policy="source_raw_v1")
+    result = report("", source=source, fallback=True)
+    if base_code:
+        assert "减少158.01万元" in result["public_answer"]
+        assert result["value_presentations"][fact["ref"]]["kind"] == "money"
+    else:
+        assert "减少1580140.5000000000" in result["public_answer"]
+        assert "158.01万元" not in result["public_answer"]
+
+
+@pytest.mark.parametrize("approved", [
+    {"quantity_kind": "ratio"}, {"value_encoding": "percent"}, {"quantity_kind": "ranking"},
+])
+def test_recovery_preserves_a_comparison_with_confirmed_nonmonetary_semantics(approved):
+    source = evidence("2")
+    base = {"base_name": "各项存款余额", "source_metric_code": "balance_source",
+            "value_policy": "source_raw_v1"}
+    catalog = [MetricCatalogItem(code="total", name="各项存款余额当日数", value_basis="当日数", **base),
+               MetricCatalogItem(code="total_mom", name="各项存款余额较上月", value_basis="较上月", **base)]
+    semantics = MetricSemantics(catalog, secret="test", actor_id="test", topics={},
+                                extensions_document={"metrics": {"total_mom": {
+                                    "status": "approved", "source": "隔离指标字典", **approved}}})
+    metric = source["metric_descriptors"][1]
+    metric.update(semantics.descriptor("total_mom"))
+    assert metric["source_amount_base_code"] == "total"
+    fact = next(atom for atom in source["evidence_items"] if atom["ref"] == metric["code"])
+    fact.update(display=fact["value"], value_policy="source_raw_v1")
+    result = report("", source=source, fallback=True)
+    assert "较上月增加2。" in result["public_answer"]
+    assert "total_mom" not in result.get("value_presentations", {})
 
 
 def test_recovery_combines_the_same_missing_institutions_for_multiple_metrics():
@@ -251,7 +292,8 @@ def test_complete_institution_results_do_not_display_execution_coverage_counts(c
     assert f"取得有效值{count}家" not in answer
     assert "未取得有效值0家" not in answer
     assert "其余结果见数据明细" not in answer
-    assert "+24.82亿元" in answer
+    expected_value = "增加24.82亿元" if count == 1 else "+24.82亿元"
+    assert expected_value in answer
     if count > 4:
         assert "列示部分机构" in answer
     assert result["row_count"] == count

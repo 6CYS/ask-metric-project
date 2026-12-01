@@ -6,7 +6,11 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ask_metric.core.errors import ApplicationError
-from ask_metric.domain.metric_value_semantics import is_ordinal_metric
+from ask_metric.domain.metric_value_semantics import (
+    is_ordinal_metric,
+    is_raw_amount_base,
+    is_raw_amount_difference,
+)
 from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
 
 CountUnit = Literal["个", "户", "人", "笔", "家", "张", "台", "次", "天"]
@@ -15,7 +19,7 @@ CountUnit = Literal["个", "户", "人", "笔", "家", "张", "台", "次", "天
 class ValueFormat(BaseModel):
     model_config = ConfigDict(extra="forbid")
     ref: str = Field(min_length=1, max_length=200)
-    kind: Literal["money", "count", "ranking", "ratio", "number"]
+    kind: Literal["money", "count", "ranking", "ratio", "number", "raw"]
     unit: CountUnit | None = None
 
     @model_validator(mode="after")
@@ -77,6 +81,14 @@ def format_value(atom: dict, metric: dict, spec: ValueFormat | None) -> dict | N
     if value is None or atom.get("type") not in {"fact", "calculation"}:
         return None
     raw = atom.get("value_policy", metric.get("value_policy")) == "source_raw_v1"
+    if spec and spec.kind == "raw":
+        if not raw or atom.get("type") != "fact":
+            raise ApplicationError(
+                "ANALYSIS_REPORT_FORMAT", "原值展示须引用未经换算的来源事实。", status_code=422
+            )
+        exact = format(value, "f")
+        return {"kind": "raw", "display": exact, "value": exact, "unit": "", "rounded": False,
+                "notice": ""}
     old_unit = None if raw else atom.get("unit") or metric.get("unit")
     derived_percent = atom.get("type") == "calculation" and not raw and old_unit == "%"
     kind = (
@@ -144,16 +156,26 @@ def format_value(atom: dict, metric: dict, spec: ValueFormat | None) -> dict | N
         return {**result, "kind": kind}
 
 
-def value_presentations(sources: list[dict], formats: list[ValueFormat]) -> dict[str, dict]:
-    if not formats:
+def value_presentations(
+    sources: list[dict], formats: list[ValueFormat], *,
+    formats_by_ref: dict[str, ValueFormat | None] | None = None,
+    fallback: bool = False,
+) -> dict[str, dict]:
+    if not formats and not fallback:
         return {}  # 历史请求沿用原协议，不重新解释已保存正文。
     atoms, metrics, identities = {}, {}, {}
+    recovery_formats = {}
     for source in sources:
         catalog = {item["code"]: item for item in source["metric_descriptors"]}
         for atom in source["evidence_items"]:
             ref = atom["ref"]
             metric = catalog.get(atom.get("metric_code"), {})
             atoms[ref], metrics[ref] = atom, metric
+            # 恢复回答没有模型声明的格式。只沿用本次回执能够证明的原始金额单位。
+            if fallback and atom.get("type") == "fact" and (
+                is_raw_amount_base(metric) or is_raw_amount_difference(metric, catalog.values())
+            ):
+                recovery_formats[ref] = ValueFormat(ref=ref, kind="money")
             derived_percent = (
                 atom.get("type") == "calculation"
                 and atom.get("unit") == "%"
@@ -164,6 +186,10 @@ def value_presentations(sources: list[dict], formats: list[ValueFormat]) -> dict
                 if _ranking_judgment(atom)
                 else (metric.get("code"), metric.get("binding_ref"), derived_percent)
             )
+    # 原值只绑定用户选中的源事实，不把同一指标的派生计算重新标成源值。
+    for spec in formats:
+        if spec.kind == "raw" and spec.ref in identities:
+            identities[spec.ref] = ("raw", spec.ref)
     selected: dict[tuple, ValueFormat] = {}
     for spec in formats:
         if spec.ref not in atoms or (
@@ -188,9 +214,9 @@ def value_presentations(sources: list[dict], formats: list[ValueFormat]) -> dict
                 and previous.unit != spec.unit
             )
             or is_ordinal_metric(metric)
-            and spec.kind != "ranking"
+            and spec.kind not in {"ranking", "raw"}
             or (kind == "ratio" or metric.get("source_value_encoding") in {"ratio", "percent"})
-            and spec.kind != "ratio"
+            and spec.kind not in {"ratio", "raw"}
         ):
             raise ApplicationError(
                 "ANALYSIS_REPORT_FORMAT",
@@ -198,8 +224,12 @@ def value_presentations(sources: list[dict], formats: list[ValueFormat]) -> dict
                 status_code=422,
             )
         selected[identity] = spec
+    resolved = {ref: selected.get(identity, recovery_formats.get(ref))
+                for ref, identity in identities.items()}
+    if formats_by_ref is not None:
+        formats_by_ref.update(resolved)
     return {
         ref: result
         for ref, atom in atoms.items()
-        if (result := format_value(atom, metrics[ref], selected.get(identities[ref])))
+        if (formats or resolved[ref]) and (result := format_value(atom, metrics[ref], resolved[ref]))
     }

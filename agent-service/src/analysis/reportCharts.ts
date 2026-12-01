@@ -76,12 +76,6 @@ const text = (value: unknown) => typeof value === "string" ? value : "";
 const datePattern = /^\d{4}-\d{2}-\d{2}$/u;
 const numeric = /^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/u;
 
-export function prefersReportText(question: string): boolean {
-  // 只识别独立的排他格式指令；表格与图表可以同时交付，不能跨分句推断禁图。
-  return question.split(/[，,。.;；!?！？\n]/u).some(part =>
-    /(?:只|仅)(?:要|用|看|需)?(?:文字|文本|表格|列表)$|(?:不要|不用|不需要|不)(?:画|绘制|生成|展示|显示)?图(?:表|形)?$/u.test(part.trim()));
-}
-
 /** 百分比只按回执明确的编码转换；十进制移位不引入浮点舍入。 */
 function percentage(value: string, encoding: unknown): string | undefined {
   if (encoding === "percent") return value;
@@ -368,9 +362,8 @@ function automaticCompositionCharts(values: Point[], topic: Row): BusinessPieCha
 }
 
 /** 调用方先核验回执归属、权限与事实；此处只从这些回执选点，不接收模型数值。 */
-export function buildReportChart(sources: Source[], selection?: ReportChartSelection, question = "", narrativeRefs?: readonly string[], topic?: Row):
+export function buildReportChart(sources: Source[], selection?: ReportChartSelection, narrativeRefs?: readonly string[], topic?: Row):
   {charts: BusinessReportChart[]; notice?: string} {
-  if (prefersReportText(question)) return {charts: []};
   const fail = () => ({charts: [], ...(selection ? {notice: "所选数据的机构、日期、单位或比较口径不一致，暂未绘制图表。"} : {})});
   const available = candidates(sources);
   if (!available) return fail();

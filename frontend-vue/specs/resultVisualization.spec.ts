@@ -75,6 +75,21 @@ describe("按真实结果选择图表", () => {
 })
 
 describe("图表默认交付", () => {
+  it("跨页同名机构在明细中显示各自编码，唯一机构和重复观测保留原名", async () => {
+    const data = [
+      { org_name: "同名行", org_code: "o1" }, { org_name: "唯一行", org_code: "o3" },
+      ...Array.from({ length: 8 }, () => ({ org_name: "唯一行", org_code: "o3" })),
+      { org_name: "同名行", org_code: "o2" },
+    ]
+    const input = response()
+    input.result = { type: "metric_period_compare", table: { columns: ["org_name"], rows: data } }
+    const html = await renderToString(createSSRApp(ChatResultContent, { response: input }))
+    expect(html).toContain("同名行（o1）")
+    expect(html).toContain("唯一行")
+    expect(html).not.toContain("唯一行（o3）")
+    expect(data[0]?.org_name).toBe("同名行")
+  })
+
   it("普通排名结果直接呈现图表，原始表格仍可展开", async () => {
     const html = await renderToString(createSSRApp(ChatResultContent, { response: response() }))
     expect(html).toContain("role=\"img\"")

@@ -31,6 +31,23 @@ async function prepareChart(test: ReturnType<typeof fixture>, refs = ["e1.v3", "
 }
 
 describe("普通调查图表选择", () => {
+  it("本轮明确选择的柱图可以与纯文字摘要同时交付", async () => {
+    const test = fixture();
+    test.request.originalMessage = "摘要只用文字，三家机构的利润请用柱状图比较";
+    const prepared: unknown = await prepareChart(test);
+    expect(prepared).toMatchObject({details: {status: "succeeded"}});
+    const result: unknown = await runTool(createInquiryReportTool(), {
+      body: "利润比较{{e1.v1}}、{{e1.v2}}、{{e1.v3}}。",
+      charts: [{type: "bar", evidence_refs: ["e1.v1", "e1.v2", "e1.v3"]}],
+    }, test.request);
+    expect(result).toMatchObject({details: {report: {
+      charts: [{type: "bar", source_refs: ["run.f1", "run.f2", "run.f3"]}],
+    }}});
+    const text: unknown = await runTool(createInquiryReportTool(),
+      {body: "利润比较{{e1.v1}}。", charts: []}, test.request);
+    expect(text).toMatchObject({details: {report: {charts: []}}});
+  });
+
   it("只签发真实点的选择，保持顺序，不查询或把数值提前交付", async () => {
     const test = fixture(), result = await prepareChart(test);
     expect(result).toMatchObject({details: {kind: "inquiry_chart", status: "succeeded", run_refs: ["run"],

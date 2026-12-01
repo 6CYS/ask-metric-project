@@ -345,7 +345,7 @@ describe("核验后回答投影", () => {
     const projector = new AnswerStreamProjector(send, render);
     projector.onWatchEvent(draft("余额10亿元。依据尚在生成"), mode);
     await tick();
-    expect(render).toHaveBeenCalledWith("余额10亿元。", expect.any(AbortSignal));
+    expect(render).toHaveBeenCalledWith("余额10亿元。", expect.any(AbortSignal), false);
     expect(send).not.toHaveBeenCalled();
     projector.onWatchEvent(draft("余额10亿元。依据{{e1.v1|cite}}已确认。更多说明"), mode);
     await tick();
@@ -459,7 +459,7 @@ describe("核验后回答投影", () => {
     const projector = new AnswerStreamProjector(send, render);
     projector.onWatchEvent(draft("余额{{e1.v1}}。\n\n结构"), mode);
     await tick();
-    expect(render).toHaveBeenCalledWith("余额{{e1.v1}}。", expect.any(AbortSignal));
+    expect(render).toHaveBeenCalledWith("余额{{e1.v1}}。", expect.any(AbortSignal), false);
     expect(send).toHaveBeenCalledWith("answer_delta", {
       call_seq: 1,
       mode: "text",

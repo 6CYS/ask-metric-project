@@ -138,7 +138,7 @@ describe("业务检索批容量与后端并发分别约束", () => {
     expect(analysisCandidates(f.request)).toEqual([]);
   });
 
-  it.each([403, 503])("目录%s保持失败语义，不启动后续批或交付部分成功", async (status) => {
+  it.each([401, 403])("目录%s停止后续批并保留权限边界", async (status) => {
     const f = fixture();
     const input = { keywords: ["M1", "M2", "M3", "M4", "M5"] };
     f.validate(input);

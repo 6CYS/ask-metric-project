@@ -2,6 +2,7 @@
 
 import re
 from datetime import date
+from decimal import Decimal
 from typing import Literal, NoReturn, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -25,12 +26,18 @@ from ask_metric.application.data_availability import AvailabilityRequest, execut
 from ask_metric.application.ports import PermissionDeniedError
 from ask_metric.application.report_quantities import (
     QUANTITY_PATTERN,
+    QUANTITY_UNIT_PATTERN,
     matches_fact_quantity,
     parse_quantity,
 )
 from ask_metric.application.verified_findings import analysis_comparison
 from ask_metric.core.errors import ApplicationError
-from ask_metric.domain.value_formatting import ValueFormat, value_presentations
+from ask_metric.domain.metric_value_semantics import (
+    is_ordinal_metric,
+    is_raw_amount_base,
+    is_raw_amount_difference,
+)
+from ask_metric.domain.value_formatting import ValueFormat, format_value, value_presentations
 
 # 宿主每轮最多调查16次；每次最多100指标、按32项分批，最多产生4个运行。
 # 此处容纳既有调查预算内的完整来源，不增加调查次数。
@@ -85,6 +92,7 @@ class AnalysisReportRequest(BaseModel):
     presentation: PresentationRequest | None = None
     fallback: bool = False
     preview: bool = False
+    explicit_comparison_values: bool = False
     value_formats: list[ValueFormat] = Field(default_factory=list, max_length=100)
 
 
@@ -197,11 +205,73 @@ def public_analysis_gap(text: str, metric_names: dict[str, str]) -> str:
     return text.strip()
 
 
+# 只解析整个日期单元格；标题和自然叙述不参与日期身份判断。
+_TABLE_DATE = re.compile(
+    r"(?:(?P<year>[0-9]{4})\s*[-年]\s*)?(?P<month>[0-9]{1,2})"
+    r"\s*(?:-\s*(?P<iso_day>[0-9]{1,2})|月\s*(?P<day>[0-9]{1,2})\s*日)"
+)
+
+
+def _table_date(value: str):
+    # 斜线、点号须带完整年份且两处分隔符一致；保留单个小数点的数量。
+    numeric = re.fullmatch(r"([0-9]{4})\s*([./])\s*([0-9]{1,2})\s*\2\s*([0-9]{1,2})", value)
+    if numeric:
+        value = "-".join(numeric.group(1, 3, 4))
+    return _TABLE_DATE.fullmatch(value)
+
+
+def _table_dates_match(date_cells, cell_dates):
+    """单一时点对整行生效；跨期并列时，每个日期仅绑定其相邻的一组事实。"""
+    def matches(day, iso):
+        actual = date.fromisoformat(iso)
+        return (
+            (not day["year"] or int(day["year"]) == actual.year)
+            and int(day["month"]) == actual.month
+            and int(day["iso_day"] or day["day"]) == actual.day
+        )
+
+    calendar = [(day, refs) for day, refs in zip(date_cells, cell_dates, strict=True)]
+    values = set().union(*(refs for day, refs in calendar if day is None))
+    if not any(date_cells):
+        return True
+    for day, refs in calendar:
+        if day and refs and (len(refs) != 1 or not matches(day, next(iter(refs)))):
+            return False
+    if len(values) <= 1:
+        return all(
+            len(bound := refs | values) == 1 and matches(day, next(iter(bound)))
+            for day, refs in calendar if day
+        )
+
+    def group_matches(anchor, bound):
+        day, cited = anchor
+        return (len(bound) == 1 and (not cited or cited == bound)
+                and matches(day, next(iter(bound))))
+
+    def groups_match(cells):
+        active = None
+        bound: set[str] = set()
+        for day, refs in cells:
+            if day:
+                if active and not group_matches(active, bound):
+                    return False
+                active, bound = (day, refs), set()
+            elif refs:
+                if active is None:
+                    return False
+                bound.update(refs)
+        return active is not None and group_matches(active, bound)
+
+    return groups_match(calendar) or groups_match(reversed(calendar))
+
+
 def report_table_rows(text: str):
     """只识别带分隔行的管道表；保留单元格位置，不改写正文或引用。"""
     header, previous, offset = None, None, 0
     for line in text.splitlines(keepends=True):
-        borders = [match.start() for match in re.finditer(r"(?<!\\)\|(?!cite\}\})", line)]
+        borders = [
+            match.start() for match in re.finditer(r"(?<!\\)\|(?!(?:cite|signed|change)\}\})", line)
+        ]
         cells = []
         if borders:
             # Markdown 表格的首尾管道可省略，单元格边界与完整写法一致。
@@ -504,7 +574,10 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         coverage_sources = sources
     atoms = {item["ref"]: item for source in sources for item in source["evidence_items"]}
     metrics = {item["code"]: item for source in sources for item in source["metric_descriptors"]}
-    presentations = value_presentations(sources, request.value_formats)
+    formats_by_ref: dict[str, ValueFormat | None] = {}
+    presentations = value_presentations(
+        sources, request.value_formats, formats_by_ref=formats_by_ref, fallback=request.fallback,
+    )
     unconfirmed_codes = {code for code, metric in metrics.items() if unconfirmed_ratio(metric)}
     expanded_refs(atoms)
     unconfirmed_refs = (
@@ -578,7 +651,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 "事实引用必须完整闭合且非空，请检查 {{...}} 格式。",
                 status_code=422,
             )
-        return [ref.removesuffix("|cite") for ref in re.findall(r"\{\{([^{}]+)\}\}", text)]
+        return [re.sub(r"\|(?:cite|change|signed)$", "", ref)
+                for ref in re.findall(r"\{\{([^{}]+)\}\}", text)]
 
     # 名次沿用执行器的排序结果，不按报告文字重新排序；历史回执缺字段时不猜名次。
     rankings_by_fact: dict[str, list[dict]] = {}
@@ -640,6 +714,31 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 status_code=422,
             )
 
+    def is_temporal_comparison(atom):
+        if atom["type"] not in {"fact", "calculation"}:
+            return False
+        if analysis_comparison(atom, metrics.get(atom.get("metric_code"), {})):
+            return True
+        # 跨时点补算可没有固定同比/环比枚举，比较身份取自已复核的两条输入。
+        refs = atom.get("input_refs", [])
+        if (atom["type"] != "calculation" or atom.get("name") not in {"difference", "change_rate"}
+                or len(refs) != 2):
+            return False
+        current, base = (atoms[ref] for ref in refs)
+        return bool(current.get("org_code") and current["org_code"] == base.get("org_code")
+                    and current.get("date") and base.get("date") and current["date"] > base["date"])
+
+    def accepts_raw_unit(ref, unit):
+        metric = metrics.get(atoms[ref].get("metric_code"), {})
+        encoding = metric.get("source_value_encoding")
+        if encoding:
+            return (encoding, unit.replace("％", "%")) in {("percent", "%"), ("ratio", "比值")}
+        if is_ordinal_metric(metric):
+            return unit in {"名", "位"}
+        return unit == "元" and metric.get("quantity_kind") != "ratio" and (
+            is_raw_amount_base(metric) or is_raw_amount_difference(metric, metrics.values())
+        )
+
     def plain_cell(text):
         return text.replace("**", "").replace("__", "").strip()
 
@@ -669,19 +768,105 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             )
 
         refs = validate_references(text, references)
-        displayed = [match[1] for match in re.finditer(r"\{\{([^{}|]+)\}\}", text)]
+        displayed = [
+            match[1] for match in re.finditer(r"\{\{([^{}|]+)(?:\|signed|\|change)?\}\}", text)
+        ]
         if unconfirmed_refs.intersection(displayed):
             raise ApplicationError(
                 "ANALYSIS_REPORT_NUMBER",
                 f"{location}引用了数值口径尚未确认的比率，请说明暂不用于分析，原始记录保留在明细中。",
                 status_code=422,
             )
+        def change_value(ref):
+            atom = atoms[ref]
+            if not is_temporal_comparison(atom) or atom.get("value") is None:
+                reject_number("方向展示需要正式比较值")
+            value = Decimal(str(atom["value"]))
+            if ref in presentations:
+                unsigned = format_value(
+                    {**atom, "value": value.copy_abs()}, metrics.get(atom.get("metric_code"), {}),
+                    formats_by_ref.get(ref),
+                )
+                if unsigned is None:
+                    reject_number("比较值无法按已确认格式展示")
+                return value, unsigned["display"]
+            # 历史展示可能已缩放，保留其单位与精度。
+            return value, re.sub(r"^([^\d+-]*?)(?:[+-](?=\d)|负值，绝对值(?=小于))",
+                                 r"\1", atom["display"], count=1)
+
+        def same_quantity(ref, mode, literal):
+            presentation = presentations.get(ref)
+            if mode == "change":
+                _, magnitude = change_value(ref)
+                presentation = {"display": magnitude}
+            value = parse_quantity(literal)
+            actual = parse_quantity((presentation or atoms[ref])["display"])
+            if value and actual and value.unit != actual.unit and not (
+                {value.unit, actual.unit} <= {"元", "万元", "亿元"}
+            ):
+                return False
+            if not matches_fact_quantity(literal, atoms[ref], presentation):
+                reject_number(literal)
+            return True
+
+        # 只绑定紧跟引用的纯数量括号；每个幅度都使用该引用的正式展示口径复核。
+        markup = r"(?:\*\*|__|\*|_)?"
+        reference = rf"{markup}\{{\{{(?P<ref>[^{{}}|]+)(?:\|(?P<mode>signed|change))?\}}\}}{markup}"
+        def bracket(inner):
+            return rf"[ \t]*[（(][ \t]*(?:即[ \t]*)?(?:[约≈][ \t]*)?{inner}[ \t]*[）)]"
+
+        quantity = rf"{markup}(?P<literal>{QUANTITY_PATTERN}){markup}"
+        amount_note = re.compile(bracket(quantity))
+        notes = bracket(rf"{markup}{QUANTITY_PATTERN}{markup}")
+
+        def attached_values(match):
+            # 不同量纲可独立并列，例如金额后的户数；相同量纲必须与引用一致。
+            return "".join(
+                note[0] for note in amount_note.finditer(match["notes"])
+                if not same_quantity(match["ref"], match["mode"], note["literal"])
+            )
+
+        def attached_reference(match):
+            ref, mode = match["ref"], match["mode"]
+            if not same_quantity(ref, mode, match["literal"]):
+                return match[0]
+            atom = atoms[ref]
+            if (mode is None and request.explicit_comparison_values and is_temporal_comparison(atom)
+                    and atom.get("value") is not None and Decimal(str(atom["value"])) < 0):
+                reject_number("负比较值需要显式方向或有符号引用")
+            kept = (match["reference"] if mode == "change"
+                    else match["first"] + "{{" + ref + "|cite}}")
+            return kept + attached_values(match)
+
+        value_text = re.sub(
+            rf"(?P<reference>{reference})(?P<notes>(?:{notes})+)",
+            lambda match: match["reference"] + attached_values(match), text,
+        )
+        value_text = re.sub(
+            rf"(?P<first>{quantity})" + bracket(rf"(?P<reference>{reference})")
+            + rf"(?P<notes>(?:{notes})*)",
+            attached_reference, value_text,
+        )
         literal_refs: set[str] = set()
-        for header, cells in report_table_rows(text):
-            row_refs = {ref for cell in cells for ref in prose_refs(cell[0])}
+        signed_table_cells = []
+        for header, cells in report_table_rows(value_text):
+            cell_texts = [
+                plain_cell(re.sub(r"\{\{[^{}|]+\|cite\}\}", "", cell[0])) for cell in cells
+            ]
+            date_cells = [_table_date(value) for value in cell_texts]
+            cell_references = [prose_refs(cell[0]) for cell in cells]
+            row_refs = {ref for refs in cell_references for ref in refs}
+            cell_dates = [
+                {atoms[ref]["date"] for ref in refs if atoms[ref].get("date")}
+                for refs in cell_references
+            ]
+            if not _table_dates_match(date_cells, cell_dates):
+                reject_number("表格日期与对应事实时点不一致", unbound_table=not row_refs)
             for index, column in enumerate(header):
                 cell = cells[index][0]
-                cell_refs = prose_refs(cell)
+                cell_refs = cell_references[index]
+                if re.fullmatch(r"\{\{[^{}|]+\}\}", plain_cell(cell)):
+                    signed_table_cells.append(cells[index][1:])
                 # 表格的精确展示值有明确单元格边界，只核对本格显式关联的事实。
                 literal = re.sub(r"\{\{[^{}]+\}\}", lambda match: " " * len(match[0]), cell)
                 for quantity in re.finditer(QUANTITY_PATTERN, literal):
@@ -703,12 +888,9 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     r"(?:排名|名次|序号)(?:[（(](前序|后序)[）)])?", plain_cell(column[0])
                 )
                 # cite只关联依据，不为同一单元格中手写的裸数字授信。
-                ordinal = plain_cell(re.sub(r"\{\{[^{}|]+\|cite\}\}", "", cells[index][0]))
-                if plain_cell(column[0]) in {"日期", "统计日期", "数据日期"} and re.fullmatch(
-                    r"(?:\d{4}-)?\d{2}-\d{2}",
-                    ordinal,
-                ):
-                    continue  # 统计日期属于来源身份，不按无单位金额处理。
+                ordinal = cell_texts[index]
+                if date_cells[index]:
+                    continue
                 if not re.fullmatch(r"[+-]?\d[\d.,eE+-]*", ordinal):
                     continue
                 if not label or not re.fullmatch(r"[1-9]\d{0,2}", ordinal):
@@ -738,7 +920,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             )
 
         def display_reference(match):
-            if match[2]:
+            mode = match[2]
+            if mode == "|cite":
                 return ""
             atom = atoms[match[1]]
             display = presentations.get(match[1], {}).get("display", atom["display"])
@@ -753,11 +936,19 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     if re.match(r"\s*[名位]", value_text[match.end() :])
                     else display.removeprefix("第")
                 )
+            if mode == "|signed":
+                return display
+            if mode == "|change":
+                value, magnitude = change_value(match[1])
+                return "持平" if value.is_zero() else ("减少" if value < 0 else "增加") + magnitude
+            if request.explicit_comparison_values:
+                return display
+            # 兼容旧调用已采用的减幅表达；新问数由引用指定方向或有符号差额。
             negative_display = re.fullmatch(r"(约?)-(.+)", display)
             # 减量可用正幅度排版；余额等其他负值不能因此丢失自身符号。
             if (
                 negative_display
-                and analysis_comparison(atom, metrics.get(atom.get("metric_code"), {}))
+                and is_temporal_comparison(atom)
                 and re.search(
                     r"(?:减少|下降|降低|回落|降|减)\s*(?:了|约为|约|为)?\s*(?:\*\*|__)?\s*$",
                     value_text[: match.start()],
@@ -766,43 +957,50 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 return negative_display[1] + negative_display[2]
             return display
 
-        # 仅整理同量纲的重复展示；名次、户数等与金额相邻不代表同一个值。
-        inline_value = (
-            rf"(?:\*\*|__|\*|_)?(?:\{{\{{[^{{}}]+\}}\}}|{QUANTITY_PATTERN})"
-            r"(?:\*\*|__|\*|_)?"
-        )
+        if request.explicit_comparison_values:
+            for match in re.finditer(r"\{\{([^{}|]+)\}\}", value_text):
+                atom = atoms[match[1]]
+                if (atom.get("value") is not None
+                        and is_temporal_comparison(atom)
+                        and Decimal(str(atom["value"])) < 0
+                        and not any(
+                            left <= match.start() < right for left, right in signed_table_cells
+                        )):
+                    raise ApplicationError(
+                        "ANALYSIS_REPORT_NUMBER",
+                        "请明确负比较值的展示方式：用{{ref|change}}生成完整方向及幅度，"
+                        "或用{{ref|signed}}展示带符号差额。表格中的单独数值可直接引用。",
+                        status_code=422,
+                    )
 
-        def single_value(match):
-            first, second = match["first"], match["second"]
-            left, right = (value.strip().strip("*_").strip() for value in (first, second))
-            left_ref = re.fullmatch(r"\{\{([^{}|]+)\}\}", left)
-            right_ref = re.fullmatch(r"\{\{([^{}|]+)\}\}", right)
-            if left_ref is not None and right_ref is None:
-                ref, value = left_ref[1], right
-            elif right_ref is not None and left_ref is None:
-                ref, value = right_ref[1], left
-            else:
-                return match[0]
-            literal = parse_quantity(value)
-            actual = parse_quantity(
-                presentations.get(ref, {}).get("display", atoms[ref]["display"])
-            )
-            if literal and actual and literal.unit != actual.unit:
-                money_units = {"元", "万元", "亿元"}
-                if not {literal.unit, actual.unit} <= money_units:
-                    return match[0]
-            if not matches_fact_quantity(value, atoms[ref], presentations.get(ref)):
-                reject_number(value)
-            return first if left_ref else first + "{{" + ref + "|cite}}"
-
-        value_text = re.sub(
-            rf"(?P<first>{inline_value})[ \t]*[（(][ \t]*(?P<second>{inline_value})[ \t]*[）)]",
-            single_value,
-            text,
-        )
-        rendered = re.sub(r"\{\{([^{}]+?)(\|cite)?\}\}", display_reference, value_text)
-        # 显示值自带单位；处理模型在引用后再次添加单位的排版重复。
-        rendered = re.sub(r"(亿元|万元|元|个百分点|%|名|户|笔|倍)(?:\1)+", r"\1", rendered)
+        fragments = []
+        cursor = 0
+        for match in re.finditer(r"\{\{([^{}]+?)(\|cite|\|signed|\|change)?\}\}", value_text):
+            displayed_value = display_reference(match)
+            fragments.extend((value_text[cursor:match.start()], displayed_value))
+            cursor = match.end()
+            if displayed_value:
+                shown = presentations.get(match[1], {})
+                if shown.get("kind") == "raw":
+                    suffix = re.match(
+                        rf"[ \t*_]*(?P<unit>[十百千万亿]+元|{QUANTITY_UNIT_PATTERN}|‰|比值)",
+                        value_text[cursor:],
+                    )
+                    if suffix and not accepts_raw_unit(match[1], suffix["unit"]):
+                        raise ApplicationError(
+                            "ANALYSIS_REPORT_FORMAT",
+                            "原值未换算，所附单位与已核实的来源口径不一致。",
+                            status_code=422,
+                        )
+                    continue
+                unit = shown.get("unit") or atoms[match[1]].get("unit")
+                if not unit and (quantity := parse_quantity(atoms[match[1]]["display"])):
+                    unit = quantity.unit
+                # 引用已自带的单位只消费紧跟该引用的重复单位，不改动其他文字。
+                if unit and displayed_value.endswith(unit):
+                    while value_text.startswith(unit, cursor):
+                        cursor += len(unit)
+        rendered = "".join([*fragments, value_text[cursor:]])
         if used_refs is not None:
             used_refs.update(expanded_refs([*refs, *literal_refs, *(references or [])]))
         return rendered
@@ -825,10 +1023,10 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         and any(source.get("execution_mode") == "inquiry" for source in sources)
         and not any(atom.get("type") in {"fact", "calculation"} for atom in atoms.values())
     )
-    included_filter_rows = None
+    filter_rows = None
     # 没有可用事实且存在冲突或取数异常时，按原始任务区分已查空和未完成。
     if filter_source is not None and not (empty_inquiry and (has_fact_conflicts or execution_uncertain)):
-        filter_paragraphs, included_filter_rows = filter_narrative(filter_source)
+        filter_paragraphs, filter_rows = filter_narrative(filter_source, presentations)
         summary = "\n\n".join(item["text"] for item in filter_paragraphs)
         sections = []
         for index, item in enumerate(filter_paragraphs, 1):
@@ -1039,12 +1237,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 "sections": titles,
             }
         )
-    rows = report_rows(sources, presentations)
-    if included_filter_rows is not None:
-        rows = [
-            row for row in rows
-            if (row["metric_name"], row["org_name"], row["stat_date"]) in included_filter_rows
-        ]
+    rows = filter_rows if filter_rows is not None else report_rows(sources, presentations)
     metric_names = {code: item.name for code, item in semantics.items.items()}
     gaps = list(
         dict.fromkeys(
@@ -1105,20 +1298,30 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     scope = f"{len(report_orgs)}家机构" if len(report_orgs) > 5 else "、".join(report_orgs.values())
     requested_start, requested_end = first["requested_start"], first["requested_end"]
     separate_snapshots = len(dates) > 1 and all(
-        source.get("execution_mode") == "inquiry" for source in sources
+        source.get("execution_mode") == "inquiry" and len(source["actual_dates"]) == 1
+        for source in sources
     )
-    if (
+    date_text = "、".join(dates) or (
+        "尚未核实" if execution_uncertain or has_fact_conflicts else "暂无数据"
+    )
+    requested_periods = {
+        (item["requested_start"], item["requested_end"]) for item in sources if item["actual_dates"]
+    }
+    if len(requested_periods) > 1 and not separate_snapshots:
+        date_label = "实际数据日期：" if len(dates) > 1 else ""
+        scope += f" · {date_label}{date_text}"
+    elif (
         requested_start
         and not separate_snapshots
         and (dates != [requested_start] or requested_start != requested_end)
     ):
         scope += f" · 查询期间：{requested_start}至{requested_end}"
-        scope += f" · 实际数据日期：{'、'.join(dates) if dates else '暂无数据'}"
+        scope += f" · 实际数据日期：{date_text}"
     else:
         date_label = "最新可用数据：" if first["date_selection"] == "latest_snapshot" else ""
-        scope += f" · {date_label}{'、'.join(dates) if dates else '暂无数据'}"
-    if len(dates) > 1:
-        scope += "（各指标截至日不同）"
+        scope += f" · {date_label}{date_text}"
+    if separate_snapshots:
+        scope += "（各项数据的统计日不同）"
     # 范围由服务端统一展示；只去除完全相同且不承载事实的重复首段。
     # 不推断自然语言中的机构或日期，更不能删去与实际范围冲突的表述。
     opening, separator, remainder = summary.partition("\n\n")

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
@@ -299,15 +299,30 @@ def _render_period_comparisons(
     messages = []
     table_rows: list[list[list[dict[str, Any]]]] = []
     degraded_blocks: list[dict[str, Any]] = []
+    codes_by_name: dict[str, set[str]] = defaultdict(set)
+    for fact in facts:
+        name, code = fact.fields.get("org_name"), fact.fields.get("org_code")
+        if name and code:
+            codes_by_name[name].add(code)
     for fact in facts:
         fields = fact.fields
-        subject = _subject(fields)
+        org = fields.get("org_name") or fields.get("org_code") or ""
+        if fields.get("org_code") and len(codes_by_name[org]) > 1:
+            org = f"{org}（{fields['org_code']}）"
+        subject = f"{org}{fields.get('metric_name') or ''}" or "查询指标"
         status = str(fields.get("status") or "")
         current_date = _format_date(fields.get("current_date")) or "本期"
         base_date = _format_date(fields.get("base_date")) or "基期"
         unit = str(fields.get("unit") or "")
         current = fields.get("current_value")
         base = fields.get("base_value")
+        if status == "unconfirmed":
+            day, value = (current_date, current) if current is not None else (base_date, base)
+            displayed = _format_value(value, unit, str(fields.get("metric_name") or ""))
+            text = f"{subject}{day}为{displayed}，另一期间的值尚无法确认，暂无法比较。"
+            messages.append(text)
+            degraded_blocks.append(_paragraph_block([_segment(text)]))
+            continue
         if status == "current_missing":
             text = f"{subject}未查询到{current_date}数据"
             messages.append(text)
@@ -423,12 +438,6 @@ def _render_entity_comparisons(
         list(_ENTITY_COMPARE_ALIGNS),
     )]
     return "；".join(messages) + "。", blocks
-
-
-def _subject(fields: dict[str, Any]) -> str:
-    return "".join(
-        str(fields.get(key) or "") for key in ("org_name", "metric_name")
-    ) or "查询指标"
 
 
 def _format_value(value: Any, unit: str, metric_name: str, *, approximate: bool = False) -> str:

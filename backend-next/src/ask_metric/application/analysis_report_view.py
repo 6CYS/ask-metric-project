@@ -1,7 +1,8 @@
 """从已授权分析证据生成追问视图和紧凑事实摘要，不修改原运行记录。"""
 
 import re
-from collections.abc import Collection
+from collections import defaultdict
+from collections.abc import Collection, Iterator
 from copy import deepcopy
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -36,6 +37,48 @@ class _NarrativeGroup(TypedDict):
     organizations: dict[str, str]
     atoms: dict[str, dict]
     rankings: set[tuple[str, int]]
+
+
+def _rows_with_source_facts(sources: list[dict]) -> Iterator[tuple[dict, list[dict], bool]]:
+    """返回行、同源事实和归属是否可区分。旧行只在正式名称、日期与显示值足以区分时确定机构。"""
+    organizations: dict[str, set[str]] = defaultdict(set)
+    for source in sources:
+        for code, name in zip(
+            source.get("org_codes", []), source.get("org_names", []), strict=False
+        ):
+            organizations[name].add(code)
+        for atom in source["evidence_items"]:
+            if atom.get("type") == "fact" and atom.get("org_code") and atom.get("org_name"):
+                organizations[atom["org_name"]].add(atom["org_code"])
+    for source in sources:
+        by_name_date: dict[tuple, list[dict]] = defaultdict(list)
+        for atom in source["evidence_items"]:
+            if atom.get("type") == "fact":
+                key = (atom.get("metric_name"), atom.get("org_name"), atom.get("date"))
+                by_name_date[key].append(atom)
+        for row in source["rows"]:
+            key = (row["metric_name"], row["org_name"], row["stat_date"])
+            candidates = by_name_date.get(key, [])
+            coded = bool(row.get("org_code") or row.get("metric_code"))
+            if coded:
+                candidates = [
+                    atom for atom in candidates
+                    if (not row.get("org_code") or row["org_code"] == atom.get("org_code"))
+                    and (not row.get("metric_code")
+                         or row["metric_code"] == atom.get("metric_code"))
+                ]
+            exact = [atom for atom in candidates if atom.get("display") == row["metric_value"]]
+            # 旧表的简写显示可能不同于事实的完整说明；可确认机构时只沿用原表，不据此补原值。
+            ambiguous_name = len(organizations[row["org_name"]]) > 1
+            if not exact and (coded or ambiguous_name):
+                continue
+            facts = exact or candidates
+            identities = {(atom.get("metric_code"), atom.get("org_code")) for atom in facts}
+            distinguishable = len(identities) <= 1 and (
+                not ambiguous_name or bool(facts and facts[0].get("org_code")))
+            if distinguishable and ambiguous_name and not row.get("org_code"):
+                row = {**row, "org_code": facts[0]["org_code"]}
+            yield row, facts, distinguishable
 
 
 def focused_sources(sources: list[dict], references: list[str]) -> list[dict]:
@@ -127,22 +170,25 @@ def focused_sources(sources: list[dict], references: list[str]) -> list[dict]:
         }
         selected_orgs.update(filter_missing_orgs)
         organizations = dict(zip(source["org_codes"], source["org_names"], strict=True))
+        rows = []
+        roles_by_ref: dict[str, set[str]] = defaultdict(set)
+        for row, facts, distinguishable in _rows_with_source_facts([source]):
+            selected_refs = [atom["ref"] for atom in facts if atom["ref"] in allowed]
+            if selected_refs and distinguishable:
+                rows.append(row)
+            for ref in selected_refs:
+                roles_by_ref[ref].add(row["value_role"])
         source["org_codes"] = [code for code in source["org_codes"] if code in selected_orgs]
         source["org_names"] = [organizations[code] for code in source["org_codes"]]
-        fact_keys = {
-            (atom.get("metric_name"), atom.get("org_name"), atom.get("date"))
-            for atom in projected_atoms
-            if atom["type"] == "fact"
-        }
-        source["rows"] = [
-            row
-            for row in source["rows"]
-            if (row["metric_name"], row["org_name"], row["stat_date"]) in fact_keys
-        ]
+        source["rows"] = rows
         source["row_count"] = len(source["rows"])
         if not selected_gap:
+            confirmed_dates = {
+                atoms[ref]["date"] for ref, roles in roles_by_ref.items() if roles == {"分析时点"}
+            }
             source["actual_dates"] = sorted(
                 {row["stat_date"] for row in source["rows"] if row["value_role"] == "分析时点"}
+                | confirmed_dates
             )
             source["analysis_date"] = max(source["actual_dates"], default=None)
         source["metric_descriptors"], source["evidence_items"], source["observations"] = (
@@ -351,19 +397,17 @@ def fact_narrative(
         for label, selected in selected_groups:
             if selected:
                 if single_institution:
-                    value, atom = selected[0]
+                    _, atom = selected[0]
                     comparison_basis = analysis_comparison(atom, metric)
-                    name, expression = metric["name"], "为"
+                    name, expression, modifier = metric["name"], "为", ""
                     if comparison_basis:
                         period, role = comparison_basis
                         name = re.sub(r"(?:较上月|较同期|较年初)(?:增幅)?$", "", name)
-                        expression = PERIODS[period] + (
-                            "增幅为" if role == "rate" else
-                            "增加" if value > 0 else "减少" if value < 0 else "变化为"
-                        )
+                        expression = PERIODS[period] + ("增幅为" if role == "rate" else "")
+                        modifier = "|signed" if role == "rate" else "|change"
                     paragraphs.append({
                         "text": f"截至{day}，{atom['org_name']}{name}{expression}"
-                                + "{{" + atom["ref"] + "}}。",
+                                + "{{" + atom["ref"] + modifier + "}}。",
                         "evidence_refs": [atom["ref"]],
                     })
                     displayed_refs.add(atom["ref"])
@@ -374,8 +418,9 @@ def fact_narrative(
                         for _, atom in selected
                     )
                 else:
+                    modifier = "|signed" if is_comparison else ""
                     text = f"**{label}**\n" + "\n".join(
-                        f"{index}. {atom['org_name']}：" + "{{" + atom["ref"] + "}}。"
+                        f"{index}. {atom['org_name']}：" + "{{" + atom["ref"] + modifier + "}}。"
                         for index, (_, atom) in enumerate(selected, 1)
                     )
                 paragraphs.append({
@@ -421,6 +466,7 @@ def fact_narrative(
             if atom.get("judgment_kind"):
                 text = (f"{org}：" if org else "") + reference
             else:
+                reference = "{{" + atom["ref"] + "|signed}}"
                 label = atom.get("metric_name") or atom.get("label") or "已核验计算"
                 input_refs = atom.get("input_refs", [])
                 operation = {
@@ -463,49 +509,49 @@ def fact_narrative(
             "evidence_refs": list(dict.fromkeys(references)), "missing_count": len(missing)}
 
 
+def raw_report_value(atom: dict, presentation: dict | None) -> str | None:
+    """明细只附可按已知口径解释的原值，尤其不能自行推断百分比编码。"""
+    if (not presentation and atom.get("value_policy") != "source_raw_v1"
+            and atom.get("unit") not in {"元", "万元", "亿元", "户", "个", "家", "笔"}):
+        return None
+    value = str(atom.get("value", ""))
+    try:
+        return value if Decimal(value).is_finite() else None
+    except InvalidOperation:
+        return None
+
+
 def report_rows(sources: list[dict], presentations: dict[str, dict] | None = None) -> list[dict]:
     """表格保留原展示文本，图表另取同一事实的原始值和单位，不解析带单位文案。"""
-    values: dict[tuple, set[tuple[str, str | None, str | None, str | None]]] = {}
-    formatted: dict[tuple, list[dict]] = {}
-    for source in sources:
-        for atom in source["evidence_items"]:
-            # 百分比原值还依赖 ratio/percent 编码；缺少编码时不向图表猜测换算。
-            if atom.get("type") != "fact" or (not (presentations and atom["ref"] in presentations)
-                and atom.get("value_policy") != "source_raw_v1"
-                and atom.get("unit") not in {
-                "元", "万元", "亿元", "户", "个", "家", "笔",
-            }):
+    rows = {}
+    for row, facts, distinguishable in _rows_with_source_facts(sources):
+        if not distinguishable:
+            continue
+        values, formatted = set(), []
+        for atom in facts:
+            if atom.get("display") != row["metric_value"]:
                 continue
-            value = str(atom.get("value", ""))
-            try:
-                if not Decimal(value).is_finite():
-                    continue
-            except InvalidOperation:
+            presentation = presentations.get(atom.get("ref")) if presentations else None
+            value = raw_report_value(atom, presentation)
+            if value is None:
                 continue
-            value_key = (atom.get("metric_name"), atom.get("org_name"),
-                   atom.get("date"), atom.get("display"))
-            if presentations and atom["ref"] in presentations:
-                formatted.setdefault(value_key, []).append(presentations[atom["ref"]])
-            values.setdefault(value_key, set()).add((
+            if presentation is not None:
+                formatted.append(presentation)
+            values.add((
                 value, atom.get("unit"), atom.get("value_policy"), atom.get("metric_code"),
             ))
-    rows = {}
-    for source in sources:
-        for row in source["rows"]:
-            row_key = (row["metric_name"], row["org_name"], row["stat_date"])
-            result = {
-                name: value for name, value in row.items() if name not in {"raw_value", "unit"}
-            }
-            candidates = values.get((*row_key, row["metric_value"]), set())
-            if len(candidates) == 1:
-                raw_value, unit, policy, code = next(iter(candidates))
-                result.update(raw_value=raw_value, unit=unit)
-                if policy == "source_raw_v1":
-                    result.update(value_policy=policy, metric_code=code)
-                displays = formatted.get((*row_key, row["metric_value"]), [])
-                if displays and all(item == displays[0] for item in displays):
-                    result["value_presentation"] = displays[0]
-            rows[(*row_key, row["value_role"])] = result
+        result = {name: value for name, value in row.items() if name not in {"raw_value", "unit"}}
+        if len(values) == 1:
+            raw_value, unit, policy, code = next(iter(values))
+            result.update(raw_value=raw_value, unit=unit)
+            if policy == "source_raw_v1":
+                result.update(value_policy=policy, metric_code=code)
+            if formatted and all(item == formatted[0] for item in formatted):
+                result["value_presentation"] = formatted[0]
+        fact = facts[0] if facts else {}
+        row_key = (fact.get("metric_code") or row["metric_name"],
+                   fact.get("org_code") or row["org_name"], row["stat_date"], row["value_role"])
+        rows[row_key] = result
     return list(rows.values())
 
 

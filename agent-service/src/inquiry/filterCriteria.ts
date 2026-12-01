@@ -98,6 +98,12 @@ function statedQuantities(question: string, units: Set<string>): Map<string, Set
         : unit.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
     )
     .join("|");
+  // 区间两端可以共用末尾单位；只在完整数量区间内共享，不跨分句推断。
+  const range = new RegExp(number + "\\s*(?:至|到|~|～|—)\\s*" + number + "\\s*(" + suffix + ")", "gu");
+  for (const match of text.matchAll(range)) {
+    remember(match[1]!, match[3]!);
+    remember(match[2]!, match[3]!);
+  }
   for (const match of text.matchAll(new RegExp(number + "\\s*(" + suffix + ")", "gu")))
     remember(match[1]!, match[2]!);
   for (const [prefix, unit] of [
@@ -111,36 +117,53 @@ function statedQuantities(question: string, units: Set<string>): Map<string, Set
   return found;
 }
 
+type CriterionSource = { kind: "quantity" | "positive_change" | "negative_change" | "inherit"; excerpt: string };
+type SourcedCriterion = AnalysisCriterion & {source?: CriterionSource};
+
 export function filterCriteriaGrounded(
-  criteria: AnalysisCriterion[],
+  criteria: SourcedCriterion[],
   question: string,
   previous: readonly AnalysisCriterion[],
   preserveConditions: boolean,
+  comparisonMetrics: ReadonlySet<string>,
 ): boolean {
-  // 同目标只调整某一项时不能悄悄丢掉其余指标；新目标没有继承的条件。
-  if (
-    preserveConditions &&
-    previous.some(
-      (old) =>
-        criteria.filter((c) => c.metric_ref === old.metric_ref).length <
-        previous.filter((c) => c.metric_ref === old.metric_ref).length,
-    )
-  )
-    return false;
+  const key = (c: AnalysisCriterion) => quantityKey(c.value, c.unit);
+  // 同一指标的上下界是两条条件；等价单位或重复传输同一边界都只能计一次。
+  const bounds = (items: readonly AnalysisCriterion[], ref: string) =>
+    new Set(items.filter(c => c.metric_ref === ref).map(c => JSON.stringify([c.operator, key(c)])));
+  if (preserveConditions && previous.some(old =>
+    bounds(criteria, old.metric_ref).size < bounds(previous, old.metric_ref).size)) return false;
   const units = new Set(criteria.map((item) => canonicalFilterUnit(item.unit)));
   const stated = statedQuantities(question, units);
-  const key = (c: AnalysisCriterion) => quantityKey(c.value, c.unit);
-  return criteria.every((item) => {
-    const mentioned = stated.get(dimension(canonicalFilterUnit(item.unit)));
-    if (mentioned?.has(key(item))) return true;
-    // 同量纲的新阈值不能被旧条件悄悄替换；其他指标确实沿用的阈值仍可保留。
-    if (mentioned && [...mentioned].some((value) => !criteria.some((c) => key(c) === value)))
-      return false;
-    return previous.some(
-      (old) =>
-        old.metric_ref === item.metric_ref &&
-        old.operator === item.operator &&
-        key(old) === key(item),
-    );
+  const currentKeys = new Set(criteria.map(key));
+  const previousKeys = new Set(previous.map(key));
+  return criteria.every(item => {
+    const family = dimension(canonicalFilterUnit(item.unit));
+    const value = key(item);
+    const inherited = previous.some(old => old.metric_ref === item.metric_ref &&
+      old.operator === item.operator && key(old) === value);
+    if (item.source) {
+      const {kind, excerpt} = item.source;
+      if (!excerpt.trim() || !question.includes(excerpt)) return false;
+      if (kind === "inherit") return inherited;
+      // 明示的新值与继承是两种业务操作；不能把原先的数额摘出来当成替换值。
+      if (inherited) return false;
+      if (kind !== "quantity") {
+        // 增减的零边界来自正式比较指标与本轮语义选择；原始余额等水平指标不能借用。
+        return comparisonMetrics.has(item.metric_ref) && item.value === "0" &&
+          item.operator === (kind === "positive_change" ? "gt" : "lt");
+      }
+      // 摘录不能截去同一数字的前导位或负号，阈值还须在完整原文中独立成立。
+      return stated.get(family)?.has(key(item)) === true &&
+        statedQuantities(excerpt, new Set([item.unit])).get(family)?.has(key(item)) === true;
+    }
+    // 旧参数没有标注阈值来源。单一明示值可直接绑定；多值歧义交给模型补充摘录或声明继承。
+    const mentioned = stated.get(family);
+    if (!mentioned?.size) return inherited;
+    if (inherited) {
+      if (mentioned.has(value)) return mentioned.size === 1;
+      return [...mentioned].every(other => currentKeys.has(other) || previousKeys.has(other));
+    }
+    return mentioned.size === 1 && mentioned.has(value);
   });
 }

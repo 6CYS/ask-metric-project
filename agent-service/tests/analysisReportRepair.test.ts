@@ -213,7 +213,7 @@ describe("inquiry 报告修正保留真实来源和失败原因", () => {
     },
   );
 
-  it("未知原子不能因正文同时含过程文案而变成可交付来源", async () => {
+  it.each([true, false])("草稿中的未知原子被剔除，恢复仅向后端提交本轮已有来源（仍有来源=%s）", async hasSource => {
     const test = setup();
     const result: unknown = await runTool(
       createInquiryReportTool(),
@@ -223,16 +223,28 @@ describe("inquiry 报告修正保留真实来源和失败原因", () => {
       test.request,
     );
     expect(result).toMatchObject({
-      details: { status: "ARGUMENT_ERROR", error_code: "ANALYSIS_REPORT_REFERENCE" },
+      details: { status: "ARGUMENT_ERROR", error_code: "ANALYSIS_REPORT_REFERENCE", draft_reference_error: true },
     });
+    expect(test.analysisReport).not.toHaveBeenCalled();
     test.remember(result);
+    if (!hasSource) test.request.answerEvidence = () => Promise.resolve([]);
     const partial: unknown = await runTool(
       createPartialAnalysisTool(),
       { reason: "corrections_exhausted" },
       test.request,
     );
-    expect(partial).toMatchObject({ details: { status: "failed" } });
-    expect(test.analysisReport).not.toHaveBeenCalled();
+    if (hasSource) {
+      expect(partial).toMatchObject({ details: { status: "succeeded", partial_analysis: true } });
+      expect(test.analysisReport).toHaveBeenCalledTimes(1);
+      expect(test.analysisReport.mock.calls[0]![0]).toEqual({
+        run_refs: ["run-1"], summary: "", sections: [], fallback: true,
+      });
+    } else {
+      expect(partial).toMatchObject({ details: { status: "failed" } });
+      expect(test.analysisReport).not.toHaveBeenCalled();
+    }
+    expect(JSON.stringify(partial)).not.toContain("unknown.fact");
+    expect(JSON.stringify(partial)).not.toContain("让我调用");
   });
 
   it.each([401, 403])("权限错误 %s 直接传播，不因过程文案或旧失败触发恢复", async (status) => {

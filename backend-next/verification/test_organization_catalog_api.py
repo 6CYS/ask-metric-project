@@ -11,13 +11,29 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from ask_metric.api.dependencies import require_actor
-from ask_metric.api.routes import catalogs
+from ask_metric.api.routes import business_context, catalogs
+from ask_metric.application.ports import ScopedOrganizationPermissionService
 from ask_metric.application.requests import ActorContext
+from ask_metric.domain.organization_scope import OrganizationScopeError
 from ask_metric.infrastructure.db.models import OrgTerm
 from ask_metric.infrastructure.db.org_hierarchy import SqlAlchemyOrgHierarchyProvider
 from ask_metric.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 
 BASE = "/api/v1/catalog/organizations"
+
+
+def test_cohort_records_wrong_level_of_authorized_direct_child(organization_catalog):
+    _, sessions = organization_catalog
+    with sessions.begin() as session:
+        child = session.scalar(select(OrgTerm).where(OrgTerm.org_code == "legal-b"))
+        child.hierarchy_level = "2"
+    provider = SqlAlchemyOrgHierarchyProvider(sessions, root_level="1", cohort_level="3")
+    hierarchy = provider.snapshot()
+    allowed = {"legal-a", "legal-b", "branch"}
+    codes, _, excluded = hierarchy.query_members(parent_code=None, allowed=allowed)
+    assert codes == ["legal-a"]
+    assert [node.code for node in excluded] == ["legal-b"]
+    assert hierarchy.query_members(parent_code=None, allowed=allowed - {"legal-b"})[2] == []
 
 
 @pytest.fixture
@@ -68,6 +84,39 @@ def org_payload(client, code, **changes):
 def stored_organization(sessions, code):
     with sessions() as session:
         return session.scalar(select(OrgTerm).where(OrgTerm.org_code == code))
+
+
+def test_resolve_cohort_subtracts_only_authorized_legal_members(organization_catalog):
+    client, sessions = organization_catalog
+    client.app.include_router(business_context.router)
+    client.app.dependency_overrides[require_actor] = lambda: ActorContext(
+        subject="scope-test-user", org_id="root", role_code="USER",
+        authentication_method="test", trust_level="authenticated",
+    )
+    client.app.dependency_overrides[business_context.get_scope_hierarchy] = lambda: (
+        SqlAlchemyOrgHierarchyProvider(sessions, root_level="1", cohort_level="3")
+    )
+    client.app.dependency_overrides[business_context.get_overview_permissions] = lambda: (
+        ScopedOrganizationPermissionService()
+    )
+    route = "/api/v1/business-context/resolve-scope"
+    original = {"kind": "authorized_cohort", "cohort": "rural_commercial_banks"}
+    request = {**original, "source_text": "对参与排名的法人行扣除指定成员"}
+    whole = client.post(route, json=request).json()["value"]
+    subset = client.post(route, json={**request, "exclude_codes": ["legal-b"]}).json()["value"]
+    assert whole["scope"] == original
+    assert whole["codes"] == ["legal-a", "legal-b"]
+    assert subset["scope"] == {**original, "exclude_codes": ["legal-b"]}
+    assert subset["codes"] == ["legal-a"]
+    assert subset["scope_fingerprint"] != whole["scope_fingerprint"]
+    for codes, reason in [
+        (["legal-b", "unknown"], "SCOPE_EXCLUSION_UNRESOLVED"),
+        (["branch"], "SCOPE_EXCLUSION_UNRESOLVED"),
+        (["legal-a", "legal-b"], "EMPTY_QUERY_SCOPE"),
+    ]:
+        with pytest.raises(OrganizationScopeError) as caught:
+            client.post(route, json={**request, "exclude_codes": codes})
+        assert caught.value.code == reason
 
 
 def test_list_returns_stored_relations_and_configured_level_codes(organization_catalog):

@@ -86,7 +86,7 @@ describe("报告图表从已核验原子取数", () => {
   });
   it("360条混合事实只按正文引用生成足够的可比组，不截取全部来源", () => {
     const input = mixedSource();
-    const result = buildReportChart([input], undefined, "分析业务表现", ["e1.v61", "e1.v3", "e1.v1", "e1.v5", "e1.v121"]);
+    const result = buildReportChart([input], undefined, ["e1.v61", "e1.v3", "e1.v1", "e1.v5", "e1.v121"]);
     expect(result.charts).toHaveLength(1);
     expect(result.charts[0]).toMatchObject({type: "bar", title: "测试指标1（文中机构）", unit: "元",
       source_refs: ["r.m0.f2", "r.m0.f0", "r.m0.f4"], points: [
@@ -95,65 +95,65 @@ describe("报告图表从已核验原子取数", () => {
   });
   it("正文多组均可成图时按首个引用顺序保留全部组，显式选图仍优先", () => {
     const input = mixedSource(), refs = ["e1.v61", "e1.v1", "e1.v2", "e1.v3", "e1.v63", "e1.v65"];
-    expect(buildReportChart([input], undefined, "", refs).charts[0]?.source_refs).toEqual(["r.m1.f0", "r.m1.f2", "r.m1.f4"]);
-    expect(buildReportChart([input], undefined, "", refs).charts[1]?.source_refs).toEqual(["r.m0.f0", "r.m0.f1", "r.m0.f2"]);
-    expect(buildReportChart([input], {type: "bar", evidence_refs: ["e1.v1", "e1.v2"]}, "", refs)
+    expect(buildReportChart([input], undefined, refs).charts[0]?.source_refs).toEqual(["r.m1.f0", "r.m1.f2", "r.m1.f4"]);
+    expect(buildReportChart([input], undefined, refs).charts[1]?.source_refs).toEqual(["r.m0.f0", "r.m0.f1", "r.m0.f2"]);
+    expect(buildReportChart([input], {type: "bar", evidence_refs: ["e1.v1", "e1.v2"]}, refs)
       .charts[0]?.source_refs).toEqual(["r.m0.f0", "r.m0.f1"]);
   });
   it.each([1, 25])("正文自动选点为%s个时不画图，也不擅自截取到上限", count => {
-    expect(buildReportChart([mixedSource()], undefined, "", Array.from({length: count}, (_, i) => `e1.v${i + 1}`)).charts).toEqual([]);
+    expect(buildReportChart([mixedSource()], undefined, Array.from({length: count}, (_, i) => `e1.v${i + 1}`)).charts).toEqual([]);
   });
   it("提供空正文引用时不回退使用全文数据；未提供仍兼容同质小结果", () => {
-    expect(buildReportChart([source()], undefined, "", []).charts).toEqual([]);
+    expect(buildReportChart([source()], undefined, []).charts).toEqual([]);
     expect(buildReportChart([source()]).charts).toHaveLength(1);
   });
   it("正文中的非法引用不能忽略后用其余正确点配图", () => {
-    expect(buildReportChart([source()], undefined, "", ["e1.v1", "e1.v2", "e1.v3", "e9.v1"]).charts).toEqual([]);
+    expect(buildReportChart([source()], undefined, ["e1.v1", "e1.v2", "e1.v3", "e9.v1"]).charts).toEqual([]);
   });
   it("已存在的非数值判断不作图点，但显式选点不能用判断替代数值", () => {
     const input = source(), evidence = {...input.evidence, evidence_items: [...input.evidence.evidence_items,
       {ref: "r.j1", type: "observation", judgment_kind: "ranking", display: "甲行金额较低", input_refs: ["r.f1"]}]};
     const refs = ["e1.j1", "e1.v1", "e1.v2", "e1.v3"];
-    expect(buildReportChart([{...input, evidence}], undefined, "", refs).charts[0]?.source_refs).toEqual(["r.f1", "r.f2", "r.f3"]);
+    expect(buildReportChart([{...input, evidence}], undefined, refs).charts[0]?.source_refs).toEqual(["r.f1", "r.f2", "r.f3"]);
     expect(buildReportChart([{...input, evidence}], {type: "bar", evidence_refs: refs}).charts).toEqual([]);
     input.evidence.evidence_items[1]!.value = "";
-    expect(buildReportChart([{...input, evidence}], undefined, "", refs).charts)
+    expect(buildReportChart([{...input, evidence}], undefined, refs).charts)
       .toMatchObject([{type: "bar", source_refs: ["r.f1", "r.f3"]}]);
   });
   it("正文重复引用同一事实或相同坐标同值时只保留第一次的精度", () => {
     const input = source();
     input.evidence.evidence_items.push({...input.evidence.evidence_items[0]!, ref: "r.repeated", value: "-5.00", display: "-5.00元"});
-    expect(buildReportChart([input], undefined, "", ["e1.v1", "r.f1", "e1.v4", "e1.v2", "e1.v3"])
+    expect(buildReportChart([input], undefined, ["e1.v1", "r.f1", "e1.v4", "e1.v2", "e1.v3"])
       .charts[0]).toMatchObject({source_refs: ["r.f1", "r.f2", "r.f3"], points: [{value: "-5"}, {value: "5"}, {value: "15"}]});
   });
   it("同一指标机构日期和基期出现冲突值时不画图", () => {
     const input = source();
     input.evidence.evidence_items.push({...input.evidence.evidence_items[0]!, ref: "r.conflicting", value: "-6", display: "-6元"});
-    expect(buildReportChart([input], undefined, "", ["e1.v1", "e1.v2", "e1.v3", "e1.v4"]).charts).toEqual([]);
+    expect(buildReportChart([input], undefined, ["e1.v1", "e1.v2", "e1.v3", "e1.v4"]).charts).toEqual([]);
   });
   it("任何来源失败时显式或正文引用不能绕过失败来源", () => {
     const failed = source(); failed.ref = "e2"; failed.evidence.status = "failed";
     const refs = ["e1.v1", "e1.v2", "e1.v3"];
-    expect(buildReportChart([source(), failed], undefined, "", refs).charts).toEqual([]);
+    expect(buildReportChart([source(), failed], undefined, refs).charts).toEqual([]);
     expect(buildReportChart([source(), failed], {type: "bar", evidence_refs: refs}).charts).toEqual([]);
   });
   it("重复来源的同一引用值冲突后，旧短引用也不能保留原值绘图", () => {
     const conflicting = source(); conflicting.ref = "e2"; conflicting.evidence.evidence_items[0]!.value = "-6";
     const refs = ["e1.v1", "e1.v2", "e1.v3"];
-    expect(buildReportChart([source(), conflicting], undefined, "", refs).charts)
+    expect(buildReportChart([source(), conflicting], undefined, refs).charts)
       .toMatchObject([{type: "bar", source_refs: ["r.f2", "r.f3"]}]);
     expect(buildReportChart([source(), conflicting], {type: "bar", evidence_refs: refs}).charts).toEqual([]);
   });
   it("同一引用跨来源数值写法不同但等值时仍复用首份事实", () => {
     const repeated = source(); repeated.ref = "e2"; repeated.evidence.evidence_items[0]!.value = "-5.00";
-    expect(buildReportChart([source(), repeated], undefined, "", ["e2.v1", "e1.v2", "e1.v3"]).charts[0])
+    expect(buildReportChart([source(), repeated], undefined, ["e2.v1", "e1.v2", "e1.v3"]).charts[0])
       .toMatchObject({source_refs: ["r.f1", "r.f2", "r.f3"], points: [{value: "-5"}, {value: "5"}, {value: "15"}]});
   });
   it("正文引用只在同一基期内分组，不把同比环比拼成一组", () => {
     const input = source();
     const evidence = {...input.evidence, evidence_items: input.evidence.evidence_items.map((atom, i) => ({...atom,
       comparison: ["mom", "yoy", "ytd"][i]}))};
-    expect(buildReportChart([{...input, evidence}], undefined, "", ["e1.v1", "e1.v2", "e1.v3"]).charts).toEqual([]);
+    expect(buildReportChart([{...input, evidence}], undefined, ["e1.v1", "e1.v2", "e1.v3"]).charts).toEqual([]);
   });
   it("正文引用按机构生成真实时序，剩余两期可成图且不混入另一机构", () => {
     const input = mixedSource();
@@ -161,10 +161,10 @@ describe("报告图表从已核验原子取数", () => {
       atom.org_code = "O0"; atom.org_name = "测试机构0"; atom.date = ["2026-08-27", "2026-06-27", "2026-07-27"][i]!;
     });
     const refs = ["e1.v1", "e1.v2", "e1.v3"];
-    expect(buildReportChart([input], undefined, "", refs).charts[0]).toMatchObject({type: "line", category_kind: "time", title: "测试指标1",
+    expect(buildReportChart([input], undefined, refs).charts[0]).toMatchObject({type: "line", category_kind: "time", title: "测试指标1",
       dates: ["2026-06-27", "2026-07-27", "2026-08-27"], source_refs: ["r.m0.f1", "r.m0.f2", "r.m0.f0"]});
     input.evidence.evidence_items[1]!.org_code = "O1";
-    expect(buildReportChart([input], undefined, "", refs).charts)
+    expect(buildReportChart([input], undefined, refs).charts)
       .toMatchObject([{type: "line", source_refs: ["r.m0.f2", "r.m0.f0"]}]);
   });
   it("跨回执的同机构同指标实际日期仍可形成趋势", () => {
@@ -173,39 +173,21 @@ describe("报告图表从已核验原子取数", () => {
       input.evidence.evidence_items = [{...input.evidence.evidence_items[0]!, ref: `r${i}.f1`, date}];
       return input;
     });
-    expect(buildReportChart(sources, undefined, "", ["e1.v1", "e2.v1", "e3.v1"]).charts[0])
+    expect(buildReportChart(sources, undefined, ["e1.v1", "e2.v1", "e3.v1"]).charts[0])
       .toMatchObject({type: "line", dates: ["2026-06-27", "2026-07-27", "2026-08-27"], source_refs: ["r1.f1", "r2.f1", "r0.f1"]});
   });
-  it("只要文字也优先于正文自动选点", () => {
-    expect(buildReportChart([source()], undefined, "只要文字", ["e1.v1", "e1.v2", "e1.v3"]).charts).toEqual([]);
-  });
-  it.each([
-    "请用表格和柱状图对比两家银行的存款余额", "用列表列出数据并配上图表",
-    "用表格对比两家银行的存款余额", "不要表格，请用柱状图对比两家银行",
-    "只要表格和柱状图", "不要图表标题",
-  ])("提及表格、列表或其他不展示项不能否决可交付图表：%s", question => {
-    const input = source(), refs = ["e1.v1", "e1.v2"];
-    expect(buildReportChart([input], {type: "bar", evidence_refs: refs}, question).charts).toHaveLength(1);
-    expect(buildReportChart([input], undefined, question, refs).charts).toHaveLength(1);
-  });
-  it.each(["只要表格", "对比两家银行的存款余额，仅用列表。", "不要画图。", "不用图表", "只用文字，不要图表"])(
-    "明确排他输出或禁图时不主动配图：%s", question => {
-      const input = source(), refs = ["e1.v1", "e1.v2"];
-      expect(buildReportChart([input], undefined, question, refs).charts).toEqual([]);
-      expect(buildReportChart([input], {type: "bar", evidence_refs: refs}, question).charts).toEqual([]);
-    });
   it("同指标同日两机构可自动配柱图，显式选择仍保留原引用", () => {
     const input = source(); input.evidence.evidence_items.pop();
-    expect(buildReportChart([input], undefined, "对比另一机构", ["e1.v1", "e1.v2"]).charts[0])
+    expect(buildReportChart([input], undefined, ["e1.v1", "e1.v2"]).charts[0])
       .toMatchObject({type: "bar", dates: ["2026-08-27"], source_refs: ["r.f1", "r.f2"],
         points: [{name: "甲行", value: "-5", display: "-5元"}, {name: "乙行", value: "5", display: "5元"}]});
     expect(buildReportChart([input], {type: "bar", evidence_refs: ["e1.v1", "e1.v2"]}).charts).toHaveLength(1);
   });
   it("两机构的多指标正文与显式选择均按指标独立成图", () => {
     const input = mixedSource(), refs = ["e1.v121", "e1.v122", "e1.v61", "e1.v62", "e1.v1", "e1.v2"];
-    expect(buildReportChart([input], undefined, "对比经营情况", refs).charts[0])
+    expect(buildReportChart([input], undefined, refs).charts[0])
       .toMatchObject({type: "bar", source_refs: ["r.m2.f0", "r.m2.f1"]});
-    expect(buildReportChart([input], {type: "bar", evidence_refs: refs}, "对比经营情况", refs).charts
+    expect(buildReportChart([input], {type: "bar", evidence_refs: refs}, refs).charts
       .map(chart => chart.source_refs)).toEqual([["r.m2.f0", "r.m2.f1"], ["r.m1.f0", "r.m1.f1"], ["r.m0.f0", "r.m0.f1"]]);
   });
   it("多机构多指标选点拆为正式指标小图，不再要求模型重新选择", () => {
@@ -234,7 +216,7 @@ describe("报告图表从已核验原子取数", () => {
     const input = source(); input.evidence.evidence_items.pop();
     input.evidence.evidence_items[1] = {...input.evidence.evidence_items[1]!, org_code: "O0", org_name: "甲行", date: "2026-07-31"};
     const refs = ["e1.v1", "e1.v2"];
-    expect(buildReportChart([input], undefined, "查看变化", refs).charts[0])
+    expect(buildReportChart([input], undefined, refs).charts[0])
       .toMatchObject({type: "line", dates: ["2026-07-31", "2026-08-27"]});
     expect(buildReportChart([input], {type: "line", evidence_refs: refs}).charts[0])
       .toMatchObject({type: "line", dates: ["2026-07-31", "2026-08-27"]});
@@ -277,9 +259,6 @@ describe("报告图表从已核验原子取数", () => {
       .toMatchObject({type: "bar", points: [{value: "12.3400"}, {value: "-8.2300"}]});
     expect(buildReportChart([input], {type: "bar", evidence_refs: ["personal.mom.difference", "company.current"]}).charts).toEqual([]);
     expect(buildReportChart([input], {type: "line", evidence_refs: ["personal.mom.difference", "company.mom.difference"]}).charts).toEqual([]);
-  });
-  it("只用文字的偏好优先于模型选图", () => {
-    expect(buildReportChart([source()], {type: "bar", evidence_refs: ["e1.v1", "e1.v2"]}, "只用文字，不要图表").charts).toEqual([]);
   });
   it("只有明确比例编码才按百分数绘图，提示保留服务端精确值", () => {
     const input = source();

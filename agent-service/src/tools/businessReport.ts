@@ -10,7 +10,13 @@ import {overviewComparisonSign} from "../analysis/businessReportClaims.js";
 import {publicTextProblem} from "../runtime/delivery.js";
 import {currentTurnMessages} from "./turnContract.js";
 import {buildOverviewPieChart} from "../analysis/overviewCharts.js";
-import {buildReportChart, prefersReportText, reportSeriesChartSchema, type BusinessReportChart} from "../analysis/reportCharts.js";
+import {buildReportChart, reportSeriesChartSchema, type BusinessReportChart} from "../analysis/reportCharts.js";
+
+// 旧报告协议未区分自动配图与关闭配图，兼容其文字交付约定。
+function prefersReportText(question: string): boolean {
+  return question.split(/[，,。.;；!?！？\n]/u).some(part =>
+    /(?:只|仅)(?:要|用|看|需)?(?:文字|文本|表格|列表)$|(?:不要|不用|不需要|不)(?:画|绘制|生成|展示|显示)?图(?:表|形)?$/u.test(part.trim()));
+}
 
 interface EvidenceItem {ref: string; display: string; label: string; type?: string; value?: string; ranked_increases?: string[]; judgment_kind?: string; input_refs?: string[]}
 export interface OverviewEvidence extends BusinessEvidence {
@@ -414,7 +420,7 @@ export function createBusinessReportTool(): AgentHarnessTool<AskMetricRequestCon
           } else {
             generated = buildReportChart(sources.map((evidence, index) => ({ref: input.evidence_refs[index]!, evidence})),
               "narrative_repaired" in details && details.narrative_repaired ? undefined : rawInput.chart,
-              request.originalMessage, verifiedNarrativeRefs(details.report));
+              verifiedNarrativeRefs(details.report));
           }
         }
         if (generated.charts.length || generated.notice) {

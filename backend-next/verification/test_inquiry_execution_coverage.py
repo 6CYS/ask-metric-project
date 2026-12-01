@@ -1,7 +1,7 @@
 """执行回执透传覆盖范围与查询完整性，不把隔离夹具用作业务验收数据。"""
 
 from copy import deepcopy
-from datetime import date
+from datetime import date, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -11,11 +11,28 @@ from test_inquiry_analysis import request, setup_service
 from ask_metric.domain.query_execution import QueryExecutionResult
 
 
-def finish_coverage(coverage, tasks=None, gaps=None, orgs=None):
+def metric_plan(semantics, question, scope_notice, **step):
+    reference = semantics.search("m1")["items"][0]["binding_ref"]
+    return {
+        "objective": question, "scope_notice": scope_notice,
+        "requirements": [{"id": "q1", "question": question}],
+        "steps": [{"id": "s1", "metric_refs": [reference], "answers": ["q1"],
+                   "rationale": "按指定范围读取测试余额", **step}],
+    }
+
+
+def finish_coverage(coverage, tasks=None, gaps=None, orgs=None, *, question=None):
     service, semantics, _ = setup_service()
     orgs = orgs or ["A"]
+    target = {"org_codes": orgs}
+    if question is not None:
+        target = {
+            "organization_scope": {"kind": "authorized_cohort", "cohort": "rural_commercial_banks"},
+            "org_codes": [], "calculation_context": {"scope_id": "turn", "user_question": question},
+            "plan": metric_plan(semantics, question, "授权农商行", method="ranking", top_n=1),
+        }
     payload = request(semantics, date_selection="available_in_range",
-                      start="2026-01-01", end="2026-10-26", org_codes=orgs)
+                      start="2026-01-01", end="2026-10-26", **target)
     metric = {"code": "m1", "name": "测试余额", "limitations": []}
     state = {"coverage": coverage, "query_count": len(tasks or []), "completed_steps": {
         "s1": {"step_id": "s1", "answers": ["q1"], "facts": [], "calculations": [],
@@ -58,6 +75,14 @@ def test_multi_organization_any_coverage_is_not_split_into_individual_proofs():
     assert finish_coverage({"check": check}, orgs=["A", "B"])["coverage_checks"] == [check]
 
 
+def test_ranking_limit_does_not_change_authorized_scope_evidence():
+    result = finish_coverage({}, orgs=["A", "B"], question="列出余额最高的1家银行")
+    equivalent = finish_coverage({}, orgs=["A", "B"], question="按余额列出第一名")
+    assert result["org_codes"] == equivalent["org_codes"] == ["A", "B"]
+    assert result["defaults_applied"] == equivalent["defaults_applied"] == []
+    assert result["evidence_items"] == equivalent["evidence_items"]
+
+
 def test_paged_coverage_preserves_collected_dates_and_budget_gap():
     check = coverage_check(has_more=True)
     check.update(date_count=2001, dates=["2026-08-01", "2026-08-27"],
@@ -69,6 +94,50 @@ def test_paged_coverage_preserves_collected_dates_and_budget_gap():
 def test_unexecuted_or_old_state_does_not_acquire_coverage_proof():
     assert "coverage_checks" not in finish_coverage({})
     assert "coverage_checks" not in finish_coverage({"unexecuted": {"gaps": ["时间预算已用尽"]}})
+
+
+@pytest.mark.parametrize("date_count, batch_sizes", [(31, [31]), (32, [31, 1])])
+def test_planned_exact_dates_reach_basic_queries_with_original_target(date_count, batch_sizes):
+    service, semantics, actor = setup_service()
+    days = [date(2026, 1, 1) + timedelta(days=2 * index) for index in range(date_count)]
+    question = "按指定日期逐日查询甲行的测试余额"
+    payload = request(
+        semantics, execution_mode="planned", date_selection="exact", dates=days,
+        start=days[0], end=days[-1], org_codes=["A"],
+        calculation_context={"scope_id": "turn", "user_question": question},
+        plan=metric_plan(semantics, question, "甲行", method="observe"),
+    )
+    service._claim.return_value = ("analysis:batch-test", "lease", {
+        "completed_steps": {}, "query_results": {}, "query_count": 0,
+    })
+    service._save = Mock()
+    service.execution.planner = SimpleNamespace(max_limit=100)
+    service.tasks.submit_question = Mock(side_effect=lambda command: SimpleNamespace(
+        task_id=command.idempotency_key, version=1,
+    ))
+    service.execution.execute = Mock(side_effect=lambda command: QueryExecutionResult(
+        task_id=command.task_id, status="succeeded", query_shape="basic_query",
+    ))
+
+    evidence = service.execute(payload, actor, "batch-test")
+
+    commands = [call.args[0] for call in service.tasks.submit_question.call_args_list]
+    assert len(commands) == len(batch_sizes)
+    assert evidence["plan"] == payload.plan.model_dump()
+    assert (evidence["requested_start"], evidence["requested_end"]) == (str(days[0]), str(days[-1]))
+    assert [task["request"] for task in evidence["tasks"]] == [
+        command.basic_query.model_dump(mode="json") for command in commands
+    ]
+    offset = 0
+    for command, size in zip(commands, batch_sizes, strict=True):
+        expected = days[offset:offset + size]
+        query = command.basic_query
+        assert (command.request.text, command.request.conversation_id) == (question, "c1")
+        assert (query.org_codes, query.metric_codes, query.selection) == (["A"], ["m1"], "exact")
+        assert (query.time.start, query.time.end) == (expected[0], expected[-1])
+        assert query.time.dates == (expected if size > 1 else None)
+        offset += size
+    assert offset == len(days)
 
 
 @pytest.mark.parametrize("status,truncated,error_code", [

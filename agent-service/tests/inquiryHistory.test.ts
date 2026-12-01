@@ -105,6 +105,40 @@ function request(allowed = true) {
 }
 
 describe("inquiry 历史问答投影", () => {
+  it.each(["coded", "legacy-distinct", "legacy-ambiguous"])(
+    "同名机构和同名指标的比较基期不会混入另一项现期（%s）", async (mode) => {
+      const recent = "2026-09-30", earlier = "2026-08-31";
+      const entries = [
+        {metric_code: "M", org_code: "A", date: recent, role: "分析时点", value: "500"},
+        {metric_code: "M", org_code: "B", date: earlier, role: "分析时点", value: "300"},
+        {metric_code: "M", org_code: "A", date: earlier, role: "比较基期", value: "200"},
+        {metric_code: "N", org_code: "B", date: earlier, role: "比较基期", value: "100"},
+      ];
+      const details = {...source, org_codes: ["A", "B"], org_names: ["同名行", "同名行"],
+        actual_dates: [earlier, recent], metric_descriptors: [{code: "M", name: "余额"}, {code: "N", name: "余额"}],
+        evidence_items: entries.map(({metric_code, org_code, date, value}, index) => ({
+          type: "fact", ref: "f" + index, metric_name: "余额", org_name: "同名行", metric_code, org_code, date,
+          display: mode === "legacy-distinct" ? value : "100",
+        })),
+        rows: entries.map(({metric_code, org_code, date, role, value}) => ({
+          metric_name: "余额", org_name: "同名行", stat_date: date, value_role: role,
+          metric_value: mode === "legacy-distinct" ? value : "100",
+          ...(mode === "coded" ? {metric_code, org_code} : {}),
+        })),
+      };
+      const messages = prior().map(message => message.role === "toolResult" && message.toolName === "metric_query"
+        ? {...message, details} : message);
+      const context = request();
+      vi.spyOn(context.backend, "resolveBusinessField").mockImplementation((_field, codes) =>
+        Promise.resolve({status: "resolved", value: {codes}}));
+      const history = await prepareInquiryHistory(context, [...messages, user("沿用各自日期")]);
+      expect(history.referenceContext[0]).toMatchObject({sources: [{observed_periods: [
+        {metric_code: "M", org_codes: ["A"], dates: [recent]},
+        ...(mode === "legacy-ambiguous" ? [] : [{metric_code: "M", org_codes: ["B"], dates: [earlier]}]),
+      ]}]});
+    },
+  );
+
   it("同一指标不同机构的实际日期保留对应关系，相同日期合并机构", async () => {
     const details = {
       ...source,

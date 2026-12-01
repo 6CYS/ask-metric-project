@@ -2,7 +2,6 @@
 
 import calendar
 import json
-import re
 import time
 from collections.abc import Collection
 from copy import deepcopy
@@ -142,6 +141,12 @@ def load_analysis_semantics(
                            optional_extensions=optional_extensions)
 
 
+def _analysis_scope_changed() -> ApplicationError:
+    return ApplicationError(
+        "ANALYSIS_SCOPE_CHANGED", "机构集合已变化，请重新解析范围。", status_code=409,
+    )
+
+
 class GeneralAnalysisService:
     def __init__(
         self, tasks, execution, calculation, *, secret, semantics_path: Path | None = None,
@@ -247,6 +252,13 @@ class GeneralAnalysisService:
         if set(authorized.get("orgs", [])) != set(codes):
             raise ApplicationError("ANALYSIS_FORBIDDEN", "无权读取分析范围。", status_code=403)
 
+    def _resolve_collection(self, actor, scope, fingerprint, organizations):
+        return resolve_query_scope(
+            scope=scope, actor=actor, organizations=organizations,
+            permissions=self.execution.permission_service,
+            hierarchy=self.execution.org_hierarchy_provider, expected_fingerprint=fingerprint,
+        )
+
     def _read_run(self, actor, run_id, *, lock=False):
         with self.tasks.uow_factory() as uow:
             query = select(ChatMessage).where(ChatMessage.id == run_id)
@@ -260,7 +272,25 @@ class GeneralAnalysisService:
                     "ANALYSIS_RUN_NOT_FOUND", "分析运行不存在或无权读取。", status_code=404
                 )
             value = json.loads(json.dumps(record.payload))
-        self._authorize(actor, value["org_codes"])
+        excluded_codes = value.get("scope_gap_org_codes") or []
+        scope = (value.get("request") or {}).get("organization_scope") or {}
+        receipt_orgs = [*value["org_codes"], *excluded_codes, *scope.get("exclude_codes", [])]
+        self._authorize(actor, receipt_orgs)
+        if value.get("scope_gap") and not excluded_codes:
+            # 旧部分回执只有缺口文案。原指纹一致，或当前授权目录仍生成同一段
+            # 说明时才可展示；不从行名、标点反推旧机构编码。
+            request = value["request"]
+            scope = request.get("organization_scope")
+            if not scope:
+                raise _analysis_scope_changed()
+            fingerprint = request.get("scope_fingerprint")
+            with self.tasks.uow_factory() as uow:
+                current = self._resolve_collection(
+                    actor, scope, fingerprint, uow.organization_catalog.list_enabled(),
+                )
+            if (current["scope_fingerprint"] != fingerprint
+                    and current.get("scope_gap") != value["scope_gap"]):
+                raise _analysis_scope_changed()
         return value
 
     def _save(self, run_id, lease, state):
@@ -277,7 +307,8 @@ class GeneralAnalysisService:
             record.payload = {**state, "updated_at": datetime.now(UTC).isoformat()}
             uow.commit()
 
-    def _claim(self, payload, actor, key, org_codes, *, ignored_refs, scope_gap, step_gaps):
+    def _claim(self, payload, actor, key, org_codes, *, ignored_refs, scope_gap,
+               scope_gap_org_codes, step_gaps):
         run_id = "analysis:" + digest({"actor": actor.user_id or actor.subject, "key": key})[:56]
         fingerprint = digest(payload.model_dump(mode="json"))
         lease = uuid4().hex
@@ -299,6 +330,8 @@ class GeneralAnalysisService:
                             "同一分析请求键不能更换计划。",
                             status_code=409,
                         )
+                    if set(state["org_codes"]) != set(org_codes):
+                        raise _analysis_scope_changed()
                     if state["status"] == "completed":
                         return run_id, None, state
                     if (state.get("ignored_metric_refs", []) != ignored_refs
@@ -340,6 +373,7 @@ class GeneralAnalysisService:
                         "request": payload.model_dump(mode="json"),
                         "ignored_metric_refs": ignored_refs,
                         "scope_gap": scope_gap,
+                        "scope_gap_org_codes": scope_gap_org_codes,
                         "step_gaps": step_gaps,
                     }
                     uow.session.add(
@@ -372,25 +406,16 @@ class GeneralAnalysisService:
                 "ANALYSIS_DATE_INVALID", "补查截至日不能晚于业务日期。", status_code=422
             )
         org_codes = payload.org_codes or ([actor.org_id] if actor.org_id else [])
-        scope_gap = None
+        resolved = {}
         with self.tasks.uow_factory() as uow:
             organizations = uow.organization_catalog.list_enabled()
             if payload.organization_scope:
-                resolved = resolve_query_scope(
-                    scope=payload.organization_scope,
-                    actor=actor,
-                    organizations=organizations,
-                    permissions=self.execution.permission_service,
-                    hierarchy=self.execution.org_hierarchy_provider,
-                    expected_fingerprint=payload.scope_fingerprint,
+                resolved = self._resolve_collection(
+                    actor, payload.organization_scope, payload.scope_fingerprint, organizations,
                 )
                 if resolved["scope_fingerprint"] != payload.scope_fingerprint or payload.org_codes:
-                    raise ApplicationError(
-                        "ANALYSIS_SCOPE_CHANGED", "机构集合已变化，请重新解析范围。",
-                        status_code=409,
-                    )
+                    raise _analysis_scope_changed()
                 org_codes = resolved["codes"]
-                scope_gap = resolved.get("scope_gap")
         org_names = {item.code: item.name for item in organizations}
         if not org_codes or set(org_codes) - org_names.keys():
             raise ApplicationError(
@@ -401,7 +426,8 @@ class GeneralAnalysisService:
             payload, actor, key, org_codes,
             ignored_refs=sorted({ref for step in payload.plan.steps for ref in step.metric_refs}
                                 - bindings.keys()),
-            scope_gap=scope_gap,
+            scope_gap=resolved.get("scope_gap"),
+            scope_gap_org_codes=resolved.get("scope_gap_org_codes", []),
             step_gaps=step_gaps or {},
         )
         if lease is None:
@@ -1091,7 +1117,9 @@ class GeneralAnalysisService:
                 fact_atoms[fact["fact_id"]] = atoms[-1]
                 rows.append(
                     {
+                        "metric_code": fact["metric_code"],
                         "metric_name": metric["name"],
+                        "org_code": fact["org_code"],
                         "org_name": fact["org_name"],
                         "stat_date": fact["date"],
                         "metric_value": display,
@@ -1192,18 +1220,6 @@ class GeneralAnalysisService:
             dict.fromkeys(note for metric in metrics for note in metric["limitations"])
         )
         actual_dates = sorted({row["stat_date"] for row in rows if row["value_role"] == "分析时点"})
-        count = re.search(
-            r"(?<!\d)(\d+)\s*家(?:机构|农商行|银行)", payload.calculation_context.user_question
-        )
-        scope_notices = []
-        if payload.organization_scope and count and int(count[1]) != len(context["org_codes"]):
-            scope_notices.append(
-                f"用户提及{int(count[1])}家机构，当前正式目录及授权集合实际为"
-                f"{len(context['org_codes'])}家；本次覆盖该实际集合，未纳入集合外机构或省级汇总。"
-            )
-        for index, notice in enumerate(scope_notices, 1):
-            # 范围家数来自服务端目录及授权解析，进入证据而非仅留在提示文案中。
-            atoms.append({"ref": f"{prefix}.scope{index}", "type": "scope", "display": notice})
         # 保留覆盖检查的原始集合与分页边界；日期并集不能变成逐机构完整取数证明。
         coverage_checks = [
             {key: item[key] for key in (
@@ -1234,7 +1250,7 @@ class GeneralAnalysisService:
                 if not payload.org_codes and not payload.organization_scope
                 else []
             )
-            + scope_notices + list(
+            + list(
                 dict.fromkeys(
                     notice
                     for step in state["completed_steps"].values()

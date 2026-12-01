@@ -75,7 +75,7 @@ function fixture() {
 describe("普通问数结构饼图", () => {
   it("复用已确认的组成关系，总量仅作分母，不作为扇区", () => {
     const { sources, selection, topic } = fixture();
-    expect(buildReportChart(sources, selection, "", undefined, topic).charts).toEqual([
+    expect(buildReportChart(sources, selection, undefined, topic).charts).toEqual([
       {
         type: "pie",
         title: "总量结构",
@@ -119,7 +119,7 @@ describe("普通问数结构饼图", () => {
     if (reason === "unconfirmed") topic.relationships[0]!.pie_chart = false;
     if (reason === "wrong_total") sources[0]!.evidence.evidence_items[0]!.value = "110";
     if (reason === "unrelated") topic.relationships[0]!.children[1] = "other";
-    const result = buildReportChart(sources, selection, "", undefined, topic);
+    const result = buildReportChart(sources, selection, undefined, topic);
     expect(result.charts).toEqual([]);
     expect(result.notice).toEqual(expect.any(String));
   });

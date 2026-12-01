@@ -82,22 +82,35 @@ function legacyReceipt(source: Row, message?: AgentMessage): Row {
 }
 
 function currentFacts(source: Row): Row[] {
-  const currentKeys = new Set(
-    rows(source.rows)
-      .filter((item) => item.value_role === "分析时点")
-      .map((item) => JSON.stringify([item.metric_name, item.org_name, item.stat_date])),
-  );
-  return [
+  const table = rows(source.rows);
+  const current = table.filter(row => row.value_role === "分析时点");
+  const facts = [
     ...rows(source.evidence_items).filter((item) => ["fact", "value"].includes(text(item.type))),
     ...rows(source.facts),
-    ...rows(source.rows),
-  ].filter(
-    (item) =>
-      !currentKeys.size ||
-      currentKeys.has(
-        JSON.stringify([item.metric_name, item.org_name, item.date ?? item.stat_date]),
-      ),
-  );
+  ];
+  if (!current.length) return [...facts, ...table];
+  const coded = (row: Row) => !!text(row.org_code) && !!text(row.metric_code);
+  if (current.every(coded)) return current;
+
+  // 旧明细只有名称和日期时，从同一来源寻找事实。重名重值时不能据此把比较基期当成现期。
+  const key = (item: Row) => JSON.stringify([item.metric_name, item.org_name, item.date ?? item.stat_date]);
+  const byNameDate = new Map<string, Row[]>();
+  for (const fact of facts) {
+    const identity = key(fact), group = byNameDate.get(identity) ?? [];
+    group.push(fact);
+    byNameDate.set(identity, group);
+  }
+  return current.flatMap(row => {
+    if (coded(row)) return [row];
+    const candidates = (byNameDate.get(key(row)) ?? []).filter(fact =>
+      (!row.org_code || row.org_code === fact.org_code) &&
+      (!row.metric_code || row.metric_code === fact.metric_code));
+    if (!candidates.length) return [row];
+    const exact = candidates.filter(fact => row.metric_value !== undefined && fact.display === row.metric_value);
+    const possible = exact.length ? exact : candidates;
+    const owners = new Set(possible.map(fact => JSON.stringify([fact.metric_code, fact.org_code])));
+    return owners.size === 1 ? possible : [];
+  });
 }
 
 /** 一次解释来源回执，执行层与模型投影共用同一组机构、指标及期间。 */

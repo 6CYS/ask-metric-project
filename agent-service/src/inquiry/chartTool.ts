@@ -4,7 +4,7 @@ import {BackendApiError} from "../backendClient.js";
 import type {EvidenceReference} from "../answerEvidence.js";
 import type {AnalysisEvidence} from "../analysis/tools.js";
 import {analysisEvidenceAliases} from "../analysis/verifiedFindings.js";
-import {buildReportChart, prefersReportText, reportChartSchema, reportChartTopic, reportChartCompositionSelections, reportChartSectionCharts, type ReportChartSelection} from "../analysis/reportCharts.js";
+import {buildReportChart, reportChartSchema, reportChartTopic, reportChartCompositionSelections, reportChartSectionCharts, type ReportChartSelection} from "../analysis/reportCharts.js";
 import {currentTurnMessages} from "../tools/turnContract.js";
 import {selectedReportPlan, type SelectedReportPlan} from "./reportFormat.js";
 
@@ -47,7 +47,6 @@ export async function buildInquiryChart(sources: Parameters<typeof buildReportCh
   request: AskMetricRequestContext, narrativeRefs?: readonly string[], signal?: AbortSignal,
   reportPlan?: SelectedReportPlan | null) {
   signal?.throwIfAborted();
-  if (prefersReportText(request.originalMessage)) return {charts: []};
   const topics = new Map<string, Record<string, unknown> | undefined>();
   async function readTopic(id: string) {
     if (!topics.has(id)) {
@@ -66,9 +65,9 @@ export async function buildInquiryChart(sources: Parameters<typeof buildReportCh
     const id = reportChartTopic(sources, selection);
     const topic = id ? await readTopic(id) : undefined;
     if (id && !topic) return {charts: [], notice: "暂时无法读取组成关系，已保留查询结果，本次未生成饼图。"};
-    return buildReportChart(sources, selection, request.originalMessage, narrativeRefs, topic);
+    return buildReportChart(sources, selection, narrativeRefs, topic);
   }
-  const result = buildReportChart(sources, selection, request.originalMessage, narrativeRefs);
+  const result = buildReportChart(sources, selection, narrativeRefs);
   if (selection) return result;
   // 报告准备阶段可显式传入已解析结果；null 不再为选图回读无关历史。
   const plan = reportPlan === undefined ? selectedReportPlan((await request.turnMessages?.()) ?? []) : reportPlan;
@@ -82,7 +81,7 @@ export async function buildInquiryChart(sources: Parameters<typeof buildReportCh
   for (const candidate of reportChartCompositionSelections(sources, narrativeRefs)) {
     const topic = await readTopic(candidate.topic);
     if (!topic) continue;
-    const composition = buildReportChart(sources, undefined, request.originalMessage,
+    const composition = buildReportChart(sources, undefined,
       candidate.selection.evidence_refs, topic);
     result.charts.push(...composition.charts.filter(chart => chart.type === "pie"));
   }
@@ -104,7 +103,7 @@ export function createInquiryChartTool(): AgentHarnessTool<AskMetricRequestConte
         if (selection.evidence_refs.some(ref => !known.has(ref)))
           throw new BackendApiError(422, "图表包含不属于本轮成功来源的引用，请使用取数回执中的真实引用。", "ANALYSIS_CHART_REFERENCE");
         const generated = await buildInquiryChart(sources, selection, request, undefined, context.abortSignal);
-        if (!generated.charts.length) throw new BackendApiError(422, generated.notice ?? "本次问题要求文字回答，暂未准备图表。", "ANALYSIS_CHART_SELECTION");
+        if (!generated.charts.length) throw new BackendApiError(422, generated.notice ?? "当前事实不足以绘制所选图表。", "ANALYSIS_CHART_SELECTION");
         const sourceRefs = [...new Set(generated.charts.flatMap(chart => chart.source_refs))];
         const runRefs = [...new Set(sources.filter(item => item.evidence.evidence_items?.some(atom => sourceRefs.includes(atom.ref)))
           .map(item => item.evidence.run_ref))];

@@ -11,7 +11,10 @@ from sqlalchemy.orm import Session
 
 from ask_metric.application import metric_semantics
 from ask_metric.application.analysis_execution import GeneralAnalysisService
+from ask_metric.application.analysis_filter import filter_organizations, source_threshold
+from ask_metric.application.analysis_filter_report import filter_narrative
 from ask_metric.core.errors import ApplicationError
+from ask_metric.domain.analysis_methods import AnalysisStep, FilterCriterion
 from ask_metric.infrastructure.db.models import MetricSynonym, MetricTerm
 from ask_metric.infrastructure.semantic.catalogs import SqlAlchemyMetricCatalogRepository
 
@@ -181,3 +184,63 @@ def test_empty_topic_snapshot_is_not_reloaded_during_scoped_construction(scoped_
         scoped = service.semantics(actor, metric_codes={"rate"})
     assert set(scoped.items) == {"rate"}
     assert scoped.descriptor("rate")["value_encoding"] is None
+
+
+def test_single_difference_filter_uses_its_unique_catalog_base_in_query_and_details(scoped_service):
+    service, actor, engine, _config, _topics = scoped_service
+    base = {"metric_code": "formal-base", "metric_name": "营业利润金额当日数",
+            "source_metric_code": "profit-source", "base_name": "营业利润金额",
+            "value_basis": "当日数"}
+    delta = {**base, "metric_code": "formal-diff", "metric_name": "营业利润金额较同期",
+             "value_basis": "较同期"}
+    with engine.begin() as connection:
+        connection.execute(insert(MetricTerm), [base, delta, {**base, "metric_code": "unrelated",
+                                                               "source_metric_code": "other"}])
+    full = service.semantics(actor)
+    previous = full.descriptor("formal-diff")
+    ref = full.binding(previous, "同比减少")
+    only_delta = service.semantics(actor, metric_codes={"formal-diff"})
+    descriptor = only_delta.resolve(ref)
+    assert "unrelated" not in only_delta.items
+    old = {key: value for key, value in previous.items()
+           if key not in {"source_amount_base_code", "metadata_version"}}
+    old["metadata_version"] = full._metadata_version(old)
+    old_ref = full.binding(old, "历史")
+    assert only_delta.refresh_snapshot_descriptor({**old, "binding_ref": old_ref})[
+        "metadata_version"
+    ] == old["metadata_version"]
+    criterion = FilterCriterion(metric_ref=ref, operator="lt", value="0", unit="元")
+    assert source_threshold(criterion, descriptor, [descriptor]) == 0
+    assert source_threshold(criterion.model_copy(update={"unit": "%"}), descriptor,
+                            [descriptor]) is None
+    step = AnalysisStep(id="s", method="filter", metric_refs=[ref], criteria=[criterion],
+                        answers=["q"], rationale="按同日已报告的差额判断减少")
+    day = "2026-07-31"
+    facts = [{"date": day, "org_code": code, "org_name": code, "metric_code": "formal-diff",
+              "binding_ref": ref, "role": "current", "fact_id": code, "type": "fact",
+              "ref": code, "value": value, "display": value,
+              "value_policy": "source_raw_v1", "unit": None}
+             for code, value in [("A", "-100.01"), ("B", "0"), ("C", "20")]]
+    result = {"facts": facts, "gaps": [], "observations": []}
+    orgs = ["A", "B", "C"]
+    filter_organizations(step, {"bindings": {ref: descriptor}, "org_codes": orgs,
+                                "org_names": {code: code for code in orgs}},
+                         result, {ref: {day}})
+    observation, = result["observations"]
+    assert observation["matched_org_codes"] == ["A"]
+    paragraphs, rows = filter_narrative({
+        "metric_descriptors": [descriptor], "org_codes": orgs, "org_names": orgs,
+        "evidence_items": facts, "observations": [{**observation, "ref": "filter"}],
+    }, {})
+    assert [(row["org_name"], row["metric_value"]) for row in rows] == [("A", "-100.01")]
+    assert "| A | -100.01元 |" in paragraphs[-1]["text"]
+
+    with engine.begin() as connection:
+        connection.execute(insert(MetricTerm), [{**base, "metric_code": "same-source-base"}])
+    ambiguous = service.semantics(actor, metric_codes={"formal-diff"})
+    with pytest.raises(ApplicationError) as caught:
+        ambiguous.resolve(ref)
+    assert caught.value.code == "ANALYSIS_METADATA_CHANGED"
+    current = ambiguous.descriptor("formal-diff")
+    assert current == service.semantics(actor).descriptor("formal-diff")
+    assert source_threshold(criterion, current, [current, full.descriptor("formal-base")]) is None

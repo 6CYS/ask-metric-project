@@ -60,6 +60,10 @@ export const inquiryTargetChangeSchema = Type.Object(
         {
           mode: Type.Union([Type.Literal("replace"), Type.Literal("add")]),
           scope: Type.Union([Type.Literal("named"), Type.Literal("all_banks")]),
+          exclude_names: Type.Optional({
+            ...names,
+            description: "授权农商行集合需要扣除的机构名称或编码。仅限all_banks替换，由正式目录及当前权限核验后排除。",
+          }),
           names: Type.Optional({
             ...names, minItems: 0,
             description: "named须填写具体机构；all_banks省略名单或传空数组，由服务端展开有权机构集合。",
@@ -96,7 +100,7 @@ export const inquiryTargetChangeSchema = Type.Object(
   {
     additionalProperties: false,
     description:
-      "本轮首次取数明确声明业务目标：new仅用于新业务主题，须给topic、organizations(replace)、time；同一分析只换机构或期间用update，带base_ref且只填改动字段。先保留用户期间原表达与可选calendar，未指定期间才time:null并selection:latest。机构替换用replace、追加对比用add；continue带base_ref沿用全部条件。未改变的字段由宿主继承。后续同目标取数省略此项；独立补查不得填写。",
+      "本轮首次取数明确声明业务目标：new仅用于新业务主题，须给topic、organizations(replace)、time；同一分析只换机构或期间用update，带base_ref且只填改动字段。先保留用户期间原表达与可选calendar，未指定期间才time:null并selection:latest。机构替换用replace、追加对比用add；授权集合剔除特定机构用all_banks和exclude_names，按扣除后的范围执行。continue带base_ref沿用全部条件。未改变的字段由宿主继承。后续同目标取数省略此项；独立补查不得填写。",
   },
 );
 export type InquiryTargetChange = Static<typeof inquiryTargetChangeSchema>;
@@ -147,6 +151,7 @@ const snapshotSchema = Type.Object(
           Type.Object({
             kind: Type.Literal("authorized_cohort"),
             cohort: Type.Literal("rural_commercial_banks"),
+            exclude_codes: Type.Optional(names),
           }),
           Type.Object({
             kind: Type.Literal("children_of"),
@@ -367,6 +372,7 @@ interface TargetResolution {
   resolveOrganizations(
     scope: "named" | "all_banks",
     names?: string[],
+    excludeCodes?: string[],
   ): Promise<ResolvedOrganizations>;
   resolveTime(value: string, calendar?: DateModelValue): Promise<QueryDate>;
 }
@@ -444,7 +450,8 @@ export async function resolveInquiryTarget(
   const selection = change.organizations;
   if (
     selection &&
-    ((selection.scope === "named" && !selection.names?.length) ||
+    ((selection.exclude_names?.length && (selection.scope !== "all_banks" || selection.mode !== "replace")) ||
+      (selection.scope === "named" && !selection.names?.length) ||
       (selection.scope === "all_banks" && selection.names?.length))
   )
     return invalid(
@@ -460,16 +467,18 @@ export async function resolveInquiryTarget(
       "target_organizations_add",
     );
   const prior = base?.organizations;
-  const selected = selection
-    ? await context.resolveOrganizations(
-        selection.scope, selection.scope === "all_banks" ? undefined : selection.names,
-      )
-    : prior
-      ? await context.resolveOrganizations(
-          prior.scope?.kind === "authorized_cohort" ? "all_banks" : "named",
-          prior.scope?.kind === "authorized_cohort" ? undefined : prior.codes,
-        )
-      : undefined;
+  let excludeCodes = !selection && prior?.scope?.kind === "authorized_cohort" ? prior.scope.exclude_codes : undefined;
+  if (selection?.exclude_names?.length) {
+    const exclusions = await context.resolveOrganizations("named", selection.exclude_names);
+    if (!exclusions.codes.length || exclusions.unresolved_names?.length)
+      throw new InquiryTargetError("ANALYSIS_SCOPE_UNRESOLVED", "待排除机构未能完整确认，请核对机构名称。",
+        undefined, {status: "needs_confirmation", unresolved_names: exclusions.unresolved_names});
+    excludeCodes = exclusions.codes;
+  }
+  const allBanks = selection ? selection.scope === "all_banks" : prior?.scope?.kind === "authorized_cohort";
+  const selected = excludeCodes?.length
+    ? await context.resolveOrganizations("all_banks", undefined, excludeCodes)
+    : await context.resolveOrganizations(allBanks ? "all_banks" : "named", allBanks ? undefined : selection?.names ?? prior?.codes);
   if (!selected?.codes.length)
     return invalid("机构尚未解析，不能创建查询目标。", "target_organizations_empty");
   const sameMembers = (left: string[], right: string[]) =>

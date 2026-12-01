@@ -19,7 +19,12 @@ from ask_metric.application.ports import PermissionDeniedError, ScopedOrganizati
 from ask_metric.application.query_execution_service import QueryExecutionApplicationService
 from ask_metric.application.requests import ActorContext
 from ask_metric.domain.basic_query import BasicQuerySpec
-from ask_metric.domain.query_execution import QueryExecutionPlan, QueryPlanner, QueryTemplateId
+from ask_metric.domain.query_execution import (
+    QueryExecutionPlan,
+    QueryPlanner,
+    QueryTemplateId,
+    SupportedQueryShape,
+)
 from ask_metric.domain.semantics import LogicalDSL, MetricCatalogItem, OrganizationCatalogItem
 from ask_metric.infrastructure.query.sql_builder import SqlBuilder
 
@@ -204,7 +209,7 @@ def test_explicit_empty_historical_day_does_not_fall_back_to_latest():
     assert rows == []
 
 
-def run_result(rows, *, max_limit=1000):
+def run_result(rows, *, max_limit=1000, plan=None):
     service = QueryExecutionApplicationService(
         planner=QueryPlanner(dialect="mysql", max_limit=max_limit),
         data_source=SimpleNamespace(execute_readonly=lambda **_: SimpleNamespace(rows=rows,
@@ -218,7 +223,7 @@ def run_result(rows, *, max_limit=1000):
     # 隔离应用库写入边界；查询结果处理、正文与证据生成保持正式实现。
     with patch.object(service, "_finish_success"), patch.object(service, "_finish_failure"):
         return service._run_prepared(
-            command, run_id=1, plan=value_plan(), sql="SELECT 1", execution_version=0,
+            command, run_id=1, plan=plan or value_plan(), sql="SELECT 1", execution_version=0,
             timings_ms={}, execution_total_started=perf_counter(),
         )
 
@@ -238,6 +243,58 @@ def test_complete_result_dates_cover_all_rows_and_disclose_missing_pairs():
     assert "甲机构的测试客户数" in result.message
     assert "乙机构的测试客户数" in result.message
     assert "不等" in result.evidence["coverage_notice"]
+
+
+@pytest.mark.parametrize("exact", [True, False])
+def test_limit_sentinel_counts_conflicted_business_rows(exact):
+    plan = value_plan(dialect="inceptor", exact=exact)
+    plan.parameters["limit"] = 3
+    rows = execute_fixture_sql(plan, [
+        ("CREATE TABLE metric_source (indcr_no TEXT, org_no TEXT, data_dt TEXT, indcvl TEXT, "
+         "indcvl_incrrng TEXT, etl_date TEXT, btch_seq_no INTEGER)", ()),
+        ("INSERT INTO metric_source VALUES (?, ?, '2026-10-22', ?, NULL, '2026-10-22', 1)", [
+            ("m1", "o1", "10"), ("m1", "o1", "11"), ("m1", "o2", "12"),
+            ("m2", "o1", "13"), ("m2", "o2", "14"),
+        ]),
+    ])
+    assert len(rows) == 3 and rows[0]["fact_conflict"]
+    result = run_result(rows, max_limit=2, plan=plan)
+    assert result.truncated and not result.evidence["query_dates"]["complete"]
+    assert not result.evidence["missing_metric_notice"]
+    assert result.evidence["data_conflict_notices"]
+    assert [(row["org_code"], row["metric_code"]) for row in result.rows] == [("o2", "m1")]
+
+
+@pytest.mark.parametrize("uncertain", ["base", "current"])
+def test_period_conflict_keeps_verified_period_only(uncertain):
+    plan = value_plan(dialect="inceptor")
+    plan.shape = SupportedQueryShape.METRIC_PERIOD_COMPARE
+    plan.template = QueryTemplateId.METRIC_PERIOD_COMPARE
+    rows = [{**result_row(day=day), "period": period,
+             "metric_value": 120 if period != uncertain else 10,
+             "fact_conflict": int(period == uncertain)}
+            for period, day in [("base", "2026-09-20"), ("current", "2026-10-20")]]
+    result = run_result(rows, plan=plan)
+    assert [fact["value"] for fact in result.facts] == ["120"]
+    assert len(result.rows) == 1
+    row = result.rows[0]
+    assert row["difference"] is None and row["change_rate"] is None
+    assert row[uncertain + "_value"] is None and row["status"] == "unconfirmed"
+    assert "120" in result.message and "多条数值不同" in result.message
+    assert "未查询到" not in result.message
+
+
+def test_rank_position_metadata_does_not_consume_business_row_limit():
+    plan = value_plan(dialect="inceptor")
+    plan.shape = SupportedQueryShape.METRIC_RANK_POSITION
+    plan.template = QueryTemplateId.METRIC_RANKING_EXACT_DESC
+    plan.parameters["rank_subject_codes"] = ["o1"]
+    plan.dsl["metrics"] = ["m1"]
+    rows = [{**result_row(), "rank_metadata": 0, "rank": 1, "rank_population": 2},
+            {**result_row(), "org_code": None, "rank_metadata": 1, "rank_population": 2}]
+    result = run_result(rows, plan=plan, max_limit=1)
+    assert not result.truncated and len(result.rows) == 1
+    assert result.evidence["ranking"][0]["rank_population"] == 2
 
 
 def test_latest_value_keeps_actual_date_without_repeating_system_coverage_notice():

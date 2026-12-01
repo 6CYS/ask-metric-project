@@ -94,7 +94,7 @@ describe("正文已有事实自动匹配正式组成关系", () => {
   });
 
   it("一个主题的多个完整关系各成饼图，总量不画成扇区", () => {
-    const result = buildReportChart([source()], undefined, "", undefined, topic);
+    const result = buildReportChart([source()], undefined, undefined, topic);
     expect(result.charts).toMatchObject([
       {
         type: "pie",
@@ -115,7 +115,7 @@ describe("正文已有事实自动匹配正式组成关系", () => {
         ],
       },
     ]);
-    expect(buildReportChart([source()], undefined, "", ["e1.v1", "e1.v2"], topic).charts).toEqual(
+    expect(buildReportChart([source()], undefined, ["e1.v1", "e1.v2"], topic).charts).toEqual(
       [],
     );
   });
@@ -123,13 +123,13 @@ describe("正文已有事实自动匹配正式组成关系", () => {
   it("完整关系追加组成图，缺关系或十进制合计不匹配不阻止普通机构比较", () => {
     const inputs = [source(), source("e2", "B")];
     const baseline = buildReportChart(inputs).charts;
-    const automatic = buildReportChart(inputs, undefined, "", undefined, topic).charts;
+    const automatic = buildReportChart(inputs, undefined, undefined, topic).charts;
     expect(automatic.filter((chart) => chart.type !== "pie")).toEqual(baseline);
     expect(automatic.filter((chart) => chart.type === "pie")).toHaveLength(4);
     inputs.forEach((input) => {
       input.evidence.evidence_items[0]!.value = "101.00";
     });
-    const invalidTotal = buildReportChart(inputs, undefined, "", undefined, topic).charts;
+    const invalidTotal = buildReportChart(inputs, undefined, undefined, topic).charts;
     expect(invalidTotal.filter((chart) => chart.type !== "pie")).toEqual(
       buildReportChart(inputs).charts,
     );
@@ -137,7 +137,7 @@ describe("正文已有事实自动匹配正式组成关系", () => {
       invalidTotal.filter((chart) => chart.type === "pie").map((chart) => chart.title),
     ).toEqual(["A行 · 个人结构", "B行 · 个人结构"]);
     expect(
-      buildReportChart(inputs, undefined, "", undefined, { metrics, relationships: [] }).charts,
+      buildReportChart(inputs, undefined, undefined, { metrics, relationships: [] }).charts,
     ).toEqual(buildReportChart(inputs).charts);
   });
 
@@ -146,13 +146,13 @@ describe("正文已有事实自动匹配正式组成关系", () => {
       other = source("e2", "B");
     input.evidence.evidence_items[4]!.unit = "%";
     const refs = ["e1.v1", "e2.v1", "e1.v5"];
-    expect(buildReportChart([input, other], undefined, "", refs).charts).toMatchObject([
+    expect(buildReportChart([input, other], undefined, refs).charts).toMatchObject([
       { type: "bar", source_refs: ["e1.f1", "e2.f1"] },
     ]);
     expect(buildReportChart([input, other], { type: "bar", evidence_refs: refs }).charts).toEqual(
       [],
     );
-    expect(buildReportChart([input, other], undefined, "", [...refs, "unknown"]).charts).toEqual(
+    expect(buildReportChart([input, other], undefined, [...refs, "unknown"]).charts).toEqual(
       [],
     );
   });
@@ -166,7 +166,7 @@ describe("正文已有事实自动匹配正式组成关系", () => {
       value: "76.00",
     });
     const refs = ["e1.v1", "e2.v1", "e1.v2", "e2.v2", "e1.v6"];
-    expect(buildReportChart([input, other], undefined, "", refs).charts).toMatchObject([
+    expect(buildReportChart([input, other], undefined, refs).charts).toMatchObject([
       { type: "bar", source_refs: ["e1.f1", "e2.f1"] },
     ]);
     expect(buildReportChart([input, other], { type: "bar", evidence_refs: refs }).charts).toEqual(

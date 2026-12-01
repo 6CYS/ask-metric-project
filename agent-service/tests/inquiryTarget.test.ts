@@ -3,6 +3,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { QueryDate } from "../src/inquiry/sourceConditions.js";
 import type { DateModelValue } from "../src/business-context/types.js";
 import { BackendApiError, type BackendClient } from "../src/backendClient.js";
+import { historySources } from "../src/historySources.js";
 import { inquiryTargetReference } from "../src/inquiry/targetContext.js";
 import { catalogBindingState } from "../src/analysis/bindings.js";
 import { MemoryCommandBridge, testRequestContext } from "../src/tools/testUtils.js";
@@ -68,6 +69,31 @@ describe("普通问数目标变更", () => {
       mode: "update", base_ref: baseline.ref, topic: "营业收入",
     }, context);
     expect(different.analysisQuestion).toBeUndefined();
+  });
+
+  it("浏览器历史读取要核验目标和实际回执中点名排除的机构", () => {
+    const cohort = {kind: "authorized_cohort", cohort: "rural_commercial_banks"};
+    const sources = historySources([{
+      kind: "analysis_evidence", status: "succeeded", tasks: [], org_codes: ["A"],
+      inquiry_scope: {scope: {...cohort, exclude_codes: ["B"]}},
+      inquiry_target_snapshot: {...baseline, organizations: {codes: ["A"], names: ["甲行"],
+        scope: {...cohort, exclude_codes: ["B", "C"]}}},
+    }], () => {throw new Error("历史来源无效");});
+    expect(new Set(sources.organizationScopes.flat())).toEqual(new Set(["A", "B", "C"]));
+  });
+
+  it("历史目标中被排除的机构撤权后不再公开该目标", async () => {
+    const resolveBusinessField = vi.fn(() => Promise.resolve({status: "resolved", value: {codes: ["A"]}}));
+    const request = testRequestContext({resolveBusinessField} as unknown as BackendClient, new MemoryCommandBridge(), {
+      originalMessage: "换一个月继续", inquiryTargetContext: {version: 1, baseline: {
+        ...baseline, sourceQuestion: "扣除乙行后排名", organizations: {codes: ["A"], names: ["甲行"],
+          scope: {kind: "authorized_cohort", cohort: "rural_commercial_banks", exclude_codes: ["B"]}},
+      }},
+    });
+    const reference = await inquiryTargetReference(request, []);
+    expect(resolveBusinessField.mock.calls[0]).toEqual(["organization", ["A", "B"]]);
+    expect(reference).toContain('"current_target":null');
+    expect(reference).not.toContain("扣除乙行");
   });
 
   it("按原问提供已确认的目录引用，追问可看见原范围，且同轮不重复匹配", async () => {

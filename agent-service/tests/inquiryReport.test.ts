@@ -594,7 +594,7 @@ describe("问数正文预览复用报告来源转换", () => {
     const controller = new AbortController();
 
     const preview = await createInquiryReportPreview()(
-      "甲行净利润较同期减少{{e1.v1|org=A|metric=P|date=2026-08-27}}。",
+      "甲行净利润较同期{{e1.v1|change|org=A|metric=P|date=2026-08-27}}。",
       test.request,
       controller.signal,
     );
@@ -603,10 +603,11 @@ describe("问数正文预览复用报告来源转换", () => {
     expect(test.analysisReport).toHaveBeenCalledWith(
       {
         preview: true,
+        explicit_comparison_values: true,
         run_refs: ["run-1"],
         context_run_refs: [],
         focus_refs: [],
-        summary: "甲行净利润较同期减少{{run-1.f1}}。",
+        summary: "甲行净利润较同期{{run-1.f1|change}}。",
         fact_bindings: [{ ref: "run-1.f1", org_code: "A", metric_code: "P", date: "2026-08-27" }],
         sections: [],
       },
@@ -865,7 +866,7 @@ describe("普通调查的事实回答出口", () => {
     const test = harness();
     const result: unknown = await runTool(
       createInquiryReportTool(),
-      { body: "甲行净利润较同期减少{{e1.v1}}。\n\n具体原因还需进一步核实。" },
+      { body: "甲行净利润较同期{{e1.v1|change}}。\n\n具体原因还需进一步核实。" },
       test.request,
     );
     expect(result).toMatchObject({
@@ -879,10 +880,11 @@ describe("普通调查的事实回答出口", () => {
     });
     expect(test.analysisReport).toHaveBeenCalledWith(
       {
+        explicit_comparison_values: true,
         run_refs: ["run-1"],
         context_run_refs: [],
         focus_refs: [],
-        summary: "甲行净利润较同期减少{{run-1.f1}}。\n\n具体原因还需进一步核实。",
+        summary: "甲行净利润较同期{{run-1.f1|change}}。\n\n具体原因还需进一步核实。",
         fact_bindings: [],
         sections: [],
       },
@@ -890,6 +892,20 @@ describe("普通调查的事实回答出口", () => {
     );
     expect(test.analysisExecute).not.toHaveBeenCalled();
     expect(test.queryMetric).not.toHaveBeenCalled();
+  });
+
+  it("正式报告保留每次引用独立选择的方向或有符号值", async () => {
+    const test = harness();
+    await runTool(
+      createInquiryReportTool(),
+      { body: "甲行净利润较同期{{e1.v1|change}}，差额为{{e1.v1|signed}}。" },
+      test.request,
+    );
+    expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({
+      explicit_comparison_values: true,
+      summary: "甲行净利润较同期{{run-1.f1|change}}，差额为{{run-1.f1|signed}}。",
+      run_refs: ["run-1"],
+    });
   });
 
   it("允许同一指标和机构不限定日期查覆盖，不把实际可用日期作为模型提交的事实", async () => {
@@ -1395,6 +1411,7 @@ describe("普通调查的事实回答出口", () => {
       });
       expect(test.analysisReport).toHaveBeenCalledTimes(2);
       expect(test.analysisReport.mock.calls[1]![0]).toEqual({
+        explicit_comparison_values: true,
         run_refs: ["run-1"],
         context_run_refs: mode === "reuse" ? ["run-1"] : [],
         focus_refs: ["run-1.f1", "run-1.f2"],

@@ -61,10 +61,14 @@ def test_verified_empty_quarter_without_value_task_can_deliver(selection):
 def test_unexecuted_period_does_not_gain_empty_result_proof():
     source, service, request = empty_period(deadline=0)
     assert not source.get("empty_coverages")
-    with pytest.raises(ApplicationError) as caught:
-        compose_analysis_report(service, object(), request)
-    assert caught.value.code == "ANALYSIS_REPORT_EMPTY_UNCONFIRMED"
+    result = compose_analysis_report(service, object(), request)
+    assert result["partial_analysis"] and result["rows"] == []
+    assert "执行时间预算已用尽" in result["public_answer"]
+    assert "实际数据日期：尚未核实" in result["report"]["presentation"]["scope"]
+    assert "暂无数据" not in result["public_answer"]
+    assert "没有查到记录" not in result["public_answer"]
     service.execution.data_source.execute_readonly.assert_not_called()
+    service.tasks.get_task_result.assert_not_called()
 
 
 def test_empty_period_uses_the_existing_authorized_source_read():

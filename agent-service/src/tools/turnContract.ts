@@ -28,7 +28,15 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
     description: "用于问候、致谢、通用解释或尚未表达业务目标时的询问；可依据已读取的正式目录说明和口径回答指标定义。本轮已实际检索目录或业务知识，未找到适用指标且没有新的可核验线索、尚未取得正式查询结果时，直接用本工具简短交付资料缺口，这是正常结束，无需耗尽调查预算。检索有候选但口径不适用时也可据实说明，不能把无匹配说成整个目录不存在指标。不得编造金额、比例、业务原因或查询成功；已有正式查询结果（含空结果）时使用analysis_answer交付。也可解释本轮business_context_read已读取的任务状态、失败原因和错误回执，不重新执行或修改原任务。仍需执行查询、计算、读取目录或变更条件时使用对应业务工具；不能用本工具叙述调用计划或承诺稍后执行。",
     parameters: replyParameters,
     execute: async (_id, params, _update, request) => {
-      const answer = missingCatalogDefinitionAnswer(await request.turnMessages?.() ?? [], params.answer) ?? params.answer;
+      const messages = await request.turnMessages?.() ?? [];
+      const attempts = currentTurnMessages(messages)
+        .filter(message => message.role === "toolResult")
+        .filter(receipt => receipt.toolName === "metric_search" || receiptRole(receipt) !== "failure");
+      const catalogUnavailable = attempts.length > 0 && attempts.every(receipt =>
+        receipt.toolName === "metric_search" && receipt.isError &&
+        (receipt.details as {code?: unknown} | undefined)?.code === "ANALYSIS_CATALOG_UNAVAILABLE");
+      const answer = catalogUnavailable ? "指标检索服务暂时不可用，本次未能核实所问指标。请稍后重试。"
+        : missingCatalogDefinitionAnswer(messages, params.answer) ?? params.answer;
       const problem = publicTextProblem(answer);
       if (problem) return {content: [{type: "text", text: `${problem}。请直接回答用户，业务目标使用对应工具执行。`}],
         details: {kind: "conversation_reply", status: "ARGUMENT_ERROR", retryable: true}};

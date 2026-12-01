@@ -5,11 +5,12 @@ from collections.abc import Collection
 from threading import Lock
 from typing import Protocol, TypedDict
 
-from sqlalchemy import func, inspect, or_, select
+from sqlalchemy import and_, func, inspect, or_, select
 from sqlalchemy.orm import Session, defer, undefer_group
 from sqlalchemy.sql.elements import ColumnElement
 
 from ask_metric.application.org_aliases import derive_org_aliases
+from ask_metric.domain.metric_value_semantics import COMPARISON_PERIODS
 from ask_metric.domain.semantics import MetricCatalogItem, OrganizationCatalogItem
 from ask_metric.infrastructure.db.models import (
     MetricSynonym,
@@ -109,7 +110,7 @@ class SqlAlchemyMetricCatalogRepository:
         codes, names = sorted(set(codes)), sorted(set(names))
         if not codes and not names:
             return []
-        matches = []
+        matches: list[ColumnElement[bool]] = []
         if codes:
             matches.append(MetricTerm.metric_code.in_(codes))
         if names:
@@ -119,7 +120,16 @@ class SqlAlchemyMetricCatalogRepository:
             matches.extend([
                 MetricTerm.metric_name.in_(names), MetricTerm.metric_code.in_(matching_aliases),
             ])
-        return self._read_enabled(self._has_source_structure(), matching=or_(*matches))
+        source_available = self._has_source_structure()
+        if source_available:
+            # 差额回执复核同源的全部当日口径，包括编码和名称都不同的候选。
+            sources = select(MetricTerm.source_metric_code).where(
+                MetricTerm.enabled.is_(True), or_(*matches),
+                MetricTerm.value_basis.in_(COMPARISON_PERIODS),
+            ).correlate(None)
+            matches.append(and_(MetricTerm.value_basis == "当日数",
+                                MetricTerm.source_metric_code.in_(sources)))
+        return self._read_enabled(source_available, matching=or_(*matches))
 
     def _read_enabled(
         self, source_available: bool, *, matching: ColumnElement[bool] | None = None,

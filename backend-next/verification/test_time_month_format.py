@@ -60,3 +60,34 @@ def test_iso_day_and_explicit_month_end_keep_their_single_day_meaning():
     for expression in ("2026-08-31", "2026年8月末"):
         result = parse_time_expression(expression, today=TODAY)
         assert result.start == result.end == date(2026, 8, 31)
+
+
+@pytest.mark.parametrize(("expression", "reference_year", "start", "end"), [
+    ("今年3月末至5月末", 2024, "2026-03-31", "2026-05-31"),
+    ("前年二月底至三月底", None, "2024-02-29", "2024-03-31"),
+    ("2月末至3月", 2025, "2025-02-28", "2025-03-31"),
+    ("去年二月至三月末", None, "2025-02-01", "2025-03-31"),
+    ("2025年12月末至2026年2月末", None, "2025-12-31", "2026-02-28"),
+])
+def test_month_range_endpoints_survive_year_resolution(expression, reference_year, start, end):
+    assert resolve_date_field(expression, TODAY, reference_year=reference_year)["value"] == {
+        "start": start, "end": end,
+    }
+
+
+@pytest.mark.parametrize(("expression", "expected"), [
+    ("2026年以来至2026年8月27日", ("2026-01-01", "2026-08-27")),
+    ("年初至2024-02-29", ("2024-01-01", "2024-02-29")),
+    ("2025年初到2026-01-02", ("2025-01-01", "2026-01-02")),
+])
+def test_year_to_date_range_keeps_the_exact_requested_cutoff(expression, expected):
+    result = resolve_date_field(expression, TODAY)
+    assert result["status"] == "resolved"
+    assert result["value"] == dict(zip(("start", "end"), expected, strict=True))
+
+
+@pytest.mark.parametrize("qualifier", ["今年", "本年"])
+def test_relative_start_year_is_bound_to_business_date_even_with_an_explicit_cutoff(qualifier):
+    result = resolve_date_field(qualifier + "初至2027-03-01", TODAY)
+    assert result["value"] == {"start": "2026-01-01", "end": "2027-03-01"}
+    assert resolve_date_field(qualifier + "初至2025-08-27", TODAY)["status"] != "resolved"

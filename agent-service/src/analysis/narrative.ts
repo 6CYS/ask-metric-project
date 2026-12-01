@@ -66,17 +66,22 @@ export function parseNarrativeReference(value: string) {
   if (!ref) throw new NarrativeReferenceError("引用缺少事实编号。");
   const coordinates: Record<string, string> = {};
   let citation = false;
-  let format: "money" | "count" | "ranking" | "ratio" | "number" | undefined;
+  let comparison: "change" | "signed" | undefined;
+  let format: "money" | "count" | "ranking" | "ratio" | "number" | "raw" | undefined;
   let unit: "个" | "户" | "人" | "笔" | "家" | "张" | "台" | "次" | "天" | undefined;
   for (const field of fields) {
-    if (field === "cite" && !citation) {
+    if ((field === "change" || field === "signed") && !comparison && !citation) {
+      comparison = field;
+      continue;
+    }
+    if (field === "cite" && !citation && !comparison) {
       citation = true;
       continue;
     }
     const separator = field.indexOf("=");
     const key = field.slice(0, separator),
       content = field.slice(separator + 1);
-    if (key === "format" && !format && ["money", "count", "ranking", "ratio", "number"].includes(content)) {
+    if (key === "format" && !format && ["money", "count", "ranking", "ratio", "number", "raw"].includes(content)) {
       format = content as NonNullable<typeof format>;
       continue;
     }
@@ -91,7 +96,7 @@ export function parseNarrativeReference(value: string) {
       coordinates[key] !== undefined
     )
       throw new NarrativeReferenceError(
-        "数字引用使用{{ref}}或{{ref|format=money/count/ranking/ratio/number}}；只有count可加unit=户等量词，已写数值用cite关联依据。",
+        "数字引用使用{{ref}}或{{ref|format=money/count/ranking/ratio/number/raw}}；比较可用change展示方向与幅度、signed展示带符号值，已写数值用cite关联依据。",
       );
     coordinates[key] = content;
   }
@@ -101,6 +106,7 @@ export function parseNarrativeReference(value: string) {
   return {
     ref,
     citation,
+    ...(comparison ? {comparison} : {}),
     ...(format ? {format: {kind: format, ...(unit ? {unit} : {})}} : {}),
     binding: coordinates.org
       ? {

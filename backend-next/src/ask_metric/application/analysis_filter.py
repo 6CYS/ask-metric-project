@@ -1,11 +1,16 @@
 """在已授权的原始查询事实上执行同日机构筛选，不以展示值参与比较。"""
 
 from collections import defaultdict
+from collections.abc import Collection
 from decimal import Decimal, InvalidOperation, localcontext
 from operator import ge, gt, le, lt
 
 from ask_metric.domain.analysis_methods import AnalysisStep, FilterCriterion
-from ask_metric.domain.metric_value_semantics import is_ordinal_metric
+from ask_metric.domain.metric_value_semantics import (
+    is_ordinal_metric,
+    is_raw_amount_base,
+    is_raw_amount_difference,
+)
 from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
 
 _COMPARISONS = {
@@ -14,7 +19,9 @@ _COMPARISONS = {
 _COUNT_UNITS = {"个", "户", "人", "笔", "家", "张", "台", "次", "天"}
 
 
-def source_threshold(criterion: FilterCriterion, metric: dict) -> Decimal | None:
+def source_threshold(
+    criterion: FilterCriterion, metric: dict, bindings: Collection[dict],
+) -> Decimal | None:
     unit = {"亿": "亿元", "万": "万元", "％": "%"}.get(criterion.unit, criterion.unit)
     raw = metric.get("value_policy") == "source_raw_v1"
     source_unit = metric.get("unit")
@@ -33,10 +40,7 @@ def source_threshold(criterion: FilterCriterion, metric: dict) -> Decimal | None
             return threshold
         if unit in MONEY_UNIT_SCALES and not encoding and metric.get("quantity_kind") != "ratio":
             if raw:
-                # 当日正式金额字段遵循原值元协议；用户提供的金额单位不证明指标本身是金额。
-                if metric.get("value_basis") not in {None, "", "当日数"} or not (
-                    metric.get("base_name") or metric.get("name", "")
-                ).endswith(("金额", "余额")):
+                if not (is_raw_amount_base(metric) or is_raw_amount_difference(metric, bindings)):
                     return None
                 source_unit = "元"
             if source_unit in MONEY_UNIT_SCALES:
@@ -52,7 +56,7 @@ def filter_organizations(step: AnalysisStep, context, result, verified_dates):
     labels = []
     for criterion in step.criteria:
         metric = metrics[criterion.metric_ref]
-        threshold = source_threshold(criterion, metric)
+        threshold = source_threshold(criterion, metric, metrics.values())
         if threshold is None:
             result["gaps"].append(f"{metric['name']}与阈值单位“{criterion.unit}”的口径无法确认，未执行筛选。")
             return

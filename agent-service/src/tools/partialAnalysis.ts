@@ -1,5 +1,6 @@
 import {selectReportSources} from "../analysis/reportSources.js";
 import type {AnalysisEvidence} from "../analysis/tools.js";
+import type {InquiryEvidence} from "../inquiry/queryTools.js";
 import type {EvidenceReference} from "../answerEvidence.js";
 import {Type} from "@earendil-works/pi-ai";
 import type {AgentHarnessTool, AgentMessage} from "@earendil-works/pi-agent-core";
@@ -34,6 +35,46 @@ export function inquiryBatchGaps(messages: readonly AgentMessage[], operationId:
   }
   const names = [...new Set([...failed.values()].flat())];
   return names.length ? [`${names.join("、")}的查询未完成，暂无法确认这些指标的结果。`] : [];
+}
+
+/** 普通报告与模型失败恢复均须披露实际来源中未查询的目标。 */
+export function inquirySourceGaps(sources: readonly EvidenceReference[]): string[] {
+  const missing = new Set<string>();
+  const scope = new Set<string>();
+  const checked = new Set<string>();
+  const receipts = sources.filter(({evidence}) => evidence.kind === "analysis_evidence" && evidence.status === "succeeded")
+    .map(({evidence}) => evidence as InquiryEvidence);
+  const affected = new Set(receipts.flatMap(receipt => receipt.unavailable_target_metric_codes ?? []));
+  for (const result of receipts.reverse()) {
+    if (result.unresolved_org_notice) scope.add(result.unresolved_org_notice);
+    const date = result.inquiry_date;
+    const orgs = result.inquiry_scope?.codes ?? [];
+    const verifiedScope = !!(result.execution_turn_id && date && orgs.length);
+    const coordinate = (code: string, org: string) => JSON.stringify([
+      result.execution_turn_id, code, org, date?.date_selection, date?.start, date?.end,
+      date?.anchor_date, [...(date?.dates ?? [])].sort(),
+    ]);
+    for (const [index, label] of (result.unavailable_target_metrics ?? []).entries()) {
+      const code = result.unavailable_target_metric_codes?.[index];
+      // 旧回执只有名称时保留缺口，不能靠拆分文案猜测指标身份。
+      if (!code || !verifiedScope || !orgs.every(org => checked.has(coordinate(code, org)))) missing.add(label);
+    }
+    if (!affected.size || !verifiedScope) continue;
+    for (const {code} of result.metric_descriptors ?? []) {
+      if (!affected.has(code)) continue;
+      const tasks = result.tasks?.filter(task => task.request?.metric_codes.includes(code)) ?? [];
+      // 整份回执完整，或该指标已在这些机构成功取数（含正常查空）；其他指标失败单独披露。
+      for (const org of orgs) {
+        const queries = tasks.filter(task => task.request?.org_codes?.includes(org));
+        if (result.complete || (queries.length && queries.every(task => task.status === "succeeded" && !task.truncated)))
+          checked.add(coordinate(code, org));
+      }
+    }
+  }
+  return [
+    ...(scope.size ? [[...scope].join(" ")] : []),
+    ...(missing.size ? [`指标${[...missing].join("、")}的正式目录引用不可用，本轮未查这些指标。`] : []),
+  ];
 }
 
 /** 同一回合未解决的证据错误不能通过丢弃原请求、重新选择事实来转成成功。 */
@@ -112,14 +153,7 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
           : sources.every(item => item.evidence.kind === "analysis_evidence") ? reportSelection(request, runRefs) : undefined;
         if (focused) {
           // 恢复仍核验本轮查询或追问已绑定的范围，不铺开上一轮整个经营报告。
-          const scopeNotice = [...new Set(sources.flatMap(({evidence}) => {
-            const notice = (evidence as {unresolved_org_notice?: string}).unresolved_org_notice;
-            return notice ? [notice] : [];
-          }))].join(" ");
-          const gaps = [
-            ...inquiryBatchGaps(messages, request.operationId),
-            ...(scopeNotice ? [scopeNotice] : []),
-          ];
+          const gaps = [...inquiryBatchGaps(messages, request.operationId), ...inquirySourceGaps(sources)];
           const details = await request.backend.analysisReport({
             ...focused, fallback: true, ...(gaps.length ? { planning_gaps: gaps } : {}),
           }, {signal: context.abortSignal});

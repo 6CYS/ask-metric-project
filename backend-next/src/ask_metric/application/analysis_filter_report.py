@@ -3,7 +3,7 @@
 from decimal import Decimal, localcontext
 
 from ask_metric.application.analysis_filter import source_threshold
-from ask_metric.application.analysis_report_view import NarrativeParagraph
+from ask_metric.application.analysis_report_view import NarrativeParagraph, raw_report_value
 from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.analysis_methods import FilterCriterion
 
@@ -38,10 +38,12 @@ def primary_filter(sources: list[dict]) -> dict | None:
     return main
 
 
-def filter_narrative(source: dict) -> tuple[list[NarrativeParagraph], set[tuple[str, str, str]]]:
+def filter_narrative(
+    source: dict, presentations: dict,
+) -> tuple[list[NarrativeParagraph], list[dict]]:
     """从已重验的筛选回执交付同一份名单、计数和明细，不从模型正文反推集合。"""
     paragraphs: list[NarrativeParagraph] = []
-    included: set[tuple[str, str, str]] = set()
+    detail_rows: dict[str, dict] = {}
     metrics = {m["binding_ref"]: m for m in source["metric_descriptors"]}
     names = dict(zip(source["org_codes"], source["org_names"], strict=True))
     facts = {
@@ -62,7 +64,9 @@ def filter_narrative(source: dict) -> tuple[list[NarrativeParagraph], set[tuple[
             metric = metrics[criterion.metric_ref]
             if metric["code"] not in columns:
                 # 比较和展示共用同一单位协议，按用户阈值单位还原未舍入值。
-                scale = source_threshold(criterion.model_copy(update={"value": "1"}), metric)
+                scale = source_threshold(
+                    criterion.model_copy(update={"value": "1"}), metric, metrics.values(),
+                )
                 if scale is None:
                     raise ApplicationError(
                         "ANALYSIS_REPORT_REFERENCE", "指标单位已变更，请重新筛选。", status_code=422
@@ -81,7 +85,20 @@ def filter_narrative(source: dict) -> tuple[list[NarrativeParagraph], set[tuple[
                 number = number.rstrip("0").rstrip(".") if "." in number else number
                 cells.append(number + unit)
                 refs.append(fact["ref"])
-                included.add((metric_name, names[org], day))
+                detail = {
+                    "org_code": org, "org_name": names[org], "metric_code": code,
+                    "metric_name": metric_name, "stat_date": day, "metric_value": fact["display"],
+                    "value_role": "分析时点",
+                }
+                presentation = presentations.get(fact["ref"])
+                raw_value = raw_report_value(fact, presentation)
+                if raw_value is not None:
+                    detail.update(raw_value=raw_value, unit=fact.get("unit"))
+                if fact.get("value_policy") == "source_raw_v1":
+                    detail["value_policy"] = "source_raw_v1"
+                if presentation:
+                    detail["value_presentation"] = presentation
+                detail_rows[fact["ref"]] = detail
             table.append(cells)
         lines = [
             "| " + " | ".join(cell.replace("|", "\\|").replace("\n", " ") for cell in row) + " |"
@@ -96,4 +113,4 @@ def filter_narrative(source: dict) -> tuple[list[NarrativeParagraph], set[tuple[
                 "evidence_refs": [a["ref"] for a in source["evidence_items"] if a["type"] == "gap"],
             }
         )
-    return paragraphs, included
+    return paragraphs, list(detail_rows.values())

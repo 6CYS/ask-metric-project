@@ -36,7 +36,7 @@ describe("多图候选按真实比较维度生成", () => {
   it("自动返回全部可比指标组，保持正文顺序而不提前应用报告图数预算", () => {
     const input = source();
     const refs = ["M3.A", "M3.B", "M1.A", "M1.B", "M2.A", "M2.B", "M4.A", "M4.B", "M5.A", "M5.B"];
-    const result = buildReportChart([input], undefined, "", refs);
+    const result = buildReportChart([input], undefined, refs);
     expect(result.charts.map((chart) => chart.source_refs)).toEqual([
       ["M3.A", "M3.B"],
       ["M1.A", "M1.B"],
@@ -60,7 +60,6 @@ describe("多图候选按真实比较维度生成", () => {
     const result = buildReportChart(
       [input],
       undefined,
-      "",
       input.evidence.evidence_items.map((atom) => atom.ref),
     );
     expect(result.charts.flatMap((chart) => (chart.type === "bar" ? [chart.dates] : []))).toEqual([
@@ -95,7 +94,6 @@ describe("多图候选按真实比较维度生成", () => {
     const result = buildReportChart(
       [input],
       undefined,
-      "",
       input.evidence.evidence_items.map((atom) => atom.ref),
     );
     expect(result.charts.map((chart) => ({ refs: chart.source_refs, unit: chart.unit }))).toEqual([

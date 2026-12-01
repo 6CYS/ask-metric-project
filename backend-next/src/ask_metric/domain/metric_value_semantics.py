@@ -1,5 +1,37 @@
 """数值运算语义独立于展示单位；不从数值大小推断单位或比例编码。"""
 
+from collections.abc import Collection
+
+COMPARISON_PERIODS = {"较同期": "yoy", "较上月": "mom", "较年初": "ytd"}
+
+
+def _allows_raw_amount(metric: dict) -> bool:
+    return (metric.get("value_policy") == "source_raw_v1"
+            and not metric.get("source_value_encoding")
+            and metric.get("quantity_kind") != "ratio" and not is_ordinal_metric(metric))
+
+
+def is_raw_amount_base(metric: dict) -> bool:
+    return (_allows_raw_amount(metric) and metric.get("value_basis") in {None, "", "当日数"}
+            and (metric.get("base_name") or metric.get("name", "")).endswith(("金额", "余额")))
+
+
+def is_raw_amount_difference(metric: dict, bindings: Collection[dict]) -> bool:
+    period = COMPARISON_PERIODS.get(metric.get("value_basis") or "")
+    source, base_name = metric.get("source_metric_code"), metric.get("base_name")
+    hint = metric.get("analysis_hint") or {}
+    if (not _allows_raw_amount(metric) or not period or not source or not base_name
+            or hint.get("comparison_role", "difference") != "difference"
+            or hint.get("comparison", period) != period):
+        return False
+    if "source_amount_base_code" in metric:
+        return bool(metric["source_amount_base_code"])
+    # 旧回执未保存目录中的同源基础指标，只能用当时实际绑定的口径复核。
+    bases = {item["code"]: item for item in bindings
+             if item.get("source_metric_code") == source and item.get("base_name") == base_name
+             and item.get("value_basis") == "当日数"}
+    return len(bases) == 1 and is_raw_amount_base(next(iter(bases.values())))
+
 
 def is_ordinal_metric(metric: dict) -> bool:
     kind = metric.get("quantity_kind")

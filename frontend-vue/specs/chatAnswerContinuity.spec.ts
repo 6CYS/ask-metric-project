@@ -68,4 +68,13 @@ describe("预览与正式正文的连续展示", () => {
     expect(html).toContain("分析区块正文。")
     expect(html).toContain("数据明细")
   })
+
+  it("部分期间有值时，表格说明保留该值及未核实状态", async () => {
+    const html = await render({ response: { ...response, analysis_report: undefined, result: {
+      type: "metric_query", table: { columns: ["current_value", "status"],
+        rows: [{ current_value: "120", status: "unconfirmed" }] },
+    } } })
+    expect(html).toContain("120")
+    expect(html).toContain("期间数据未能完整核实")
+  })
 })

@@ -12,13 +12,14 @@ def process_query_result(
     rows: list[dict[str, Any]],
     *,
     conflicts: list[dict[str, Any]] | None = None,
+    truncated: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     # 新执行统一保留源数值，旧目录或 SQL 返回的单位不参与新结果；历史快照不经过此入口。
     rows = [{**{key: value for key, value in row.items() if key != "unit"},
              "value_policy": "source_raw_v1"} for row in rows]
     safe_rows = [json_safe(row) for row in rows]
     if plan.shape.value == "metric_period_compare":
-        safe_rows = _process_period_compare(rows)
+        safe_rows = _process_period_compare(rows, conflicts or [], truncated=truncated)
     comparisons = []
     for operation in plan.result_operations:
         if operation.get("type") == "entity_compare":
@@ -37,20 +38,29 @@ def process_query_result(
     return safe_rows, comparisons
 
 
-def _process_period_compare(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _process_period_compare(
+    rows: list[dict[str, Any]], conflicts: list[dict[str, Any]], *, truncated: bool,
+) -> list[dict[str, Any]]:
+    def key(row: dict[str, Any]) -> tuple[str, str]:
+        return str(row["metric_code"]), str(row.get("org_code") or row["org_name"])
+
+    conflicted = {key(row) for row in conflicts}
     grouped: dict[tuple[str, str], dict[str, dict[str, Any]]] = defaultdict(dict)
     for row in rows:
-        key = (str(row["metric_code"]), str(row["org_name"]))
-        grouped[key][str(row["period"])] = row
+        grouped[key(row)][str(row["period"])] = row
     results = []
-    for (metric_code, org_name), periods in sorted(grouped.items()):
+    for (metric_code, organization), periods in sorted(grouped.items()):
         current = periods.get("current")
         base = periods.get("base")
         current_value = current.get("metric_value") if current else None
         base_value = base.get("metric_value") if base else None
         difference = None
         change_rate = None
-        if current_value is None:
+        if (current_value is None or base_value is None) and (
+            truncated or (metric_code, organization) in conflicted
+        ):
+            status = "unconfirmed"
+        elif current_value is None:
             status = "current_missing"
         elif base_value is None:
             status = "base_missing"
@@ -70,7 +80,8 @@ def _process_period_compare(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "unit": sample.get("unit"),
                     **({"value_policy": sample["value_policy"]}
                        if "value_policy" in sample else {}),
-                    "org_name": org_name,
+                    "org_code": sample.get("org_code"),
+                    "org_name": sample.get("org_name"),
                     "current_date": current.get("stat_date") if current else None,
                     "current_value": current_value,
                     "base_date": base.get("stat_date") if base else None,

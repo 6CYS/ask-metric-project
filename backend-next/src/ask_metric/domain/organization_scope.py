@@ -5,7 +5,14 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    StringConstraints,
+    model_serializer,
+)
 
 from ask_metric.core.errors import ApplicationError
 
@@ -32,18 +39,30 @@ def is_authorized_cohort_source(cohort: str, source_text: str) -> bool:
     return cohort == "rural_commercial_banks" and _COHORT_SOURCE.fullmatch(normalized) is not None
 
 
+OrganizationCode = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)
+]
+
+
 class AuthorizedCohortScope(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: Literal["authorized_cohort"]
     cohort: Literal["rural_commercial_banks"]
+    exclude_codes: list[OrganizationCode] = Field(default_factory=list, max_length=100)
+
+    @model_serializer(mode="wrap")
+    def serialize_scope(self, serializer: SerializerFunctionWrapHandler) -> dict:
+        # 旧回执与幂等键按完整请求签名，无排除条件时保持原序列化形态。
+        result = serializer(self)
+        if not self.exclude_codes:
+            result.pop("exclude_codes", None)
+        return result
 
 
 class ChildrenOfScope(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: Literal["children_of"]
-    parent_code: Annotated[
-        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)
-    ]
+    parent_code: OrganizationCode
 
 
 OrganizationScopeSpec = Annotated[
@@ -85,11 +104,10 @@ class OrganizationHierarchySnapshot:
             if self.root_level == self.cohort_level or len(roots) != 1:
                 raise _invalid_hierarchy()
             parent = roots[0]
-            # 已标记为法人行但挂错上级的记录属于本次集合问题，不能从排名悄悄漏掉。
+            # 法人标记与根的直属关系应当一致，两者任一命中均须核验。
             members = [
                 node for node in self.nodes if node.code in allowed
-                and (node.hierarchy_level == self.cohort_level
-                     or (node.parent_code == parent.code and not node.hierarchy_level))
+                and (node.hierarchy_level == self.cohort_level or node.parent_code == parent.code)
             ]
         else:
             parent = by_code.get(parent_code)

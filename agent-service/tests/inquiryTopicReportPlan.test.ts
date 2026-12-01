@@ -1,6 +1,7 @@
 import { Type } from "@earendil-works/pi-ai";
 import type { AgentHarnessTool, AgentMessage } from "@earendil-works/pi-agent-core";
 import { describe, expect, it, vi } from "vitest";
+import { currentTurnEvidence } from "../src/answerEvidence.js";
 import type { BackendClient } from "../src/backendClient.js";
 import type { AskMetricRequestContext } from "../src/requestContext.js";
 import { selectedReportPlan, type SelectedReportPlan } from "../src/inquiry/reportFormat.js";
@@ -125,7 +126,9 @@ function fixture(
     new MemoryCommandBridge(),
     {
       turnMessages: () => Promise.resolve(messages),
-      answerEvidence: () => Promise.resolve(options.reuse ? [{ ref: "e1", evidence: source }] : []),
+      answerEvidence: () => Promise.resolve(
+        options.reuse ? [{ ref: "e1", evidence: source }] : currentTurnEvidence(messages),
+      ),
     },
   );
   const execute = vi.fn(() =>
@@ -202,6 +205,18 @@ describe("主题报告方案执行快照", () => {
       "B",
     ]);
     expect(f.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["missing", "different"] as const)("同轮主题回执对应的来源%s时重新取数", async (scenario) => {
+    const f = fixture();
+    const first = await run(f);
+    f.messages.push(message(first.details));
+    const otherSource = { ...f.source, run_ref: "another-run" };
+    f.request.answerEvidence = () =>
+      Promise.resolve(scenario === "different" ? [{ ref: "e1", evidence: otherSource }] : []);
+    const result = await run(f);
+    expect(result.details.kind).toBe("analysis_evidence");
+    expect(f.execute).toHaveBeenCalledTimes(2);
   });
 
   it("底层查询复用仍从真实来源取得机构范围和本次布局", async () => {

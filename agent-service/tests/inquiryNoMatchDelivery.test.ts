@@ -33,3 +33,42 @@ describe("目录缺口的正常交付", () => {
   });
 
 });
+
+
+it("只取得目录服务错误时按执行情况交付，恢复后保留成功检索", async () => {
+  const failure: AgentMessage = {role: "toolResult", toolName: "metric_search", toolCallId: "search",
+    timestamp: 0, isError: true, content: [], details: {kind: "inquiry_query_error", status: "error",
+      code: "ANALYSIS_CATALOG_UNAVAILABLE"}};
+  const messages: AgentMessage[] = [failure];
+  const request = testRequestContext({} as BackendClient, new MemoryCommandBridge(), {
+    turnMessages: async () => messages,
+  });
+  const answer = "目录中不存在这个指标。";
+  const unavailable = await runTool(createConversationReplyTool(), {answer}, request);
+  expect(unavailable.details.answer).toContain("检索服务暂时不可用");
+  expect(unavailable.details.answer).not.toContain("不存在");
+  messages.push({...failure, isError: false, details: {kind: "analysis_catalog", status: "succeeded"}});
+  const verified = "已经取得新的检索结果。";
+  const recovered = await runTool(createConversationReplyTool(), {answer: verified}, request);
+  expect(recovered.details.answer).toBe(verified);
+});
+
+it("无关工具读取失败不能覆盖目录故障，单独成功的知识读取仍可交付", async () => {
+  const skill: AgentMessage = {role: "toolResult", toolName: "business_skill_read", toolCallId: "skill",
+    timestamp: 0, isError: false, content: [], details: {kind: "business_skill_read", status: "error"}};
+  const catalog: AgentMessage = {role: "toolResult", toolName: "metric_search", toolCallId: "search",
+    timestamp: 1, isError: true, content: [], details: {kind: "inquiry_query_error", status: "error",
+      code: "ANALYSIS_CATALOG_UNAVAILABLE"}};
+  const messages: AgentMessage[] = [skill, catalog];
+  const request = testRequestContext({} as BackendClient, new MemoryCommandBridge(), {turnMessages: async () => messages});
+  const answer = "目录中不存在这个指标。";
+  expect(inquiryToolAdmission(messages, CONVERSATION_REPLY, {answer})).toBeUndefined();
+  const unavailable = await runTool(createConversationReplyTool(), {answer}, request);
+  expect(unavailable.details.answer).toContain("检索服务暂时不可用");
+
+  const definition = "该指标描述期末余额。";
+  messages.push({...skill, toolCallId: "known-skill", content: [{type: "text", text: definition}],
+    details: {kind: "business_skill_read", status: "ok", name: "余额口径"}});
+  const recovered = await runTool(createConversationReplyTool(), {answer: definition}, request);
+  expect(recovered.details.answer).toBe(definition);
+});

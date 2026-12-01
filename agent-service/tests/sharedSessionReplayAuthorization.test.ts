@@ -145,6 +145,8 @@ describe("共享会话重放只授权事件所属回合", () => {
       const result = await replay(type, false, false, true);
       expect(result.text).not.toContain(protectedText);
       expect(result.text).toContain("HISTORY_PERMISSION_DENIED");
+      expect(result.text).toContain("event: run_terminal");
+      expect(result.text).toContain('"business_tasks":[]');
     });
   }
 });

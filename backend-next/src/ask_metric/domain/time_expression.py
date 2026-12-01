@@ -94,27 +94,23 @@ def parse_time_expression(
         return result
     # 期间限定不改变日历含义；相对年份由服务端确定，不要求模型改写为年份数字。
     value = re.sub(r"(?:期间|之间)$", "", value).strip()
-    relative_range = re.fullmatch(
-        rf"(今年|本年|去年|上年|前年)?({_CALENDAR_MONTH_TOKEN})月(?:末)?\s*"
-        rf"(?:至|到|~|～|-)\s*({_CALENDAR_MONTH_TOKEN})月(?:末)?",
-        value,
-    )
-    if relative_range:
-        relative, first_month, last_month = relative_range.groups()
-        year = (today.year if relative else reference_year or today.year) - {
-            "去年": 1,
-            "上年": 1,
-            "前年": 2,
-        }.get(relative, 0)
-        start = date(year, _parse_calendar_month(first_month), 1)
-        end_month = _parse_calendar_month(last_month)
-        end = date(year, end_month, calendar.monthrange(year, end_month)[1])
-        if start > end:
-            raise SemanticValidationError(["time"], "Time range start is after end")
-        return LogicalTimeRange(start=start, end=end)
     if value in {"latest", "最新", "最近", "最新一期", "最近一期", "当前最新"}:
         return LogicalTimeRange(preset="latest")
     value = re.sub(r"^(?:最近|过去)(?=[\d一二两三四五六七八九十])", "近", value)
+    year_to_cutoff = re.fullmatch(
+        r"(?:(?P<year>\d{4})年|(?P<current>今年|本年)|年)(?:初|以来)\s*(?:截至|至|到)\s*"
+        r"(?P<cutoff>\d{4}[-年]\d{1,2}[-月]\d{1,2}(?:日|号)?)", value,
+    )
+    if year_to_cutoff:
+        cutoff = parse_time_expression(year_to_cutoff["cutoff"], today=today).end
+        if cutoff is None:
+            raise SemanticValidationError(["time"], "Year-to-date range requires a cutoff date")
+        default_year = today.year if year_to_cutoff["current"] else cutoff.year
+        start_year = year_to_cutoff["year"] or default_year
+        start = date(int(start_year), 1, 1)
+        if start > cutoff:
+            raise SemanticValidationError(["time"], "Time range start is after end")
+        return LogicalTimeRange(start=start, end=cutoff)
     year_boundary = re.fullmatch(r"(?:(\d{4})年|(今年|本年|去年|上年|前年)|年)(末|底|初)", value)
     if year_boundary:
         explicit_year, relative, boundary = year_boundary.groups()
@@ -247,18 +243,21 @@ def parse_time_expression(
             raise SemanticValidationError(["time"], "Time range start is after end")
         return LogicalTimeRange(start=start, end=end)
     range_match = re.fullmatch(
-        rf"(?:(\d{{4}})年)?({_CALENDAR_MONTH_TOKEN})月份?(末|底)?\s*"
-        rf"(?:至|到|~|～|-)\s*"
-        rf"(?:(\d{{4}})年)?({_CALENDAR_MONTH_TOKEN})月份?(末|底)?",
+        rf"(?:(?P<year>\d{{4}})年|(?P<relative>今年|本年|去年|上年|前年))?"
+        rf"(?P<start_month>{_CALENDAR_MONTH_TOKEN})月(?P<month_end>末)?\s*"
+        rf"(?:至|到|~|～|-)\s*(?:(?P<end_year>\d{{4}})年)?"
+        rf"(?P<end_month>{_CALENDAR_MONTH_TOKEN})月(?:末)?",
         value,
     )
     if range_match:
-        start_year = int(range_match.group(1) or reference_year or today.year)
-        start_month = _parse_calendar_month(range_match.group(2))
-        end_year = int(range_match.group(4) or start_year)
-        end_month = _parse_calendar_month(range_match.group(5))
+        relative = range_match["relative"]
+        start_year = (today.year - {"去年": 1, "上年": 1, "前年": 2}.get(relative, 0)
+                      if relative else int(range_match["year"] or reference_year or today.year))
+        start_month = _parse_calendar_month(range_match["start_month"])
+        end_year = int(range_match["end_year"] or start_year)
+        end_month = _parse_calendar_month(range_match["end_month"])
         start = date(start_year, start_month, calendar.monthrange(start_year, start_month)[1]
-                     if range_match.group(3) else 1)
+                     if range_match["month_end"] else 1)
         end = date(end_year, end_month, calendar.monthrange(end_year, end_month)[1])
         if start > end:
             raise SemanticValidationError(["time"], "Time range start is after end")

@@ -100,6 +100,12 @@ function targetBarrier(message: AgentMessage): boolean {
   );
 }
 
+function targetScopeAvailable(request: AskMetricRequestContext, target: InquiryTargetSnapshot) {
+  const {codes, scope} = target.organizations;
+  return scopeAvailable(request, scope?.kind === "authorized_cohort" && scope.exclude_codes
+    ? [...codes, ...scope.exclude_codes] : codes);
+}
+
 /** 按完整用户轮检查屏障；原生分支回执是目标来源，查询及报告的对象集合不参与继承。 */
 export async function freezeInquiryTargetContext(
   lane: Pick<AgentLane, "findEntries">,
@@ -125,7 +131,7 @@ export async function freezeInquiryTargetContext(
         if (targetBarrier(message)) return { version: 1, time_contract: 2 };
         if (candidate) {
           // 最新声明不可访问时停止，不以更早有权目标替代本轮基线。
-          return (await scopeAvailable(request, candidate.organizations.codes))
+          return (await targetScopeAvailable(request, candidate))
             ? { version: 1, time_contract: 2, baseline: candidate }
             : { version: 1, time_contract: 2 };
         }
@@ -158,9 +164,9 @@ export async function inquiryTargetReference(
   const candidate =
     currentInquiryTarget(messages, request.operationId) ?? request.inquiryTargetContext.baseline;
   const target =
-    candidate && (await scopeAvailable(request, candidate.organizations.codes)) ? candidate : null;
+    candidate && (await targetScopeAvailable(request, candidate)) ? candidate : null;
   const previous = request.inquiryTargetContext.baseline;
-  const previousQuestion = previous && (await scopeAvailable(request, previous.organizations.codes))
+  const previousQuestion = previous && (await targetScopeAvailable(request, previous))
     ? previous.analysisQuestion ?? previous.sourceQuestion
     : "";
   restoreAnalysisDiscovery(request, currentTurnMessages(messages).flatMap((message): unknown[] =>

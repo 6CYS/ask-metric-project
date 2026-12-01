@@ -49,6 +49,11 @@ FILE_FIELDS = {
     "semantic_config_path",
     "model_secret_env_path",
 }
+SENSITIVE_FIELDS = {
+    "app_database_url", "query_database_url", "metric_catalog_database_url",
+    "org_catalog_database_url", "jwt_secret", "sm2_private_key", "model_admin_token",
+    "trusted_proxy_token", "model_chat_api_key", "model_embedding_api_key", "model_rerank_api_key",
+}
 
 
 class BootstrapSettings(BaseSettings):
@@ -248,28 +253,21 @@ def validate_resources(settings: Settings) -> None:
         raise ConfigCenterError("Nacos 模型、提示词或语义配置校验失败") from None
 
 
-def validate_sensitive_fields(values: dict, model, key) -> None:
-    from ask_metric.core.config_crypto import is_encrypted_config_value
-
-    sensitive = {
-        "app_database_url",
-        "query_database_url",
-        "metric_catalog_database_url",
-        "org_catalog_database_url",
-        "jwt_secret",
-        "sm2_private_key",
-        "model_admin_token",
-        "trusted_proxy_token",
-        "model_chat_api_key",
-        "model_embedding_api_key",
-        "model_rerank_api_key",
+def sensitive_config_fields(values: dict, model) -> set[str]:
+    sensitive = SENSITIVE_FIELDS | {
+        name.lower() for name in _model_references(model, keys_only=True)
     }
-    sensitive.update(value.lower() for value in _model_references(model, keys_only=True))
     # 数据库模式的模型引用启动后才可读取；安全文档中自定义 MODEL_* 引用同样必须为密文。
     sensitive.update(name for name in values
                      if name not in Settings.model_fields
                      and re.fullmatch(r"model_[a-z0-9_]+", name))
-    for name in sensitive:
+    return sensitive
+
+
+def validate_sensitive_fields(values: dict, model, key) -> None:
+    from ask_metric.core.config_crypto import is_encrypted_config_value
+
+    for name in sensitive_config_fields(values, model):
         value = values.get(name)
         if value:
             if not is_encrypted_config_value(value):

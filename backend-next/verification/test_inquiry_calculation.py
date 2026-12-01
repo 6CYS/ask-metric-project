@@ -218,3 +218,17 @@ def test_revoked_source_permission_is_propagated_without_calculating():
         calculate_analysis_results(service, actor, request, "forbidden")
     assert error.value.status_code == 403
     assert not saved
+
+
+def test_report_can_render_a_temporal_change_from_an_authorized_difference():
+    service, actor, request, _, _ = setup_comparison(
+        unit="元", encoding=None, current="97", base="100",
+    )
+    result = calculate_analysis_results(service, actor, request, "explicit-difference")
+    atom = result["evidence_items"][0]
+    body = "较前期{{" + atom["ref"] + "|change}}。"
+    report = compose_analysis_report(service, actor, AnalysisReportRequest(
+        run_refs=request.run_refs, summary=body, explicit_comparison_values=True,
+        calculation_refs=[CalculationReference(**result["calculation_ref"])],
+    ))
+    assert report["report"]["summary"] == "较前期减少3.00元。"

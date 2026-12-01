@@ -79,6 +79,7 @@ const statusLabels: Record<string, string> = {
   ratio_unavailable: "分母为零，比例不可用",
   current_missing: "当前期数据缺失",
   base_missing: "基期数据缺失",
+  unconfirmed: "期间数据未能完整核实",
   base_zero: "基期为零，变化率不可用",
 }
 const statusDefinitions = computed(() => {
@@ -88,7 +89,8 @@ const statusDefinitions = computed(() => {
   const values = "left_org" in sample || "right_org" in sample
     ? ["ok", "ratio_unavailable"]
     : "current_value" in sample || "base_value" in sample
-      ? ["ok", "current_missing", "base_missing", "base_zero"]
+      ? ["ok", "current_missing", "base_missing", "base_zero",
+          ...(rows.some(row => row.status === "unconfirmed") ? ["unconfirmed"] : [])]
       : [...new Set(rows.map((row) => String(row.status)).filter((value) => value in statusLabels))]
   return values.map((value) => ({ value, label: statusLabels[value] }))
 })
@@ -188,6 +190,18 @@ function reportLabel(key: "summary" | "data" | "analysis", fallback: string) {
   return analysisReport.value?.labels?.[key] ?? fallback
 }
 const resultRows = computed(() => response.value.result?.table?.rows ?? [])
+const ambiguousOrgNames = computed(() => {
+  const firstCode = new Map<string, string>()
+  const names = new Set<string>()
+  for (const row of resultRows.value) {
+    const name = getResultCellValue(row, "org_name")
+    const code = getResultCellValue(row, "org_code")
+    if (typeof name !== "string" || !name || typeof code !== "string" || !code) continue
+    if (firstCode.has(name) && firstCode.get(name) !== code) names.add(name)
+    else firstCode.set(name, code)
+  }
+  return names
+})
 const visibleResultColumns = computed(() => getVisibleResultColumns(
   response.value.result?.table?.columns ?? [],
   resultRows.value,
@@ -230,8 +244,17 @@ function selectResultView(view: ResultView) {
   isDataDetailsOpen.value = view === "table"
 }
 
+function shouldTruncateCell(column: string, row: Record<string, unknown>) {
+  return shouldTruncateResultColumn(column)
+    && (column !== "org_name" || !ambiguousOrgNames.value.has(String(getResultCellValue(row, column))))
+}
+
 function formatCell(value: unknown, column: string, row: Record<string, unknown>) {
   if (value === null || value === undefined || value === "") return "-"
+  if (column === "org_name" && typeof value === "string" && ambiguousOrgNames.value.has(value)) {
+    const code = getResultCellValue(row, "org_code")
+    if (typeof code === "string" && code) return `${value}（${code}）`
+  }
   if (column === "status" && typeof value === "string" && statusLabels[value]) {
     return statusLabels[value]
   }
@@ -315,7 +338,7 @@ async function copyAnswer() {
         </div>
         <div class="min-w-0 max-w-full">
           <div class="max-h-[30rem] w-full min-w-0 max-w-full overflow-auto overscroll-x-contain">
-            <table class="w-full min-w-max text-sm"><thead><tr class="border-b bg-muted/50"><th v-for="column in resultColumns" :key="column" class="sticky top-0 z-10 h-9 bg-muted/95 px-3 font-medium whitespace-nowrap backdrop-blur-sm" :class="[getResultColumnClass(column), getResultColumnAlignClass(column)]">{{ getResultColumnLabel(column) }}</th></tr></thead><tbody><tr v-for="(row, rowIndex) in paginatedResultRows" :key="(resultPage - 1) * resultPageSize + rowIndex" class="border-b last:border-b-0 hover:bg-muted/40"><td v-for="column in resultColumns" :key="column" class="px-3 py-2.5 align-top whitespace-nowrap" :class="[getResultColumnClass(column), getResultColumnAlignClass(column)]"><BaseBadge v-if="column === 'status' && getResultCellValue(row, column)" variant="outline" class="max-w-full"><BaseTooltip :content="String(formatCell(getResultCellValue(row, column), column, row))"><span tabindex="0" class="block truncate">{{ formatCell(getResultCellValue(row, column), column, row) }}</span></BaseTooltip></BaseBadge><!-- 显示值可能附带口径说明；允许完整换行，避免固定列宽下溢出到相邻列。 --><BaseTooltip v-else :content="shouldTruncateResultColumn(column) ? String(formatCell(getResultCellValue(row, column), column, row)) : undefined"><span tabindex="0" class="block" :class="shouldTruncateResultColumn(column) ? 'truncate' : 'whitespace-normal break-words [overflow-wrap:anywhere]'">{{ formatCell(getResultCellValue(row, column), column, row) }}</span></BaseTooltip></td></tr></tbody></table>
+            <table class="w-full min-w-max text-sm"><thead><tr class="border-b bg-muted/50"><th v-for="column in resultColumns" :key="column" class="sticky top-0 z-10 h-9 bg-muted/95 px-3 font-medium whitespace-nowrap backdrop-blur-sm" :class="[getResultColumnClass(column), getResultColumnAlignClass(column)]">{{ getResultColumnLabel(column) }}</th></tr></thead><tbody><tr v-for="(row, rowIndex) in paginatedResultRows" :key="(resultPage - 1) * resultPageSize + rowIndex" class="border-b last:border-b-0 hover:bg-muted/40"><td v-for="column in resultColumns" :key="column" class="px-3 py-2.5 align-top whitespace-nowrap" :class="[getResultColumnClass(column), getResultColumnAlignClass(column)]"><BaseBadge v-if="column === 'status' && getResultCellValue(row, column)" variant="outline" class="max-w-full"><BaseTooltip :content="String(formatCell(getResultCellValue(row, column), column, row))"><span tabindex="0" class="block truncate">{{ formatCell(getResultCellValue(row, column), column, row) }}</span></BaseTooltip></BaseBadge><!-- 显示值可能附带口径说明；允许完整换行，避免固定列宽下溢出到相邻列。 --><BaseTooltip v-else :content="shouldTruncateCell(column, row) ? String(formatCell(getResultCellValue(row, column), column, row)) : undefined"><span tabindex="0" class="block" :class="shouldTruncateCell(column, row) ? 'truncate' : 'whitespace-normal break-words [overflow-wrap:anywhere]'">{{ formatCell(getResultCellValue(row, column), column, row) }}</span></BaseTooltip></td></tr></tbody></table>
           </div>
           <div v-if="resultRowCount > RESULT_PAGE_SIZE_OPTIONS[0]" class="border-t border-border/70">
             <div class="flex justify-end px-3 pt-2">

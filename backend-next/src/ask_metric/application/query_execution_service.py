@@ -158,10 +158,16 @@ class QueryExecutionApplicationService:
                 row["metric_code"]: str(row["stat_date"]) for row in fetched_rows
                 if row.get("rank_data_conflict")
             }
+            # SQL 的多取一行业务记录用于判断截断；冲突记录同样占用 LIMIT，排名元数据不占用。
+            business_rows = [row for row in fetched_rows if not row.get("rank_metadata")]
+            truncated = (plan.shape.value != "metric_ranking"
+                         and len(business_rows) > self.planner.max_limit)
+            if truncated:
+                business_rows = business_rows[:self.planner.max_limit]
             fact_conflicts = [
                 {key: row[key] for key in ("metric_code", "org_code", "org_name", "stat_date")
                  if key in row}
-                for row in fetched_rows if row.get("fact_conflict")
+                for row in business_rows if row.get("fact_conflict")
             ]
             ranking_evidence = []
             if not scope_gap and plan.shape.value in {"metric_ranking", "metric_rank_position"}:
@@ -202,27 +208,19 @@ class QueryExecutionApplicationService:
                         } if plan.shape.value == "metric_rank_position" else {}),
                     })
             # 内部完整性列用于校验与证据，不成为用户指标或可计算事实。
-            blocked_period_pairs = {
-                (row["metric_code"], row.get("org_code") or row.get("org_name"))
-                for row in fact_conflicts
-            } if plan.shape.value == "metric_period_compare" else set()
-            fetched_rows = [
+            visible_rows = [
                 {key: value for key, value in row.items() if key not in {
                     "rank_population", "rank_data_conflict", "rank_metadata", "fact_conflict",
                 } and (key != "rank" or not scope_gap)}
-                for row in fetched_rows if not row.get("rank_metadata")
-                and not row.get("fact_conflict") and row.get("metric_code") not in ranking_conflicts
-                and (row.get("metric_code"), row.get("org_code") or row.get("org_name"))
-                not in blocked_period_pairs
+                for row in business_rows
+                if not row.get("fact_conflict") and row.get("metric_code") not in ranking_conflicts
             ]
-            truncated = (
-                plan.shape.value != "metric_ranking" and len(fetched_rows) > self.planner.max_limit
-            )
-            visible_rows = fetched_rows[: self.planner.max_limit] if truncated else fetched_rows
             if self.result_enricher is not None:
                 visible_rows = self.result_enricher.enrich(visible_rows)
             formatting_started = perf_counter()
-            rows, comparisons = process_query_result(plan, visible_rows, conflicts=fact_conflicts)
+            rows, comparisons = process_query_result(
+                plan, visible_rows, conflicts=fact_conflicts, truncated=truncated,
+            )
             timings_ms["result_formatting_ms"] = _elapsed_ms(formatting_started)
         except ApplicationError as exc:
             result = QueryExecutionResult(

@@ -15,7 +15,12 @@ from ask_metric.core.config_crypto import (
     encrypt_config_value,
     load_config_sm4_key,
 )
-from ask_metric.infrastructure.config_center.bootstrap import FILE_FIELDS, NODE_FIELDS
+from ask_metric.infrastructure.config_center.bootstrap import (
+    FILE_FIELDS,
+    NODE_FIELDS,
+    SENSITIVE_FIELDS,
+    sensitive_config_fields,
+)
 from ask_metric.infrastructure.config_center.nacos import (
     AGENT_RUNTIME_DATA_ID,
     AGENT_SECURITY_DATA_ID,
@@ -32,17 +37,7 @@ from ask_metric.infrastructure.config_center.nacos import (
 from ask_metric.infrastructure.model.configuration import ModelRuntimeConfig, PromptRuntimeConfig
 from ask_metric.infrastructure.semantic.configuration import SemanticConfig
 
-SENSITIVE = {
-    "app_database_url",
-    "query_database_url",
-    "metric_catalog_database_url",
-    "org_catalog_database_url",
-    "jwt_secret",
-    "sm2_private_key",
-    "model_admin_token",
-    "trusted_proxy_token",
-}
-SECURITY = SENSITIVE | {
+SECURITY = SENSITIVE_FIELDS | {
     "sso_enabled",
     "sso_user_info_url",
     "sso_timeout_seconds",
@@ -118,11 +113,7 @@ def export_configs(
         for v in (endpoint.base_url_env, endpoint.api_key_env)
         if v
     }
-    secret_refs = {
-        e.api_key_env.lower()
-        for e in (model.models.chat, model.models.embedding, model.models.reranker)
-        if e.api_key_env
-    }
+    encrypted_fields = sensitive_config_fields(values, model)
     for data_id in (RUNTIME_DATA_ID, DATASOURCE_DATA_ID, SECURITY_DATA_ID):
         docs[data_id] = {}
     retired = []
@@ -136,7 +127,7 @@ def export_configs(
         if name not in Settings.model_fields and name not in refs:
             retired.append(name)
             continue
-        if name in SENSITIVE or name in secret_refs:
+        if name in encrypted_fields:
             value = encrypt_config_value(decrypt_config_value(value, key), key)
         target = (
             SECURITY_DATA_ID
