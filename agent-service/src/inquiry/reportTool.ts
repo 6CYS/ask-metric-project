@@ -1,6 +1,6 @@
 import type { AnswerStreamPreview } from "../answerStream.js";
 import { selectReportSources } from "../analysis/reportSources.js";
-import { inquiryBatchGaps, inquirySourceGaps, markPartialAnalysisReport } from "../tools/partialAnalysis.js";
+import { emptyCurrentRun, inquiryBatchGaps, inquirySourceGaps, markPartialAnalysisReport } from "../tools/partialAnalysis.js";
 import { Type, type Static } from "@earendil-works/pi-ai";
 import type { AgentHarnessTool, AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AskMetricRequestContext } from "../requestContext.js";
@@ -148,7 +148,7 @@ export function createInquiryReportTool(): AgentHarnessTool<
 async function prepareInquiryReport(
   input: Static<typeof parameters>,
   request: AskMetricRequestContext,
-  options: { fallback?: boolean; preview?: boolean } = {},
+  options: { fallback?: boolean; preview?: boolean; emptyDraftRun?: string | undefined } = {},
 ) {
   const { fallback = false, preview = false } = options;
   if (!input.body?.trim() && !input.report)
@@ -186,7 +186,8 @@ async function prepareInquiryReport(
     ? currentInquiryTarget(messages, request.operationId)
     : undefined;
   const targetCoverage = target ? inquiryTargetCoverage(messages, target) : undefined;
-  if (targetCoverage && !targetCoverage.complete && !fallback)
+  // 未查询的已知机构仍可补查；无法解析的机构只说明缺口，不要求重复取数。
+  if (targetCoverage?.missing_queries.length && !fallback)
     throw new BackendApiError(
       422,
       "主目标尚有机构或期间未完成查询，请按target_coverage补足缺少部分；已完成的查询不必重复。",
@@ -231,13 +232,22 @@ async function prepareInquiryReport(
       choice.run_refs.every((ref) => available.some((item) => item.evidence.run_ref === ref)) &&
       choice.selection.evidence_refs.every((ref) => known.has(ref)),
   }));
-  if (unknownDraftRefs.length && (!fallback || unknownDraftRefs.length === refs.length))
-    throw new BackendApiError(
-      422,
-      "正文或图表包含不属于本轮成功来源的原子，请使用回执中的真实引用。",
-      "ANALYSIS_REPORT_REFERENCE",
-      { reason: "unknown_draft_reference" },
-    );
+  if (unknownDraftRefs.length) {
+    const emptyRun = available.length === 1 && !calculations.length
+      ? emptyCurrentRun(available[0]!.evidence, request.operationId) : undefined;
+    const allUnknown = unknownDraftRefs.length === refs.length;
+    if (!fallback || (allUnknown && (!emptyRun || emptyRun !== options.emptyDraftRun))) {
+      throw new BackendApiError(
+        422,
+        "正文或图表包含不属于本轮成功来源的原子，请使用回执中的真实引用。",
+        "ANALYSIS_REPORT_REFERENCE",
+        {
+          reason: !allUnknown || (!fallback && emptyRun) ? "unknown_draft_reference" : "no_verified_draft_reference",
+          ...(!fallback && allUnknown && emptyRun ? {empty_draft_run_ref: emptyRun} : {}),
+        },
+      );
+    }
+  }
   // 无效选图只影响自身；有效图独有的来源仍必须进入最终后端鉴权。
   // 全部已读取来源只有缺数原子时，可直接说明缺数；不能因此自动带入旧金额。
   const gapRefs =
@@ -360,9 +370,12 @@ async function prepareInquiryReport(
       ...[...referenced].filter((ref) => !historyAtoms.has(ref) && !covered.has(ref)),
     );
   }
+  const sourceGaps = inquirySourceGaps(usable);
+  const unresolved = target?.organizations.unresolved_names;
+  const hasScopeNotice = usable.some(({evidence}) => Boolean((evidence as {unresolved_org_notice?: string}).unresolved_org_notice));
   const planningGaps = [
-    ...inquiryBatchGaps(messages, request.operationId),
-    ...inquirySourceGaps(usable),
+    ...inquiryBatchGaps(messages, request.operationId), ...sourceGaps,
+    ...(!hasScopeNotice && unresolved?.length ? [`${unresolved.join("、")}的机构身份或权限尚无法确认，本轮仅查询已确认机构。`] : []),
     ...(request.businessSkillUnavailable ? [
       "业务 Skill 暂不可用，已按正式指标和查询证据作答，依赖该方法的结论待核对。",
     ] : []),
@@ -594,6 +607,7 @@ export async function executeInquiryReport(
   request: AskMetricRequestContext,
   signal?: AbortSignal,
   fallback = false,
+  emptyDraftRun?: string,
 ) {
   try {
     const {
@@ -606,7 +620,7 @@ export async function executeInquiryReport(
       runRefs,
       targetCoverage,
       reportPlan,
-    } = await prepareInquiryReport(input, request, { fallback });
+    } = await prepareInquiryReport(input, request, { fallback, emptyDraftRun });
     if (fallback) delete payload.value_formats;
     let details = await request.backend.analysisReport(
       fallback
@@ -678,7 +692,7 @@ export async function executeInquiryReport(
     const notice = [...chartNotices].join("\n\n");
     const report = details.report as Record<string, unknown>;
     const gaps = Array.isArray(details.gaps) ? Array.from<unknown>(details.gaps) : [];
-    if (targetCoverage && !targetCoverage.complete) {
+    if (targetCoverage?.missing_queries.length) {
       const missing = targetCoverage.missing_queries.map(({ org_name, time }) => {
         const period =
           time.date_selection === "latest_snapshot"
@@ -767,7 +781,9 @@ export async function executeInquiryReport(
           error.code === "ANALYSIS_REPORT_REFERENCE" &&
           typeof error.details === "object" && error.details !== null &&
           "reason" in error.details && error.details.reason === "unknown_draft_reference"
-          ? { draft_reference_error: true } : {}),
+          ? { draft_reference_error: true,
+              ...("empty_draft_run_ref" in error.details && typeof error.details.empty_draft_run_ref === "string"
+                ? {empty_draft_run_ref: error.details.empty_draft_run_ref} : {}) } : {}),
         error_code:
           error instanceof BackendApiError
             ? (error.code ?? "INQUIRY_REPORT_FAILED")

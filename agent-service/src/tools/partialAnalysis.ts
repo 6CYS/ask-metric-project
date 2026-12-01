@@ -17,48 +17,70 @@ const evidenceErrors = new Set(["ANALYSIS_REPORT_EVIDENCE", "ANALYSIS_REPORT_REF
   "ANALYSIS_REPORT_COVERAGE", "ANALYSIS_RUN_NOT_FOUND", "ANALYSIS_FORBIDDEN"]);
 
 export function inquiryBatchGaps(messages: readonly AgentMessage[], operationId: string): string[] {
-  const failed = new Map<string, string[]>();
-  for (const message of currentTurnMessages([...messages])) {
-    if (message.role !== "toolResult" || !["metric_query", "topic_query"].includes(message.toolName))
-      continue;
+  const failed = new Map<string, Map<string, string>>();
+  for (const message of currentTurnMessages(messages)) {
+    if (message.role !== "toolResult" || !["metric_query", "topic_query"].includes(message.toolName)) continue;
     for (const evidence of businessEvidences(message.details)) {
       const result = evidence as {
-        status?: string; execution_turn_id?: string; query_key?: string;
+        status?: string; complete?: boolean; execution_turn_id?: string; query_key?: string;
         requested_metric_codes?: string[]; requested_metric_names?: string[];
+        batch_metric_keys?: Record<string, string>;
       };
       if (result.execution_turn_id !== operationId || !result.query_key) continue;
-      if (result.status === "succeeded") failed.delete(result.query_key);
-      if (result.status === "failed")
-        failed.set(result.query_key, result.requested_metric_names?.length
-          ? result.requested_metric_names : result.requested_metric_codes ?? []);
+      if (result.status === "failed") {
+        const codes = result.requested_metric_codes ?? result.requested_metric_names ?? [];
+        failed.set(result.query_key, new Map(codes.map((code, i) => [
+          result.batch_metric_keys?.[code] ?? code, result.requested_metric_names?.[i] ?? code,
+        ])));
+      } else if (result.status === "succeeded" && result.complete !== false) {
+        // 旧回执只认可完全相同的批次，新回执可逐项核销跨批重查。
+        failed.delete(result.query_key);
+        for (const key of Object.values(result.batch_metric_keys ?? {}))
+          for (const metrics of failed.values()) metrics.delete(key);
+      }
     }
   }
-  const names = [...new Set([...failed.values()].flat())];
+  const names = [...new Set([...failed.values()].flatMap(metrics => [...metrics.values()]))];
   return names.length ? [`${names.join("、")}的查询未完成，暂无法确认这些指标的结果。`] : [];
 }
 
 /** 普通报告与模型失败恢复均须披露实际来源中未查询的目标。 */
 export function inquirySourceGaps(sources: readonly EvidenceReference[]): string[] {
   const missing = new Set<string>();
-  const scope = new Set<string>();
+  const gaps = new Set<string>();
+  const rebound = new Set<string>();
   const checked = new Set<string>();
   const receipts = sources.filter(({evidence}) => evidence.kind === "analysis_evidence" && evidence.status === "succeeded")
     .map(({evidence}) => evidence as InquiryEvidence);
-  const affected = new Set(receipts.flatMap(receipt => receipt.unavailable_target_metric_codes ?? []));
+  const affected = new Set(receipts.flatMap(receipt => [
+    ...(receipt.unavailable_target_metric_codes ?? []), ...(receipt.catalog_service_metric_codes ?? []),
+  ]));
   for (const result of receipts.reverse()) {
-    if (result.unresolved_org_notice) scope.add(result.unresolved_org_notice);
+    if (result.unresolved_org_notice) gaps.add(result.unresolved_org_notice);
     const date = result.inquiry_date;
     const orgs = result.inquiry_scope?.codes ?? [];
     const verifiedScope = !!(result.execution_turn_id && date && orgs.length);
-    const coordinate = (code: string, org: string) => JSON.stringify([
-      result.execution_turn_id, code, org, date?.date_selection, date?.start, date?.end,
-      date?.anchor_date, [...(date?.dates ?? [])].sort(),
-    ]);
+    const period = [date?.date_selection, date?.start, date?.end, date?.anchor_date, [...(date?.dates ?? [])].sort()];
+    const coordinate = (code: string, org: string) => JSON.stringify([result.execution_turn_id, code, org, period]);
+    const covered = (code: string) => verifiedScope && orgs.every(org => checked.has(coordinate(code, org)));
+    // 只有旧回执缺少指标码时才沿用同轮同目标的重新绑定；不拆文案推断身份。
+    const target = result.inquiry_target?.target_ref;
+    const targetKey = target && result.execution_turn_id
+      ? JSON.stringify([result.execution_turn_id, target, [...orgs].sort(), period]) : undefined;
+    const reboundTarget = !!targetKey && rebound.has(targetKey);
     for (const [index, label] of (result.unavailable_target_metrics ?? []).entries()) {
       const code = result.unavailable_target_metric_codes?.[index];
-      // 旧回执只有名称时保留缺口，不能靠拆分文案猜测指标身份。
-      if (!code || !verifiedScope || !orgs.every(org => checked.has(coordinate(code, org)))) missing.add(label);
+      if (!(code ? covered(code) : reboundTarget)) missing.add(label);
     }
+    if (result.catalog_service_notice) {
+      const codes = result.catalog_service_metric_codes ?? [];
+      const pending = codes.filter(code => !covered(code));
+      if (codes.length ? pending.length > 0 : !reboundTarget) {
+        gaps.add(pending.length === codes.length ? result.catalog_service_notice
+          : `指标目录服务暂时不可用，本轮仍未能核验${pending.join("、")}的绑定，相关数值尚未查询。`);
+      }
+    }
+    if (targetKey) rebound.add(targetKey);
     if (!affected.size || !verifiedScope) continue;
     for (const {code} of result.metric_descriptors ?? []) {
       if (!affected.has(code)) continue;
@@ -71,10 +93,17 @@ export function inquirySourceGaps(sources: readonly EvidenceReference[]): string
       }
     }
   }
-  return [
-    ...(scope.size ? [[...scope].join(" ")] : []),
-    ...(missing.size ? [`指标${[...missing].join("、")}的正式目录引用不可用，本轮未查这些指标。`] : []),
-  ];
+  if (missing.size) gaps.add(`指标${[...missing].join("、")}的正式目录引用不可用，本轮未查这些指标。`);
+  return [...gaps];
+}
+
+/** 只有本轮明确签发的空运行能在没有有效草稿引用时单独交付缺口。 */
+export function emptyCurrentRun(evidence: EvidenceReference["evidence"], operationId: string): string | undefined {
+  const source = evidence as Partial<AnalysisEvidence>;
+  return source.kind === "analysis_evidence" && source.status === "succeeded" &&
+    source.execution_turn_id === operationId && !source.inquiry_scope_role &&
+    !source.rows?.length && !evidence.row_count && Array.isArray(source.evidence_items) &&
+    source.evidence_items.every(atom => atom.type === "gap") ? source.run_ref : undefined;
 }
 
 /** 同一回合未解决的证据错误不能通过丢弃原请求、重新选择事实来转成成功。 */
@@ -140,7 +169,13 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
       try {
         const messages = await request.turnMessages?.() ?? [];
         if (hasUnresolvedReportEvidenceError(messages)) throw new Error("REPORT_EVIDENCE_UNRESOLVED");
+        const emptyRun = currentTurnMessages(messages).flatMap(message => {
+          if (message.role !== "toolResult" || message.toolName !== "analysis_answer") return [];
+          const ref = (message.details as {empty_draft_run_ref?: unknown} | undefined)?.empty_draft_run_ref;
+          return typeof ref === "string" ? [ref] : [];
+        }).at(-1);
         const sources = (await request.answerEvidence?.() ?? []).filter(item => item.evidence.status === "succeeded"
+          && (!emptyRun || emptyCurrentRun(item.evidence, request.operationId) === emptyRun)
           && ["business_overview", "analysis_evidence"].includes(item.evidence.kind)
           && (request.executionFlow !== "inquiry_v1" || item.evidence.kind === "analysis_evidence"
             && isCurrentAnalysisEvidence(item.evidence, request.operationId)));

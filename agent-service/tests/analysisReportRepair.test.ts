@@ -247,6 +247,43 @@ describe("inquiry 报告修正保留真实来源和失败原因", () => {
     expect(JSON.stringify(partial)).not.toContain("让我调用");
   });
 
+  it.each([false, true])("再次提交未知引用时，正常回答入口以原空运行重建（含缺数引用=%s）", async gap => {
+    const test = setup();
+    if (gap) {
+      const current = await test.request.answerEvidence!();
+      test.request.answerEvidence = () => Promise.resolve(current.map(item => ({
+        ...item, evidence:{...item.evidence, evidence_items:[{ref:"run-1.g1", type:"gap"}]},
+      })));
+    }
+    const draft = {body:"{{unknown.fact}}"};
+    test.remember(await runTool(createInquiryAnswerTool(), draft, test.request));
+    const result: unknown = await runTool(createInquiryAnswerTool(), draft, test.request);
+    expect(result).toMatchObject({details:{status:"succeeded"}});
+    expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({run_refs:["run-1"], summary:"", fallback:true});
+    expect(JSON.stringify(test.analysisReport.mock.calls)).not.toContain("unknown.fact");
+  });
+
+  it("空运行的草稿修正不能把后来取得的其他运行替换进报告", async () => {
+    const test = setup();
+    const original = await test.request.answerEvidence!();
+    const rejected: unknown = await runTool(createInquiryReportTool(), {body:"{{unknown.fact}}"}, test.request);
+    test.remember(rejected);
+    test.request.answerEvidence = () => Promise.resolve([...original, {ref:"e2",evidence:{
+      kind:"analysis_evidence", status:"succeeded", execution_turn_id:"op-1",
+      ...{run_ref:"other",evidence_items:[{ref:"other.f1",type:"fact",value:"100"}]},
+    }}]);
+    await runTool(createPartialAnalysisTool(), {reason:"corrections_exhausted"}, test.request);
+    expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({run_refs:["run-1"],summary:"",fallback:true});
+
+    const other = setup();
+    other.request.answerEvidence = async () => (await test.request.answerEvidence!()).slice(1);
+    const unbound: unknown = await runTool(createInquiryReportTool(), {body:"{{unknown.fact}}"}, other.request);
+    other.remember(unbound);
+    const blocked: unknown = await runTool(createPartialAnalysisTool(), {reason:"corrections_exhausted"}, other.request);
+    expect(blocked).toMatchObject({details:{status:"failed"}});
+    expect(other.analysisReport).not.toHaveBeenCalled();
+  });
+
   it.each([401, 403])("权限错误 %s 直接传播，不因过程文案或旧失败触发恢复", async (status) => {
     const test = setup();
     test.remember({

@@ -49,6 +49,8 @@ FILE_FIELDS = {
     "semantic_config_path",
     "model_secret_env_path",
 }
+# 机构映射影响账号的授权范围，仅接受安全文档中的声明。
+SECURITY_ONLY_FIELDS = {"sso_org_code_mapping"}
 SENSITIVE_FIELDS = {
     "app_database_url", "query_database_url", "metric_catalog_database_url",
     "org_catalog_database_url", "jwt_secret", "sm2_private_key", "model_admin_token",
@@ -174,6 +176,10 @@ def merge_business_documents(store, model, *, database_configuration: bool = Fal
     for data_id in (RUNTIME_DATA_ID, DATASOURCE_DATA_ID, SECURITY_DATA_ID):
         for name, value in store.read_json(data_id).items():
             name = name.lower()
+            if name in SECURITY_ONLY_FIELDS and data_id != SECURITY_DATA_ID:
+                raise ConfigCenterError(
+                    f"请从 {data_id} 移除字段 {name}，该字段只能在 {SECURITY_DATA_ID} 设置"
+                )
             if name in merged:
                 raise ConfigCenterError(f"配置字段重复：{name}")
             if name in FILE_FIELDS or name.startswith("ask_metric_config_sm4_key"):

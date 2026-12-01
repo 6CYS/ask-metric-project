@@ -12,6 +12,11 @@ from ask_metric.infrastructure.db.models import AppUser, OrgTerm
 from ask_metric.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 
 
+class UserDisabledError(ApplicationError):
+    def __init__(self) -> None:
+        super().__init__("AUTH_USER_DISABLED", "账号已被禁用，请联系管理员", status_code=401)
+
+
 @dataclass(frozen=True)
 class ExternalUserProfile:
     source_system: str
@@ -77,6 +82,9 @@ class IntegrationIdentityService:
                     status_code=400,
                 )
             user = uow.users.get(user_id)
+            # 上游确认身份及机构，本地账号的启停仍由问数系统管理。
+            if user is not None and not user.enabled:
+                raise UserDisabledError()
             if user is not None and login_code is None:
                 desired_username = user.username
             username_owner = uow.users.get_by_username(desired_username)
@@ -106,7 +114,6 @@ class IntegrationIdentityService:
                     user.username = login_code
                 user.display_name = profile.user_name
                 user.org_code = org_code
-                user.enabled = True
             uow.commit()
 
         return ActorContext(

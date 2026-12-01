@@ -233,6 +233,7 @@ def _copy_backend_runtime(target: Path) -> None:
     backend = PROJECT_ROOT / "backend-next"
     for directory in ("config", "alembic_goldendb", "scripts"):
         _copy_tree(backend / directory, target / directory)
+    shutil.copy2(PROJECT_ROOT / "agent-service/config/inquiry-topics.json", target / "config")
     for filename in ("alembic-goldendb.ini", "README.md"):
         shutil.copy2(backend / filename, target / filename)
 

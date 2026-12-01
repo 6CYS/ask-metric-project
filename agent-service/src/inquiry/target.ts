@@ -340,6 +340,7 @@ export function inquiryTargetCoverage(
       for (const code of codes) covered.add(code);
     }
   }
+  const unresolved = target.organizations.unresolved_names ?? [];
   const missingIndexes = target.organizations.codes.flatMap((code, index) =>
     covered.has(code) ? [] : [index],
   );
@@ -348,7 +349,7 @@ export function inquiryTargetCoverage(
     requested_time: target.time,
     covered_org_codes: target.organizations.codes.filter((code) => covered.has(code)),
     missing_org_codes: missingIndexes.map((index) => target.organizations.codes[index]!),
-    missing_org_names: missingIndexes.map((index) => target.organizations.names[index]!),
+    missing_org_names: [...new Set([...missingIndexes.map((index) => target.organizations.names[index]!), ...unresolved])],
     missing_queries: missingIndexes.map((index) => {
       const code = target.organizations.codes[index]!;
       const dates = targetDates?.filter((day) => !coveredDates.get(code)?.has(day));
@@ -360,7 +361,7 @@ export function inquiryTargetCoverage(
           : target.time,
       };
     }),
-    complete: missingIndexes.length === 0,
+    complete: missingIndexes.length === 0 && unresolved.length === 0,
   };
 }
 
@@ -475,23 +476,31 @@ export async function resolveInquiryTarget(
         undefined, {status: "needs_confirmation", unresolved_names: exclusions.unresolved_names});
     excludeCodes = exclusions.codes;
   }
+  const priorPending = prior?.unresolved_names ?? [];
+  // 同轮目标固定；下一轮沿用时同时重验未决名称，允许目录恢复后补全原对象。
+  const recheckPending = !selection && base?.operationId !== context.operationId && priorPending.length > 0;
   const allBanks = selection ? selection.scope === "all_banks" : prior?.scope?.kind === "authorized_cohort";
+  const names = selection?.names ?? (prior && recheckPending ? [...new Set([...prior.codes, ...priorPending])] : prior?.codes);
   const selected = excludeCodes?.length
     ? await context.resolveOrganizations("all_banks", undefined, excludeCodes)
-    : await context.resolveOrganizations(allBanks ? "all_banks" : "named", allBanks ? undefined : selection?.names ?? prior?.codes);
+    : await context.resolveOrganizations(allBanks ? "all_banks" : "named", allBanks ? undefined : names);
   if (!selected?.codes.length)
     return invalid("机构尚未解析，不能创建查询目标。", "target_organizations_empty");
   const sameMembers = (left: string[], right: string[]) =>
     JSON.stringify([...left].sort()) === JSON.stringify([...right].sort());
-  if (!selection && prior && !prior.scope && !sameMembers(selected.codes, prior.codes))
+  // 原已核实的机构须全部保留；先前未定的名称可由本轮授权目录补全。
+  if (!selection && prior && !prior.scope && (
+    prior.codes.some(code => !selected.codes.includes(code)) ||
+    (!recheckPending && !sameMembers(selected.codes, prior.codes))
+  ))
     throw new InquiryTargetError(
       "INQUIRY_TARGET_SCOPE_CHANGED",
       "原目标机构未能完整重新核验，不能缩小或替换后继续。",
     );
-  const unresolved = [...new Set([
-    ...(!selection || selection.mode === "add" ? prior?.unresolved_names ?? [] : []),
-    ...selected.unresolved_names ?? [],
-  ])];
+  let pending: string[] = [];
+  if (selection?.mode === "add") pending = priorPending.filter(name => !selection.names?.includes(name));
+  else if (!selection && !recheckPending) pending = priorPending;
+  const unresolved = [...new Set([...pending, ...(selected.unresolved_names ?? [])])];
   let organizations = selected;
   if (selection?.mode === "add" && prior) {
     // 追加前重验原对象，旧快照不提供当前访问许可。

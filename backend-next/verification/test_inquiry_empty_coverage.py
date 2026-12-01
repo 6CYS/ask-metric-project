@@ -12,7 +12,8 @@ from ask_metric.application.analysis_report import compose_analysis_report
 from ask_metric.core.errors import ApplicationError
 
 
-def empty_period(selection="latest_in_range", *, deadline=float("inf")):
+def empty_period(selection="latest_in_range", *, deadline=float("inf"), mode="inquiry",
+                 end="2026-09-30"):
     source, reporting, request, _ = empty_delivery()
     reporting.execution.data_source.execute_readonly.return_value.rows = []
     executor = GeneralAnalysisService(reporting.tasks, reporting.execution, None, secret="test")
@@ -21,9 +22,9 @@ def empty_period(selection="latest_in_range", *, deadline=float("inf")):
     semantics.comparison_candidates = lambda _metrics: []
     metric = {**source["metric_descriptors"][0], "limitations": []}
     payload = AnalysisRequest.model_validate({
-        "execution_mode": "inquiry", "conversation_id": source["conversation_id"],
+        "execution_mode": mode, "conversation_id": source["conversation_id"],
         "org_codes": source["org_codes"], "date_selection": selection,
-        "start": "2026-07-01", "end": "2026-09-30",
+        "start": "2026-07-01", "end": end,
         "calculation_context": {"scope_id": source["scope_id"], "user_question": "今年三季度如何"},
         "plan": {"objective": "观察指定季度", "scope_notice": "测试机构",
                  "requirements": [{"id": "q1", "question": "今年三季度如何"}],
@@ -64,6 +65,7 @@ def test_unexecuted_period_does_not_gain_empty_result_proof():
     result = compose_analysis_report(service, object(), request)
     assert result["partial_analysis"] and result["rows"] == []
     assert "执行时间预算已用尽" in result["public_answer"]
+    assert "预算" in result["report"]["summary"]
     assert "实际数据日期：尚未核实" in result["report"]["presentation"]["scope"]
     assert "暂无数据" not in result["public_answer"]
     assert "没有查到记录" not in result["public_answer"]
@@ -101,3 +103,83 @@ def test_coverage_proof_cannot_expand_source_scope():
         compose_analysis_report(service, object(), request)
     assert caught.value.code == "ANALYSIS_REPORT_EMPTY_UNCONFIRMED"
     assert service.execution.data_source.execute_readonly.call_count == 1
+
+
+def test_monthly_connection_failure_bounds_queries_and_reports_unknown_months(monkeypatch):
+    from ask_metric.application import analysis_execution as execution
+
+    calls = []
+
+    def disconnected(spec, *_args):
+        calls.append(spec.start.month)
+        raise ConnectionError
+
+    monkeypatch.setattr(execution, "execute_availability", disconnected)
+    source, reporting, request = empty_period("available_in_range")
+    summary = compose_analysis_report(reporting, object(), request)["report"]["summary"]
+    assert calls == [7, 8]
+    assert "缺少月份" not in summary
+    assert "未" in summary and "2026-09" in summary
+    assert not source["empty_coverages"]
+
+
+def test_one_unavailable_month_allows_independent_month_checks(monkeypatch):
+    from ask_metric.application import analysis_execution as execution
+
+    checked = []
+
+    def coverage(spec, *_args):
+        checked.append(spec.start.month)
+        if spec.start.month == 7:
+            raise TimeoutError
+        return {"groups": [{"latest": None, "dates": [], "date_count": 0}],
+                "request": spec.model_dump(mode="json")}
+
+    monkeypatch.setattr(execution, "execute_availability", coverage)
+    source, _, _ = empty_period("available_in_range")
+    assert {8, 9} <= set(checked)
+    assert [g for g in source["gaps"] if "缺少月份" in g] == [
+        "各项存款余额当日数缺少月份：2026-08、2026-09；未补零或插值。"
+    ]
+
+
+@pytest.mark.parametrize("mode", ["planned", "inquiry"])
+def test_deadline_expiry_during_monthly_coverage_respects_execution_mode(monkeypatch, mode):
+    from ask_metric.application import analysis_execution as execution
+
+    now = [0]
+
+    def coverage(spec, *_args):
+        now[0] = 10
+        return {"groups": [{"latest": None, "dates": [], "date_count": 0}],
+                "request": spec.model_dump(mode="json")}
+
+    monkeypatch.setattr(execution.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(execution, "execute_availability", coverage)
+    if mode == "planned":
+        with pytest.raises(TimeoutError):
+            empty_period("available_in_range", mode=mode, deadline=5)
+        return
+    source, _, _ = empty_period("available_in_range", mode=mode, deadline=5)
+    assert source["complete"] is False
+    assert source["empty_coverages"][0]["request"]["start"] == "2026-07-01"
+    assert any("预算" in gap for gap in source["gaps"])
+    assert not any("缺少月份" in gap and "2026-08" in gap for gap in source["gaps"])
+
+
+def test_single_month_still_recovers_from_a_transient_timeout(monkeypatch):
+    from ask_metric.application import analysis_execution as execution
+
+    calls = []
+
+    def recover(spec, *_args):
+        calls.append(spec.end)
+        if len(calls) == 1:
+            raise TimeoutError
+        return {"groups": [{"latest": None, "dates": [], "date_count": 0}],
+                "request": spec.model_dump(mode="json")}
+
+    monkeypatch.setattr(execution, "execute_availability", recover)
+    source, _, _ = empty_period("available_in_range", end="2026-07-31")
+    assert len(calls) == 2
+    assert source["empty_coverages"] and not source.get("inquiry_issues")

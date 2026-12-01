@@ -38,7 +38,8 @@ def execute(criteria, values, *, metrics=None, failed=False, truncated=False,
                                      None, secret="test")
     context = {"bindings": metrics or METRICS, "org_codes": org_codes or ["A", "B", "C"],
                "org_names": {"A": "甲行", "B": "乙行", "C": "丙行"}, "today": DAY,
-               "state": {}, "semantics": SimpleNamespace(extensions_unavailable=False),
+               "state": {},
+               "semantics": SimpleNamespace(topic_units={"M": {"元"}}),
                "deadline": float("inf"), "payload": SimpleNamespace(
                    date_selection="exact", dates=None, start=DAY, end=DAY, anchor_date=None)}
 
@@ -93,8 +94,8 @@ def test_missing_one_metric_is_unknown_and_zero_coverage_never_becomes_zero_matc
 
 @pytest.mark.parametrize(("criterion", "overrides"), [
     (RISK, {"source_value_encoding": None}),
-    (MONEY, {"base_name": "客户数"}),
-    (MONEY, {"value_basis": "同比增幅"}),
+    (MONEY, {"code": "UNMAPPED_COUNT", "base_name": "客户数"}),
+    (MONEY, {"code": "UNMAPPED_RATE", "value_basis": "同比增幅"}),
     (MONEY, {"source_value_encoding": "percent"}),
     (MONEY, {"value_policy": "catalog_units_v1", "unit": "户"}),
 ])
@@ -231,7 +232,7 @@ def test_incomplete_org_batch_retains_rows_and_never_issues_a_partial_count(meth
     service = GeneralAnalysisService(
         None, SimpleNamespace(planner=SimpleNamespace(max_limit=2)), None, secret="test")
     context = {"bindings": METRICS, "org_codes": ["A", "B", "C"], "state": {},
-               "semantics": SimpleNamespace(extensions_unavailable=False),
+               "semantics": SimpleNamespace(topic_units={"M": {"元"}}),
                "org_names": {"A": "甲行", "B": "乙行", "C": "丙行"}, "today": DAY,
                "deadline": float("inf"), "payload": SimpleNamespace(
                    date_selection="exact", dates=days, start=days[0], end=DAY, anchor_date=None)}
@@ -290,3 +291,73 @@ def test_filter_with_partial_scope_or_binding_retains_facts_without_issuing_coun
     result = service._execute_step(context, filter_step([MONEY, RISK]))
     assert result["facts"] and result["gaps"]
     assert not any(row["type"] == "filter" for row in result["observations"])
+
+
+@pytest.mark.parametrize(("metric", "expected"), [
+    ({"code": "ORG_VRS_DEPT_BAL_CMPRLATMO", "name": "各项存款余额较上月",
+      "value_basis": "较上月"}, True),
+    ({"code": "ORG_NETPRFT_AMT", "name": "净利润金额当日数", "value_basis": "当日数"}, True),
+    ({"code": "unregistered", "name": "未核准余额", "value_basis": "当日数"}, False),
+    ({"code": "ORG_NETPRFT_AMT", "name": "其他当日数", "value_basis": "当日数"}, False),
+])
+def test_filter_uses_formal_code_and_unit_for_raw_currency(metric, expected):
+    metrics = {"cash": {**metric, "unit": None, "value_policy": "source_raw_v1"}}
+    observations, gaps = execute([MONEY], {metric["code"]: [("A", "30000000001")]},
+                                 metrics=metrics, org_codes=["A"])
+    if expected:
+        assert not gaps and observations[0]["matched_org_codes"] == ["A"]
+        assert observations[0]["source_units"] == {"cash": "元"}
+    else:
+        assert gaps and not observations
+
+
+@pytest.mark.parametrize(("options", "declared_unit", "expected"), [
+    ({"万元", "亿元"}, None, False),
+    ({"元", "万元"}, None, False),
+    ({"元"}, None, True),
+    ({"元"}, "%", False),
+    ({"%"}, "元", False),
+    ({"元", "万元"}, "元", True),
+])
+def test_raw_filter_amount_requires_a_declared_yuan_scale(options, declared_unit, expected):
+    service = GeneralAnalysisService(None, None, None, secret="test", filter_registry=lambda: {
+        "metrics": {"x": {"code": "M", "key": "x", "name": "正式指标", "unit": declared_unit,
+                          "change": "value"}} if declared_unit else {},
+    })
+    metric = {"code": "M", "name": "正式指标", "value_policy": "source_raw_v1"}
+    context = {"bindings": {"cash": metric},
+               "semantics": SimpleNamespace(topic_units={"M": options}),
+               "state": {}}
+    assert bool(service._filter_units(filter_step([MONEY]), context)) == expected
+
+
+def test_database_filter_units_do_not_load_file_values(monkeypatch):
+    from ask_metric.api.configuration import filter_registry_document
+
+    repo = Mock()
+    repo.read.side_effect = ApplicationError("CONFIG_NOT_INITIALIZED", "尚未初始化",
+                                            status_code=503)
+    fake_request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        settings=SimpleNamespace(business_configuration_storage="database"),
+        shared_configuration_repository=repo,
+    )))
+    monkeypatch.setattr("ask_metric.application.analysis_filter.file_filter_registry",
+                        Mock(side_effect=AssertionError("数据库模式越过当前来源读取了文件")))
+    assert filter_registry_document(fake_request) == {}
+    repo.read.side_effect = None
+    repo.read.return_value.document.return_value = {"metrics": {}}
+    assert filter_registry_document(fake_request) == {"metrics": {}}
+    repo.read.return_value.document.side_effect = ValueError("invalid config")
+    assert filter_registry_document(fake_request) == {}
+
+
+def test_raw_filter_reads_units_once_and_only_for_money():
+    registry = Mock(return_value={"metrics": {}})
+    service = GeneralAnalysisService(None, None, None, secret="test", filter_registry=registry)
+    context = {"bindings": METRICS, "semantics": SimpleNamespace(topic_units={"M": {"元"}}),
+               "state": {}}
+    assert service._filter_units(filter_step([RISK]), context) == {}
+    registry.assert_not_called()
+    assert service._filter_units(filter_step([MONEY]), context) == {"cash": "元"}
+    assert service._filter_units(filter_step([MONEY, RISK]), context) == {"cash": "元"}
+    registry.assert_called_once()

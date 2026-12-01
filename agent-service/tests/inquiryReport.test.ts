@@ -410,6 +410,19 @@ describe("报告收尾复用主目标实际执行覆盖", () => {
     });
   });
 
+  it("仅机构身份未决时携带真实缺口交付已有值，目录故障仍进入正文要求", async () => {
+    const receipt = queryReceipt(["A"]);
+    const partialTarget = {...target, organizations: {codes: ["A"], names: ["甲行"], unresolved_names: ["乙行"]}};
+    const catalogNotice = "目录服务暂时不可用，本轮未能核验贷款余额。";
+    const scopeNotice = "乙行的机构身份或权限尚无法确认，暂无法确认所请求的排名。";
+    Object.assign(receipt.evidence, {unresolved_org_notice: scopeNotice, catalog_service_notice: catalogNotice});
+    receipt.message.details = {...receipt.evidence, inquiry_target_snapshot: partialTarget};
+    const test = withQueries([receipt]);
+    const result = await executeInquiryReport({body: "甲行{{e1.v1}}。"}, test.request);
+    expect(result.details).toMatchObject({status: "succeeded", target_coverage: {complete: false, missing_org_names: ["乙行"]}});
+    expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({planning_gaps: expect.arrayContaining([scopeNotice, catalogNotice]) as unknown});
+  });
+
   it("查询失败不能当成零行完成", async () => {
     const failed = queryReceipt(["B"]);
     failed.message.details = {

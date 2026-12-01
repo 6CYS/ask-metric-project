@@ -29,6 +29,24 @@ def metric_semantics_document(request: Request) -> dict | None:
     return None
 
 
+def filter_registry_document(request: Request) -> dict:
+    from ask_metric.application.analysis_filter import file_filter_registry
+    from ask_metric.application.database_runtime_configuration import INQUIRY_TOPICS_RESOURCE
+
+    if getattr(request.app.state.settings, "business_configuration_storage", "file") != "database":
+        return file_filter_registry()
+    try:
+        return shared_configuration(request).read(INQUIRY_TOPICS_RESOURCE).document()
+    except ValueError:
+        logging.getLogger(__name__).warning("filter_registry_invalid")
+        return {}
+    except ApplicationError as error:
+        if error.code not in {"CONFIG_NOT_INITIALIZED", "CONFIG_STORAGE_UNAVAILABLE"}:
+            raise
+        logging.getLogger(__name__).warning("filter_registry_unavailable code=%s", error.code)
+        return {}
+
+
 def business_topics_document(request: Request, *, optional: bool = False) -> dict | None:
     from ask_metric.application.database_runtime_configuration import read_business_topics
 

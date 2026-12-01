@@ -27,7 +27,9 @@ const rounds = new WeakMap<AskMetricRequestContext, number>();
 export interface QueryRecoveryCatalogSource {
   operation_id: string; plan_ref: string; step_id: string; target_ref: string; original_message: string; metric_expression: string;
 }
-export interface AnalysisCandidate {code: string; name: string; binding_ref: string; match_type?: string; source_metric_code?: string; base_name?: string; value_basis?: string; unit?: string;
+export interface AnalysisCandidate {code: string; name: string; aliases?: string[]; binding_ref: string; match_type?: string; source_metric_code?: string; base_name?: string; value_basis?: string; unit?: string;
+  value_policy?: string; value_encoding?: "ratio" | "percent" | null;
+  source_value_encoding?: "ratio" | "percent" | null;
   query_recovery?: QueryRecoveryCatalogSource; analysis_hint?: {
   topic: string; topic_name: string; section: string; metric_id: string; comparison?: string; comparison_role?: string; default_sections: string[];
 }}

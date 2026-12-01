@@ -16,7 +16,7 @@ import {
   restoreAnalysisDiscovery,
 } from "../analysis/bindings.js";
 import type { AnalysisEvidence } from "../analysis/tools.js";
-import { canonicalFilterUnit, filterCriteriaGrounded } from "./filterCriteria.js";
+import { canonicalFilterUnit, planFilterCriteria } from "./filterCriteria.js";
 import type { AnalysisPlan } from "../analysis/contracts.js";
 import type {
   FieldResolution,
@@ -138,8 +138,12 @@ const queryParameters = Type.Object(
       }, {additionalProperties: false, description: "本轮新增或调整条件，摘录该指标新阈值的原文（共用单位摘录整个区间）；继承条件用inherit并摘录授权沿用或本轮仅改变其他条件的原文；原操作、指标、数值与单位必须和父目标一致。正式比较指标仅表述增减方向时，用positive_change或negative_change并引用对应原文，边界为0。"})),
     }, {additionalProperties: false}), {
       minItems: 1, maxItems: 12,
-      description: "filter的所有条件同时满足；每个正式指标均需条件。阈值使用十进制字符串和用户原单位，不自行缩放。例如低于1.8%为lt、1.8、%。",
+      description: "filter的全部条件；同一组同时满足，每个正式指标均需条件。阈值使用十进制字符串和用户原单位，不自行缩放。例如低于1.8%为lt、1.8、%。",
     })),
+    filter_groups: Type.Optional(Type.Array(
+      Type.Array(Type.Integer({minimum: 1, maximum: 12}), {minItems: 1, maxItems: 12, uniqueItems: true}),
+      {minItems: 1, maxItems: 12, description: "一次回答多个筛选子问时，每组列出属于该子问的criteria序号（从1开始）。每个条件恰好列一次；每组独立计算一份名单和家数。单一交集可省略，沿用父目标时默认保持已执行分组。"},
+    )),
     comparisons: Type.Optional(
       Type.Array(Type.Union([Type.Literal("mom"), Type.Literal("yoy"), Type.Literal("ytd")]), {
         minItems: 1,
@@ -196,10 +200,13 @@ export interface InquiryEvidence extends AnalysisEvidence {
   conversation_id: string;
   query_key?: string;
   resolved_query_key?: string;
+  batch_metric_keys?: Record<string, string>;
   inquiry_date?: QueryDate;
   inquiry_scope?: ResolvedOrganizations;
   unavailable_target_metrics?: string[];
   unavailable_target_metric_codes?: string[];
+  catalog_service_notice?: string;
+  catalog_service_metric_codes?: string[];
   complete?: boolean;
   unresolved_org_notice?: string;
   actual_dates?: string[];
@@ -386,6 +393,107 @@ function toolView(message: AgentMessage): Record<string, unknown> | undefined {
   }
 }
 
+const catalogMatchStrength = new Map([["lexical", 1], ["contains", 2], ["exact", 3]]);
+
+/** 统计本轮确实展示过的匹配，目录累计快照也可能包含本页没有返回的候选。 */
+function shownCatalogMatches(messages: AgentMessage[], operationId: string): Map<string, number> {
+  const shown = new Map<string, number>();
+  for (const receipt of currentTurnMessages(messages)) {
+    if (receipt.role !== "toolResult" || receipt.toolName !== "metric_search" || receipt.isError) continue;
+    const details = record(receipt.details);
+    if (details.kind !== "analysis_catalog" || details.status !== "succeeded" || details.execution_turn_id !== operationId) continue;
+    const bindings = record(details.binding_map);
+    for (const page of records(toolView(receipt)?.results)) {
+      for (const match of records(page.matches ?? page.items)) {
+        const binding = bindings[String(match.binding_ref)];
+        const strength = catalogMatchStrength.get(String(match.match_type));
+        if (typeof binding === "string" && strength) shown.set(binding, Math.max(strength, shown.get(binding) ?? 0));
+      }
+    }
+  }
+  return shown;
+}
+
+function candidatePageComplete(result: Record<string, unknown>, previousPages: CatalogSearchPage[]): boolean {
+  const page = catalogSearchPage(result);
+  const status = record(result.semantic_retrieval).status;
+  if (!page || page.has_more || result.reused || !records(result.items).length ||
+      (status !== undefined && status !== "succeeded" && status !== "disabled")) return false;
+  const remaining = page.total - (page.page - 1) * page.page_size;
+  if (remaining !== records(result.items).length || result.has_more_relations ||
+      [result.related_metrics, result.relations, result.topic_hints, result.semantic_suggestions].some(value => records(value).length)) return false;
+  const seen = new Set(previousPages.filter(prior => prior.keyword === page.keyword &&
+    prior.page_size === page.page_size && prior.total === page.total).map(prior => prior.page));
+  for (let prior = 1; prior < page.page; prior++) if (!seen.has(prior)) return false;
+  return true;
+}
+
+type CatalogReceipt = Extract<AgentMessage, {role: "toolResult"}>;
+
+function completedEmptyPages(receipt: CatalogReceipt | undefined, operationId: string): CatalogSearchPage[] {
+  if (!receipt || receipt.toolName !== "metric_search" || receipt.isError) return [];
+  const details = record(receipt.details);
+  if (details.kind !== "analysis_catalog" || details.status !== "succeeded" || details.execution_turn_id !== operationId)
+    return [];
+  const pages: CatalogSearchPage[] = [];
+  for (const result of records(toolView(receipt)?.results)) {
+    const page = catalogSearchPage(result);
+    if (!page || !page.pagination_reuse_safe || page.has_more ||
+        (page.total !== 0 && result.pagination_status !== "exhausted") ||
+        records(result.related_metrics).length || records(result.matches).length || records(result.items).length)
+      return [];
+    pages.push(page);
+  }
+  return pages;
+}
+
+/** 完整空页已提醒复用，或两批补查均为空，再核对下一批动作是否已查尽。 */
+export function catalogSearchStalled(
+  calls: readonly {name: string; arguments: unknown}[],
+  request: AskMetricRequestContext,
+  messages: AgentMessage[],
+): boolean {
+  if (!calls.length || request.inquiryAdmission?.targets.length) return false;
+  const planned = [];
+  for (const call of calls) {
+    if (call.name !== "metric_search" || !Check(searchParameters, call.arguments)) return false;
+    planned.push(call.arguments);
+  }
+  const current = currentTurnMessages(messages);
+  const batches = current.filter(message => message.role === "assistant").slice(-2);
+  if (!batches.length) return false;
+  const history = current.filter(message => message.role === "toolResult");
+  // 不能把未解决的服务失败解释为正常的目录缺口。
+  if (history.some(message => message.isError || ["error", "failed"].includes(String(record(message.details).status)))) return false;
+  const receipts = new Map(history.map(message => [message.toolCallId, message]));
+  const pages: CatalogSearchPage[] = [];
+  let reuseNotified = false;
+  for (const batch of batches.reverse()) {
+    const actions = batch.content.filter(block => block.type === "toolCall");
+    if (!actions.length) return false;
+    let batchReused = true;
+    for (const action of actions) {
+      if (action.name !== "metric_search") return false;
+      const receipt = receipts.get(action.id);
+      const empty = completedEmptyPages(receipt, request.operationId);
+      if (!empty.length) return false;
+      pages.push(...empty);
+      if (record(receipt?.details).no_new_evidence === true) reuseNotified = true;
+      else batchReused = false;
+    }
+    // 整批空页均已提示复用，之前确实有过原始检索，无需上一批也恰好搜索空页。
+    if (batchReused) break;
+    if (batches.length < 2) return false;
+  }
+  // 有正式候选时先保留一次复用提示，让模型用候选取数或说明口径。
+  if (!reuseNotified && (analysisCandidates(request).length || history.some(message =>
+    records(record(message.details).candidate_map).length > 0))) return false;
+  pages.unshift(...catalogSearchPages(messages));
+  // 只关闭已经拿到完整空页的动作；同义表达、尚未检索的其他指标仍按原预算执行。
+  return planned.every(input => input.keywords.every(keyword =>
+    !!exhaustedCatalogPage(pages, keyword.trim(), input.page ?? 1, input.page_size ?? 12)));
+}
+
 /** 复用已完成的原页，不用累计候选冒充该页，也不重新注册已签发的短引用。 */
 function reusableCatalogPage(
   request: AskMetricRequestContext, messages: AgentMessage[], keyword: string, page: number, pageSize: number,
@@ -431,6 +539,7 @@ async function conversationId(request: AskMetricRequestContext, signal?: AbortSi
 const rankingLimit = (input: QueryInput, orgs: ResolvedOrganizations) =>
   input.top_n ?? Math.min(orgs.codes.length, 100);
 const STEP_METRIC_LIMIT = 12;
+const PLAN_REQUIREMENT_LIMIT = 8;
 function chunks<T>(values: T[], size: number): T[][] {
   return Array.from({ length: Math.ceil(values.length / size) }, (_, index) =>
     values.slice(index * size, (index + 1) * size),
@@ -442,6 +551,7 @@ function queryIdentity(
   orgs: ResolvedOrganizations,
   date: QueryDate,
   input: QueryInput,
+  independentFilterSteps?: AnalysisPlan["steps"],
 ) {
   // 目的说明不改变查询；集合排序后生成稳定键，后端仍校验真实请求与幂等键的一致性。
   return createHash("sha256")
@@ -460,6 +570,7 @@ function queryIdentity(
         method: input.method,
         comparisons: [...(input.comparisons ?? [])].sort(),
         ...(input.method === "filter" ? { criteria: input.criteria } : {}),
+        ...(independentFilterSteps ? {filter_groups: independentFilterSteps.map(step => step.criteria)} : {}),
         position: input.method === "ranking" ? (input.position ?? "top") : null,
         top_n: input.method === "ranking" ? rankingLimit(input, orgs) : null,
         relation_id: input.relation_id ?? null,
@@ -839,6 +950,7 @@ async function acceptedMetricRefs(
       { target_ref: target.targetRef },
     );
   const matches: Array<Record<string, unknown> | undefined> = [];
+  const serviceErrors = new Map<string, BackendApiError>();
   // 旧目标可以包含100项，目录重绑定保持有限并发，不能一次发出全部请求。
   for (const group of chunks(codes, 8))
     matches.push(
@@ -850,6 +962,7 @@ async function acceptedMetricRefs(
           } catch (cause) {
             if (signal?.aborted || !(cause instanceof BackendApiError) || cause.status < 500)
               throw cause;
+            serviceErrors.set(code, cause);
             return undefined;
           }
           const items = Array.isArray(catalog.items)
@@ -868,6 +981,8 @@ async function acceptedMetricRefs(
       )),
     );
   const missingCodes = codes.filter((_, index) => !matches[index]);
+  const serviceError = serviceErrors.values().next().value;
+  if (missingCodes.length === codes.length && serviceError) throw serviceError;
   if (missingCodes.length === codes.length)
     return error(
       "INQUIRY_TARGET_METRIC_UNAVAILABLE",
@@ -886,6 +1001,8 @@ async function acceptedMetricRefs(
       const name = target.metrics!.names[target.metrics!.codes.indexOf(code)];
       return name && name !== code ? `${name}（${code}）` : code;
     }),
+    serviceErrors,
+    serviceError,
   };
 }
 function reused(source: EvidenceReference, primary = false, requestedMetricCodes?: string[], metadataBlockers?: InquiryMetadataBlocker[]) {
@@ -942,7 +1059,7 @@ async function executeWithInquiryTarget(
   signal: AbortSignal | undefined,
   execute: (
     conditions?: Pick<InquiryTargetSnapshot, "organizations" | "time" | "parentRef" | "topic"> & {
-      unresolvedTargetNames?: string[];
+      targetOrganizations: ResolvedOrganizations;
     },
     timeAlternative?: TimeAlternative,
   ) => Promise<AgentToolResult<unknown>>,
@@ -1099,7 +1216,7 @@ async function executeWithInquiryTarget(
           : target.time;
       result = await execute(
         { organizations, time, topic: target.topic, ...(target.parentRef ? {parentRef: target.parentRef} : {}),
-          ...(target.organizations.unresolved_names?.length ? {unresolvedTargetNames: target.organizations.unresolved_names} : {}) },
+          targetOrganizations: target.organizations },
         request.timeOverride ? undefined : timeAlternative,
       );
     }
@@ -1285,7 +1402,20 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
       context.abortSignal?.throwIfAborted();
       if (boundResults.length && boundResults.every(result => result.error_code === "ANALYSIS_CATALOG_UNAVAILABLE"))
         return error("ANALYSIS_CATALOG_UNAVAILABLE", "指标检索服务暂时不可用，本次未能核实所问指标。");
+      let shown: Map<string, number> | undefined;
+      const bindings = catalogBindingState(request);
       for (const result of boundResults) {
+        if (candidatePageComplete(result, previousPages)) {
+          const matches = shown ??= shownCatalogMatches(messages, request.operationId);
+          if (records(result.items).every(item => {
+            const strength = catalogMatchStrength.get(String(item.match_type));
+            const binding = bindings[String(item.binding_ref)];
+            return binding && strength !== undefined && (matches.get(binding) ?? 0) >= strength;
+          })) {
+            result.no_new_evidence = true;
+            result.search_notice = "本页只返回本轮已展示的正式候选，匹配程度没有提高。这次检索不能证明业务口径等价。已有口径适用时可直接取数；口径待确认时可列出实际候选请用户澄清，其他目标仍可继续调查。";
+          }
+        }
         const semantic = record(result.semantic_retrieval);
         if (semantic.status === "disabled") result.semantic_retrieval = { ...semantic,
           notice: "名称和别名检索已完成；语义推荐未启用，不是需要重试的故障。按已有候选和目录线索决定取数或交付，不能据此断言整个目录不存在相关指标。" };
@@ -1371,9 +1501,13 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           if (target && "isError" in target) return target;
           let missingTargetCodes: string[] = [];
           let missingTargetLabels: string[] = [];
+          let catalogServiceNotice: string | undefined;
+          let catalogServiceCodes: string[] = [];
           if (target) {
             const metricRefs = await acceptedMetricRefs(request, target, context.abortSignal);
             if ("isError" in metricRefs) return metricRefs;
+            if ((input.method === "filter" || input.method === "structure") && metricRefs.serviceError)
+              throw metricRefs.serviceError;
             if (metricRefs.missingCodes.length && input.method === "filter")
               return error(
                 "INQUIRY_TARGET_METRIC_UNAVAILABLE",
@@ -1382,7 +1516,16 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                 ["target_ref"], { target_ref: target.targetRef },
               );
             missingTargetCodes = metricRefs.missingCodes;
-            missingTargetLabels = metricRefs.missingLabels;
+            const metricLabel = (code: string) => {
+              const name = target.metrics!.names[target.metrics!.codes.indexOf(code)];
+              return name && name !== code ? `${name}（${code}）` : code;
+            };
+            missingTargetLabels = missingTargetCodes.filter(code => !metricRefs.serviceErrors.has(code)).map(metricLabel);
+            if (metricRefs.serviceErrors.size) {
+              catalogServiceCodes = missingTargetCodes.filter(code => metricRefs.serviceErrors.has(code));
+              const failed = catalogServiceCodes.map(metricLabel);
+              catalogServiceNotice = `指标目录服务暂时不可用，本轮未能核验${failed.join("、")}的绑定，相关数值尚未查询。`;
+            }
             input = { ...input, target_ref: target.targetRef, metric_refs: metricRefs.refs };
             if (target.operation) {
               if (input.method === "filter")
@@ -1445,9 +1588,8 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
             if (new Set(criteria.map(item => item.metric_ref)).size !== refs.length)
               return error("ANALYSIS_METHOD_INVALID", "每一个筛选指标都需指定阈值、比较符和单位。", undefined, ["criteria", "metric_refs"]);
             // AND 的次序不影响语义；正式绑定、阈值、单位及开闭边界共同决定复用身份。
-            criteria.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
             input = {...input, criteria};
-          } else if (input.criteria !== undefined) {
+          } else if (input.criteria !== undefined || input.filter_groups !== undefined) {
             return error("ANALYSIS_METHOD_INVALID", "含阈值条件的查询必须使用filter。", undefined, ["method", "criteria"]);
           }
           if (input.method === "structure" && refs.length > STEP_METRIC_LIMIT)
@@ -1497,21 +1639,27 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               target?.comparisonOrganizations ?? target?.organizations,
             ));
           if ("isError" in orgs) return orgs;
-          // 局部取数不能消除主目标的未决机构；观测保留缺口，筛选和排名另核对完整范围。
-          const unresolved = [...new Set([
-            ...(orgs.unresolved_names ?? []),
-            ...(queryConditions?.unresolvedTargetNames ?? target?.organizations?.unresolved_names ?? []),
-          ])];
+          const targetScope = queryConditions?.targetOrganizations ?? target?.comparisonOrganizations ?? target?.organizations;
+          const unresolved = [...new Set([...(orgs.unresolved_names ?? []), ...(targetScope?.unresolved_names ?? [])])];
+          const excluded = targetScope?.codes.flatMap((code, index) =>
+            orgs.codes.includes(code) ? [] : [targetScope.names[index] ?? code]) ?? [];
+          // 排名和筛选都依赖比较全集。已核实机构漏传可以直接补齐；身份未定才须澄清。
+          if ((input.method === "filter" || input.method === "ranking") && excluded.length)
+            return error(
+              "INQUIRY_TARGET_SCOPE_CHANGED", "本次取数少于原问题的机构范围，请补齐已确认机构后比较。",
+              {missing_org_names: excluded}, ["scope", "org_names"],
+            );
           if (input.method === "filter" && unresolved.length)
             return error(
-              "ANALYSIS_SCOPE_UNRESOLVED", "部分机构的身份或权限尚未确认，无法确定所问范围的筛选名单和家数。",
+              "ANALYSIS_SCOPE_UNRESOLVED", "部分机构的身份或权限尚未确认，暂无法确定所问范围的筛选名单和家数。",
               {status: "needs_confirmation", unresolved_names: unresolved}, ["scope", "org_names"],
             );
-          const scopeGap = unresolved.length
-            ? `${unresolved.join("、")}的机构身份或权限尚无法确认，本轮仅查询已确认机构。` +
-              (input.method === "ranking" ? "比较范围不完整，暂无法确认所请求的排名。" : "")
+          const identityGap = unresolved.length
+            ? `${unresolved.join("、")}的机构身份或权限尚无法确认，本轮仅查询已确认机构。`
             : undefined;
-          if (scopeGap && input.method === "ranking") {
+          const incompleteRanking = Boolean(identityGap) && input.method === "ranking";
+          const scopeGap = incompleteRanking ? `${identityGap}比较范围不完整，暂无法确认所请求的排名。` : identityGap;
+          if (incompleteRanking) {
             input = { ...input, method: "observe" };
             delete input.top_n;
             delete input.position;
@@ -1638,6 +1786,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           }
           if (!date)
             return error("ANALYSIS_DATE_AMBIGUOUS", "当前统计期间未确定，不能改为默认最新日期。");
+          let independentFilters: Pick<AnalysisPlan, "requirements" | "steps"> | undefined;
           if (input.method === "filter" && input.criteria) {
             const baseline = request.inquiryTargetContext?.baseline;
             const prior = baseline && queryConditions?.parentRef === baseline.ref
@@ -1649,22 +1798,50 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                     && source.plan.steps.some(step => step.method === "filter");
                 })
               : undefined;
-            const previous = prior?.plan.steps.flatMap(step => step.method === "filter" ? step.criteria ?? [] : []) ?? [];
+            const previous = prior?.plan.steps.filter(step => step.method === "filter" && step.criteria?.length)
+              .map(step => step.criteria!) ?? [];
+            const names = new Map(analysisCandidates(request).map(candidate =>
+              [bindings[candidate.binding_ref] ?? candidate.binding_ref,
+                [candidate.name, candidate.base_name ?? "", ...(candidate.aliases ?? [])]] as const));
+            const preserve = !!baseline && queryConditions?.topic === baseline.topic;
             const comparisonMetrics = new Set(analysisCandidates(request)
-              .filter(metric => metric.analysis_hint?.comparison_role === "difference" ||
-                ["较同期", "较上月", "较年初"].includes(metric.value_basis ?? ""))
+              .filter(metric => {
+                const role = metric.analysis_hint?.comparison_role;
+                if (role === "rate") {
+                  const raw = metric.value_policy === "source_raw_v1";
+                  const encoding = raw ? metric.source_value_encoding : metric.value_encoding;
+                  return (encoding === "ratio" || encoding === "percent") && (raw || metric.unit === "%");
+                }
+                return role === "difference" || ["较同期", "较上月", "较年初"].includes(metric.value_basis ?? "");
+              })
               .map(metric => bindings[metric.binding_ref]).filter((ref): ref is string => !!ref));
-            if (!filterCriteriaGrounded(input.criteria, request.originalMessage, previous, queryConditions?.topic === baseline?.topic, comparisonMetrics))
-              return error("ANALYSIS_FILTER_SOURCE_REQUIRED", "阈值和单位须来自本轮用户原文，或同一目标已确认沿用的筛选条件。同一筛选目标须保留其余指标；用户取消条件时用target_change.update更新筛选主题，沿用已确认的其余条件，门槛不明确时仅澄清缺项。", undefined, ["criteria"]);
-            // 计划、幂等键及历史回执只保存已经核验的可执行条件。
-            input = {...input, criteria: input.criteria.map(({metric_ref, operator, value, unit}) => ({metric_ref, operator, value, unit}))};
+            const source = target?.sourceQuestion.trim();
+            const question = source && request.originalMessage.includes(source) ? source : request.originalMessage;
+            const filterGroups = planFilterCriteria(input.criteria, question, previous, preserve, names, input.filter_groups, comparisonMetrics);
+            if (!filterGroups)
+              return error("ANALYSIS_FILTER_SOURCE_REQUIRED", "请在同一次筛选中覆盖该目标的全部条件，逐项核对正式指标、阈值、单位及比较方向。缺少正式指标时先检索，沿用条件请核对上次已查询的范围。", undefined, ["criteria"]);
+            // 分组序号按原参数顺序解释。执行请求与复用键只保存核验后的正式条件。
+            input = {...input, criteria: filterGroups.flat().sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))};
+            if (filterGroups.length > 1) {
+              const symbols = {gt: ">", gte: "≥", lt: "<", lte: "≤"} as const;
+              const subquestions = filterGroups.map((group, index) => ({
+                id: `q${index + 1}`,
+                question: group.map(c => `${names.get(c.metric_ref)?.[0] ?? c.metric_ref}${symbols[c.operator]}${c.value}${c.unit}`).join("且") + "的机构名单及家数",
+              }));
+              const individualRequirements = subquestions.length <= PLAN_REQUIREMENT_LIMIT;
+              const requirements = individualRequirements ? subquestions : [{id: "q1", question: question.slice(0, 8000)}];
+              independentFilters = {requirements, steps: filterGroups.map((group, index) => ({
+                id: `s${index + 1}`, method: "filter", metric_refs: [...new Set(group.map(c => c.metric_ref))].sort(),
+                criteria: group, answers: [individualRequirements ? subquestions[index]!.id : "q1"],
+                rationale: subquestions[index]!.question.slice(0, 500),
+              }))};
+            }
           }
-          // 具备相同事实的局部观测不一定含本次排名缺口；回执只有在范围声明相同时才能复用。
           const matchingScope = current.filter(item => (item.evidence as InquiryEvidence).unresolved_org_notice === scopeGap);
-          const topicReuse = missingTargetCodes.length
-            ? undefined : reusableTopicObservations(matchingScope, request, refs, orgs, date, input);
+          const topicReuse = missingTargetCodes.length || scopeGap
+            ? undefined : reusableTopicObservations(current, request, refs, orgs, date, input);
           const metadataReuse = reusableMetadataBlockers(
-            missingTargetCodes.length ? [] : matchingScope,
+            missingTargetCodes.length || scopeGap ? [] : current,
             request, refs.filter(ref => !topicReuse?.refs.includes(ref)), orgs, date, input,
           );
           const initialSources = [...new Set([...(topicReuse?.sources ?? []), ...metadataReuse.sources])];
@@ -1691,9 +1868,15 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                 .filter((_, index) => batch.includes(refs[index]!))
                 .map((item) => item.code),
             );
-            const baseKey = queryIdentity(request, batch, orgs, date, input);
-            const queryKey = missingTargetCodes.length
-              ? createHash("sha256").update(JSON.stringify([baseKey, missingTargetCodes])).digest("hex")
+            const baseKey = queryIdentity(request, batch, orgs, date, input, independentFilters?.steps);
+            // 独立指标沿用原查询身份，允许拆批恢复。交集和结构计算仍须整批核验。
+            const metricKeys = !missingTargetCodes.length && input.method !== "filter" && input.method !== "structure"
+              ? Object.fromEntries(selectedMetrics.flatMap(({code}, index) =>
+                code && batch.includes(refs[index]!)
+                  ? [[code, queryIdentity(request, [refs[index]!], orgs, date, input)]] : []))
+              : undefined;
+            const queryKey = missingTargetCodes.length || scopeGap
+              ? createHash("sha256").update(JSON.stringify([baseKey, missingTargetCodes, catalogServiceNotice, scopeGap])).digest("hex")
               : baseKey;
             const existing = matchingScope.find((item) => {
               const evidence = item.evidence as InquiryEvidence;
@@ -1704,8 +1887,8 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               continue;
             }
             const subset =
-              batches.length === 1 && !missingTargetCodes.length
-                ? reusableObserveSubset(matchingScope, request, batch, orgs, date, input)
+              batches.length === 1 && !missingTargetCodes.length && !scopeGap
+                ? reusableObserveSubset(current, request, batch, orgs, date, input)
                 : undefined;
             if (subset) {
               received.push(subset);
@@ -1715,8 +1898,8 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
             const plan: AnalysisPlan = {
               objective: purpose,
               scope_notice: "本次解析的机构和期间，实际覆盖见取数回执。",
-              requirements: [{ id: "q1", question: requirementQuestion.slice(0, 8000) }],
-              steps: chunks(batch, STEP_METRIC_LIMIT).map((step, index) => ({
+              requirements: independentFilters?.requirements ?? [{ id: "q1", question: requirementQuestion.slice(0, 8000) }],
+              steps: independentFilters?.steps ?? chunks(batch, STEP_METRIC_LIMIT).map((step, index) => ({
                 id: `s${index + 1}`,
                 method: input.method,
                 metric_refs: [...step].sort(),
@@ -1767,16 +1950,19 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                 ...result,
                 execution_turn_id: request.operationId,
                 query_key: queryKey,
+                ...(metricKeys ? {batch_metric_keys: metricKeys} : {}),
                 inquiry_date: date,
                 inquiry_scope: orgs,
                 ...(scopeGap || missingTargetCodes.length ? {
                   unavailable_target_metrics: missingTargetLabels,
-                  ...(missingTargetCodes.length ? {unavailable_target_metric_codes: missingTargetCodes} : {}),
+                  ...(missingTargetLabels.length ? {unavailable_target_metric_codes: missingTargetCodes.filter(code => !catalogServiceCodes.includes(code))} : {}),
                   ...(scopeGap ? { unresolved_org_notice: scopeGap } : {}),
+                  ...(catalogServiceNotice ? {catalog_service_notice: catalogServiceNotice, catalog_service_metric_codes: catalogServiceCodes} : {}),
                   gaps: [
-                    ...(Array.isArray(result.gaps) ? result.gaps : []),
+                    ...strings(result.gaps),
                     ...missingTargetLabels.map(label => `指标${label}的正式目录引用不可用，本轮未查该项。`),
                     ...(scopeGap ? [scopeGap] : []),
+                    ...(catalogServiceNotice ? [catalogServiceNotice] : []),
                   ],
                   complete: false,
                 } : {}),
@@ -1808,7 +1994,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                 actualDate?.date_selection === "exact"
               )
                 // latest 请求身份保持稳定；旧协议沿用实际日时可命中同一运行的已解析身份。
-                details.resolved_query_key = queryIdentity(request, batch, orgs, actualDate, input);
+                details.resolved_query_key = queryIdentity(request, batch, orgs, actualDate, input, independentFilters?.steps);
               received.push({ ref: `e${evidenceOffset + results.length + 1}`, evidence: details });
               results.push(details);
             } catch (cause) {
@@ -1843,9 +2029,10 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                 retryable: cause instanceof BackendApiError && cause.status >= 500,
                 ...(cause instanceof BackendApiError ? { http_status: cause.status } : {}),
                 query_key: queryKey,
+                ...(metricKeys ? {batch_metric_keys: metricKeys} : {}),
                 requested_metric_codes: [...batchCodes],
-                requested_metric_names: analysisCandidates(request)
-                  .filter(item => batchCodes.has(item.code)).map(item => item.name || item.code),
+                requested_metric_names: [...batchCodes].map(code =>
+                  analysisCandidates(request).find(item => item.code === code)?.name || code),
                 notice:
                   "本批查询未完成，已取得的其他批次证据保留。重试会复用已完成批次，不能将当前结果视为目标全部完成。",
               });
@@ -1887,7 +2074,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
             pending_metric_codes: [...metricCodes, ...missingTargetCodes]
               .filter((code) => !completedCodes.has(code)),
           };
-          const status = failures.length || missingTargetCodes.length
+          const status = failures.length || missingTargetCodes.length || scopeGap
             ? (received.length ? "partial" : "failed") : "succeeded";
           const reuse =
             !results.length && !failures.length
@@ -1960,6 +2147,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
             const metricRefs = await acceptedMetricRefs(request, target, context.abortSignal);
             if ("isError" in metricRefs) return metricRefs;
             missingLabels = metricRefs.missingLabels;
+            if (metricRefs.serviceError) throw metricRefs.serviceError;
             input = { ...input, target_ref: target.targetRef, metric_refs: metricRefs.refs };
           }
           const bindings = catalogBindingState(request),

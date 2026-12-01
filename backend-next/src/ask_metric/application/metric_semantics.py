@@ -118,6 +118,7 @@ class MetricSemantics:
             )
             for relation in extensions.relations
         ]
+        self.topic_units: dict[str, set[str]] = {}
         self.topic_attributes = {}
         self.topic_groups = {}
         # 复用既有专业增强中的显式编码与数值编码；不按名称或后缀推导未知口径。
@@ -144,6 +145,10 @@ class MetricSemantics:
                              or item.unit in definition.get("units", []))
                         and not definition.get("disabled_reason")
                     ):
+                        units = set(definition.get("units", []))
+                        self.topic_units.setdefault(
+                            item.code, units.copy(),
+                        ).intersection_update(units)
                         self.topic_attributes[code] = {
                             "value_encoding": definition.get("value_encoding"),
                             "source": "既有领域指标映射；专业口径仍需业务审核",
@@ -177,6 +182,10 @@ class MetricSemantics:
                                         + rule["value_basis"]
                                     )
                                 ):
+                                    allowed = {"%"} if role == "rate" else units
+                                    self.topic_units.setdefault(
+                                        candidate, allowed.copy(),
+                                    ).intersection_update(allowed)
                                     self.topic_groups[topic_id]["codes"].append(candidate)
                                     self.topic_attributes.setdefault(
                                         candidate,

@@ -91,9 +91,11 @@ def test_scoped_descriptors_equal_full_catalog_without_loading_unrelated_metrics
         assert scoped.descriptor(code) == descriptor
         binding = full.binding(descriptor, "测试检索")
         assert scoped.resolve(binding) == full.resolve(binding)
-    assert scoped.descriptor("rate")["value_encoding"] == "ratio"
+    assert scoped.descriptor("rate")["value_encoding"] is None
+    assert scoped.descriptor("rate")["source_value_encoding"] == "ratio"
     assert scoped.descriptor(comparison)["analysis_hint"]["comparison"] == "mom"
-    assert scoped.descriptor(comparison)["value_encoding"] == (
+    assert scoped.descriptor(comparison)["value_encoding"] is None
+    assert scoped.descriptor(comparison)["source_value_encoding"] == (
         "ratio" if comparison == "balance_mom_rate" else None
     )
 
@@ -137,7 +139,7 @@ def test_new_preview_rechecks_definition_alias_conflicts_and_configuration(scope
 
 
 def test_topic_candidates_keep_unit_basis_and_exact_name_rules(scoped_service):
-    service, actor, engine, _config, _topics = scoped_service
+    service, actor, engine, config, topics = scoped_service
     with engine.begin() as connection:
         connection.execute(insert(MetricTerm), [
             {"metric_code": code, "metric_name": "收益率", "unit": unit, "value_basis": basis}
@@ -148,7 +150,14 @@ def test_topic_candidates_keep_unit_basis_and_exact_name_rules(scoped_service):
     scoped = service.semantics(actor, metric_codes={"rate"})
     assert {"wrong-unit", "wrong-basis"} <= scoped.items.keys()
     assert scoped.descriptor("rate") == service.semantics(actor).descriptor("rate")
-    assert scoped.descriptor("rate")["value_encoding"] == "ratio"
+    assert scoped.descriptor("rate")["value_encoding"] is None
+    # 原值目录不签发源表旧 unit 列；多条同名当日记录不能靠这列消歧。
+    assert scoped.descriptor("rate")["source_value_encoding"] is None
+    topics["sample"]["metrics"][1]["code"] = "rate"
+    config.write_text(json.dumps({"topics": topics}), encoding="utf-8")
+    fixed = service.semantics(actor, metric_codes={"rate"}).descriptor("rate")
+    assert fixed == service.semantics(actor).descriptor("rate")
+    assert fixed["source_value_encoding"] == "ratio"
 
 
 def test_source_descriptor_cannot_borrow_another_users_binding(scoped_service):
@@ -210,11 +219,17 @@ def test_single_difference_filter_uses_its_unique_catalog_base_in_query_and_deta
         "metadata_version"
     ] == old["metadata_version"]
     criterion = FilterCriterion(metric_ref=ref, operator="lt", value="0", unit="元")
-    assert source_threshold(criterion, descriptor, [descriptor]) == 0
-    assert source_threshold(criterion.model_copy(update={"unit": "%"}), descriptor,
-                            [descriptor]) is None
     step = AnalysisStep(id="s", method="filter", metric_refs=[ref], criteria=[criterion],
                         answers=["q"], rationale="按同日已报告的差额判断减少")
+    registration = {"key": "base", "code": "formal-base", "name": base["metric_name"],
+                    "unit": "元", "change": "value"}
+    service.filter_registry = lambda: {"metrics": {"base": registration}}
+    context = {"bindings": {ref: descriptor}, "semantics": only_delta, "state": {}}
+    units = service._filter_units(step, context)
+    assert units == {ref: "元"}
+    confirmed = {**descriptor, "source_unit": units[ref]}
+    assert source_threshold(criterion, confirmed) == 0
+    assert source_threshold(criterion.model_copy(update={"unit": "%"}), confirmed) is None
     day = "2026-07-31"
     facts = [{"date": day, "org_code": code, "org_name": code, "metric_code": "formal-diff",
               "binding_ref": ref, "role": "current", "fact_id": code, "type": "fact",
@@ -225,7 +240,7 @@ def test_single_difference_filter_uses_its_unique_catalog_base_in_query_and_deta
     orgs = ["A", "B", "C"]
     filter_organizations(step, {"bindings": {ref: descriptor}, "org_codes": orgs,
                                 "org_names": {code: code for code in orgs}},
-                         result, {ref: {day}})
+                         result, {ref: {day}}, units)
     observation, = result["observations"]
     assert observation["matched_org_codes"] == ["A"]
     paragraphs, rows = filter_narrative({
@@ -235,6 +250,15 @@ def test_single_difference_filter_uses_its_unique_catalog_base_in_query_and_deta
     assert [(row["org_name"], row["metric_value"]) for row in rows] == [("A", "-100.01")]
     assert "| A | -100.01元 |" in paragraphs[-1]["text"]
 
+    # 缺少基础单位、差额自身的单位冲突或重复登记，均不能通过继承变成元。
+    bad_delta = {"key": "delta", "code": "formal-diff", "name": delta["metric_name"],
+                 "change": "yoy_amount", "unit": "%"}
+    for rows in ({}, {"base": registration, "delta": bad_delta},
+                 {"base": registration, "copy": {**registration, "key": "copy"}}):
+        service.filter_registry = lambda rows=rows: {"metrics": rows}
+        assert service._filter_units(step, {**context, "state": {}}) == {}
+    service.filter_registry = lambda: {"metrics": {"base": registration}}
+
     with engine.begin() as connection:
         connection.execute(insert(MetricTerm), [{**base, "metric_code": "same-source-base"}])
     ambiguous = service.semantics(actor, metric_codes={"formal-diff"})
@@ -243,4 +267,5 @@ def test_single_difference_filter_uses_its_unique_catalog_base_in_query_and_deta
     assert caught.value.code == "ANALYSIS_METADATA_CHANGED"
     current = ambiguous.descriptor("formal-diff")
     assert current == service.semantics(actor).descriptor("formal-diff")
-    assert source_threshold(criterion, current, [current, full.descriptor("formal-base")]) is None
+    assert service._filter_units(step, {"bindings": {ref: current}, "semantics": ambiguous,
+                                        "state": {}}) == {}

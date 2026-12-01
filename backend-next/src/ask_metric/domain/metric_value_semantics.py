@@ -16,21 +16,29 @@ def is_raw_amount_base(metric: dict) -> bool:
             and (metric.get("base_name") or metric.get("name", "")).endswith(("金额", "余额")))
 
 
-def is_raw_amount_difference(metric: dict, bindings: Collection[dict]) -> bool:
+def raw_amount_difference_base(metric: dict, bindings: Collection[dict]) -> str | None:
     period = COMPARISON_PERIODS.get(metric.get("value_basis") or "")
     source, base_name = metric.get("source_metric_code"), metric.get("base_name")
     hint = metric.get("analysis_hint") or {}
     if (not _allows_raw_amount(metric) or not period or not source or not base_name
             or hint.get("comparison_role", "difference") != "difference"
             or hint.get("comparison", period) != period):
-        return False
+        return None
     if "source_amount_base_code" in metric:
-        return bool(metric["source_amount_base_code"])
+        return metric["source_amount_base_code"]
     # 旧回执未保存目录中的同源基础指标，只能用当时实际绑定的口径复核。
     bases = {item["code"]: item for item in bindings
              if item.get("source_metric_code") == source and item.get("base_name") == base_name
              and item.get("value_basis") == "当日数"}
-    return len(bases) == 1 and is_raw_amount_base(next(iter(bases.values())))
+    if len(bases) == 1:
+        base = next(iter(bases.values()))
+        if is_raw_amount_base(base):
+            return base["code"]
+    return None
+
+
+def is_raw_amount_difference(metric: dict, bindings: Collection[dict]) -> bool:
+    return raw_amount_difference_base(metric, bindings) is not None
 
 
 def is_ordinal_metric(metric: dict) -> bool:

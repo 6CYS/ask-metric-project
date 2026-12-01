@@ -1,8 +1,9 @@
+import json
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
 
-from pydantic import Field, PrivateAttr, field_validator, model_validator
+from pydantic import Field, PrivateAttr, StringConstraints, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 
@@ -31,6 +32,7 @@ def _local_web_origin(port: int) -> str:
 
 DEFAULT_APP_DATABASE_URL = _local_database_url("ask_metric_app", "ask_metric_app")
 DEFAULT_QUERY_DATABASE_URL = _local_database_url("metric_readonly", "business_metrics")
+SsoOrgCode = Annotated[str, StringConstraints(strict=True, max_length=128, pattern=r"^\S+$")]
 
 
 class Settings(BaseSettings):
@@ -158,6 +160,7 @@ class Settings(BaseSettings):
     sso_user_info_url: str = ""
     sso_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
     sso_source_system: str = "jsrcb"
+    sso_org_code_mapping: dict[SsoOrgCode, SsoOrgCode] = Field(default_factory=dict)
     jwt_secret: str = Field(default_factory=str, repr=False)
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = Field(default=480, gt=0)
@@ -267,6 +270,12 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value
+
+    @field_validator("sso_org_code_mapping", mode="before")
+    @classmethod
+    def parse_sso_org_code_mapping(cls, value: object) -> object:
+        # Nacos YAML 可传入对象或 JSON 字符串，环境变量使用 JSON。
+        return json.loads(value) if isinstance(value, str) else value
 
 
     @field_validator("query_session_init_statements", mode="before")

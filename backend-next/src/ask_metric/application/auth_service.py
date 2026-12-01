@@ -1,11 +1,12 @@
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import httpx
 
 from ask_metric.application.integration_identity import (
     ExternalUserProfile,
     IntegrationIdentityService,
+    UserDisabledError,
 )
 from ask_metric.core.config import Settings
 from ask_metric.core.errors import ApplicationError
@@ -30,11 +31,6 @@ logger = logging.getLogger(__name__)
 class LoginFailedError(ApplicationError):
     def __init__(self) -> None:
         super().__init__("AUTH_LOGIN_FAILED", "用户名或密码错误", status_code=401)
-
-
-class UserDisabledError(ApplicationError):
-    def __init__(self) -> None:
-        super().__init__("AUTH_USER_DISABLED", "账号已被禁用，请联系管理员", status_code=401)
 
 
 class SsoDisabledError(ApplicationError):
@@ -194,10 +190,24 @@ class AuthenticationService:
             raise failure from exc
 
         profile = _parse_sso_profile(payload, source_system=self.settings.sso_source_system)
+        upstream_org_code = profile.org_code
+        effective_org_code = self.settings.sso_org_code_mapping.get(
+            upstream_org_code, upstream_org_code
+        )
+        if effective_org_code != upstream_org_code:
+            # 在查机构目录和写入账号之前转换，来源机构可以只存在于统一认证系统。
+            profile = replace(profile, org_code=effective_org_code)
         actor = IntegrationIdentityService(self.uow_factory).resolve(profile)
         if not actor.user_id:
             raise SsoUpstreamError("统一认证服务未返回有效用户")
-        return self._create_session(actor.user_id)
+        session = self._create_session(actor.user_id)
+        if effective_org_code != upstream_org_code:
+            logger.info(
+                "sso_org_code_mapped upstream_org_code=%s effective_org_code=%s",
+                upstream_org_code,
+                effective_org_code,
+            )
+        return session
 
     def _create_session(self, user_id: str) -> tuple[str, int, AuthenticatedUser]:
         with self.uow_factory() as uow:

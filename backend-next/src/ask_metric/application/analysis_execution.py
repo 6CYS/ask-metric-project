@@ -3,19 +3,25 @@
 import calendar
 import json
 import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from copy import deepcopy
 from datetime import UTC, date, datetime
 from decimal import Decimal, localcontext
+from itertools import groupby
 from pathlib import Path
 from typing import Literal, NoReturn
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
-from sqlalchemy.exc import DBAPIError, IntegrityError, TimeoutError as DatabaseTimeout
+from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.exc import TimeoutError as DatabaseTimeout
 
-from ask_metric.application.analysis_filter import filter_organizations
+from ask_metric.application.analysis_filter import (
+    confirmed_yuan_codes,
+    file_filter_registry,
+    filter_organizations,
+)
 from ask_metric.application.catalog_references import explicit_catalog_references
 from ask_metric.application.commands import ExecuteQueryCommand, SubmitQuestionCommand
 from ask_metric.application.data_availability import AvailabilityRequest, execute_availability
@@ -37,12 +43,12 @@ from ask_metric.domain.calculation import (
     CalculationScope,
     FactBinding,
 )
-from ask_metric.domain.query_execution import MAX_ORG_CODES, MAX_TARGET_DATES
 from ask_metric.domain.metric_value_semantics import (
     comparison_encoding_confirmed,
     is_ordinal_metric,
 )
 from ask_metric.domain.organization_scope import OrganizationScopeSpec
+from ask_metric.domain.query_execution import MAX_ORG_CODES, MAX_TARGET_DATES
 from ask_metric.domain.value_presentation import display_number
 from ask_metric.infrastructure.db.models import ChatConversation, ChatMessage
 
@@ -153,6 +159,7 @@ class GeneralAnalysisService:
         extensions_document: dict | None = None,
         extensions_unavailable: bool = False,
         topics_document: dict | None = None,
+        filter_registry: Callable[[], dict] = file_filter_registry,
     ):
         self.tasks, self.execution, self.calculation, self.secret = (
             tasks,
@@ -164,6 +171,7 @@ class GeneralAnalysisService:
         self.extensions_document = extensions_document
         self.extensions_unavailable = extensions_unavailable
         self.topics_document = topics_document
+        self.filter_registry = filter_registry
 
     def semantics(self, actor, *, metric_codes: Collection[str] | None = None):
         return load_analysis_semantics(
@@ -467,40 +475,45 @@ class GeneralAnalysisService:
             self._save(run_id, lease, state)
             raise
 
-    def _read_coverage(self, context, spec, result):
+    def _read_coverage(self, context, spec, result, *, retry=True):
         code = spec.metric_codes[0]
         name = context["semantics"].items[code].name
         transient = (TimeoutError, ConnectionError, DatabaseTimeout)
         recoverable = (*transient, DBAPIError)
-        try:
+        period = f"{spec.start}至{spec.end}" if spec.start else f"截至{spec.end}"
+        for attempt in range(2 if retry else 1):
             if time.monotonic() >= context["deadline"]:
-                raise TimeoutError
-            for attempt in range(2):
-                try:
-                    return execute_availability(
-                        spec, context["actor"], self.execution, self.execution.planner.dialect,
-                        {code: name}, context["org_names"],
-                    )
-                except (*recoverable, RuntimeError) as error:
-                    if (attempt or context["payload"].execution_mode != "inquiry"
-                            or not (isinstance(error, transient)
-                                    or isinstance(error.__cause__, transient))
-                            or time.monotonic() >= context["deadline"]):
-                        raise
-        except (*recoverable, RuntimeError) as error:
-            # Inceptor 将驱动异常保存在 cause；其他运行时异常仍走整轮故障路径。
-            if (context["payload"].execution_mode != "inquiry"
-                    or not isinstance(error, recoverable)
-                    and not isinstance(error.__cause__, recoverable)):
-                raise
-            period = f"{spec.start}至{spec.end}" if spec.start else f"截至{spec.end}"
-            result["gaps"].append(f"{name}在{period}的日期覆盖查询未完成，暂无法确认剩余日期。")
-            result["inquiry_issues"].append({
-                "stage": "coverage", "status": "unfinished", "request": spec.model_dump(mode="json"),
-            })
-            return None
+                if context["payload"].execution_mode != "inquiry":
+                    raise TimeoutError
+                reason = "budget"
+                gap = f"{name}在{period}的日期覆盖检查达到时间预算，未确认该期间。"
+                break
+            try:
+                return execute_availability(
+                    spec, context["actor"], self.execution, self.execution.planner.dialect,
+                    {code: name}, context["org_names"],
+                )
+            except (*recoverable, RuntimeError) as error:
+                # Inceptor 保留驱动异常作为 cause；权限和其他代码错误仍沿原路径处理。
+                cause = error.__cause__ if isinstance(error, RuntimeError) else error
+                if (context["payload"].execution_mode != "inquiry"
+                        or not isinstance(cause, recoverable)):
+                    raise
+                temporary = isinstance(cause, transient) or (
+                    isinstance(cause, DBAPIError) and cause.connection_invalidated
+                )
+                reason = "transient" if temporary else "query"
+                gap = f"{name}在{period}的日期覆盖查询未完成，暂无法确认剩余日期。"
+                if not temporary or attempt or not retry:
+                    break
+        result["gaps"].append(gap)
+        result["inquiry_issues"].append({
+            "stage": "coverage", "status": "unfinished", "reason": reason,
+            "request": spec.model_dump(mode="json"),
+        })
+        return None
 
-    def _coverage(self, context, code, start, end, step_result):
+    def _coverage(self, context, code, start, end, step_result, *, retry=True):
         state = context["state"]
         signature = digest({"code": code, "orgs": context["org_codes"], "start": start, "end": end})
         if signature not in state["coverage"]:
@@ -513,7 +526,7 @@ class GeneralAnalysisService:
                     end=end,
                     page_size=1,
                 ),
-                step_result,
+                step_result, retry=retry,
             )
             if result is None:
                 return None
@@ -717,10 +730,10 @@ class GeneralAnalysisService:
                 "metric_descriptor": metric, "comparison": label,
                 "org_code": current["org_code"], "date": current["date"]}
 
-    def _latest_valid_date(self, context, metric, start, end, result):
+    def _latest_valid_date(self, context, metric, start, end, result, *, retry=True):
         """覆盖只说明存在记录；有限回查实际数值，精确日期不会进入本方法。"""
         for attempt in range(5):
-            latest = self._coverage(context, metric["code"], start, end, result)
+            latest = self._coverage(context, metric["code"], start, end, result, retry=retry)
             if not latest:
                 return None
             day = date.fromisoformat(latest)
@@ -745,6 +758,37 @@ class GeneralAnalysisService:
                 return None
         result["gaps"].append(f"{metric['name']}连续记录无有效值，达到回查预算。")
         return None
+
+    def _monthly_dates(self, context, metric, start, end, result):
+        dates, absent = [], []
+        consecutive_timeouts = 0
+        periods = month_ranges(start, end)
+        inquiry = context["payload"].execution_mode == "inquiry"
+        for first, last in periods:
+            if inquiry and (time.monotonic() >= context["deadline"] or consecutive_timeouts >= 2):
+                reason = ("连续两个月的覆盖查询连接失败或超时" if consecutive_timeouts >= 2
+                          else "执行时间预算已用尽")
+                result["gaps"].append(f"{metric['name']}：{reason}，未核实{first}至{end}的记录。")
+                result["inquiry_issues"].append({
+                    "stage": "coverage", "status": "unfinished", "metric_code": metric["code"],
+                    "start": str(first), "end": str(end),
+                })
+                break
+            previous_gaps = len(result["gaps"])
+            issue_count = len(result["inquiry_issues"])
+            # 下一月是独立查询，也能探测连接是否已恢复，无须每月在同一期间立即重试。
+            day = self._latest_valid_date(context, metric, first, last, result,
+                                          retry=len(periods) == 1)
+            if day:
+                dates.append(day)
+            elif len(result["gaps"]) == previous_gaps:
+                absent.append(first.strftime("%Y-%m"))
+            temporary = any(issue.get("reason") == "transient"
+                            for issue in result["inquiry_issues"][issue_count:])
+            consecutive_timeouts = consecutive_timeouts + 1 if temporary else 0
+        if absent:
+            result["gaps"].append(f"{metric['name']}缺少月份：{'、'.join(absent)}；未补零或插值。")
+        return dates
 
     def _execute_step(self, context, step):
         result = {
@@ -802,21 +846,7 @@ class GeneralAnalysisService:
                     result["notices"].append(
                         "未指定趋势窗口，采用截至可用日期所在月的最近三个月；每月仅展示最后有效观测。"
                     )
-                dates = [
-                    value
-                    for first, last in month_ranges(start, end)
-                    if (value := self._latest_valid_date(context, metric, first, last, result))
-                ]
-                covered_months = {day.strftime("%Y-%m") for day in dates}
-                absent = [
-                    first.strftime("%Y-%m")
-                    for first, _ in month_ranges(start, end)
-                    if first.strftime("%Y-%m") not in covered_months
-                ]
-                if absent:
-                    result["gaps"].append(
-                        f"{metric['name']}缺少月份：{'、'.join(absent)}；未补零或插值。"
-                    )
+                dates = self._monthly_dates(context, metric, start, end, result)
             else:
                 dates = [latest] if latest else []
             if not dates:
@@ -848,8 +878,15 @@ class GeneralAnalysisService:
             batches = []
             truncated_dates = set()
             verified_dates = set(query_dates)
-            for index in range(0, len(ordered), batch_size):
-                days = ordered[index:index + batch_size]
+            # 最近有效日已逐日取过值，复用同机构范围的单日回执，即使预算随后用尽。
+            checked_days = (set(dates) if len(org_batches) == 1
+                            and payload.date_selection not in {"exact", "all_in_range"} else set())
+            date_batches: list[list[date]] = []
+            for already_checked, group in groupby(ordered, key=checked_days.__contains__):
+                group_days = list(group)
+                size = 1 if already_checked else batch_size
+                date_batches.extend(group_days[i:i + size] for i in range(0, len(group_days), size))
+            for days in date_batches:
                 complete = True
                 for codes in org_batches:
                     batch = self._query({**context, "org_codes": codes}, metric, days)
@@ -873,7 +910,9 @@ class GeneralAnalysisService:
             conflicts = [item for batch in batches for item in batch.get("conflicts", [])]
             conflict_coordinates = {(item["org_code"], item["stat_date"]) for item in conflicts}
             result["fact_conflicts"].extend(conflicts)
-            result["tasks"].extend(query["tasks"])
+            checked_task_ids = {task["task_id"] for task in result["tasks"]}
+            result["tasks"].extend(task for task in query["tasks"]
+                                   if task["task_id"] not in checked_task_ids)
             result["gaps"].extend(query["gaps"])
             result["facts"].extend(
                 [
@@ -1026,7 +1065,8 @@ class GeneralAnalysisService:
             if context["state"].get("scope_gap") or missing_binding:
                 result["gaps"].append("机构范围或筛选指标尚未完整确认，无法确定符合条件的机构数。")
             else:
-                filter_organizations(step, context, result, verified_filter_dates)
+                filter_organizations(step, context, result, verified_filter_dates,
+                                     self._filter_units(step, context))
         if step.method == "structure":
             relation = next((
                 item
@@ -1076,6 +1116,26 @@ class GeneralAnalysisService:
                             }
                         )
         return result
+
+    def _filter_units(self, step, context):
+        metrics = context["bindings"]
+        refs = {c.metric_ref for c in step.criteria if c.unit in {"元", "万元", "亿元", "万", "亿"}
+                and metrics[c.metric_ref].get("value_policy") == "source_raw_v1"}
+        if not refs:
+            return {}
+        # 量纲只取已绑定正式指标的声明。运行内固定来源，防止分步恢复时口径漂移。
+        state = context["state"]
+        if "filter_yuan_codes" not in state:
+            semantics = context["semantics"]
+            candidates = {metric["code"]: metric for metric in metrics.values()}
+            for metric in metrics.values():
+                base = metric.get("source_amount_base_code")
+                if base and base not in candidates:
+                    candidates[base] = semantics.descriptor(base)
+            state["filter_yuan_codes"] = sorted(confirmed_yuan_codes(
+                self.filter_registry(), candidates.values(), semantics.topic_units,
+            ))
+        return {ref: "元" for ref in refs if metrics[ref]["code"] in state["filter_yuan_codes"]}
 
     def _finish(self, context):
         state, payload = context["state"], context["payload"]

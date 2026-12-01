@@ -18,6 +18,7 @@ from ask_metric.core.config_crypto import (
 from ask_metric.infrastructure.config_center.bootstrap import (
     FILE_FIELDS,
     NODE_FIELDS,
+    SECURITY_ONLY_FIELDS,
     SENSITIVE_FIELDS,
     sensitive_config_fields,
 )
@@ -37,7 +38,7 @@ from ask_metric.infrastructure.config_center.nacos import (
 from ask_metric.infrastructure.model.configuration import ModelRuntimeConfig, PromptRuntimeConfig
 from ask_metric.infrastructure.semantic.configuration import SemanticConfig
 
-SECURITY = SENSITIVE_FIELDS | {
+SECURITY = SENSITIVE_FIELDS | SECURITY_ONLY_FIELDS | {
     "sso_enabled",
     "sso_user_info_url",
     "sso_timeout_seconds",

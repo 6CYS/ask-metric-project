@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ask_metric.api.configuration import (
     business_topics_document,
+    filter_registry_document,
     metric_semantics_document,
     semantic_repository,
 )
@@ -65,6 +66,7 @@ def get_analysis_service(
         extensions_document=extensions_document,
         extensions_unavailable=extensions_unavailable,
         topics_document=business_topics_document(request, optional=True),
+        filter_registry=lambda: filter_registry_document(request),
     )
 
 
