@@ -220,7 +220,14 @@ class ModelConfigRepository:
         self.store = store
 
     def load(self) -> ModelRuntimeConfig:
-        return ModelRuntimeConfig.model_validate(self.read_document())
+        try:
+            return ModelRuntimeConfig.model_validate(self.read_document())
+        except FileNotFoundError:
+            from ask_metric.core.errors import ApplicationError
+
+            raise ApplicationError(
+                "MODEL_CONFIG_UNAVAILABLE", "模型配置文件缺失，请检查部署配置。", status_code=503
+            ) from None
 
     def read_document(self) -> dict[str, Any]:
         data = (

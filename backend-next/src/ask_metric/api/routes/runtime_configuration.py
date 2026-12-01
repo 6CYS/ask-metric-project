@@ -18,6 +18,7 @@ from ask_metric.application.configuration_setup import (
 )
 from ask_metric.application.database_runtime_configuration import INQUIRY_TOPICS_RESOURCE
 from ask_metric.application.requests import ActorContext
+from ask_metric.core.config import PROJECT_DIR
 from ask_metric.core.errors import ApplicationError
 from ask_metric.infrastructure.config_center.nacos import (
     AGENT_MODEL_DATA_ID,
@@ -26,6 +27,11 @@ from ask_metric.infrastructure.config_center.nacos import (
     require_config_store,
 )
 from ask_metric.infrastructure.configuration_repository import serialize_document
+from ask_metric.infrastructure.model.configuration import resolve_config_path
+from ask_metric.infrastructure.model.file_agent_configuration import (
+    publish_agent_model_file,
+    read_agent_model_file,
+)
 
 router = APIRouter(
     prefix="/api/v1/runtime-config", tags=["runtime-config"], dependencies=[Depends(require_actor)]
@@ -52,7 +58,7 @@ def configuration_status(
     return {
         "missing_resources": missing_resources(
             shared_configuration(request),
-            models_in_database=settings.model_configuration_storage != "nacos",
+            models_in_database=settings.model_configuration_storage == "inherit",
         ),
         "write_enabled": bool(settings.model_admin_write_enabled),
         "write_token_required": bool(settings.model_admin_token_required),
@@ -68,7 +74,7 @@ def initialize_configuration(
     _require_config_write(request.app.state.settings, actor, admin_token)
     _require_database(request)
     repository = shared_configuration(request)
-    models_in_database = request.app.state.settings.model_configuration_storage != "nacos"
+    models_in_database = request.app.state.settings.model_configuration_storage == "inherit"
     created = initialize_management_configuration(
         repository, actor=actor.user_id or actor.subject, models_in_database=models_in_database
     )
@@ -101,6 +107,17 @@ def agent_runtime(request: Request, response: Response, version_id: str | None =
     response.headers["Cache-Control"] = "no-store"
     _require_database(request)
     settings = request.app.state.settings
+    if settings.model_configuration_storage == "file":
+        document, revision = read_agent_model_file(
+            resolve_config_path(PROJECT_DIR, settings.agent_model_config_path)
+        )
+        if version_id is not None and version_id != revision:
+            raise ApplicationError(
+                "CONFIG_VERSION_NOT_FOUND",
+                "本轮绑定的 Agent 模型配置已变更，请重新发起本轮或测评。",
+                status_code=409,
+            )
+        return {"version_id": revision, "revision": revision, "document": document}
     if settings.model_configuration_storage == "nacos":
         try:
             store = require_config_store(settings._config_center)
@@ -160,6 +177,14 @@ def update_agent_runtime(
     _require_config_write(request.app.state.settings, actor, admin_token)
     _require_database(request)
     settings = request.app.state.settings
+    if settings.model_configuration_storage == "file":
+        document = body.document.model_dump(mode="json")
+        revision = publish_agent_model_file(
+            resolve_config_path(PROJECT_DIR, settings.agent_model_config_path),
+            document,
+            expected_revision=body.revision,
+        )
+        return {"version_id": revision, "revision": revision, "document": document}
     if settings.model_configuration_storage == "nacos":
         if not body.revision:
             raise ApplicationError(

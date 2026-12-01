@@ -44,6 +44,7 @@ NODE_FIELDS = {
 }
 FILE_FIELDS = {
     "model_config_path",
+    "agent_model_config_path",
     "prompt_config_path",
     "semantic_config_path",
     "model_secret_env_path",

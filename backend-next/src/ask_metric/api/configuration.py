@@ -85,9 +85,14 @@ def model_repositories(
     if getattr(settings, "business_configuration_storage", "file") == "database":
         repository = shared_configuration(request)
         prompts = DatabasePromptConfigRepository(repository)
-        if getattr(settings, "model_configuration_storage", "inherit") == "nacos":
+        source = getattr(settings, "model_configuration_storage", "inherit")
+        if source == "nacos":
             center = require_config_store(settings._config_center)
             return NacosModelConfigRepository(center), prompts
+        if source == "file":
+            return ModelConfigRepository(
+                resolve_config_path(PROJECT_DIR, settings.model_config_path)
+            ), prompts
         return DatabaseModelConfigRepository(repository, actor=actor), prompts
     return (
         ModelConfigRepository(
