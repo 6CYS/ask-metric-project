@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from ask_metric.application.analysis_filter import filter_organizations
 from ask_metric.application.catalog_references import explicit_catalog_references
 from ask_metric.application.commands import ExecuteQueryCommand, SubmitQuestionCommand
 from ask_metric.application.data_availability import AvailabilityRequest, execute_availability
@@ -37,7 +38,7 @@ from ask_metric.domain.calculation import (
     CalculationScope,
     FactBinding,
 )
-from ask_metric.domain.query_execution import MAX_TARGET_DATES
+from ask_metric.domain.query_execution import MAX_ORG_CODES, MAX_TARGET_DATES
 from ask_metric.domain.metric_value_semantics import (
     comparison_encoding_confirmed,
     is_ordinal_metric,
@@ -696,6 +697,7 @@ class GeneralAnalysisService:
             result["gaps"].append(
                 "指标扩展语义配置暂不可用，取值依据正式指标目录，涉及扩展口径的结论须另行核对。"
             )
+        verified_filter_dates: dict[str, set[str]] = {}
         for reference in step.metric_refs:
             metric = context["bindings"].get(reference)
             if metric is None:
@@ -756,18 +758,34 @@ class GeneralAnalysisService:
                         )
                         comparison_dates[(current, comparison)] = comparison_day
                         query_dates.add(comparison_day)
-            # 根据机构数量分批，避免大集合乘多个日期后被基础查询行数上限截断。
-            batch_size = max(
-                1, min(MAX_TARGET_DATES, self.execution.planner.max_limit // len(context["org_codes"]))
-            )
+            org_codes = context["org_codes"]
+            row_limit = self.execution.planner.max_limit
+            org_batches = [org_codes]
+            if step.method == "filter":
+                org_limit = max(1, min(row_limit, MAX_ORG_CODES))
+                org_batches = [org_codes[i:i + org_limit]
+                               for i in range(0, len(org_codes), org_limit)]
+            # 每个子查询按机构数与日期数的乘积控制规模。
+            batch_size = max(1, min(MAX_TARGET_DATES, row_limit // len(org_batches[0])))
             ordered = sorted(query_dates)
-            date_batches = [ordered[index:index + batch_size]
-                            for index in range(0, len(ordered), batch_size)]
-            batches = [self._query(context, metric, days) for days in date_batches]
-            truncated_dates = {
-                day for days, batch in zip(date_batches, batches, strict=True)
-                if any(task["truncated"] for task in batch["tasks"]) for day in days
-            }
+            batches = []
+            truncated_dates = set()
+            verified_dates = set(query_dates)
+            for index in range(0, len(ordered), batch_size):
+                days = ordered[index:index + batch_size]
+                for codes in org_batches:
+                    batch = self._query({**context, "org_codes": codes}, metric, days)
+                    batches.append(batch)
+                    tasks = batch["tasks"]
+                    if any(task.get("truncated") for task in tasks):
+                        truncated_dates.update(days)
+                    if step.method == "filter" and (
+                        not tasks or any(task.get("status") != "succeeded"
+                                         or task.get("truncated") is not False for task in tasks)
+                    ):
+                        verified_dates.difference_update(days)
+            if step.method == "filter":
+                verified_filter_dates[reference] = {str(day) for day in verified_dates}
             query = {name: [item for batch in batches for item in batch[name]]
                      for name in ("tasks", "gaps", "facts")}
             conflicts = [item for batch in batches for item in batch.get("conflicts", [])]
@@ -802,6 +820,9 @@ class GeneralAnalysisService:
                 )
             if len(context["org_codes"]) > 1:
                 for day in dates:
+                    if step.method == "filter" and str(day) not in verified_filter_dates[reference]:
+                        # 查询失败或结果截断不能证明任一机构缺数。
+                        continue
                     missing = set(context["org_codes"]) - {
                         fact["org_code"] for fact in current_facts if fact["date"] == str(day)
                     } - {
@@ -809,14 +830,14 @@ class GeneralAnalysisService:
                         if conflict_date == str(day)
                     }
                     if missing:
-                        ranking_notice = (
-                            "排名仅覆盖实际有数据的机构。"
-                            if step.method == "ranking" and day not in truncated_dates
-                            and not context["state"].get("scope_gap")
-                            else ""
-                        )
+                        coverage_note = ""
+                        if step.method == "filter":
+                            coverage_note = "仅按有效数据判断筛选条件。"
+                        elif (step.method == "ranking" and day not in truncated_dates
+                              and not context["state"].get("scope_gap")):
+                            coverage_note = "排名仅覆盖实际有数据的机构。"
                         result["gaps"].append(
-                            f"{metric['name']}在{day}有{len(missing)}家机构未取得有效值。{ranking_notice}"
+                            f"{metric['name']}在{day}有{len(missing)}家机构未取得有效值。{coverage_note}"
                         )
             if step.method == "ranking" and not context["state"].get("scope_gap"):
                 if len(context["org_codes"]) < 2:
@@ -914,6 +935,12 @@ class GeneralAnalysisService:
                                 ),
                             }
                         )
+        if step.method == "filter":
+            missing_binding = any(ref not in context["bindings"] for ref in step.metric_refs)
+            if context["state"].get("scope_gap") or missing_binding:
+                result["gaps"].append("机构范围或筛选指标尚未完整确认，无法确定符合条件的机构数。")
+            else:
+                filter_organizations(step, context, result, verified_filter_dates)
         if step.method == "structure":
             relation = next((
                 item
@@ -1057,6 +1084,11 @@ class GeneralAnalysisService:
                 observations.append({**observation, "ref": ref, "step_id": step["step_id"]})
                 atom = {"ref": ref, "type": "observation", "display": observation["text"],
                         "step_ids": [step["step_id"]]}
+                if observation["type"] == "filter":
+                    # 名单和家数依赖整个有效比较集合，未命中机构的事实也属于依据。
+                    atom.update(judgment_kind="filter", date=observation["date"],
+                                input_refs=[fact_atoms[fact_id]["ref"]
+                                            for fact_id in observation["fact_refs"]])
                 if observation["type"] == "ranking":
                     compared = set(observation["comparison_fact_refs"])
                     inputs = [item["ref"] for item in atoms
@@ -1232,6 +1264,12 @@ class GeneralAnalysisService:
                 requery()
             semantics.refresh_snapshot_descriptor({**previous, "binding_ref": reference})
             bindings[reference] = bindings[previous["binding_ref"]]
+
+        # 编码或正式口径变化会改变阈值归一化和命中集合，不能沿用已有判断。
+        if any(ref in bindings and bindings[ref]["code"] in changed
+               for step in state["request"]["plan"]["steps"] if step["method"] == "filter"
+               for ref in step["metric_refs"]):
+            requery()
 
         pages = {}
         task_ids = {task["task_id"] for task in evidence["tasks"]}

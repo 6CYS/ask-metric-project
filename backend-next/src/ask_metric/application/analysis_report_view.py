@@ -102,6 +102,7 @@ def focused_sources(sources: list[dict], references: list[str]) -> list[dict]:
                 atom["ref"]
                 for atom in source["evidence_items"]
                 if atom.get("input_refs") and set(atom["input_refs"]) <= allowed
+                and atom.get("judgment_kind") != "filter"
             }
             changed = not added <= allowed
             allowed.update(added)
@@ -117,10 +118,17 @@ def focused_sources(sources: list[dict], references: list[str]) -> list[dict]:
         # 缺数原子仅有运行级归属，保留该查询的已授权范围，不从说明文字猜机构。
         if gaps:
             selected_orgs.update(source["org_codes"])
+        observations = [item for item in observations if item["ref"] in allowed]
+        # 筛选判断明确包含有值和缺数机构；仅回读数值时不扩大本轮范围。
+        filter_missing_orgs = {
+            code
+            for item in observations if item["type"] == "filter"
+            for code in item["missing_org_codes"]
+        }
+        selected_orgs.update(filter_missing_orgs)
         organizations = dict(zip(source["org_codes"], source["org_names"], strict=True))
         source["org_codes"] = [code for code in source["org_codes"] if code in selected_orgs]
         source["org_names"] = [organizations[code] for code in source["org_codes"]]
-        observations = [item for item in observations if item["ref"] in allowed]
         fact_keys = {
             (atom.get("metric_name"), atom.get("org_name"), atom.get("date"))
             for atom in projected_atoms
@@ -149,7 +157,7 @@ def focused_sources(sources: list[dict], references: list[str]) -> list[dict]:
         source["limitations"] = list(
             dict.fromkeys(note for metric in metrics for note in metric.get("limitations", []))
         )
-        source["complete"] = not gaps
+        source["complete"] = not (gaps or filter_missing_orgs)
         views.append(source)
     if not views or not selected <= {
         atom["ref"] for source in views for atom in source["evidence_items"]
@@ -190,7 +198,7 @@ def validated_report_atoms(sources: list[dict]) -> dict[str, dict]:
             catalog[ref] = metric_identity
         steps = source["plan"]["steps"]
         if (not bindings <= {ref for step in steps for ref in step["metric_refs"]}
-                or any(step["method"] not in {"observe", "compare", "trend", "ranking", "structure"}
+                or any(step["method"] not in {"observe", "compare", "trend", "ranking", "structure", "filter"}
                        for step in steps)):
             reject()
         codes, names = source["org_codes"], source["org_names"]

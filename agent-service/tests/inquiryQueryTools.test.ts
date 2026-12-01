@@ -21,6 +21,7 @@ import { inquiryPayload, inquiryResponse, inquiryToolAdmission } from "../src/in
 import { CONVERSATION_REPLY } from "../src/tools/turnContract.js";
 import { projectInquiryMessages } from "../src/inquiry/view.js";
 import type { InquiryAcceptedTarget } from "../src/inquiry/admission.js";
+import { sourceConditions } from "../src/inquiry/sourceConditions.js";
 import { readInquiryTargetSnapshot } from "../src/inquiry/target.js";
 import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
 
@@ -2096,6 +2097,138 @@ async function discoverBoth(f: ReturnType<typeof fixture>) {
   });
   await f.call("metric_search", { keywords: ["余额和收入"] });
 }
+describe("机构阈值筛选", () => {
+  const balance = {metric_ref: "k1", operator: "gt", value: "300", unit: "亿元"};
+  const rate = {metric_ref: "M2", operator: "lt", value: "1.8", unit: "%"};
+  const args = {...query, date: "2026-07-31", method: "filter", metric_refs: ["k1", "k2"], criteria: [balance, rate]};
+
+  it("普通目标绑定全部阈值并交给同一步，复用只接受相同条件", async () => {
+    const f = fixture();
+    f.request.originalMessage = "请分别按余额超过300亿、301亿元、300万元以及不低于300亿，且不良率低于1.8％筛选";
+    f.request.inquiryTargetContext = {version: 1};
+    await discoverBoth(f);
+    const tool = createInquiryQueryTools().find(item => item.name === "metric_query")!;
+    const first = {...args, target_change: {mode: "new", topic: "测试筛选",
+      organizations: {mode: "replace", scope: "named", names: ["3200"]}, time: {expression: "2026-07-31"}}};
+    expect(() => { validateToolArguments(tool, {type: "toolCall", name: tool.name, id: "filter", arguments: first}); }).not.toThrow();
+    await f.call("metric_query", first);
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({plan: {steps: [{
+      method: "filter", metric_refs: ["signed:M1", "signed:M2"], criteria: [
+        {...balance, metric_ref: "signed:M1"}, {...rate, metric_ref: "signed:M2"}],
+    }]}});
+    await f.call("metric_query", {...args, criteria: [{...rate, metric_ref: "k2"}, {...balance, metric_ref: "M1"}]});
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(1);
+    for (const change of [{value: "301"}, {unit: "万元"}, {operator: "gte"}])
+      await f.call("metric_query", {...args, criteria: [{...balance, ...change}, rate]});
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(4);
+  });
+
+  it.each([[], [balance], [balance, {...rate, metric_ref: "unknown"}]])("缺少条件或条件不能绑定时不执行", async (...criteria) => {
+    const f = fixture();
+    await discoverBoth(f);
+    const result = await f.call("metric_query", {...args, criteria});
+    expect(result.isError).toBe(true);
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+  });
+
+  it("原问一亿元允许等价的精确元值并拒绝缩放错误", async () => {
+    const f = fixture();
+    f.request.originalMessage = "2026年7月31日净利润超过1亿元的机构有多少家？";
+    await discoverBoth(f);
+    const run = (value: string, unit: string) => f.call("metric_query", {...args, metric_refs: ["k1"], criteria: [{...balance, value, unit}]});
+    expect((await run("100000000", "元")).isError).not.toBe(true);
+    expect((await run("100000", "元")).details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
+    expect((await run("1", "万元")).details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
+    f.request.originalMessage = "余额超过9007199254740993.00001万元";
+    expect((await run("90071992547409930000.1", "元")).isError).not.toBe(true);
+    expect((await run("90071992547409930000.2", "元")).details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
+  });
+
+  it("已接纳目标的部分指标失效时仅普通观测可部分交付，不能用剩余指标筛选", async () => {
+    const f = fixture();
+    f.request.originalMessage = "余额超过300亿且收入低于1.8%的机构";
+    f.request.inquiryAdmission = {targets: [acceptedTarget({metrics: {
+      codes: ["M1", "M2"], names: ["测试余额", "测试收入"],
+    }})], answerReceipts: []};
+    f.backend.analysisCatalog.mockImplementation(code => Promise.resolve({
+      items: code === "M1" ? [descriptor] : [], total: code === "M1" ? 1 : 0, page: 1, page_size: 12,
+    }));
+    const observed = await f.call("metric_query", {...query, metric_refs: ["M1"]});
+    expect(observed.details).toMatchObject({status: "succeeded", complete: false, unavailable_target_metrics: ["测试收入（M2）"]});
+    const filtered = await f.call("metric_query", {...args, metric_refs: ["M1"], criteria: [{...balance, metric_ref: "M1"}]});
+    expect(filtered.details).toMatchObject({status: "error", code: "INQUIRY_TARGET_METRIC_UNAVAILABLE",
+      resolution: {target_ref: "target-one", missing_metric_codes: ["M2"]}});
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(1);
+  });
+
+  it("阈值不能来自模型目的或日期中的数字", async () => {
+    const f = fixture();
+    f.request.originalMessage = "7月31日存款超5亿且不良率低于2%的机构";
+    await discoverBoth(f);
+    const result = await f.call("metric_query", {...args, purpose: "查300亿元和1.8%"});
+    expect(result.details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+    await f.call("metric_query", {...args, criteria: [{...balance, value: "5.0"}, {...rate, value: "2"}]});
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(1);
+    f.request.originalMessage = "存款超过五亿元且不良率低于百分之二";
+    const chinese = await f.call("metric_query", {...args, criteria: [{...balance, value: "5"}, {...rate, value: "2.0"}]});
+    expect(chinese.isError).not.toBe(true);
+    f.request.originalMessage = "贷款客户超过5万户、比值低于2%";
+    const count = await f.call("metric_query", {...args, criteria: [{...balance, value: "5", unit: "万元"}, {...rate, value: "2"}]});
+    expect(count.details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
+  });
+
+  it("同一目标续问可继承已授权筛选条件，不能跨新主题或用旧上限覆盖本轮修改", async () => {
+    const f = fixture([{role: "user", content: "余额超过300亿且不良率低于1.8%", timestamp: 0}]);
+    f.request.originalMessage = "余额超过300亿且不良率低于1.8%";
+    f.request.inquiryTargetContext = {version: 1};
+    f.backend.analysisExecute.mockImplementation((payload) => Promise.resolve(evidence({plan: payload.plan, execution_mode: "inquiry", metric_descriptors: [descriptor, secondDescriptor]})));
+    await discoverBoth(f);
+    const initial = await f.call("metric_query", {...args, target_change: {mode: "new", topic: "门槛筛选",
+      organizations: {mode: "replace", scope: "named", names: ["3200"]}, time: {expression: "2026-07-31"}}});
+    const baseline = readInquiryTargetSnapshot(initial.details.inquiry_target_snapshot)!;
+    expect(sourceConditions(initial.details)?.reference.methods).toMatchObject([{
+      method: "filter", criteria: [{metric_code: "M1", operator: "gt", value: "300", unit: "亿元"},
+        {metric_code: "M2", operator: "lt", value: "1.8", unit: "%"}],
+    }]);
+    const next = fixture([...f.messages, {role: "user", content: "把不良率上限改成2%呢？", timestamp: 2}]);
+    next.request.originalMessage = "把不良率上限改成2%呢？";
+    next.request.operationId = "op-next";
+    next.request.inquiryTargetContext = {version: 1, baseline};
+    const followup = {...args, target_change: {mode: "continue", base_ref: baseline.ref}};
+    expect((await next.call("metric_query", followup)).details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
+    const dropped = await next.call("metric_query", {...followup, metric_refs: ["k2"], criteria: [{...rate, value: "2"}]});
+    expect(dropped.details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
+    await next.call("metric_query", {...followup, criteria: [balance, {...rate, value: "2"}]});
+    expect(next.backend.analysisExecute).toHaveBeenCalledTimes(1);
+    const remove = fixture([...f.messages, {role: "user", content: "取消余额门槛，其他不变", timestamp: 2}]);
+    remove.request.originalMessage = "取消余额门槛，其他不变";
+    remove.request.operationId = "op-remove";
+    remove.request.inquiryTargetContext = {version: 1, baseline};
+    const reduced = await remove.call("metric_query", {...args, metric_refs: ["k2"], criteria: [rate],
+      target_change: {mode: "update", base_ref: baseline.ref, topic: "仅筛选不良率"}});
+    expect(reduced.isError).not.toBe(true);
+    expect(remove.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({plan: {steps: [{
+      method: "filter", metric_refs: ["signed:M2"], criteria: [{...rate, metric_ref: "signed:M2"}]}]}});
+    const fresh = fixture([...f.messages, {role: "user", content: "不良率低于2%", timestamp: 2}]);
+    fresh.request.originalMessage = "不良率低于2%";
+    fresh.request.operationId = "op-fresh";
+    fresh.request.inquiryTargetContext = {version: 1, baseline};
+    const result = await fresh.call("metric_query", {...args, criteria: [balance, {...rate, value: "2"}],
+      target_change: {mode: "new", topic: "新筛选", organizations: {mode: "replace", scope: "named", names: ["3200"]}, time: {expression: "2026-07-31"}}});
+    expect(result.details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
+    expect(fresh.backend.analysisExecute).not.toHaveBeenCalled();
+  });
+
+  it("其他查询方法不能忽略已提交的阈值", async () => {
+    const f = fixture();
+    await discoverBoth(f);
+    const result = await f.call("metric_query", {...args, method: "observe"});
+    expect(result.isError).toBe(true);
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+  });
+});
+
 function legacyQuery(extra: Record<string, unknown> = {}): AgentMessage {
   const receipt = {
     status: "succeeded",

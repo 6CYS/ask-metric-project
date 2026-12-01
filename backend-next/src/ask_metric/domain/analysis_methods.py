@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 
 class AnalysisInquiry(BaseModel):
@@ -23,10 +23,18 @@ class Requirement(BaseModel):
     deferred_reason: str | None = Field(default=None, min_length=1, max_length=300)
 
 
+class FilterCriterion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    metric_ref: str = Field(min_length=1, max_length=600)
+    operator: Literal["gt", "gte", "lt", "lte"]
+    value: str = Field(pattern=r"^-?[0-9]{1,30}(?:\.[0-9]{1,20})?$", max_length=52)
+    unit: str = Field(min_length=1, max_length=12)
+
+
 class AnalysisStep(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: str = Field(min_length=1, max_length=40, pattern=r"^[A-Za-z][A-Za-z0-9_-]*$")
-    method: Literal["observe", "compare", "trend", "ranking", "structure"]
+    method: Literal["observe", "compare", "trend", "ranking", "structure", "filter"]
     metric_refs: list[str] = Field(min_length=1, max_length=12)
     answers: list[str] = Field(min_length=1, max_length=8)
     depends_on: list[str] = Field(default_factory=list, max_length=12)
@@ -35,6 +43,24 @@ class AnalysisStep(BaseModel):
     position: Literal["top", "bottom"] = "top"
     top_n: int = Field(default=10, ge=1, le=100)
     relation_id: str | None = Field(default=None, max_length=100)
+    criteria: list[FilterCriterion] = Field(default_factory=list, max_length=12)
+
+    @model_validator(mode="after")
+    def validate_filter(self):
+        if self.method == "filter":
+            if not self.criteria or {c.metric_ref for c in self.criteria} != set(self.metric_refs):
+                raise ValueError("筛选条件必须逐项绑定本步骤正式指标")
+        elif self.criteria:
+            raise ValueError("只有机构筛选步骤可声明筛选条件")
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize_step(self, handler):
+        data = handler(self)
+        if not self.criteria:
+            # 原有计划指纹、幂等请求及历史快照保持同一序列化内容。
+            data.pop("criteria", None)
+        return data
 
 
 class AnalysisPlan(BaseModel):
@@ -51,7 +77,8 @@ class AnalysisPlan(BaseModel):
         ids = {step.id for step in self.steps}
         if len(requirements) != len(self.requirements) or len(ids) != len(self.steps):
             raise ValueError("子问题或计划节点ID重复")
-        seen, answered = set(), set()
+        seen: set[str] = set()
+        answered: set[str] = set()
         for step in self.steps:
             if not set(step.depends_on) <= seen or not set(step.answers) <= requirements:
                 raise ValueError("依赖必须指向前置节点，回答的子问题必须存在")
@@ -90,6 +117,11 @@ METHODS = {
             "id": "trend",
             "requires": "明确范围；未给范围时采用已披露的最近三个月窗口",
             "output": "范围内每月最后有效观测，不插值、不补零",
+        },
+        {
+            "id": "filter",
+            "requires": "正式指标、可核实的阈值单位与授权同日机构范围",
+            "output": "全部条件同时成立的机构、家数、有效覆盖与缺数",
         },
         {
             "id": "ranking",

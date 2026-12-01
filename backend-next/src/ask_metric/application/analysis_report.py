@@ -10,6 +10,7 @@ from ask_metric.application.analysis_calculation import (
     CalculationReference,
     attach_calculation_sources,
 )
+from ask_metric.application.analysis_filter_report import filter_narrative, primary_filter
 from ask_metric.application.analysis_report_view import (
     NarrativeCoverage,
     NarrativeParagraph,
@@ -433,6 +434,10 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         return result
 
     # 先核对全部来源和运算，再投影恢复范围；不能靠裁剪隐藏坏的依据链。
+    # 历史追问和多主题仍依其本轮目标交付；单个当前筛选直接使用执行出的完整集合。
+    filter_source = (
+        primary_filter(current) if not context_refs and not request.calculation_refs else None
+    )
     if request.fallback or reuse_view:
         expanded_refs(atoms)
     if request.fallback:
@@ -461,7 +466,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             sources = [*current, *history]
             # 正文已选到本轮事实时，恢复只交付这些事实及其完整依赖。
             # 没有本轮事实的旧请求仍保留原目标，不能用历史数值替换目标期缺数。
-            if any(
+            if filter_source is None and any(
                 atom["ref"] in selected and atom["type"] in {"fact", "calculation"}
                 for source in current for atom in source["evidence_items"]
             ):
@@ -798,12 +803,22 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     repaired: NarrativeCoverage | None = None
     omitted_tables: list[ApplicationError] = []
     table_notice = "这张表未能核对数据来源，已核验的结果见数据明细。"
+    has_fact_conflicts = any(source.get("has_fact_conflicts") for source in sources)
     empty_inquiry = (
-        (request.fallback or any(source.get("has_fact_conflicts") for source in sources))
+        (request.fallback or has_fact_conflicts)
         and any(source.get("execution_mode") == "inquiry" for source in sources)
         and not any(atom.get("type") in {"fact", "calculation"} for atom in atoms.values())
     )
-    if request.fallback or empty_inquiry:
+    included_filter_rows = None
+    # 全部事实因冲突被排除时，先从已授权的原始任务披露原因。
+    if filter_source is not None and not (empty_inquiry and has_fact_conflicts):
+        filter_paragraphs, included_filter_rows = filter_narrative(filter_source)
+        summary = "\n\n".join(item["text"] for item in filter_paragraphs)
+        sections = []
+        for index, item in enumerate(filter_paragraphs, 1):
+            summary_refs.update(item["evidence_refs"])
+            body_evidence.append({"paragraph": index, "evidence_refs": item["evidence_refs"]})
+    elif request.fallback or empty_inquiry:
         # 重写仍失败时只从已授权事实重建；不能拼接草稿残句改变原来的指代和因果。
         if empty_inquiry:
             summary = _empty_inquiry_narrative(service, actor, sources, verified_coverages)
@@ -1009,6 +1024,11 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             }
         )
     rows = report_rows(sources, presentations)
+    if included_filter_rows is not None:
+        rows = [
+            row for row in rows
+            if (row["metric_name"], row["org_name"], row["stat_date"]) in included_filter_rows
+        ]
     metric_names = {code: item.name for code, item in semantics.items.items()}
     gaps = list(
         dict.fromkeys(
@@ -1111,12 +1131,14 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     if repaired:
         replaced = set(repaired["replaced_gaps"])
         visible_gaps = [gap for gap in gaps if gap not in replaced] + repaired["coverage"]
-    if empty_inquiry or all(
-        source.get("execution_mode") == "inquiry"
-        and not any(
-            atom.get("type") in {"fact", "calculation"} for atom in source["evidence_items"]
+    if filter_source is None and (
+        empty_inquiry or all(
+            source.get("execution_mode") == "inquiry"
+            and not any(
+                atom.get("type") in {"fact", "calculation"} for atom in source["evidence_items"]
+            )
+            for source in sources
         )
-        for source in sources
     ):
         # 无数值的问数由已核验正文解释，覆盖计数留在回执中；部分有值的缺口仍照常披露。
         visible_gaps = []

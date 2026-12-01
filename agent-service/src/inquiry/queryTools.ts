@@ -16,6 +16,7 @@ import {
   restoreAnalysisDiscovery,
 } from "../analysis/bindings.js";
 import type { AnalysisEvidence } from "../analysis/tools.js";
+import { canonicalFilterUnit, filterCriteriaGrounded } from "./filterCriteria.js";
 import type { AnalysisPlan } from "../analysis/contracts.js";
 import type {
   FieldResolution,
@@ -119,12 +120,22 @@ const queryParameters = Type.Object(
         Type.Literal("trend"),
         Type.Literal("ranking"),
         Type.Literal("structure"),
+        Type.Literal("filter"),
       ],
       {
         description:
-          "observe直接读取正式指标（含正式差额、增幅）；compare从同一指标的不同期间值计算变化，不能把变化额当作原指标的上期值；ranking对所选指标在机构间排序，不要求另找名称含排名的指标。",
+          "observe直接读取正式指标（含正式差额、增幅）；compare从同一指标的不同期间值计算变化，不能把变化额当作原指标的上期值；ranking对所选指标在机构间排序，不要求另找名称含排名的指标。filter按同一统计日逐机构执行阈值筛选，返回命中机构和数量。",
       },
     ),
+    criteria: Type.Optional(Type.Array(Type.Object({
+      metric_ref: Type.String({minLength: 1}),
+      operator: Type.Union([Type.Literal("gt"), Type.Literal("gte"), Type.Literal("lt"), Type.Literal("lte")]),
+      value: Type.String({pattern: "^-?[0-9]{1,30}(\\.[0-9]{1,20})?$", maxLength: 52}),
+      unit: Type.String({minLength: 1, maxLength: 12}),
+    }, {additionalProperties: false}), {
+      minItems: 1, maxItems: 12,
+      description: "filter的所有条件同时满足；每个正式指标均需条件。阈值使用十进制字符串和用户原单位，不自行缩放。例如低于1.8%为lt、1.8、%。",
+    })),
     comparisons: Type.Optional(
       Type.Array(Type.Union([Type.Literal("mom"), Type.Literal("yoy"), Type.Literal("ytd")]), {
         minItems: 1,
@@ -440,6 +451,7 @@ function queryIdentity(
         date,
         method: input.method,
         comparisons: [...(input.comparisons ?? [])].sort(),
+        ...(input.method === "filter" ? { criteria: input.criteria } : {}),
         position: input.method === "ranking" ? (input.position ?? "top") : null,
         top_n: input.method === "ranking" ? rankingLimit(input, orgs) : null,
         relation_id: input.relation_id ?? null,
@@ -454,10 +466,12 @@ function reusableMetadataBlockers(
 ): {sources: EvidenceReference[]; refs: string[]; blockers: Map<string, InquiryMetadataBlocker[]>} {
   const reusedSources: EvidenceReference[] = [], reusedRefs = new Set<string>();
   const blockers = new Map<string, InquiryMetadataBlocker[]>();
+  // 阈值交集需要完整组内事实，不能复用某个指标单独的元数据阻塞回执。
+  if (input.method === "filter") return {sources: [], refs: [], blockers};
   for (const source of sources) {
     const evidence = source.evidence as InquiryEvidence, steps = evidence.plan?.steps;
     const first = steps?.[0];
-    if (evidence.execution_turn_id !== request.operationId || !first) continue;
+    if (evidence.execution_turn_id !== request.operationId || !first || first.method === "filter") continue;
     // 只放宽方法身份；用户、轮次、目标、正式绑定版本及授权后机构期间仍须与原请求一致。
     const originalInput: QueryInput = {purpose: input.purpose, metric_refs: input.metric_refs, method: first.method,
       ...(input.target_ref ? {target_ref: input.target_ref} : {}),
@@ -897,7 +911,7 @@ async function executeWithInquiryTarget(
   request: AskMetricRequestContext,
   signal: AbortSignal | undefined,
   execute: (
-    conditions?: Pick<InquiryTargetSnapshot, "organizations" | "time">,
+    conditions?: Pick<InquiryTargetSnapshot, "organizations" | "time" | "parentRef" | "topic">,
     timeAlternative?: TimeAlternative,
   ) => Promise<AgentToolResult<unknown>>,
 ): Promise<AgentToolResult<unknown>> {
@@ -1049,7 +1063,7 @@ async function executeWithInquiryTarget(
           ? await resolveTime(input.date, input.date_calendar)
           : target.time;
       result = await execute(
-        { organizations, time },
+        { organizations, time, topic: target.topic, ...(target.parentRef ? {parentRef: target.parentRef} : {}) },
         request.timeOverride ? undefined : timeAlternative,
       );
     }
@@ -1315,6 +1329,13 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           if (target) {
             const metricRefs = await acceptedMetricRefs(request, target, context.abortSignal);
             if ("isError" in metricRefs) return metricRefs;
+            if (metricRefs.missingCodes.length && input.method === "filter")
+              return error(
+                "INQUIRY_TARGET_METRIC_UNAVAILABLE",
+                "筛选须同时核对全部条件；部分已确认指标当前没有正式目录引用，无法判断命中机构。",
+                { target_ref: target.targetRef, missing_metric_codes: metricRefs.missingCodes },
+                ["target_ref"], { target_ref: target.targetRef },
+              );
             if (metricRefs.missingCodes.length && input.method === "structure")
               return error("ANALYSIS_RELATION_REQUIRED", "结构分析的正式指标引用不完整，请先用observe获取可查询的指标。");
             missingTargetCodes = metricRefs.missingCodes;
@@ -1324,6 +1345,8 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
             });
             input = { ...input, target_ref: target.targetRef, metric_refs: metricRefs.refs };
             if (target.operation) {
+              if (input.method === "filter")
+                return error("INQUIRY_TARGET_METHOD_REQUIRED", "已确认目标限定了取值或排名操作，不能将其替换为阈值筛选。", {target_ref: target.targetRef});
               delete input.comparisons;
               delete input.relation_id;
               delete input.top_n;
@@ -1369,6 +1392,24 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               ["metric_refs"],
               { validation_stage: "binding_duplicates" },
             );
+          if (input.method === "filter") {
+            if (refs.length > STEP_METRIC_LIMIT)
+              return error("ANALYSIS_METHOD_BATCH_UNSUPPORTED", "所有筛选指标和条件须在同一步中执行，不能拆分求交集。");
+            const criteria = [];
+            for (const criterion of input.criteria ?? []) {
+              const binding = bindings[criterion.metric_ref] ?? bindings[`code:${criterion.metric_ref}`];
+              if (!binding || !refs.includes(binding))
+                return error("ANALYSIS_BINDING_INVALID", "筛选条件必须引用本次查询所选的正式指标。", undefined, ["criteria", "metric_refs"]);
+              criteria.push({metric_ref: binding, operator: criterion.operator, value: criterion.value, unit: canonicalFilterUnit(criterion.unit)});
+            }
+            if (new Set(criteria.map(item => item.metric_ref)).size !== refs.length)
+              return error("ANALYSIS_METHOD_INVALID", "每一个筛选指标都需指定阈值、比较符和单位。", undefined, ["criteria", "metric_refs"]);
+            // AND 的次序不影响语义；正式绑定、阈值、单位及开闭边界共同决定复用身份。
+            criteria.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+            input = {...input, criteria};
+          } else if (input.criteria !== undefined) {
+            return error("ANALYSIS_METHOD_INVALID", "含阈值条件的查询必须使用filter。", undefined, ["method", "criteria"]);
+          }
           if (input.method === "structure" && refs.length > STEP_METRIC_LIMIT)
             return error(
               "ANALYSIS_METHOD_BATCH_UNSUPPORTED",
@@ -1538,6 +1579,21 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           }
           if (!date)
             return error("ANALYSIS_DATE_AMBIGUOUS", "当前统计期间未确定，不能改为默认最新日期。");
+          if (input.method === "filter" && input.criteria) {
+            const baseline = request.inquiryTargetContext?.baseline;
+            const prior = baseline && queryConditions?.parentRef === baseline.ref
+              ? [...receipts].reverse().find(source => {
+                  const origin = inquirySourceContext(source);
+                  return origin.inquiry_target_snapshot?.ref === baseline.ref && !origin.inquiry_scope_role
+                    && JSON.stringify(origin.inquiry_date) === JSON.stringify(date)
+                    && JSON.stringify([...(origin.inquiry_scope?.codes ?? [])].sort()) === JSON.stringify([...orgs.codes].sort())
+                    && source.plan.steps.some(step => step.method === "filter");
+                })
+              : undefined;
+            const previous = prior?.plan.steps.flatMap(step => step.method === "filter" ? step.criteria ?? [] : []) ?? [];
+            if (!filterCriteriaGrounded(input.criteria, request.originalMessage, previous, queryConditions?.topic === baseline?.topic))
+              return error("ANALYSIS_FILTER_SOURCE_REQUIRED", "阈值和单位须来自本轮用户原文，或同一目标已确认沿用的筛选条件。同一筛选目标须保留其余指标；用户取消条件时用target_change.update更新筛选主题，沿用已确认的其余条件，门槛不明确时仅澄清缺项。", undefined, ["criteria"]);
+          }
           const topicReuse = missingTargetCodes.length
             ? undefined : reusableTopicObservations(current, request, refs, orgs, date, input);
           const metadataReuse = reusableMetadataBlockers(
@@ -1599,6 +1655,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                 metric_refs: [...step].sort(),
                 answers: ["q1"],
                 rationale: input.purpose,
+                ...(input.method === "filter" ? { criteria: input.criteria } : {}),
                 ...(input.comparisons ? { comparisons: [...input.comparisons].sort() } : {}),
                 ...(input.method === "ranking"
                   ? { position: input.position ?? "top", top_n: rankingLimit(input, orgs) }

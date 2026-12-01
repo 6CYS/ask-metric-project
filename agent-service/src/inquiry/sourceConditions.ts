@@ -312,6 +312,10 @@ export function sourceConditions(
             methods: rows(record(source.plan).steps).map((step) => ({
               method: step.method,
               comparisons: strings(step.comparisons),
+              ...(step.method === "filter" ? {criteria: rows(step.criteria).flatMap(condition => {
+                const metric = descriptors.find(item => item.binding_ref === condition.metric_ref);
+                return metric ? [{metric_code: metric.code, operator: condition.operator, value: condition.value, unit: condition.unit}] : [];
+              })} : {}),
             })),
           }),
       ...(!completeFacts && !uniform ? { actual_dates_unconfirmed: true } : {}),
