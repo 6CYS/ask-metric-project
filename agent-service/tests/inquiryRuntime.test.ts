@@ -718,6 +718,113 @@ describe("连续无进展的原生工具批次", () => {
     expect(inquiryPayload({tools}, messages, true).tools).toEqual(openTools);
   });
 
+  describe("空目录无进展时按下一批动作恢复", () => {
+    const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
+    request.originalMessage = "民营企业数和赚了多少钱分别是多少？";
+    const empty = (id: string, keyword: string, extra: Record<string, unknown> = {}) => {
+      const messages = batch(id, [{name: "metric_search", failed: false, args: {keywords: [keyword]},
+        details: {kind: "analysis_catalog", status: "succeeded", execution_turn_id: request.operationId}}]);
+      const receipt = messages[1];
+      if (receipt?.role !== "toolResult") throw new Error("缺少目录回执");
+      receipt.content = [{type: "text", text: JSON.stringify({results: [{keyword, page: 1, page_size: 12,
+        total: 0, has_more: false, matches: [], semantic_retrieval: {status: "disabled"}, ...extra}]})}];
+      return messages;
+    };
+    const search = (keywords: string[]) => ({name: "metric_search", args: {keywords}});
+    function next(messages: AgentMessage[], ...calls: Array<{name: string; args: Record<string, unknown>}>) {
+      const assistant = batch("next", calls)[0];
+      if (assistant?.role !== "assistant") throw new Error("缺少模型动作");
+      return inquiryResponse({...assistant, stopReason: "toolUse"}, request, messages).content;
+    }
+    const first = empty("first", "民营企业数");
+    const stalled = [...first, ...empty("alternative", "民企户数")];
+    it("给替代表达调查机会，下一批全部是已核实的空页时直接交付目录缺口", () => {
+      expect(next(first, search(["民企户数"]))[0]).toMatchObject({name: "metric_search"});
+      for (const keyword of ["民营企业数", "民企户数"]) {
+        const content = next(stalled, search([keyword]));
+        expect(content).toMatchObject([{name: CONVERSATION_REPLY}]);
+        const call = content[0];
+        expect(call?.type === "toolCall" && call.arguments.answer).toContain("本轮检索");
+      }
+    });
+    it("原问的另一指标、混合批次、知识提供的新术语继续调查", () => {
+      expect(next(stalled, search(["净利润"]))[0]).toMatchObject({name: "metric_search"});
+      expect(next(stalled, search(["民营企业数", "净利润"]))[0]).toMatchObject({name: "metric_search"});
+      expect(next(stalled, search(["民营企业数"]), {name: "business_knowledge_search", args: {query: "民营企业数"}}))
+        .toHaveLength(2);
+      const knowledge = batch("knowledge", [{name: "business_knowledge_search", failed: false,
+        details: {kind: "business_knowledge_search", status: "ok", entries: [{title: "民企口径", text: "正式指标为民营企业法人户数。"}]}}]);
+      expect(next([...knowledge, ...stalled], search(["民营企业法人户数"]))[0]).toMatchObject({name: "metric_search"});
+    });
+    it("恢复会话后仍认可目录回执给过的正式候选和别名", () => {
+      const prior = batch("catalog", [{name: "metric_search", failed: false,
+        details: {kind: "analysis_catalog", status: "succeeded", execution_turn_id: request.operationId,
+          candidate_map: [{code: "M1", name: "个人贷款余额_含贴现当日数", aliases: ["含贴现个贷"]}]}}]);
+      expect(next([...prior, ...stalled], search(["个人贷款余额_含贴现当日数", "含贴现个贷"]))[0])
+        .toMatchObject({name: "metric_search"});
+    });
+    it("已有真实候选时，先给模型利用已有候选澄清或取数的机会", () => {
+      const catalog = batch("earlier", [{name: "metric_search", failed: false,
+        details: {kind: "analysis_catalog", status: "succeeded", execution_turn_id: request.operationId,
+          candidate_map: [{code: "M1", name: "个人贷款余额", binding_ref: "k1"}]}}]);
+      expect(next([...catalog, ...stalled], search(["民营企业数"]))[0]).toMatchObject({name: "metric_search"});
+      const reused = empty("repeat", "民营企业数");
+      const receipt = reused[1];
+      if (receipt?.role !== "toolResult") throw new Error("缺少目录回执");
+      (receipt.details as Record<string, unknown>).no_new_evidence = true;
+      expect(next([...catalog, ...stalled, ...reused], search(["民营企业数"]))[0]).toMatchObject({name: CONVERSATION_REPLY});
+      expect(next([...catalog, ...stalled, ...reused], {name: "metric_query", args: {metric_refs: ["k1"]}})[0])
+        .toMatchObject({name: "metric_query"});
+    });
+    it("中途成功找到候选，随后已提醒复用空页时仍能结束已查尽的动作", () => {
+      const original = empty("original", "零售贷款余额");
+      const originalReceipt = original[1];
+      if (originalReceipt?.role !== "toolResult") throw new Error("缺少目录回执");
+      (originalReceipt.details as Record<string, unknown>).search_pages = [
+        {keyword: "零售贷款余额", page: 1, page_size: 12, total: 0, has_more: false},
+      ];
+      const candidate = empty("candidate", "个人贷款余额", {total: 28, has_more: true, matches: [{binding_ref: "k1"}]});
+      const repeated = empty("repeat", "零售贷款");
+      const receipt = repeated[1];
+      if (receipt?.role !== "toolResult") throw new Error("缺少目录回执");
+      Object.assign(receipt.details as object, {no_new_evidence: true, reused: true, search_summary: {
+        candidate_count: 0, has_more: false, reused: true, exhausted: false,
+      }});
+      const messages = [...original, ...candidate, ...repeated];
+      expect(next(messages, search(["零售贷款余额"]))[0]).toMatchObject({name: CONVERSATION_REPLY});
+      expect(next(messages, search(["其他尚未查过的贷款口径"]))[0]).toMatchObject({name: "metric_search"});
+      expect(next([...original, ...candidate, ...empty("new", "零售贷款")], search(["零售贷款余额"]))[0])
+        .toMatchObject({name: "metric_search"});
+    });
+    it("已读完的分页回执可以收束，仍在有效范围的候选页仍可查", () => {
+      const former = empty("page1", "贷款客户", {total: 14, has_more: true, matches: [{binding_ref: "k1"}]});
+      const receipt = former[1];
+      if (receipt?.role !== "toolResult") throw new Error("缺少目录回执");
+      (receipt.details as Record<string, unknown>).search_pages = [
+        {keyword: "贷款客户", total: 14, has_more: true, page: 1, page_size: 12},
+      ];
+      const end = {total: 14, has_more: false, page: 3, pagination_status: "exhausted"};
+      const messages = [...former, ...empty("page3", "贷款客户", end), ...empty("page4", "贷款客户", {...end, page: 4})];
+      expect(next(messages, {name:"metric_search", args:{keywords:["贷款客户"],page:5}})[0]).toMatchObject({name: CONVERSATION_REPLY});
+      expect(next(messages, {name:"metric_search", args:{keywords:["贷款客户"],page:2}})[0]).toMatchObject({name:"metric_search"});
+    });
+    it("早先查询服务报错后即使检索连续为空，也不能把未完成的查询报成目录缺口", () => {
+      const error = batch("down", [{name:"metric_query", failed:true, details:{kind:"inquiry_query_error",status:"error",code:"HTTP_503"}}]);
+      expect(next([...error, ...stalled], search(["民营企业数"]))[0]).toMatchObject({name:"metric_search"});
+    });
+    it("语义服务故障、存在建议或仍可翻页时保留补查", () => {
+      for (const metadata of [{semantic_retrieval: {status: "unavailable"}},
+        {semantic_suggestions: [{name: "企业法人户数"}]}, {has_more: true}]) {
+        expect(next([...first, ...empty("changed", "民企户数", metadata)], search(["民营企业数"]))[0])
+          .toMatchObject({name: "metric_search"});
+      }
+    });
+    it("已有本轮事实则恢复正式部分报告，不能把已取得的结果说成没有", () => {
+      const source = batch("query", [{failed: false, details: {kind: "analysis_evidence", status: "succeeded",
+        execution_turn_id: request.operationId, run_ref: "run-current", row_count: 1, evidence_items: []}}]);
+      expect(next([...source, ...stalled], search(["民营企业数"]))[0]).toMatchObject({name: PARTIAL_ANALYSIS});
+    });
+  });
   it("完全相同的重复检索仅局部拦截，新成功批次解除原请求计数", () => {
     const args = {keywords: ["余额"], page: 1};
     const reused = {name: "metric_search", failed: false, args,

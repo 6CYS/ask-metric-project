@@ -14,8 +14,18 @@ const scales = new Map([
   ["%", -2],
   ["比值", 0],
 ]);
+const countUnits = new Set(["个", "户", "人", "笔", "家", "张", "台", "次", "天"]);
+const countScales = new Map<string, number>(
+  [...countUnits].flatMap((unit) => [[`万${unit}`, 4] as const, [`亿${unit}`, 8] as const]),
+);
 const dimension = (unit: string): string =>
-  ["元", "万元", "亿元"].includes(unit) ? "金额" : ["%", "比值"].includes(unit) ? "比率" : unit;
+  ["元", "万元", "亿元"].includes(unit)
+    ? "金额"
+    : ["%", "比值"].includes(unit)
+      ? "比率"
+      : countScales.has(unit)
+        ? unit.slice(1)
+        : unit;
 
 // 比较十进制有效位与指数，不将金额或比例送入浮点数。例：1亿元与100000000元完全相等。
 function quantityKey(value: string, inputUnit: string): string {
@@ -24,7 +34,10 @@ function quantityKey(value: string, inputUnit: string): string {
   const digits = (whole + fraction).replace(/^0+/, "");
   const significant = digits.replace(/0+$/, "");
   const exponent = significant
-    ? (scales.get(unit) ?? 0) - fraction.length + digits.length - significant.length
+    ? (scales.get(unit) ?? countScales.get(unit) ?? 0) -
+      fraction.length +
+      digits.length -
+      significant.length
     : 0;
   return JSON.stringify([
     dimension(unit),
@@ -72,11 +85,14 @@ function decimalToken(token: string): string | undefined {
 type Operator = AnalysisCriterion["operator"];
 type MetricNames = ReadonlyMap<string, readonly string[]>;
 interface Threshold {
+  subject: string | number;
   key: string;
   family: string;
   operator?: Operator;
+  bound?: "upper" | "lower";
   metric?: string;
   pairedKey?: string;
+  alternatives?: Threshold[];
 }
 
 // 只读取紧邻数量的比较符和正式名称。结构化查询目标负责范围、期间和子问。
@@ -103,11 +119,7 @@ function adjacentMetric(left: string, right: string, names: MetricNames): string
   return nearest.size === 1 ? [...nearest][0] : undefined;
 }
 
-function statedThresholds(
-  question: string,
-  criteria: AnalysisCriterion[],
-  names: MetricNames,
-): Threshold[] {
+function statedThresholds(question: string, criteria: AnalysisCriterion[], names: MetricNames) {
   const text = question.normalize("NFKC");
   const units = new Set([
     "亿元",
@@ -115,6 +127,8 @@ function statedThresholds(
     "元",
     "%",
     "比值",
+    ...countUnits,
+    ...countScales.keys(),
     ...criteria.map((c) => canonicalFilterUnit(c.unit)),
   ]);
   const suffix = [...units]
@@ -147,6 +161,21 @@ function statedThresholds(
   );
 
   const values: Threshold[] = [];
+  const groups: Threshold[][] = [],
+    separate: Threshold[][] = [];
+  let group: Threshold[] = [];
+  let previousEnd = 0;
+  let conjunction = false;
+  let grouping: string | undefined;
+  const closeGroup = () => {
+    if (group.length > 1) {
+      if (conjunction || grouping === "同时") groups.push(group);
+      else if (grouping === "分别") separate.push(group);
+    }
+    group = [];
+    conjunction = false;
+    grouping = undefined;
+  };
   for (const match of text.matchAll(expression)) {
     const g = match.groups!;
     let left = text.slice(0, match.index).trimEnd();
@@ -163,11 +192,22 @@ function statedThresholds(
     }
     const postfix = /^(及?以上|及?以下|以内)/.exec(right);
     operator ??= (postfix && (postfix[1]!.endsWith("以上") ? "gte" : "lte")) || undefined;
-    const metric = adjacentMetric(
-      left.replace(/(?:介于|在)$/, "").trimEnd(),
-      right.slice(postfix?.[0].length ?? 0).replace(/^的\s*/, ""),
-      names,
-    );
+    const boundLabel = /([上下])限(?:\s*(?:为|是|=|:|改[成为]|调[至为]))?$/.exec(left);
+    const bound = boundLabel?.[1] === "上" ? "upper" : boundLabel ? "lower" : undefined;
+    if (boundLabel) left = left.slice(0, boundLabel.index).trimEnd();
+    const subjectPrefix = (
+      boundLabel ? left.replace(/的$/, "") : left.replace(/(?:介于|在)$/, "")
+    ).trimEnd();
+    const afterOperator = right.slice(postfix?.[0].length ?? 0);
+    const afterPossessive = afterOperator.replace(/^的\s*/, "");
+    let metric = adjacentMetric(subjectPrefix, afterPossessive, names);
+    const trailingName =
+      metric &&
+      names
+        .get(metric)
+        ?.filter((term) => term && afterPossessive.startsWith(term))
+        .sort((a, b) => b.length - a.length)[0];
+    const tail = trailingName ? afterPossessive.slice(trailingName.length) : afterOperator;
     const unit = g.unit ?? (g.prefix === "百分之" ? "%" : "比值");
     const value = decimalToken(g.value ?? g.ratio!);
     if (value === undefined) continue;
@@ -176,16 +216,58 @@ function statedThresholds(
     const lowerUnit = g.fromUnit ?? unit;
     const range = from !== undefined && (/(?:介于|在)$/.test(left) || right.startsWith("之间"));
     const lowerKey = from === undefined ? undefined : quantityKey(from, lowerUnit);
+    // 只连接紧挨前一个数量的条件。独立子问中数量之后的宾语、问句或分号均不延伸此组。
+    const between = subjectPrefix.slice(previousEnd).trim();
+    const connector = /^(?:(?:,\s*)?(?:[并而]?且|同时|&&|和|与)|[,、])\s*/u.exec(between);
+    const following = connector && between.slice(connector[0].length);
+    const direct =
+      following !== null &&
+      !/[,;。？！?!]/u.test(following) &&
+      (!metric || !following || names.get(metric)?.includes(following) === true);
+    const conditional = operator || bound || range;
+    if (!direct || !conditional) closeGroup();
+    if (countUnits.has(dimension(unit)) && !conditional && !metric) {
+      previousEnd = match.index + match[0].length;
+      continue;
+    }
+    const previous = values.at(-1);
+    const sharedSubject =
+      direct && !following && previous?.family === dimension(canonicalFilterUnit(unit));
+    if (sharedSubject) metric ??= previous.metric;
+    const subject = metric ?? (sharedSubject ? previous.subject : match.index);
+    if (conditional && !group.length)
+      grouping = between
+        .split(/[,;。？！?!]/u)
+        .at(-1)
+        ?.match(/同时|分别/gu)
+        ?.at(-1);
+    if (direct && conditional) {
+      conjunction ||= /且|同时|&&/u.test(connector![0]);
+      grouping ??= /^[,、]([^,;。？！?!]*)/u.exec(tail)?.[1]?.match(/同时|分别/gu)?.[0];
+    }
+    // 连续列出的同量纲、同方向数值可以分别用于同一个条件。
+    const alternatives =
+      previous &&
+      /^(?:、|或|以及)$/.test(between) &&
+      previous.family === dimension(canonicalFilterUnit(unit)) &&
+      (!previous.operator || !operator || previous.operator[0] === operator[0])
+        ? [...(previous.alternatives ?? []), previous]
+        : undefined;
+    const first = values.length;
     if (lowerKey)
       values.push({
+        subject,
         key: lowerKey,
         family: dimension(canonicalFilterUnit(lowerUnit)),
         ...(metric ? { metric } : {}),
         ...(range ? { operator: "gte", pairedKey: upperKey } : {}),
       });
     values.push({
+      subject,
+      ...(alternatives ? { alternatives } : {}),
       key: upperKey,
       family: dimension(canonicalFilterUnit(unit)),
+      ...(bound ? { bound } : {}),
       ...(metric ? { metric } : {}),
       ...(range && lowerKey
         ? { operator: "lte", pairedKey: lowerKey }
@@ -193,43 +275,88 @@ function statedThresholds(
           ? { operator }
           : {}),
     });
+    if (conditional) group.push(...values.slice(first));
+    previousEnd = text.length - tail.length;
   }
-  return values;
+  closeGroup();
+  return { values, groups, separate };
 }
 
-export function filterCriteriaGrounded(
+export function planFilterCriteria(
   criteria: AnalysisCriterion[],
   question: string,
-  previous: readonly AnalysisCriterion[],
+  previousGroups: readonly AnalysisCriterion[][],
   preserveConditions: boolean,
   names: MetricNames,
-): boolean {
+): AnalysisCriterion[][] | undefined {
+  const previous = previousGroups.flat();
+  const key = (c: AnalysisCriterion) => quantityKey(c.value, c.unit);
+  const distinctCount = (list: readonly AnalysisCriterion[], ref: string) =>
+    new Set(list.filter((c) => c.metric_ref === ref).map((c) => c.operator + key(c))).size;
   if (
     preserveConditions &&
     previous.some(
-      (old) =>
-        criteria.filter((c) => c.metric_ref === old.metric_ref).length <
-        previous.filter((c) => c.metric_ref === old.metric_ref).length,
+      (old) => distinctCount(criteria, old.metric_ref) < distinctCount(previous, old.metric_ref),
     )
   )
-    return false;
+    return undefined;
 
-  const stated = statedThresholds(question, criteria, names);
-  const key = (c: AnalysisCriterion) => quantityKey(c.value, c.unit);
+  const { values: stated, groups, separate } = statedThresholds(question, criteria, names);
   const family = (c: AnalysisCriterion) => dimension(canonicalFilterUnit(c.unit));
-  return criteria.every((c) => {
+  const upper = (op: Operator) => op === "lt" || op === "lte";
+  const matchesOperator = (
+    t: Threshold,
+    c: AnalysisCriterion,
+    prior: readonly AnalysisCriterion[],
+  ) => {
+    if (t.operator) return c.operator === t.operator;
+    if (t.bound) {
+      const isUpper = t.bound === "upper";
+      const inherited = prior.filter((old) => upper(old.operator) === isUpper);
+      return inherited.length
+        ? inherited.some((old) => old.operator === c.operator)
+        : c.operator === (isUpper ? "lte" : "gte");
+    }
+    return !prior.length || prior.some((old) => old.operator === c.operator);
+  };
+  const matchesValue = (t: Threshold, item: AnalysisCriterion) =>
+    key(item) === t.key &&
+    matchesOperator(
+      t,
+      item,
+      previous.filter((old) => old.metric_ref === item.metric_ref),
+    );
+  // 每个原文指标必须由独立的正式指标承接；同一指标的上下界可以共用指标引用。
+  const incomplete = new Set<Threshold>();
+  for (const group of groups) {
+    const assigned = new Map<string, Threshold["subject"]>();
+    for (const t of [...group].sort((a, b) => Number(!!b.metric) - Number(!!a.metric))) {
+      const c = criteria.find(
+        (item) =>
+          (!t.metric || item.metric_ref === t.metric) &&
+          (!assigned.has(item.metric_ref) || assigned.get(item.metric_ref) === t.subject) &&
+          (matchesValue(t, item) || t.alternatives?.some((other) => matchesValue(other, item))),
+      );
+      if (!c) {
+        for (const member of group) incomplete.add(member);
+        break;
+      }
+      assigned.set(c.metric_ref, t.subject);
+    }
+  }
+  const grounded = criteria.every((c) => {
     const scoped = stated.filter(
       (t) => t.family === family(c) && (!t.metric || t.metric === c.metric_ref),
     );
     const prior = previous.filter((old) => old.metric_ref === c.metric_ref);
-    const oldDirection = prior.some((old) => old.operator === c.operator);
     const sameDimension = criteria.filter((other) => family(other) === family(c));
     if (
       scoped.some(
         (t) =>
+          !incomplete.has(t) &&
           t.key === key(c) &&
           (t.metric || sameDimension.every((other) => other.metric_ref === c.metric_ref)) &&
-          (t.operator ? t.operator === c.operator : !prior.length || oldDirection) &&
+          matchesOperator(t, c, prior) &&
           (!t.pairedKey ||
             criteria.some(
               (other) =>
@@ -240,9 +367,37 @@ export function filterCriteriaGrounded(
       )
     )
       return true;
-    // 新写出的门槛不能被旧值顶替；没有涉及本指标时只沿用已核实的原条件。
+    // 只改上界时可以保留已核实的下界。旧值不能顶替本次要求修改的一侧。
     return (
-      !scoped.length && prior.some((old) => old.operator === c.operator && key(old) === key(c))
+      !scoped.some((t) => !t.bound || (t.bound === "upper") === upper(c.operator)) &&
+      prior.some((old) => old.operator === c.operator && key(old) === key(c))
     );
   });
+  if (!grounded) return undefined;
+  // 一个 filter 步骤计算交集。分别统计时用同一计划的不同步骤签发名单。
+  for (const group of separate) {
+    const selected = criteria.filter((c) =>
+      group.some((t) => (!t.metric || t.metric === c.metric_ref) && matchesValue(t, c)),
+    );
+    const refs = [...new Set(selected.map((c) => c.metric_ref))].sort();
+    if (refs.length < 2) continue;
+    if (
+      selected.length !== criteria.length ||
+      groups.some((joint) =>
+        joint.some((t) =>
+          selected.some((c) => (!t.metric || t.metric === c.metric_ref) && matchesValue(t, c)),
+        ),
+      )
+    )
+      return undefined;
+    return refs.map((ref) => selected.filter((c) => c.metric_ref === ref));
+  }
+  if (!groups.length && previousGroups.length > 1) {
+    const inherited = previousGroups
+      .map((group) => criteria.filter((c) => group.some((old) => old.metric_ref === c.metric_ref)))
+      .filter((group) => group.length);
+    if (inherited.flat().length !== criteria.length) return undefined;
+    return inherited;
+  }
+  return [criteria];
 }

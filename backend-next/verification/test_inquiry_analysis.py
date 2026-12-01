@@ -12,6 +12,7 @@ from ask_metric.application.analysis_execution import AnalysisRequest, GeneralAn
 from ask_metric.application.metric_semantics import MetricSemantics
 from ask_metric.application.requests import ActorContext
 from ask_metric.core.errors import ApplicationError
+from ask_metric.domain.query_execution import QueryExecutionResult
 from ask_metric.domain.semantics import MetricCatalogItem
 
 
@@ -106,8 +107,8 @@ def test_evidence_read_requires_current_authorization_and_conversation_ownership
 def test_empty_exact_query_formats_actual_date_objects_and_reuses_result(days, expected_period):
     service, semantics, actor = setup_service()
     service.tasks.submit_question = Mock(return_value=SimpleNamespace(task_id="task-1", version=1))
-    service.execution.execute = Mock(return_value=SimpleNamespace(
-        status="succeeded", truncated=False, error_code=None, facts=[], task_id="task-1"))
+    service.execution.execute = Mock(return_value=QueryExecutionResult(
+        task_id="task-1", status="succeeded", query_shape="basic_query"))
     service._save = Mock()
     context = {"org_codes": ["A"], "state": {"query_results": {}, "query_count": 0},
                "run_id": "run-1", "lease": "lease-1", "deadline": float("inf"),

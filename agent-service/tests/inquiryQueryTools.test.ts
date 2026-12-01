@@ -11,6 +11,7 @@ import {
   type BackendClient,
 } from "../src/backendClient.js";
 import { businessEvidences, currentTurnEvidence } from "../src/answerEvidence.js";
+import type { AnalysisPlan } from "../src/analysis/contracts.js";
 import { loadTurnBusinessKnowledge } from "../src/businessKnowledgeContext.js";
 import { createInquiryKnowledgeTool } from "../src/inquiry/knowledgeTool.js";
 import type { FieldResolution } from "../src/business-context/types.js";
@@ -567,6 +568,68 @@ describe("指标检索的分页边界与候选取数", () => {
     expect(repeated.details.search_summary).toEqual({ candidate_count: 1, has_more: true, reused: true, exhausted: false });
   });
 
+  it("新检索词只返回已展示候选时提示核对口径，允许升级匹配、另查指标和直接取数", async () => {
+    const f = fixture();
+    const page = (items: Record<string, unknown>[], extra: Record<string, unknown> = {}) => ({
+      items, total: items.length, page: 1, page_size: 12, has_more: false, ...extra,
+    });
+    const hit = (match_type: string) => ({...descriptor, match_type});
+    f.backend.analysisCatalog
+      .mockResolvedValueOnce(page([hit("lexical")]))
+      .mockResolvedValueOnce(page([hit("lexical")]))
+      .mockResolvedValueOnce(page([hit("exact")]))
+      .mockResolvedValueOnce(page([hit("contains")]))
+      .mockResolvedValueOnce(page([{...secondDescriptor, match_type: "exact"}]))
+      .mockResolvedValueOnce(page([hit("contains"), {...secondDescriptor, match_type: "exact"}]));
+    const run = (keyword: string) => f.call("metric_search", {keywords: [keyword]});
+    expect((await run("民营企业 户数")).details.no_new_evidence).not.toBe(true);
+    const duplicate = await run("民营企业 客户数");
+    expect(duplicate.details).toMatchObject({no_new_evidence: true, search_summary: {candidate_count: 1, reused: false}});
+    const view: unknown = JSON.parse(duplicate.content[0].text);
+    expect(view).toMatchObject({results: [{matches: [{binding_ref: "k1", match_type: "lexical"}]}]});
+    expect(view).toHaveProperty("results.0.search_notice", expect.stringContaining("已展示"));
+    expect((await run("正式名称")).details.no_new_evidence).not.toBe(true);
+    expect((await run("较宽口径")).details.no_new_evidence).toBe(true);
+    expect((await run("其他指标")).details.no_new_evidence).not.toBe(true);
+    expect((await run("两个指标")).details.no_new_evidence).toBe(true);
+    expect(f.backend.analysisCatalog).toHaveBeenCalledTimes(6);
+    expect((await f.call("metric_query", query)).isError).not.toBe(true);
+  });
+
+  it("新词只看过末页或混合批仍有新候选时，不能把整批当作已展示", async () => {
+    const f = fixture();
+    const seen = {...descriptor, match_type:"lexical"};
+    const first = {items:[seen], page:1, page_size:1, total:1, has_more:false};
+    f.backend.analysisCatalog.mockResolvedValueOnce(first);
+    await f.call("metric_search", {keywords:["原词"], page_size:1});
+    f.backend.analysisCatalog.mockResolvedValueOnce({...first, page:2, total:2});
+    const lastOnly = await f.call("metric_search", {keywords:["未读首页"], page:2, page_size:1});
+    expect(lastOnly.details.no_new_evidence).not.toBe(true);
+    f.backend.analysisCatalog.mockResolvedValueOnce(first)
+      .mockResolvedValueOnce({...first, items:[{...secondDescriptor, match_type:"exact"}]});
+    const mixed = await f.call("metric_search", {keywords:["同义词","另一个新指标"], page_size:1});
+    expect(mixed.details.no_new_evidence).not.toBe(true);
+    const view: unknown = JSON.parse(mixed.content[0].text);
+    expect(view).toHaveProperty("results.0.search_notice", expect.stringContaining("已展示"));
+    expect(view).toHaveProperty("results.1.keyword", "另一个新指标");
+    expect(view).not.toHaveProperty("results.1.search_notice");
+  });
+
+  it("候选重复但有未查页、语义建议、关系、服务异常或正式版本变化时保留进展", async () => {
+    const f = fixture();
+    const base = {items: [{...descriptor, match_type:"lexical"}], page:1, page_size:12,total:1,has_more:false};
+    f.backend.analysisCatalog.mockResolvedValueOnce(base);
+    await f.call("metric_search", {keywords:["原词"]});
+    for (const [i, extra] of [
+      {has_more:true,total:13}, {semantic_suggestions:[{code:"S2", name:"建议二"}]},
+      {related_metrics:[secondDescriptor]}, {semantic_retrieval:{status:"unavailable"}},
+      {items:[{...descriptor, binding_ref:"signed:M1:v2", match_type:"lexical"}]},
+    ].entries()) {
+      f.backend.analysisCatalog.mockResolvedValueOnce({...base, ...extra});
+      const result = await f.call("metric_search", {keywords:[`其他表达${i}`]});
+      expect(result.details.no_new_evidence).not.toBe(true);
+    }
+  });
   it("同轮重复目录页复用原候选、关系和分页，仍允许直接取数", async () => {
     const f = fixture();
     f.backend.analysisCatalog.mockResolvedValue({
@@ -2258,6 +2321,191 @@ describe("机构阈值筛选", () => {
     expect(f.backend.analysisExecute).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    ["请分别统计测试余额超过300亿元和测试收入低于1.8%的机构数", true],
+    ["哪些机构同时满足测试余额超过300亿元、测试收入低于1.8%？", false],
+    ["测试余额超过300亿元且测试收入低于1.8%的有哪些？", false],
+  ])("同一对条件按原问分开或共同筛选：%s", async (question, separate) => {
+    const f = fixture();
+    f.request.originalMessage = question;
+    await discoverBoth(f);
+    for (const [ref, criterion] of [["k1", balance], ["k2", rate]] as const) {
+      const one = await f.call("metric_query", {...args, metric_refs: [ref], criteria: [criterion]});
+      expect(one.isError === true).toBe(!separate);
+    }
+    const both = await f.call("metric_query", args);
+    expect(both.isError).not.toBe(true);
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(separate ? 3 : 1);
+    const a = {...balance, metric_ref: "signed:M1"}, b = {...rate, metric_ref: "signed:M2"};
+    const steps = separate ? [
+      {id: "s1", method: "filter", metric_refs: [a.metric_ref], criteria: [a], answers:["q1"]},
+      {id: "s2", method: "filter", metric_refs: [b.metric_ref], criteria: [b], answers:["q2"]},
+    ] : [{id: "s1", method: "filter", metric_refs: [a.metric_ref, b.metric_ref], criteria: [a,b]}];
+    expect(f.backend.analysisExecute.mock.calls.at(-1)?.[0]).toMatchObject({plan: {steps}});
+    await f.call("metric_query", {...args, criteria: [rate, balance]});
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(separate ? 3 : 1);
+  });
+
+  it("同机构同日同数值的交集与独立名单分别复用自身回执", async () => {
+    const f = fixture();
+    await discoverBoth(f);
+    for (const question of ["测试余额超过300亿元且测试收入低于1.8%", "分别统计测试余额超过300亿元和测试收入低于1.8%的机构数"]) {
+      f.request.originalMessage = question;
+      await f.call("metric_query", args);
+      await f.call("metric_query", args);
+    }
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(2);
+    const plans = f.backend.analysisExecute.mock.calls.map(call => call[0].plan as AnalysisPlan);
+    expect(plans.map(plan => plan.steps.length)).toEqual([1,2]);
+  });
+
+  it("九项独立筛选在单计划中分别执行，共用原问题以符合后端子问题上限", async () => {
+    const f = fixture();
+    const metrics = [..."甲乙丙丁戊己庚辛壬"].map((item, index) => ({
+      ...descriptor, name: item + "余额", code: `M${index + 1}`, binding_ref: `signed:M${index + 1}`,
+    }));
+    f.request.originalMessage = "分别统计" + metrics.map(m => m.name + "超过300亿元").join("、") + "的机构数";
+    f.backend.analysisCatalog.mockResolvedValueOnce({items:metrics, total:9, page:1, page_size:12});
+    await f.call("metric_search", {keywords:["余额"], page_size:12});
+    const result = await f.call("metric_query", {...args, metric_refs:metrics.map(m => m.code),
+      criteria:metrics.map(m => ({...balance,metric_ref:m.code}))});
+    expect(result.isError).not.toBe(true);
+    const plan = f.backend.analysisExecute.mock.calls[0]?.[0].plan as AnalysisPlan;
+    expect(plan.requirements).toEqual([{id:"q1",question:f.request.originalMessage}]);
+    expect(plan.steps).toHaveLength(9);
+    expect(plan.steps.map(step => [step.answers, step.metric_refs, step.criteria])).toEqual(metrics.map(m => [
+      ["q1"], [m.binding_ref], [{...balance,metric_ref:m.binding_ref}],
+    ]));
+  });
+
+  it("从目标快照找到已签发的独立筛选步骤，续问改值时仍返回独立名单", async () => {
+    const q = "分别统计测试余额超过300亿元和测试收入低于1.8%的机构数";
+    const f = fixture([{role:"user",content:q,timestamp:0}]);
+    f.request.inquiryTargetContext = {version: 1};
+    f.request.originalMessage = q;
+    f.backend.analysisExecute.mockImplementation(payload => Promise.resolve(evidence({
+      plan: payload.plan, execution_mode: "inquiry", metric_descriptors: [descriptor, secondDescriptor],
+    })));
+    await discoverBoth(f);
+    const initial = await f.call("metric_query", {...args,target_change: {mode:"new", topic:"筛选机构",
+      organizations:{mode:"replace",scope:"named",names:["3200"]},time:{expression:"2026-07-31"}}});
+    const baseline = readInquiryTargetSnapshot(initial.details.inquiry_target_snapshot)!;
+    const text = "把测试收入的上限改成2%";
+    const next = fixture([...f.messages,{role:"user",content:text,timestamp:2}]);
+    next.request.originalMessage = text;
+    next.request.operationId = "op-next";
+    next.request.inquiryTargetContext = {version:1,baseline};
+    const result = await next.call("metric_query",{...args, criteria:[balance,{...rate,value:"2"}],
+      target_change:{mode:"continue",base_ref:baseline.ref}});
+    expect(result.isError).not.toBe(true);
+    const plan = next.backend.analysisExecute.mock.calls[0]?.[0].plan as AnalysisPlan;
+    expect(plan.steps.map(step => step.criteria)).toEqual([
+      [{...balance,metric_ref:"signed:M1"}],[{...rate,metric_ref:"signed:M2",value:"2"}],
+    ]);
+  });
+
+  it("已接纳的子目标以自身原文为准，同一阈值还出现在其他子问时仍可独立查询", async () => {
+    const f = fixture();
+    const sourceQuestion = "测试余额超过300亿元的机构有几家？";
+    f.request.originalMessage = sourceQuestion + "再问哪些机构同时满足测试余额超过300亿元、测试收入低于1.8%？";
+    f.request.inquiryAdmission = {targets: [acceptedTarget({sourceQuestion,
+      metrics: {codes: ["M1"], names: ["测试余额"]},
+      organizations: {codes: ["3200"], names: ["3200"]},
+      time: {start: "2026-07-31", end: "2026-07-31"},
+    })], answerReceipts: []};
+    const result = await f.call("metric_query", {...args, target_ref: "target-one", metric_refs: ["M1"],
+      criteria: [{...balance, metric_ref: "M1"}]});
+    expect(result.isError).not.toBe(true);
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({plan: {steps: [{
+      metric_refs: ["signed:M1"], criteria: [{...balance, metric_ref: "signed:M1"}],
+    }]}});
+  });
+
+  it.each([
+    "测试余额超过300亿且不良率低于1.8%的机构有几家？",
+    "测试余额超过300亿元，不良率上限为1.8%，哪些机构同时达标？",
+  ])("即使尚未搜索第二项指标，单条件也不能执行整组筛选：%s", async (question) => {
+    const f = fixture();
+    f.request.originalMessage = question;
+    await f.call("metric_search", {keywords: ["测试余额"]});
+    const partial = await f.call("metric_query", {...args, metric_refs: ["k1"], criteria: [balance]});
+    expect(partial.details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+    f.backend.analysisCatalog.mockResolvedValueOnce({
+      items: [{...secondDescriptor, name: "不良贷款率", aliases: ["不良率"], unit: "%"}],
+      total: 1, page: 1, page_size: 12,
+    });
+    await f.call("metric_search", {keywords: ["不良率"]});
+    const complete = await f.call("metric_query", {...args, criteria: [
+      balance, {...rate, operator: question.includes("上限") ? "lte" : "lt"},
+    ]});
+    expect(complete.isError).not.toBe(true);
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["测试余额上限为300亿元", "gte", "lte"],
+    ["测试余额下限300亿元", "lte", "gte"],
+  ])("明确的上下限不可倒置：%s", async (question, wrong, correct) => {
+    const f = fixture();
+    f.request.originalMessage = question;
+    await f.call("metric_search", {keywords: ["测试余额"]});
+    const run = (operator: string) => f.call("metric_query", {
+      ...args, metric_refs: ["k1"], criteria: [{...balance, operator}],
+    });
+    expect((await run(wrong)).details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
+    expect((await run(correct)).isError).not.toBe(true);
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["测试余额超过300亿元且对公贷款低于100亿元", [balance, balance]],
+    ["测试余额超过300亿元且对公贷款超过300亿元", [balance, {...balance, value: "300.0"}]],
+    ["测试余额超过300亿元且对公贷款低于100亿元", [balance, {...balance, value: "100", operator: "lt"}]],
+  ] as const)("不同指标不能由同一指标重复占位：%s", async (question, criteria) => {
+    const f = fixture();
+    f.request.originalMessage = question;
+    await f.call("metric_search", {keywords: ["测试余额"]});
+    const result = await f.call("metric_query", {...args, metric_refs: ["k1"], criteria});
+    expect(result.details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+  });
+
+  it("同一指标的上下界一起生效，独立子问的门槛不加入这组条件", async () => {
+    const f = fixture();
+    f.request.originalMessage = "测试余额超过300亿元且低于500亿元的有哪些？另外，列出测试收入超过800万元的机构。";
+    await discoverBoth(f);
+    const criteria = [balance, {...balance, value: "500", operator: "lt"}];
+    const run = await f.call("metric_query", {...args, metric_refs: ["k1"], criteria});
+    expect(run.isError).not.toBe(true);
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({plan: {steps: [{
+      metric_refs: ["signed:M1"], criteria: criteria.map(c => ({...c, metric_ref: "signed:M1"})),
+    }]}});
+  });
+
+  it.each([
+    ["测试余额超过300亿元，且只列前3家", true],
+    ["测试余额超过300亿元且列出3家作为例子", true],
+    ["测试余额超过300亿元且客户数至少3户", false],
+    ["测试余额超过300亿元且客户数至少5万户", false],
+  ])("区分数量条件与展示数量：%s", async (question, allowed) => {
+    const f = fixture();
+    f.request.originalMessage = question;
+    await f.call("metric_search", {keywords: ["测试余额"]});
+    const result = await f.call("metric_query", {...args, metric_refs: ["k1"], criteria: [balance]});
+    expect(result.isError === true).toBe(!allowed);
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(allowed ? 1 : 0);
+  });
+
+  it("返回三家机构的要求不能被计划转成另一个指标的取数门槛", async () => {
+    const f = fixture();
+    f.request.originalMessage = "测试余额超过300亿元，且列出3家作为例子";
+    await discoverBoth(f);
+    const result = await f.call("metric_query", {...args, criteria: [balance, {...rate, value: "3", unit: "家"}]});
+    expect(result.details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+  });
+
   it("原问一亿元允许等价的精确元值并拒绝缩放错误", async () => {
     const f = fixture();
     f.request.originalMessage = "2026年7月31日净利润超过1亿元的机构有多少家？";
@@ -2301,7 +2549,8 @@ describe("机构阈值筛选", () => {
     const initial = await f.call("metric_query", {...query, org_names: names, date: "2026-07-31",
       target_change: {mode: "new", topic: "门槛筛选", organizations: {mode: "replace", scope: "named", names},
         time: {expression: "2026-07-31"}}});
-    expect(initial.details).toMatchObject({complete: false, unresolved_org_notice: expect.stringContaining("待确认机构")});
+    expect(initial.details.complete).toBe(false);
+    expect(initial.details.unresolved_org_notice).toMatch(/待确认机构/);
     const result = await f.call("metric_query", {...query, org_names: subset ? ["3200"] : names,
       date: "2026-07-31", method: "filter", criteria: [balance]});
     expect(result.details).toMatchObject({status: "error", code: "ANALYSIS_SCOPE_UNRESOLVED",
@@ -2347,6 +2596,8 @@ describe("机构阈值筛选", () => {
     expect((await next.call("metric_query", followup)).details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
     const dropped = await next.call("metric_query", {...followup, metric_refs: ["k2"], criteria: [{...rate, value: "2"}]});
     expect(dropped.details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
+    const inverted = await next.call("metric_query", {...followup, criteria: [balance, {...rate, value: "2", operator: "gt"}]});
+    expect(inverted.details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
     await next.call("metric_query", {...followup, criteria: [balance, {...rate, value: "2"}]});
     expect(next.backend.analysisExecute).toHaveBeenCalledTimes(1);
     const remove = fixture([...f.messages, {role: "user", content: "取消余额门槛，其他不变", timestamp: 2}]);

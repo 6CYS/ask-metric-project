@@ -9,7 +9,7 @@ import { createInquiryReportTool, executeInquiryReport } from "./reportTool.js";
 import { MAX_INVESTIGATION_CALLS } from "./limits.js";
 import { businessKey } from "../business-context/service.js";
 import { inquiryMetadataBlockers } from "./view.js";
-import { inquiryRepeatedInvestigation } from "./queryTools.js";
+import { catalogSearchStalled, inquiryRepeatedInvestigation } from "./queryTools.js";
 import { currentInquiryTarget } from "./target.js";
 import { visibleBusinessSkills } from "../businessSkills.js";
 
@@ -526,9 +526,18 @@ export function inquiryResponse(
     last?.toolName === "analysis_answer" &&
     failure.validation_stage === "prerequisite" &&
     failure.error_code === "INQUIRY_TARGET_INCOMPLETE";
+  const stalledCatalog = !exhausted && catalogSearchStalled(calls, request, messages);
+  if (stalledCatalog && !hasInquiryEvidence(messages) && !hasUnresolvedReportEvidenceError(messages)) {
+    return {
+      ...message,
+      content: [{type: "toolCall", id: `inquiry-recovery-${request.operationId}`, name: CONVERSATION_REPLY,
+        arguments: {answer: "本轮检索未能确认符合所问业务口径的正式指标，暂时无法给出完整结果。请补充指标全称或业务口径。"}}],
+      stopReason: "toolUse",
+    };
+  }
   if (
     inquiryRecoveryAvailable(messages, request.operationId) &&
-    (targetIncomplete ||
+    (stalledCatalog || targetIncomplete ||
       actionIncomplete ||
       (!exhausted &&
         calls.length &&
