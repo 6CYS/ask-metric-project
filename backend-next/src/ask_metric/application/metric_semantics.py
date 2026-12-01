@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 from collections import defaultdict
 from pathlib import Path
 from typing import Literal
@@ -72,6 +73,7 @@ class MetricSemantics:
         self, catalog, *, secret: str, actor_id: str, topics: dict | None = None,
         semantics_path: Path | None = None,
         extensions_document: dict | None = None,
+        optional_extensions: bool = False,
     ):
         if not secret:
             raise ApplicationError(
@@ -81,28 +83,37 @@ class MetricSemantics:
         self.secret = secret.encode()
         self.actor_id = actor_id
         path = semantics_path or CONFIG_DIR / "analysis-semantics.json"
+        self.extensions_unavailable = False
         try:
+            if extensions_document is None and optional_extensions and not path.is_file():
+                raise FileNotFoundError
             extensions = (
                 SemanticExtensions.model_validate(extensions_document)
                 if extensions_document is not None else SemanticExtensions.model_validate_json(
                     path.read_text(encoding="utf-8") if path.exists() else "{}"
                 )
             )
-            self.extensions = extensions.model_dump(mode="json")
-            # 旧关系未声明类型时沿用分类含义，不因补默认字段使历史指标引用失效。
-            self.extensions["relations"] = [
-                relation.model_dump(
-                    mode="json",
-                    exclude={"kind"} if "kind" not in relation.model_fields_set else set(),
-                )
-                for relation in extensions.relations
-            ]
         except (OSError, ValidationError) as exc:
-            raise ApplicationError(
-                "ANALYSIS_CONFIGURATION_ERROR",
-                "分析语义配置无效，请检查版本与审核依据。",
-                status_code=503,
-            ) from exc
+            if not optional_extensions:
+                raise ApplicationError(
+                    "ANALYSIS_CONFIGURATION_ERROR",
+                    "分析语义配置无效，请检查版本与审核依据。",
+                    status_code=503,
+                ) from exc
+            logging.getLogger(__name__).warning(
+                "analysis_semantics_unavailable error_type=%s", type(exc).__name__,
+            )
+            extensions = SemanticExtensions()
+            self.extensions_unavailable = True
+        self.extensions = extensions.model_dump(mode="json")
+        # 旧关系未声明类型时沿用分类含义，不因补默认字段使历史指标引用失效。
+        self.extensions["relations"] = [
+            relation.model_dump(
+                mode="json",
+                exclude={"kind"} if "kind" not in relation.model_fields_set else set(),
+            )
+            for relation in extensions.relations
+        ]
         self.topic_attributes = {}
         self.topic_groups = {}
         # 复用既有专业增强中的显式编码与数值编码；不按名称或后缀推导未知口径。

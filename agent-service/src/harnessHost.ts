@@ -1049,17 +1049,32 @@ export class HarnessHost {
   }
 
   private skillSnapshot(): Skill[] {
-    return inquiryBusinessSkills(this.options.getSkills?.() ?? this.options.skills ?? [])
-      .map((skill) => ({ ...skill }));
+    try {
+      return inquiryBusinessSkills(this.options.getSkills?.() ?? this.options.skills ?? [])
+        .map((skill) => ({ ...skill }));
+    } catch (error) {
+      if (!(error instanceof BackendApiError) || error.code !== "SKILL_CONFIG_UNAVAILABLE") throw error;
+      console.warn(JSON.stringify({ event: "inquiry_business_skill_unavailable", code: error.code }));
+      return [];
+    }
   }
 
   private async requestSkillSnapshot(backend: BackendClient, versionId?: string) {
     if (this.options.getSkillSnapshot) {
-      const snapshot = await this.options.getSkillSnapshot(backend, versionId);
-      return { businessSkillVersion: snapshot.version_id,
-        businessSkills: inquiryBusinessSkills(snapshot.skills).map(skill => ({ ...skill })) };
+      try {
+        const snapshot = await this.options.getSkillSnapshot(backend, versionId);
+        return { businessSkillVersion: snapshot.version_id,
+          businessSkills: inquiryBusinessSkills(snapshot.skills).map(skill => ({ ...skill })) };
+      } catch (error) {
+        if (!(error instanceof BackendApiError) ||
+            !(error.status >= 500 || error.code === "CONFIG_VERSION_NOT_FOUND")) throw error;
+        console.warn(JSON.stringify({ event: "inquiry_business_skill_unavailable", code: error.code, status: error.status }));
+        return { businessSkills: [], businessSkillUnavailable: true };
+      }
     }
-    return { businessSkills: this.skillSnapshot() };
+    const businessSkills = this.skillSnapshot();
+    return { businessSkills, ...(this.options.getSkills && !businessSkills.length
+      ? { businessSkillUnavailable: true } : {}) };
   }
 
   private async requestTopicSnapshot(backend: BackendClient, versionId?: string) {
@@ -1079,7 +1094,9 @@ export class HarnessHost {
     if (this.options.getRuntimeSnapshot && association && !association.agentRuntimeVersion)
       throw new Error("AGENT_RUNTIME_VERSION_MISSING: 原操作未记录配置版本，请停止后重新提问。");
     const [skills, runtime] = await Promise.all([
-      this.requestSkillSnapshot(backend, association?.businessSkillVersion),
+      this.options.getSkillSnapshot && association && !association.businessSkillVersion
+        ? { businessSkills: [], businessSkillUnavailable: true }
+        : this.requestSkillSnapshot(backend, association?.businessSkillVersion),
       this.options.getRuntimeSnapshot?.(backend, association?.agentRuntimeVersion),
     ]);
     const topics = (!runtime || runtime.document.topicQueryEnabled) &&

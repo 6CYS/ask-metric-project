@@ -1,5 +1,6 @@
 """通用分析接口：目录发现、计划校验、现有查询原语执行及证据报告。"""
 
+import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Query, Request
@@ -43,6 +44,16 @@ def get_analysis_service(
     tasks: Annotated[QueryTaskApplicationService, Depends(get_query_task_service)],
     execution: Annotated[QueryExecutionApplicationService, Depends(get_query_execution_service)],
 ):
+    extensions_unavailable = False
+    try:
+        extensions_document = metric_semantics_document(request)
+    except ApplicationError as error:
+        if error.code not in {
+            "CONFIG_NOT_INITIALIZED", "CONFIG_STORAGE_UNAVAILABLE", "ANALYSIS_CONFIGURATION_ERROR",
+        }:
+            raise
+        logging.getLogger(__name__).warning("analysis_semantics_unavailable code=%s", error.code)
+        extensions_document, extensions_unavailable = {}, True
     return GeneralAnalysisService(
         tasks,
         execution,
@@ -51,7 +62,8 @@ def get_analysis_service(
         semantics_path=resolve_config_path(
             PROJECT_DIR, request.app.state.settings.analysis_semantics_path,
         ),
-        extensions_document=metric_semantics_document(request),
+        extensions_document=extensions_document,
+        extensions_unavailable=extensions_unavailable,
         topics_document=business_topics_document(request, optional=True),
     )
 

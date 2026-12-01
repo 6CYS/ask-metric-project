@@ -90,6 +90,7 @@ export interface AskMetricRequestContext {
   /** 接纳本轮时固定的方法版本；配置发布只影响后续轮次。 */
   businessSkills?: readonly Skill[];
   businessSkillVersion?: string;
+  businessSkillUnavailable?: boolean;
   inquiryTopics?: import("./inquiry/topics/registry.js").TopicRegistry;
   inquiryTopicVersion?: string;
   /** 当前请求的有权机构清单；临时失败不缓存，本轮降级为原文名称解析。 */

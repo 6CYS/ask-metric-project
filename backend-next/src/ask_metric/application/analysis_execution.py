@@ -111,6 +111,7 @@ def load_analysis_semantics(
     uow_factory, *, secret, actor_id, metric_codes=None, semantics_path: Path | None = None,
     extensions_document: dict | None = None,
     topics_document: dict | None = None,
+    optional_extensions: bool = False,
 ):
     """目录发现、知识关联与执行复核共用同一份正式元数据绑定。"""
     topics = topics_document
@@ -134,13 +135,15 @@ def load_analysis_semantics(
                         names.update(definition["names"])
             catalog = uow.metric_catalog.list_enabled_matching(codes=codes, names=names)
     return MetricSemantics(catalog, secret=secret, actor_id=actor_id, topics=topics,
-                           semantics_path=semantics_path, extensions_document=extensions_document)
+                           semantics_path=semantics_path, extensions_document=extensions_document,
+                           optional_extensions=optional_extensions)
 
 
 class GeneralAnalysisService:
     def __init__(
         self, tasks, execution, calculation, *, secret, semantics_path: Path | None = None,
         extensions_document: dict | None = None,
+        extensions_unavailable: bool = False,
         topics_document: dict | None = None,
     ):
         self.tasks, self.execution, self.calculation, self.secret = (
@@ -151,6 +154,7 @@ class GeneralAnalysisService:
         )
         self.semantics_path = semantics_path
         self.extensions_document = extensions_document
+        self.extensions_unavailable = extensions_unavailable
         self.topics_document = topics_document
 
     def semantics(self, actor, *, metric_codes: Collection[str] | None = None):
@@ -160,6 +164,7 @@ class GeneralAnalysisService:
             semantics_path=self.semantics_path,
             extensions_document=self.extensions_document,
             topics_document=self.topics_document,
+            optional_extensions=True,
         )
 
     def validate_plan(self, plan, actor, question="", *, require_all_explicit=True, gaps=None):
@@ -687,6 +692,10 @@ class GeneralAnalysisService:
         result["gaps"].extend(context["state"].get("step_gaps", {}).get(step.id, []))
         if context["state"].get("scope_gap"):
             result["gaps"].append(context["state"]["scope_gap"])
+        if self.extensions_unavailable or context["semantics"].extensions_unavailable:
+            result["gaps"].append(
+                "指标扩展语义配置暂不可用，取值依据正式指标目录，涉及扩展口径的结论须另行核对。"
+            )
         for reference in step.metric_refs:
             metric = context["bindings"].get(reference)
             if metric is None:

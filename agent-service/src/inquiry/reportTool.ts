@@ -366,6 +366,9 @@ async function prepareInquiryReport(
     ...(missingMetricLabels.length ? [
       `指标${missingMetricLabels.join("、")}的正式目录引用不可用，本轮未查这些指标。`,
     ] : []),
+    ...(request.businessSkillUnavailable ? [
+      "业务 Skill 暂不可用，已按正式指标和查询证据作答，依赖该方法的结论待核对。",
+    ] : []),
     ...(unknownDraftRefs.length ? [
       "原回答中有依据无法核验，已省略对应内容，仅展示可核验的数据。",
     ] : []),
