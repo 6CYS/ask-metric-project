@@ -158,7 +158,13 @@ export interface CapabilitySchema {
 export type QueryOperation = {kind: "value"} | {kind: "ranking"; position: "top" | "bottom"; top_n: number} | {kind: "rank_position"};
 export type OrganizationScope = {kind: "authorized_cohort"; cohort: "rural_commercial_banks"} | {kind: "children_of"; parent_code: string};
 export type OrganizationScopeInput = {kind: "authorized_cohort"; cohort: "rural_commercial_banks"; sourceText: string} | {kind: "children_of"; parentName: string; sourceText: string};
-export interface ResolvedOrganizations {codes: string[]; names: string[]; scope?: OrganizationScope; scope_fingerprint?: string}
+export interface ResolvedOrganizations {
+  codes: string[];
+  names: string[];
+  scope?: OrganizationScope;
+  scope_fingerprint?: string;
+  unresolved_names?: string[];
+}
 export type ExecutionSettlement = Pick<BusinessFrame, "status" | "resultRef" | "resultSummary" | "errorCode">;
 export interface ResolverContext {
   originalMessage: string;
