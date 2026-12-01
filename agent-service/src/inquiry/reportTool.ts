@@ -215,6 +215,7 @@ async function prepareInquiryReport(
   const rawRef = (ref: string) => aliases.get(ref) ?? ref;
   const narrative = normalizeReportNarrative({ body });
   const refs = [...new Set(narrativeEvidenceRefs(narrative.summary).map(rawRef))];
+  const unknownDraftRefs = refs.filter((ref) => !known.has(ref));
   const explicitSelections = input.charts ?? (input.chart ? [input.chart] : undefined);
   const prepared = explicitSelections !== undefined || preview ? [] : inquiryCharts(messages);
   const chartChoices =
@@ -230,11 +231,12 @@ async function prepareInquiryReport(
       choice.run_refs.every((ref) => available.some((item) => item.evidence.run_ref === ref)) &&
       choice.selection.evidence_refs.every((ref) => known.has(ref)),
   }));
-  if (refs.some((ref) => !known.has(ref)))
+  if (unknownDraftRefs.length && (!fallback || unknownDraftRefs.length === refs.length))
     throw new BackendApiError(
       422,
       "正文或图表包含不属于本轮成功来源的原子，请使用回执中的真实引用。",
       "ANALYSIS_REPORT_REFERENCE",
+      { reason: "unknown_draft_reference" },
     );
   // 无效选图只影响自身；有效图独有的来源仍必须进入最终后端鉴权。
   // 全部已读取来源只有缺数原子时，可直接说明缺数；不能因此自动带入旧金额。
@@ -249,7 +251,7 @@ async function prepareInquiryReport(
       : [];
   const focusRefs = [
     ...new Set([
-      ...refs,
+      ...refs.filter((ref) => known.has(ref)),
       ...gapRefs,
       ...selections
         .filter((choice) => choice.available)
@@ -364,6 +366,9 @@ async function prepareInquiryReport(
     ...(missingMetricLabels.length ? [
       `指标${missingMetricLabels.join("、")}的正式目录引用不可用，本轮未查这些指标。`,
     ] : []),
+    ...(unknownDraftRefs.length ? [
+      "原回答中有依据无法核验，已省略对应内容，仅展示可核验的数据。",
+    ] : []),
   ];
   // 服务端重读不可变运行并校验权限、来源、范围、数字、单位和日期。
   const payload = {
@@ -391,7 +396,7 @@ async function prepareInquiryReport(
   };
   return {
     payload,
-    refs,
+    refs: refs.filter((ref) => known.has(ref)),
     usable,
     // 计算结果随身份提交后端核验，但没有绘图维度；自动选图仅忽略这些结果引用，保留父事实。
     calculationAtomRefs: new Set(
@@ -600,6 +605,7 @@ export async function executeInquiryReport(
       targetCoverage,
       reportPlan,
     } = await prepareInquiryReport(input, request, { fallback });
+    if (fallback) delete payload.value_formats;
     let details = await request.backend.analysisReport(
       fallback
         ? { ...payload, summary: "", sections: [], fact_bindings: [], fallback: true }
@@ -755,6 +761,11 @@ export async function executeInquiryReport(
         ...(error instanceof BackendApiError && error.code === "INQUIRY_TARGET_INCOMPLETE"
           ? { validation_stage: "prerequisite", target_coverage: error.details }
           : {}),
+        ...(error instanceof BackendApiError &&
+          error.code === "ANALYSIS_REPORT_REFERENCE" &&
+          typeof error.details === "object" && error.details !== null &&
+          "reason" in error.details && error.details.reason === "unknown_draft_reference"
+          ? { draft_reference_error: true } : {}),
         error_code:
           error instanceof BackendApiError
             ? (error.code ?? "INQUIRY_REPORT_FAILED")

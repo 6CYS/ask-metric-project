@@ -630,6 +630,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 "ANALYSIS_REPORT_REFERENCE",
                 "报告包含不存在的事实引用，请使用回执中的原子ref。",
                 status_code=422,
+                details={"reason": "unknown_draft_reference"},
             )
         expanded_refs([*refs, *(references or [])])
         return refs

@@ -28,9 +28,13 @@ export function hasUnresolvedReportEvidenceError(messages: readonly AgentMessage
       hasEvidence = true;
     }
     if (!["business_report_present", "analysis_report_present", "analysis_answer"].includes(message.toolName)) continue;
-    const details = message.details as {kind?: string; status?: string; error_code?: string} | undefined;
+    const details = message.details as {
+      kind?: string; status?: string; error_code?: string; draft_reference_error?: boolean;
+    } | undefined;
     if (!message.isError && details?.kind === "business_report" && details.status === "succeeded") unresolved.clear();
-    else if (details?.error_code && evidenceErrors.has(details.error_code)) unresolved.add(details.error_code);
+    else if (details?.error_code && evidenceErrors.has(details.error_code) &&
+        !(details.error_code === "ANALYSIS_REPORT_REFERENCE" && details.draft_reference_error))
+      unresolved.add(details.error_code);
   }
   return unresolved.size > 0;
 }
