@@ -7,7 +7,6 @@ import BaseButton from "@/components/ui/BaseButton.vue"
 import { useSidebarPreference } from "@/composables/useSidebarPreference"
 import { navigationItems } from "@/config/navigation"
 import { useAuth } from "@/composables/useAuth"
-import { resolveOrganizationBranding } from "@/config/organizationBranding"
 import BaseBadge from "@/components/ui/BaseBadge.vue"
 import { computed, ref, watch } from "vue"
 import { useRouter } from "vue-router"
@@ -36,12 +35,10 @@ const router = useRouter()
 const auth = useAuth()
 const logoutError = ref("")
 const loggingOut = ref(false)
-const accountName = computed(() => resolveOrganizationBranding(
-  auth.user.value?.org_code ?? "", auth.user.value?.org_name ?? "",
-).badgeText || "当前账号")
+const organizationName = computed(() => auth.user.value?.org_name?.trim())
 const accountRole = computed(() => auth.user.value?.role_code === "SYSTEM_ADMIN" ? "系统管理员" : "普通用户")
 const accountScope = computed(() => auth.user.value?.can_query_all_organizations ? "全行可查" : "本机构可查")
-const accountTitle = computed(() => `账号：${auth.user.value?.username || ""}\n所属机构：${auth.user.value?.org_name || "未提供"}\n查询范围：${accountScope.value}`)
+const accountTitle = computed(() => `账号：${auth.user.value?.username || ""}\n所属机构：${organizationName.value || "未提供"}\n查询范围：${accountScope.value}`)
 const visibleNavigationItems = computed(() => navigationItems.filter((item) => !item.adminOnly || auth.user.value?.role_code === "SYSTEM_ADMIN"))
 const { isSidebarCollapsed: sidebarPreference, toggleSidebarCollapsed } = useSidebarPreference()
 // 执行详情需要横向空间；临时收起不写入用户的导航偏好，关闭后自动恢复。
@@ -170,7 +167,7 @@ async function handleLogout() {
         <div v-else class="flex items-center gap-3 px-3 py-2">
           <UserRound class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
           <div class="min-w-0 flex-1">
-            <BaseTooltip :content="accountTitle"><p tabindex="0" class="truncate text-sm font-medium leading-5">{{ accountName }}</p></BaseTooltip>
+            <BaseTooltip :content="accountTitle"><p tabindex="0" class="truncate text-sm font-medium leading-5">{{ organizationName || "当前账号" }}</p></BaseTooltip>
             <p class="mt-0.5 text-xs leading-4 text-muted-foreground">{{ accountRole }} · {{ accountScope }}</p>
           </div>
           <BaseTooltip content="退出登录"><BaseButton variant="ghost" size="icon" class="size-8 shrink-0 text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground" aria-label="退出登录" @click="handleLogout"><LogOut class="size-4" /></BaseButton></BaseTooltip>
@@ -183,9 +180,14 @@ async function handleLogout() {
       <header class="shrink-0 border-b bg-background/95 lg:hidden">
         <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
           <RouterLink to="/" class="font-semibold">Ask Metric</RouterLink>
-          <div class="ml-auto flex items-center gap-2">
-            <BaseTooltip :content="accountTitle"><BaseBadge tabindex="0" variant="secondary">{{ accountName }} · {{ accountScope }}</BaseBadge></BaseTooltip>
-            <BaseButton variant="ghost" size="icon" aria-label="退出登录" @click="handleLogout"><LogOut /></BaseButton>
+          <div class="ml-auto flex min-w-0 max-w-full items-center gap-2">
+            <BaseTooltip :content="accountTitle">
+              <BaseBadge tabindex="0" variant="secondary" class="min-w-0 gap-1">
+                <span class="truncate">{{ organizationName || "当前账号" }}</span>
+                <span class="shrink-0">· {{ accountScope }}</span>
+              </BaseBadge>
+            </BaseTooltip>
+            <BaseButton variant="ghost" size="icon" class="shrink-0" aria-label="退出登录" @click="handleLogout"><LogOut /></BaseButton>
           </div>
           <nav class="flex w-full items-center justify-between gap-1 overflow-x-auto" aria-label="移动端导航">
             <BaseTooltip v-for="item in visibleNavigationItems" :key="item.href" :content="item.label"><RouterLink
