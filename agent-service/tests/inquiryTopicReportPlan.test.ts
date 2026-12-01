@@ -192,6 +192,7 @@ describe("主题报告方案执行快照", () => {
     const f = fixture();
     const first = await run(f);
     f.messages.push(message(first.details));
+    f.request.answerEvidence = () => Promise.resolve([{ ref: "e1", evidence: f.source }]);
     const reused = await run(f);
     expect(reused.details.kind).toBe("inquiry_query_reuse");
     expect(reused.details.topic_execution.report_plan).toEqual(
@@ -202,6 +203,14 @@ describe("主题报告方案执行快照", () => {
       "B",
     ]);
     expect(f.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it("主题回执仍在但本轮已无可用证据时重新取数", async () => {
+    const f = fixture();
+    const first = await run(f);
+    f.messages.push(message(first.details));
+    expect((await run(f)).details.kind).toBe("analysis_evidence");
+    expect(f.execute).toHaveBeenCalledTimes(2);
   });
 
   it("底层查询复用仍从真实来源取得机构范围和本次布局", async () => {

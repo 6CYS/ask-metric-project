@@ -22,7 +22,7 @@ import { CONVERSATION_REPLY } from "../src/tools/turnContract.js";
 import { projectInquiryMessages } from "../src/inquiry/view.js";
 import type { InquiryAcceptedTarget } from "../src/inquiry/admission.js";
 import { sourceConditions } from "../src/inquiry/sourceConditions.js";
-import { readInquiryTargetSnapshot } from "../src/inquiry/target.js";
+import { inquiryTargetCoverage, readInquiryTargetSnapshot } from "../src/inquiry/target.js";
 import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
 
 const descriptor = { code: "M1", name: "测试余额", unit: "元", binding_ref: "signed:M1" };
@@ -2097,6 +2097,118 @@ async function discoverBoth(f: ReturnType<typeof fixture>) {
   });
   await f.call("metric_search", { keywords: ["余额和收入"] });
 }
+describe("机构范围与正式目录的部分失败", () => {
+  const date = "2026-07-31";
+  const firstChange = { mode: "new", topic: "两行余额排名", time: { expression: date },
+    organizations: { mode: "replace", scope: "named", names: ["甲行", "乙行"] } };
+  function withMissingBank() {
+    const f = fixture();
+    f.request.inquiryTargetContext = {version: 1};
+    f.resolveOrganizations.mockImplementation(names => Promise.resolve(names.includes("乙行")
+      ? {status: "ambiguous", metadata: {partialMembers: {codes: ["A"], names: ["甲行"]},
+        issues: [{rawValue: "乙行"}]}}
+      : {status: "resolved", value: {codes: ["A"], names: ["甲行"]}}));
+    return f;
+  }
+
+  it("单独取出已确认机构不能让整个比较排名完成", async () => {
+    const f = withMissingBank();
+    f.request.originalMessage = "甲行和乙行谁排名第一？";
+    await discoverBoth(f);
+    const result = await f.call("metric_query", {...query, date, org_names: ["甲行"],
+      target_change: firstChange, method: "ranking", position: "top", top_n: 1});
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({
+      org_codes: ["A"], plan: {steps: [{method: "observe"}]},
+    });
+    expect(result.details).toMatchObject({complete: false, unresolved_org_notice: expect.stringContaining("乙行") as unknown});
+    const target = readInquiryTargetSnapshot(result.details.inquiry_target_snapshot)!;
+    expect(inquiryTargetCoverage(f.messages, target)).toMatchObject({complete: false, missing_org_names: ["乙行"]});
+  });
+
+  it("已知全集中的机构漏传时可直接补齐范围，不把局部排名留作证据", async () => {
+    const f = fixture();
+    f.request.inquiryTargetContext = {version: 1};
+    await discoverBoth(f);
+    const args = {...query, date, method: "ranking", target_change: firstChange, org_names: ["甲行"]};
+    expect((await f.call("metric_query", args)).details).toMatchObject({
+      code: "INQUIRY_TARGET_SCOPE_CHANGED", resolution: {missing_org_names: ["乙行"]},
+    });
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+    await f.call("metric_query", {...args, org_names: ["甲行","乙行"]});
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({plan: {steps: [{method: "ranking"}]}});
+  });
+
+  it("再次追加已核实的别称后，移除已解决的机构缺口", async () => {
+    const f = withMissingBank();
+    await discoverBoth(f);
+    const first = await f.call("metric_query", {...query, date, org_names: firstChange.organizations.names,
+      target_change: firstChange});
+    const baseline = readInquiryTargetSnapshot(first.details.inquiry_target_snapshot)!;
+    const next = fixture();
+    next.request.inquiryTargetContext = {version: 1, baseline};
+    next.resolveOrganizations.mockImplementation(names => Promise.resolve({status: "resolved",
+      value: {codes: names.map(name => name === "乙行" ? "B" : "A"),
+        names: names.map(name => name === "乙行" ? "乙市农村商业银行" : "甲行")}}));
+    await discoverBoth(next);
+    const reply = await next.call("metric_query", {purpose: "查看两行", metric_refs: ["k1"], method: "ranking",
+      target_change: {mode: "update", base_ref: baseline.ref,
+        organizations: {mode: "add", scope: "named", names: ["乙行"]}}});
+    const target = readInquiryTargetSnapshot(reply.details.inquiry_target_snapshot)!;
+    expect(target.organizations.codes).toEqual(["A","B"]);
+    expect(target.organizations.unresolved_names ?? []).toEqual([]);
+    expect(next.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({plan: {steps: [{method: "ranking"}]}});
+  });
+
+  it("同轮沿用已声明范围，新一轮重验原来未决的名称", async () => {
+    const f = withMissingBank();
+    await discoverBoth(f);
+    const started = await f.call("metric_query", {...query, date, org_names: firstChange.organizations.names,
+      target_change: firstChange});
+    const baseline = readInquiryTargetSnapshot(started.details.inquiry_target_snapshot)!;
+    const resolveNow = (names: string[]): Promise<FieldResolution> => Promise.resolve({status: "resolved",
+      value: {codes: names.map(n => n === "乙行" ? "B" : "A"), names}});
+    f.resolveOrganizations.mockImplementation(resolveNow);
+    const run = {purpose: "复核原比较", method: "ranking", metric_refs: ["k1"]};
+    const same = await f.call("metric_query", run);
+    expect(same.details).not.toHaveProperty("code", "INQUIRY_TARGET_CHANGED");
+    expect(readInquiryTargetSnapshot(same.details.inquiry_target_snapshot)?.organizations.unresolved_names).toEqual(["乙行"]);
+    const next = fixture();
+    next.request.operationId = "op-next";
+    next.request.inquiryTargetContext = {version: 1, baseline};
+    next.resolveOrganizations.mockImplementation(resolveNow);
+    await discoverBoth(next);
+    const reply = await next.call("metric_query", {...run, target_change: {mode: "continue", base_ref: baseline.ref}});
+    expect(readInquiryTargetSnapshot(reply.details.inquiry_target_snapshot)?.organizations.codes).toEqual(["A","B"]);
+    expect(next.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({plan: {steps: [{method: "ranking"}]}});
+  });
+
+  it.each(["metric_query","metric_availability"])("%s 保留正式目录服务故障，空目录单独返回", async (name) => {
+    const f = fixture();
+    f.request.inquiryAdmission = {targets: [acceptedTarget()], answerReceipts: []};
+    const outage = new BackendApiError(503, "目录服务暂时不可用", "SERVICE_UNAVAILABLE");
+    const args = name === "metric_query" ? query : {metric_refs: ["k1"], scope: "named", org_names: ["3200"]};
+    f.backend.analysisCatalog.mockRejectedValueOnce(outage);
+    await expect(f.call(name, args)).rejects.toBe(outage);
+    f.backend.analysisCatalog.mockResolvedValueOnce({items: []});
+    expect((await f.call(name, args)).details.code).toBe("INQUIRY_TARGET_METRIC_UNAVAILABLE");
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+  });
+
+  it("一项目录503保留已查指标，并把服务故障与真实未匹配分开", async () => {
+    const f = fixture();
+    f.request.inquiryAdmission = {targets: [acceptedTarget({metrics: {codes: ["M1","M2","M3"],
+      names: ["余额","收入","利润"]}})], answerReceipts: []};
+    f.backend.analysisCatalog.mockImplementation(code => {
+      if (code === "M2") return Promise.reject(new BackendApiError(503, "目录服务暂时不可用", "SERVICE_UNAVAILABLE"));
+      return Promise.resolve({items: code === "M1" ? [descriptor] : []});
+    });
+    const result = await f.call("metric_query", query);
+    expect(result.details).toMatchObject({complete: false, unavailable_target_metrics: ["利润（M3）"],
+      catalog_service_notice: expect.stringContaining("收入（M2）") as unknown});
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({plan: {steps: [{metric_refs: ["signed:M1"]}]}});
+  });
+});
+
 describe("机构阈值筛选", () => {
   const balance = {metric_ref: "k1", operator: "gt", value: "300", unit: "亿元"};
   const rate = {metric_ref: "M2", operator: "lt", value: "1.8", unit: "%"};
@@ -2129,6 +2241,21 @@ describe("机构阈值筛选", () => {
     const result = await f.call("metric_query", {...args, criteria});
     expect(result.isError).toBe(true);
     expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+  });
+
+  it("普通查询凭本次正式指标核对同量纲金额，不强求目的复述原句", async () => {
+    const f = fixture();
+    f.request.originalMessage = "请列出测试余额超过5亿元的机构；也列出测试收入超过3亿元的机构";
+    await discoverBoth(f);
+    const run = (ref: string, value: string, operator = "gt") => f.call("metric_query", {
+      ...query, date: "2026-07-31", purpose: "核对本机构名单", method: "filter", metric_refs: [ref],
+      criteria: [{metric_ref: ref, operator, value, unit: "亿元"}],
+    });
+    expect((await run("k1","5")).isError).not.toBe(true);
+    expect((await run("k2","3")).isError).not.toBe(true);
+    expect((await run("k1","3")).details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
+    expect((await run("k1","5","lt")).details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(2);
   });
 
   it("原问一亿元允许等价的精确元值并拒绝缩放错误", async () => {
@@ -2570,9 +2697,9 @@ describe("inquiry direct query tools", () => {
     const partial = await f.call("metric_query", query);
     expect(partial.details.status).toBe("partial");
     expect(partial.isError).not.toBe(true);
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(4);
     expect(businessEvidences(partial.details).map((item) => item.status)).toEqual([
-      "succeeded",
-      "failed",
+      "succeeded", "succeeded", "succeeded", "failed",
     ]);
     expect((await f.call("metric_query", { ...query, independent: true })).details.code).toBe(
       "INQUIRY_TARGET_INCOMPLETE",
@@ -2582,15 +2709,15 @@ describe("inquiry direct query tools", () => {
     resumed.messages.push(...f.messages);
     const complete = await resumed.call("metric_query", query);
     expect(complete.details.status).toBe("succeeded");
-    expect(resumed.backend.analysisExecute).toHaveBeenCalledTimes(3);
+    expect(resumed.backend.analysisExecute).toHaveBeenCalledTimes(1);
     expect(resumed.backend.analysisExecute.mock.calls[0]![1]).toBe(failedKey);
     expect(
       currentTurnEvidence(resumed.messages).filter((item) => item.evidence.status === "succeeded"),
     ).toHaveLength(4);
     await resumed.call("metric_query", query);
-    expect(resumed.backend.analysisExecute).toHaveBeenCalledTimes(3);
+    expect(resumed.backend.analysisExecute).toHaveBeenCalledTimes(1);
     await resumed.call("metric_query", { ...query, independent: true, date: "2026-06-30" });
-    expect(resumed.backend.analysisExecute).toHaveBeenCalledTimes(4);
+    expect(resumed.backend.analysisExecute).toHaveBeenCalledTimes(2);
   });
 
   it.each([

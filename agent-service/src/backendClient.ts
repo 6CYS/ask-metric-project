@@ -325,6 +325,14 @@ export class BackendClient {
         throw new BackendApiError(response.status, message, code, details);
       }
       return (await response.json()) as T;
+    } catch (cause) {
+      // 用户取消沿用原信号；连接或响应超时与后端返回的服务错误走同一恢复协议。
+      if (options.signal?.aborted || cause instanceof BackendApiError) throw cause;
+      if (controller.signal.aborted)
+        throw new BackendApiError(504, "后端请求超时。", "BACKEND_TIMEOUT");
+      if (cause instanceof TypeError && cause.cause instanceof Error && "code" in cause.cause)
+        throw new BackendApiError(503, "后端连接暂不可用。", "BACKEND_CONNECTION_FAILED");
+      throw cause;
     } finally {
       clearTimeout(timer);
     }

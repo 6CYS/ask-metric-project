@@ -1,9 +1,13 @@
 """在已授权的原始查询事实上执行同日机构筛选，不以展示值参与比较。"""
 
+import json
+import logging
 from collections import defaultdict
 from decimal import Decimal, InvalidOperation, localcontext
 from operator import ge, gt, le, lt
 
+from ask_metric.core.config import PROJECT_DIR
+from ask_metric.core.runtime_resources import runtime_config_dir
 from ask_metric.domain.analysis_methods import AnalysisStep, FilterCriterion
 from ask_metric.domain.metric_value_semantics import is_ordinal_metric
 from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
@@ -12,6 +16,47 @@ _COMPARISONS = {
     "gt": (gt, "超过"), "gte": (ge, "不低于"), "lt": (lt, "低于"), "lte": (le, "不超过"),
 }
 _COUNT_UNITS = {"个", "户", "人", "笔", "家", "张", "台", "次", "天"}
+
+
+def file_filter_registry() -> dict:
+    config = runtime_config_dir()
+    path = config / "inquiry-topics.json"
+    if not path.exists() and config == PROJECT_DIR / "config":
+        # 源码检出与 Agent 共用同一份注册表，部署包在构建时复制这份资源。
+        path = config.parent.parent / "agent-service" / "config" / "inquiry-topics.json"
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+        return document if isinstance(document, dict) else {}
+    except (OSError, ValueError):
+        logging.getLogger(__name__).warning("filter_units_registry_unavailable")
+        return {}
+
+
+def confirmed_yuan_codes(document: dict, metrics, topic_units: dict[str, set[str]]) -> set[str]:
+    rows = document.get("metrics") if isinstance(document, dict) else None
+    units: dict[str, tuple[str, str] | None] = {}
+    for key, row in rows.items() if isinstance(rows, dict) else ():
+        if not isinstance(row, dict) or not isinstance(code := row.get("code"), str):
+            continue
+        # 同一编码重复、配置身份不符时，该注册表不能证明一个唯一的源单位。
+        if (code in units or key != row.get("key")
+                or row.get("change") not in ("value", "mom_amount", "yoy_amount")):
+            units[code] = None
+        else:
+            name, unit = row.get("name"), row.get("unit")
+            units[code] = (name, unit) if isinstance(name, str) and isinstance(unit, str) else None
+    confirmed = set()
+    for metric in metrics:
+        code = metric["code"]
+        allowed = topic_units.get(code)
+        if allowed is not None and "元" not in allowed:
+            continue
+        if code in units:
+            if units[code] == (metric["name"], "元"):
+                confirmed.add(code)
+        elif allowed == {"元"}:
+            confirmed.add(code)
+    return confirmed
 
 
 def source_threshold(criterion: FilterCriterion, metric: dict) -> Decimal | None:
@@ -33,12 +78,7 @@ def source_threshold(criterion: FilterCriterion, metric: dict) -> Decimal | None
             return threshold
         if unit in MONEY_UNIT_SCALES and not encoding and metric.get("quantity_kind") != "ratio":
             if raw:
-                # 当日正式金额字段遵循原值元协议；用户提供的金额单位不证明指标本身是金额。
-                if metric.get("value_basis") not in {None, "", "当日数"} or not (
-                    metric.get("base_name") or metric.get("name", "")
-                ).endswith(("金额", "余额")):
-                    return None
-                source_unit = "元"
+                source_unit = metric.get("source_unit")
             if source_unit in MONEY_UNIT_SCALES:
                 return threshold * MONEY_UNIT_SCALES[unit] / MONEY_UNIT_SCALES[source_unit]
         if not raw and source_unit == unit and unit in _COUNT_UNITS:
@@ -46,13 +86,15 @@ def source_threshold(criterion: FilterCriterion, metric: dict) -> Decimal | None
     return None
 
 
-def filter_organizations(step: AnalysisStep, context, result, verified_dates):
+def filter_organizations(step: AnalysisStep, context, result, verified_dates, source_units):
     metrics = context["bindings"]
     tests = []
     labels = []
     for criterion in step.criteria:
         metric = metrics[criterion.metric_ref]
-        threshold = source_threshold(criterion, metric)
+        threshold = source_threshold(
+            criterion, {**metric, "source_unit": source_units.get(criterion.metric_ref)},
+        )
         if threshold is None:
             result["gaps"].append(f"{metric['name']}与阈值单位“{criterion.unit}”的口径无法确认，未执行筛选。")
             return
@@ -122,7 +164,8 @@ def filter_organizations(step: AnalysisStep, context, result, verified_dates):
         if missing:
             text += f"另有{len(missing)}家数据缺失或无法核实，未纳入判断。"
         result["observations"].append({
-            "type": "filter", "date": day, "criteria": [c.model_dump() for c in step.criteria],
+            "type": "filter", "date": day, "source_units": source_units,
+            "criteria": [c.model_dump() for c in step.criteria],
             "covered_org_codes": covered, "matched_org_codes": matched,
             "missing_org_codes": missing,
             "count": len(matched), "fact_refs": list(dict.fromkeys(day_refs[day])), "text": text,

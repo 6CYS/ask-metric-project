@@ -605,3 +605,19 @@ def test_reordered_history_preserves_unaffected_calculation_and_judgment_depende
     assert result["verified_findings"]["items"]
     for finding in result["verified_findings"]["items"]:
         assert set(finding["evidence_refs"]) <= atoms.keys()
+
+
+@pytest.mark.parametrize("keep_balance", [False, True])
+def test_withdrawn_focus_discloses_only_selected_current_facts(keep_balance):
+    service, actor, state, _, current = history_service()
+    current.items["rate"] = current.items["rate"].model_copy(update={"description": "新正式口径"})
+    refs = [a["ref"] for a in state["result"]["evidence_items"]
+            if a["type"] == "fact" and (keep_balance or a["metric_code"] == "rate")]
+    result = compose_analysis_report(service, actor, AnalysisReportRequest(
+        run_refs=["analysis:old"], fallback=True, focus_refs=refs,
+    ))
+    assert result["partial_analysis"]
+    assert "测试增幅的正式口径或目录已变更" in result["public_answer"]
+    assert ("测试余额为" in result["public_answer"]) == keep_balance
+    assert [r["metric_name"] for r in result["rows"]] == (["测试余额"] if keep_balance else [])
+    assert not any(a["type"] == "fact" for a in result["evidence_items"]) or keep_balance

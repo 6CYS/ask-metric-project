@@ -10,7 +10,11 @@ from ask_metric.application.analysis_calculation import (
     CalculationReference,
     attach_calculation_sources,
 )
-from ask_metric.application.analysis_filter_report import filter_narrative, primary_filter
+from ask_metric.application.analysis_filter_report import (
+    companion_refs,
+    filter_narrative,
+    filter_report_sources,
+)
 from ask_metric.application.analysis_report_view import (
     NarrativeCoverage,
     NarrativeParagraph,
@@ -397,13 +401,18 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             "报告来源的会话、回合或统计范围不匹配。",
             status_code=422,
         )
+    focus_changed = False
+    lost_focus = False
     if current and not request.preview and any("withdrawn_refs" in source for source in sources):
         # 正文、格式和额外计算可能包含撤下的事实。保留仍有效的焦点，按重新核验的快照交付。
         withdrawn = {ref for source in sources for ref in source.get("withdrawn_refs", [])}
+        remaining_focus = [ref for ref in request.focus_refs if ref not in withdrawn]
+        focus_changed = len(remaining_focus) != len(request.focus_refs)
+        lost_focus = focus_changed and not remaining_focus
         request = request.model_copy(update={
             "fallback": True, "summary": "", "sections": [], "fact_bindings": [],
             "calculation_refs": [], "value_formats": [],
-            "focus_refs": [ref for ref in request.focus_refs if ref not in withdrawn],
+            "focus_refs": remaining_focus,
             "availability_requests": [],
         })
     # 预览只复核本轮来源及必要映射依赖；最终交付保留完整目录，供未查询的
@@ -450,12 +459,31 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
 
     # 先核对全部来源和运算，再投影恢复范围；不能靠裁剪隐藏坏的依据链。
     # 历史追问和多主题仍依其本轮目标交付；单个当前筛选直接使用执行出的完整集合。
-    filter_source = (
-        primary_filter(current) if not context_refs and not request.calculation_refs else None
+    filter_sources = (
+        filter_report_sources(current)
+        if not lost_focus else []
     )
     if request.fallback or reuse_view:
         expanded_refs(atoms)
-    if request.fallback:
+    if lost_focus:
+        # 指定目标全被撤回，只交付失效原因。未指定焦点时才可按完整来源恢复。
+        sources = [{**source, "evidence_items": [], "observations": [], "rows": [],
+                    "actual_dates": [], "tasks": [], "empty_coverages": [], "row_count": 0,
+                    "metric_descriptors": [], "coverage_checks": [], "analysis_date": None}
+                   for source in sources if source.get("withdrawn_refs")]
+        current = [source for source in sources if source["run_ref"] not in context_refs]
+        first = (current or sources)[0]
+    elif focus_changed:
+        # 范围仍由原运行审计，展示只取原选择中仍有效的引用，不扩展同一运行的其他结果。
+        coverage_sources = sources
+        sources = focused_sources(sources, request.focus_refs)
+        current = [source for source in sources if source["run_ref"] not in context_refs]
+        first = (current or sources)[0]
+        filter_sources = [source for source in current if any(
+            obs["type"] == "filter" and obs["ref"] in request.focus_refs
+            for obs in source["observations"]
+        )]
+    elif request.fallback:
         selected = expanded_refs(request.focus_refs)
         for source in sources:
             source["evidence_items"] = [
@@ -481,7 +509,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             sources = [*current, *history]
             # 正文已选到本轮事实时，恢复只交付这些事实及其完整依赖。
             # 没有本轮事实的旧请求仍保留原目标，不能用历史数值替换目标期缺数。
-            if filter_source is None and any(
+            if not filter_sources and any(
                 atom["ref"] in selected and atom["type"] in {"fact", "calculation"}
                 for source in current for atom in source["evidence_items"]
             ):
@@ -826,14 +854,76 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         and not any(atom.get("type") in {"fact", "calculation"} for atom in atoms.values())
     )
     included_filter_rows = None
+    companion_gaps: list[str] = []
+    def append_factual_paragraphs(body: list[str], items: list[NarrativeParagraph]) -> None:
+        for item in items:
+            validate_references(item["text"], item["evidence_refs"])
+            for paragraph in re.split(r"\n\s*\n", item["text"]):
+                if paragraph.strip():
+                    used: set[str] = set()
+                    body.append(render(paragraph, used_refs=used))
+                    summary_refs.update(used)
+                    body_evidence.append({"paragraph": len(body), "evidence_refs": sorted(used)})
+
     # 没有可用事实且存在冲突或取数异常时，按原始任务区分已查空和未完成。
-    if filter_source is not None and not (empty_inquiry and (has_fact_conflicts or execution_uncertain)):
-        filter_paragraphs, included_filter_rows = filter_narrative(filter_source)
-        summary = "\n\n".join(item["text"] for item in filter_paragraphs)
+    if filter_sources and not (empty_inquiry and (has_fact_conflicts or execution_uncertain)):
+        paragraphs = []
         sections = []
-        for index, item in enumerate(filter_paragraphs, 1):
-            summary_refs.update(item["evidence_refs"])
-            body_evidence.append({"paragraph": index, "evidence_refs": item["evidence_refs"]})
+        included_filter_rows = set()
+        for source in filter_sources:
+            detail, included = filter_narrative(source)
+            included_filter_rows.update(included)
+            for item in detail:
+                paragraphs.append(item["text"])
+                summary_refs.update(item["evidence_refs"])
+                body_evidence.append({
+                    "paragraph": len(paragraphs), "evidence_refs": item["evidence_refs"],
+                })
+        # 子问共享事实时分别交付其计算和判断；名单之外的数值只按独立取数范围展示。
+        selected = set(atoms) - original_refs
+        draft_refs = set(request.focus_refs) | set(prose_refs(request.summary))
+        for section in request.sections:
+            draft_refs.update(section.evidence_refs)
+            draft_refs.update(prose_refs(section.text))
+        # 同一筛选回执也能回答取值子问。只重建草稿显式展示的值，引用佐证不扩展取值范围。
+        for text in [request.summary, *(s.text for s in request.sections)]:
+            for ref in re.findall(r"\{\{([^{}|]+)\}\}", text):
+                atom = atoms[ref]
+                if atom["type"] == "fact" and (
+                    atom["metric_name"], atom["org_name"], atom["date"]
+                ) not in included_filter_rows:
+                    selected.add(ref)
+        for source in sources:
+            if source["run_ref"] in context_refs:
+                selected.update(
+                    a["ref"] for a in source["evidence_items"] if a["ref"] in draft_refs
+                )
+                continue
+            step_refs, judgments, gaps_for_steps = companion_refs(source)
+            selected.update(step_refs)
+            companion_gaps.extend(gaps_for_steps)
+            for ref in sorted(judgments):
+                if ref in unconfirmed_refs:
+                    continue
+                used: set[str] = set()
+                paragraphs.append(render("{{" + ref + "}}", used_refs=used))
+                summary_refs.update(used)
+                body_evidence.append({"paragraph": len(paragraphs), "evidence_refs": sorted(used)})
+        if selected:
+            views = focused_sources(sources, list(selected))
+            for view in views:
+                included_filter_rows.update(
+                    (r["metric_name"], r["org_name"], r["stat_date"]) for r in view["rows"]
+                )
+                # 排名只允许上面已签发的判断。部分取值在这里以事实展示，不能重算排名。
+                view["plan"] = {**view["plan"], "steps": [
+                    step for step in view["plan"]["steps"] if step["method"] != "ranking"
+                ]}
+            supplemental = fact_narrative(views)["paragraphs"]
+            if supplemental:
+                supplemental[0]["text"] = "补充取值\n" + supplemental[0]["text"]
+            append_factual_paragraphs(paragraphs, supplemental)
+        summary = "\n\n".join(paragraphs)
     elif request.fallback or empty_inquiry:
         # 重写仍失败时只从已授权事实重建；不能拼接草稿残句改变原来的指代和因果。
         if empty_inquiry:
@@ -849,20 +939,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 repaired["replaced_gaps"] = complete_coverage["replaced_gaps"]
                 repaired["missing_count"] = complete_coverage["missing_count"]
             paragraphs = []
-            for recovered_paragraph in repaired["paragraphs"]:
-                validate_references(
-                    recovered_paragraph["text"], recovered_paragraph["evidence_refs"]
-                )
-                # 恢复块可能同时包含标题与表格，按实际正文段落绑定各自出现的依据。
-                for paragraph in re.split(r"\n\s*\n", recovered_paragraph["text"]):
-                    if not paragraph.strip():
-                        continue
-                    recovered_refs: set[str] = set()
-                    paragraphs.append(render(paragraph, used_refs=recovered_refs))
-                    summary_refs.update(recovered_refs)
-                    body_evidence.append(
-                        {"paragraph": len(paragraphs), "evidence_refs": sorted(recovered_refs)}
-                    )
+            append_factual_paragraphs(paragraphs, repaired["paragraphs"])
             summary, sections = "\n\n".join(paragraphs), []
     else:
         if not request.summary:
@@ -949,9 +1026,14 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     coverage_current = [
         source for source in coverage_sources if source["run_ref"] not in context_refs
     ]
-    coverage_first = (coverage_current or coverage_sources)[0]
     requirement_coverage = []
-    for requirement in coverage_first["plan"]["requirements"]:
+    # 不同运行可能使用相同的 q1 表达不同子问；按原始问题去重。
+    origins = coverage_current or coverage_sources
+    requirements: dict[str, dict] = {}
+    for source in origins if filter_sources else origins[:1]:
+        for item in source["plan"]["requirements"]:
+            requirements.setdefault(item["question"], item)
+    for requirement in requirements.values():
         # 各批次的q1可以指不同问题；只按完整问题关联后续取证，不凭编号并入。
         codes, related_atoms = set(), set()
         for source in coverage_current or coverage_sources:
@@ -1015,7 +1097,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         if related_atoms.intersection(summary_refs):
             titles.insert(0, "正文开篇")
         if (
-            len(coverage_first["plan"]["requirements"]) > 1
+            len(requirements) > 1
             and related_atoms
             and not titles
             and not request.fallback
@@ -1052,6 +1134,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             for item in [
                 *(item for source in coverage_sources for item in source["gaps"]),
                 *request.planning_gaps,
+                *companion_gaps,
                 *([table_notice] if omitted_tables else []),
                 *(
                     f"尚未完成：{item['question']}。"
@@ -1147,7 +1230,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     if repaired:
         replaced = set(repaired["replaced_gaps"])
         visible_gaps = [gap for gap in gaps if gap not in replaced] + repaired["coverage"]
-    if filter_source is None and not execution_uncertain and (
+    if not filter_sources and not execution_uncertain and (
         empty_inquiry or all(
             source.get("execution_mode") == "inquiry"
             and not any(
@@ -1187,6 +1270,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         "public_answer": answer,
         "partial_analysis": bool(request.fallback and current and context_refs)
         or execution_uncertain
+        or bool(companion_gaps)
         or bool(omitted_tables)
         or bool(request.planning_gaps)
         or bool(unconfirmed_codes)

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { inquiryBatchGaps, inquirySourceGaps } from "../src/tools/partialAnalysis.js";
 import { type BackendClient } from "../src/backendClient.js";
 import { createInquiryReportTool } from "../src/inquiry/reportTool.js";
 import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
@@ -76,4 +77,43 @@ describe("历史缺数报告", () => {
     expect(result).toHaveProperty("details.error_code", "ANALYSIS_REPORT_REFERENCE");
     expect(test.analysisReport).not.toHaveBeenCalled();
   });
+});
+
+
+function batch(status: string, key: string, units?: Record<string, string>, complete = true) {
+  const codes = Object.keys(units ?? {});
+  return {role: "toolResult" as const, toolName: "metric_query", toolCallId: key, timestamp: 0,
+    isError: false, content: [], details: {kind: "analysis_evidence", status, execution_turn_id: "turn",
+      query_key: key, complete, requested_metric_codes: codes, requested_metric_names: codes,
+      ...(units ? {batch_metric_keys: units} : {})}};
+}
+
+it("同范围拆开补查只消除已确认的指标，保留原批次和未完成项", () => {
+  const failed = batch("failed", "ab", {存款: "A-scope", 贷款: "B-scope"});
+  const paid = batch("succeeded", "a", {存款: "A-scope"});
+  const wrongTime = batch("succeeded", "b-other", {贷款: "B-other-date"});
+  const unfinished = batch("succeeded", "b", {贷款: "B-scope"}, false);
+  const restored = batch("succeeded", "b", {贷款: "B-scope"});
+  const remains = inquiryBatchGaps([failed, paid, wrongTime, unfinished], "turn");
+  expect(remains.join(" ")).toContain("贷款");
+  expect(remains.join(" ")).not.toContain("存款");
+  expect(inquiryBatchGaps([failed, paid, restored], "turn")).toEqual([]);
+  expect(inquiryBatchGaps([failed, batch("succeeded", "ab")], "turn")).toEqual([]);
+});
+
+it("同一已接纳目标重新绑定成功后清除旧目录异常，其他目标和机构缺口仍披露", () => {
+  const source = (ref: string, target: string, notice?: string, unavailable?: string[]) => ({
+    ref, evidence: {kind: "analysis_evidence", status: "succeeded", execution_turn_id: "t1",
+      inquiry_target: {target_ref: target}, catalog_service_notice: notice,
+      unavailable_target_metrics: unavailable, unresolved_org_notice: "有机构未识别。"},
+  });
+  const first = source("e1","A","目录未响应。",["指标甲"]);
+  const second = source("e2","B","目标乙未查完。",["指标乙"]);
+  const later = source("e3","A");
+  const gaps = inquirySourceGaps([first, second, later]);
+  expect(gaps).toContain("有机构未识别。");
+  expect(gaps).toContain("目标乙未查完。");
+  expect(gaps.join(" ")).toContain("指标乙");
+  expect(gaps.join(" ")).not.toContain("目录未响应");
+  expect(gaps.join(" ")).not.toContain("指标甲");
 });

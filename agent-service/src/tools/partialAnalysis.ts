@@ -16,24 +16,53 @@ const evidenceErrors = new Set(["ANALYSIS_REPORT_EVIDENCE", "ANALYSIS_REPORT_REF
   "ANALYSIS_REPORT_COVERAGE", "ANALYSIS_RUN_NOT_FOUND", "ANALYSIS_FORBIDDEN"]);
 
 export function inquiryBatchGaps(messages: readonly AgentMessage[], operationId: string): string[] {
-  const failed = new Map<string, string[]>();
-  for (const message of currentTurnMessages([...messages])) {
-    if (message.role !== "toolResult" || !["metric_query", "topic_query"].includes(message.toolName))
-      continue;
+  const failed = new Map<string, Map<string, string>>();
+  for (const message of currentTurnMessages(messages)) {
+    if (message.role !== "toolResult" || !["metric_query", "topic_query"].includes(message.toolName)) continue;
     for (const evidence of businessEvidences(message.details)) {
       const result = evidence as {
-        status?: string; execution_turn_id?: string; query_key?: string;
+        status?: string; complete?: boolean; execution_turn_id?: string; query_key?: string;
         requested_metric_codes?: string[]; requested_metric_names?: string[];
+        batch_metric_keys?: Record<string, string>;
       };
       if (result.execution_turn_id !== operationId || !result.query_key) continue;
-      if (result.status === "succeeded") failed.delete(result.query_key);
-      if (result.status === "failed")
-        failed.set(result.query_key, result.requested_metric_names?.length
-          ? result.requested_metric_names : result.requested_metric_codes ?? []);
+      if (result.status === "failed") {
+        const codes = result.requested_metric_codes ?? result.requested_metric_names ?? [];
+        failed.set(result.query_key, new Map(codes.map((code, i) => [
+          result.batch_metric_keys?.[code] ?? code, result.requested_metric_names?.[i] ?? code,
+        ])));
+      } else if (result.status === "succeeded" && result.complete !== false) {
+        // 旧回执只认可完全相同的批次，新回执可逐项核销跨批重查。
+        failed.delete(result.query_key);
+        for (const key of Object.values(result.batch_metric_keys ?? {}))
+          for (const metrics of failed.values()) metrics.delete(key);
+      }
     }
   }
-  const names = [...new Set([...failed.values()].flat())];
+  const names = [...new Set([...failed.values()].flatMap(metrics => [...metrics.values()]))];
   return names.length ? [`${names.join("、")}的查询未完成，暂无法确认这些指标的结果。`] : [];
+}
+
+export function inquirySourceGaps(sources: readonly EvidenceReference[]): string[] {
+  const gaps = new Set<string>(), missing = new Set<string>(), rebound = new Set<string>();
+  for (const {evidence} of [...sources].reverse()) {
+    const source = evidence as typeof evidence & {
+      unresolved_org_notice?: string; catalog_service_notice?: string; unavailable_target_metrics?: string[];
+      inquiry_target?: {target_ref?: string};
+    };
+    if (source.unresolved_org_notice) gaps.add(source.unresolved_org_notice);
+    // 已接纳目标每次重查都会重新绑定全组指标，最近的绑定结果取代该目标旧的目录缺口。
+    const target = source.inquiry_target?.target_ref;
+    if (target && source.execution_turn_id) {
+      const key = JSON.stringify([source.execution_turn_id, target]);
+      if (rebound.has(key)) continue;
+      rebound.add(key);
+    }
+    if (source.catalog_service_notice) gaps.add(source.catalog_service_notice);
+    for (const name of source.unavailable_target_metrics ?? []) missing.add(name);
+  }
+  if (missing.size) gaps.add(`指标${[...missing].join("、")}的正式目录引用不可用，本轮未查这些指标。`);
+  return [...gaps];
 }
 
 /** 同一回合未解决的证据错误不能通过丢弃原请求、重新选择事实来转成成功。 */
@@ -112,14 +141,7 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
           : sources.every(item => item.evidence.kind === "analysis_evidence") ? reportSelection(request, runRefs) : undefined;
         if (focused) {
           // 恢复仍核验本轮查询或追问已绑定的范围，不铺开上一轮整个经营报告。
-          const scopeNotice = [...new Set(sources.flatMap(({evidence}) => {
-            const notice = (evidence as {unresolved_org_notice?: string}).unresolved_org_notice;
-            return notice ? [notice] : [];
-          }))].join(" ");
-          const gaps = [
-            ...inquiryBatchGaps(messages, request.operationId),
-            ...(scopeNotice ? [scopeNotice] : []),
-          ];
+          const gaps = [...inquiryBatchGaps(messages, request.operationId), ...inquirySourceGaps(sources)];
           const details = await request.backend.analysisReport({
             ...focused, fallback: true, ...(gaps.length ? { planning_gaps: gaps } : {}),
           }, {signal: context.abortSignal});

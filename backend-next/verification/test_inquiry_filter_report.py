@@ -237,6 +237,23 @@ def test_formatting_sections_cannot_override_a_single_filter():
     assert "没有一家达标" not in result["public_answer"]
 
 
+@pytest.mark.parametrize("value_text", ["", "乙行当天的存款余额为{{B}}。",
+                                         "| 机构 | 存款 |\n|---|---|\n| 乙行 | {{B}} |"])
+def test_single_filter_can_reuse_a_rejected_members_value_in_a_separate_answer(value_text):
+    source = filtered_source()
+    text = "乙行也达标。{{B|cite}}\n\n" + value_text
+    result = report(text, source=source)
+    summary = result["report"]["summary"]
+    assert "1家满足" in summary and "分别为甲行" in summary
+    assert "乙行也达标" not in summary and "| 乙行 |" not in summary
+    assert ("8元" in summary) == bool(value_text)
+    expected_orgs = {"甲行", "乙行"} if value_text else {"甲行"}
+    assert {r["org_name"] for r in result["rows"]} == expected_orgs
+    if value_text:
+        assert "8元" in summary.split("补充取值")[1]
+        assert "B" in result["report"]["body_evidence"][-1]["evidence_refs"]
+
+
 def test_focused_filter_keeps_missing_authorized_organizations_only_when_judgment_is_used():
     from ask_metric.application.analysis_report_view import focused_sources
 
@@ -250,3 +267,94 @@ def test_focused_filter_keeps_missing_authorized_organizations_only_when_judgmen
     values = focused_sources([source], ["A", "B"])[0]
     assert values["org_codes"] == ["A", "B"]
     assert not values["observations"]
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_filter_and_independent_observation_both_answered(split, fallback):
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    from ask_metric.application.analysis_report import (
+        AnalysisReportRequest,
+        compose_analysis_report,
+    )
+
+    source = filtered_source()
+    sources = {"run-1": source}
+    observation = {"id": "q2", "question": "乙行的存款具体是多少？"}
+    step = {**source["plan"]["steps"][0], "id": "s2", "method": "observe", "answers": ["q2"]}
+    step.pop("criteria")
+    if split:
+        separate = deepcopy(source)
+        separate.update(run_ref="run-2", org_codes=["B"], org_names=["乙行"], observations=[],
+                        evidence_items=[{**source["evidence_items"][1],
+                                         "ref": "extra.B", "step_ids": ["s2"]}],
+                        rows=[source["rows"][1]], row_count=1)
+        separate["plan"].update(steps=[step], requirements=[observation])
+        sources["run-2"] = separate
+    else:
+        source["plan"]["requirements"].append(observation)
+        source["plan"]["steps"].append(step)
+        source["evidence_items"][1]["step_ids"].append("s2")
+    semantics = SimpleNamespace(resolve=lambda _: None, items={})
+    service = SimpleNamespace(authorized_evidence=lambda _, ref: deepcopy(sources[ref]),
+                              semantics=lambda _: semantics)
+    text = "没有一家达标。乙行存款为{{" + ("extra.B" if split else "B") + "}}。"
+    result = compose_analysis_report(service, object(), AnalysisReportRequest(
+        run_refs=list(sources), summary=text, fallback=fallback,
+    ))
+    assert "没有一家" not in result["public_answer"] and "1家满足" in result["public_answer"]
+    assert "8元" in result["public_answer"] and "乙行" in result["public_answer"]
+    assert {row["org_name"] for row in result["rows"]} == {"甲行", "乙行"}
+    assert len(result["report"]["requirement_coverage"]) == 2
+    assert all(r["status"] == "covered" for r in result["report"]["requirement_coverage"])
+
+
+@pytest.mark.parametrize(("unit", "expected"), [(None, "20元"), ("万元", "200,000元")])
+def test_signed_filter_renders_with_frozen_source_unit_or_legacy_yuan(unit, expected):
+    source = filtered_source()
+    metric = source["metric_descriptors"][0]
+    metric.update(value_policy="source_raw_v1", unit=None)
+    for fact in source["evidence_items"]:
+        if fact["type"] == "fact":
+            fact["unit"] = None
+    if unit is not None:
+        source["observations"][0]["source_units"] = {metric["binding_ref"]: unit}
+    result = report("", source=source, fallback=True)
+    assert expected in result["public_answer"]
+
+
+@pytest.mark.parametrize("method, kind, text", [
+    ("ranking", "ranking", "本次有数据的机构集合内前序第1位：甲行，取值20元。"),
+    ("compare", "comparison", "甲行存款较上月末增加12元。"),
+])
+def test_filter_judgment_and_separate_signed_method_survive_together(method, kind, text):
+    source = filtered_source()
+    source["plan"]["requirements"].append({"id": "q2", "question": "请另外给出比较结果"})
+    step = {**source["plan"]["steps"][0], "method": method, "id": "s2", "answers": ["q2"]}
+    step.pop("criteria")
+    source["plan"]["steps"].append(step)
+    src = {"type": kind, "step_id": "s2", "ref": "other", "text": text,
+           "metric": source["metric_descriptors"][0]["code"], "fact_refs": ["A", "B"]}
+    if method == "ranking":
+        src.update(date="2026-08-27", org_code="A", rank=1, comparison_fact_refs=["A", "B"])
+    else:
+        base = {**source["evidence_items"][0], "ref": "base", "fact_id": "base", "step_ids": ["s2"],
+                "date": "2026-07-31", "value": "8", "display": "8元"}
+        source["evidence_items"].append(base)
+        source["rows"].append({
+            **source["rows"][0], "stat_date": base["date"],
+            "metric_value": "8元", "value_role": "比较基期",
+        })
+        src["fact_refs"] = ["A", "base"]
+    source["observations"].append(src)
+    source["evidence_items"].append({"ref": "other", "type": "observation", "display": text,
+                                     "step_ids": ["s2"], "input_refs": src["fact_refs"]})
+    for atom in source["evidence_items"][:2]:
+        if atom["ref"] in src["fact_refs"]:
+            atom["step_ids"].append("s2")
+    result = report("没有一家达标。{{B|cite}}", source=source)
+    assert "没有一家" not in result["public_answer"] and "1家满足" in result["public_answer"]
+    assert text in result["public_answer"]
+    assert all(r["status"] == "covered" for r in result["report"]["requirement_coverage"])

@@ -1,6 +1,6 @@
 import type { AnswerStreamPreview } from "../answerStream.js";
 import { selectReportSources } from "../analysis/reportSources.js";
-import { inquiryBatchGaps, markPartialAnalysisReport } from "../tools/partialAnalysis.js";
+import { inquiryBatchGaps, inquirySourceGaps, markPartialAnalysisReport } from "../tools/partialAnalysis.js";
 import { Type, type Static } from "@earendil-works/pi-ai";
 import type { AgentHarnessTool, AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AskMetricRequestContext } from "../requestContext.js";
@@ -186,7 +186,8 @@ async function prepareInquiryReport(
     ? currentInquiryTarget(messages, request.operationId)
     : undefined;
   const targetCoverage = target ? inquiryTargetCoverage(messages, target) : undefined;
-  if (targetCoverage && !targetCoverage.complete && !fallback)
+  // 未查询的已知机构仍可补查；无法解析的机构只说明缺口，不要求重复取数。
+  if (targetCoverage?.missing_queries.length && !fallback)
     throw new BackendApiError(
       422,
       "主目标尚有机构或期间未完成查询，请按target_coverage补足缺少部分；已完成的查询不必重复。",
@@ -236,7 +237,8 @@ async function prepareInquiryReport(
       422,
       "正文或图表包含不属于本轮成功来源的原子，请使用回执中的真实引用。",
       "ANALYSIS_REPORT_REFERENCE",
-      { reason: "unknown_draft_reference" },
+      // 仅混合草稿可从仍有效的原选择恢复；全部未知时不能改用其余查询结果。
+      { reason: unknownDraftRefs.length < refs.length ? "unknown_draft_reference" : "no_verified_draft_reference" },
     );
   // 无效选图只影响自身；有效图独有的来源仍必须进入最终后端鉴权。
   // 全部已读取来源只有缺数原子时，可直接说明缺数；不能因此自动带入旧金额。
@@ -359,19 +361,12 @@ async function prepareInquiryReport(
       ...[...referenced].filter((ref) => !historyAtoms.has(ref) && !covered.has(ref)),
     );
   }
-  const missingMetricLabels = [...new Set(usable.flatMap(({ evidence }) =>
-    (evidence as AnalysisEvidence & { unavailable_target_metrics?: string[] }).unavailable_target_metrics ?? []
-  ))];
-  const scopeNotice = [...new Set(usable.flatMap(({ evidence }) => {
-    const notice = (evidence as { unresolved_org_notice?: string }).unresolved_org_notice;
-    return notice ? [notice] : [];
-  }))].join(" ");
+  const sourceGaps = inquirySourceGaps(usable);
+  const unresolved = target?.organizations.unresolved_names;
+  const hasScopeNotice = usable.some(({evidence}) => Boolean((evidence as {unresolved_org_notice?: string}).unresolved_org_notice));
   const planningGaps = [
-    ...inquiryBatchGaps(messages, request.operationId),
-    ...(scopeNotice ? [scopeNotice] : []),
-    ...(missingMetricLabels.length ? [
-      `指标${missingMetricLabels.join("、")}的正式目录引用不可用，本轮未查这些指标。`,
-    ] : []),
+    ...inquiryBatchGaps(messages, request.operationId), ...sourceGaps,
+    ...(!hasScopeNotice && unresolved?.length ? [`${unresolved.join("、")}的机构身份或权限尚无法确认，本轮仅查询已确认机构。`] : []),
     ...(request.businessSkillUnavailable ? [
       "业务 Skill 暂不可用，已按正式指标和查询证据作答，依赖该方法的结论待核对。",
     ] : []),
@@ -685,7 +680,7 @@ export async function executeInquiryReport(
     const notice = [...chartNotices].join("\n\n");
     const report = details.report as Record<string, unknown>;
     const gaps = Array.isArray(details.gaps) ? Array.from<unknown>(details.gaps) : [];
-    if (targetCoverage && !targetCoverage.complete) {
+    if (targetCoverage?.missing_queries.length) {
       const missing = targetCoverage.missing_queries.map(({ org_name, time }) => {
         const period =
           time.date_selection === "latest_snapshot"

@@ -69,46 +69,132 @@ function decimalToken(token: string): string | undefined {
   );
 }
 
-function statedQuantities(question: string, units: Set<string>): Map<string, Set<string>> {
-  const found = new Map<string, Set<string>>();
-  const text = question.normalize("NFKC");
-  const chineseDigits = "零〇一二两三四五六七八九";
-  const number = `(?<![\\d.,+\\-eE${chineseDigits}十百千万亿负])([+-]?(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?|负?[${chineseDigits}十百千]+(?:点[${chineseDigits}]+)?)`;
-  const remember = (token: string, u: string) => {
-    const n = decimalToken(token);
-    if (!n) return;
-    const unit = canonicalFilterUnit(u);
-    const family = dimension(unit);
-    let mentioned = found.get(family);
-    if (!mentioned) found.set(family, (mentioned = new Set()));
-    mentioned.add(quantityKey(n.replace(/^\+/, ""), unit));
-  };
-  // 这里只定位用户明示的数量和单位，指标、比较方向和查询目标仍由语义计划提供。
-  const families = new Set([...units].map(dimension));
-  const suffixes = new Set([
-    ...units,
-    ...(families.has("金额") ? ["亿元", "亿", "万元", "万", "元"] : []),
-    ...(families.has("比率") ? ["%", "比值"] : []),
-  ]);
-  const suffix = [...suffixes]
-    .sort((a, b) => b.length - a.length)
-    .map((unit) =>
-      ["亿", "万"].includes(unit)
-        ? unit + "(?![元名户笔家位个人张台次天万亿美欧港])"
-        : unit.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
-    )
-    .join("|");
-  for (const match of text.matchAll(new RegExp(number + "\\s*(" + suffix + ")", "gu")))
-    remember(match[1]!, match[2]!);
-  for (const [prefix, unit] of [
-    ["百分之", "%"],
-    ["比值", "比值"],
-  ] as const) {
-    if (!families.has(dimension(unit))) continue;
-    for (const match of text.matchAll(new RegExp(prefix + "\\s*" + number, "gu")))
-      remember(match[1]!, unit);
+type Operator = AnalysisCriterion["operator"];
+type MetricNames = ReadonlyMap<string, readonly string[]>;
+interface Threshold {
+  key: string;
+  family: string;
+  operator?: Operator;
+  metric?: string;
+  pairedKey?: string;
+}
+
+// 只读取紧邻数量的比较符和正式名称。结构化查询目标负责范围、期间和子问。
+const operators: Array<[Operator, RegExp]> = [
+  ["gte", /(?:>=|≥|大于(?:或)?等于|至少|达到)$/],
+  ["lte", /(?:<=|≤|小于(?:或)?等于|至多|最多)$/],
+  ["gt", /(?:>|超过|高于|大于|多于|超)$/],
+  ["lt", /(?:<|低于|小于|少于|不足|不到)$/],
+];
+const complement: Record<Operator, Operator> = { gt: "lte", gte: "lt", lt: "gte", lte: "gt" };
+
+function adjacentMetric(left: string, right: string, names: MetricNames): string | undefined {
+  const nearest = new Set<string>();
+  let longest = 0;
+  for (const [ref, terms] of names) {
+    for (const term of terms) {
+      if (!term || term.length < longest || !(left.endsWith(term) || right.startsWith(term)))
+        continue;
+      if (term.length > longest) nearest.clear();
+      longest = term.length;
+      nearest.add(ref);
+    }
   }
-  return found;
+  return nearest.size === 1 ? [...nearest][0] : undefined;
+}
+
+function statedThresholds(
+  question: string,
+  criteria: AnalysisCriterion[],
+  names: MetricNames,
+): Threshold[] {
+  const text = question.normalize("NFKC");
+  const units = new Set([
+    "亿元",
+    "万元",
+    "元",
+    "%",
+    "比值",
+    ...criteria.map((c) => canonicalFilterUnit(c.unit)),
+  ]);
+  const suffix = [...units]
+    .sort((a, b) => b.length - a.length)
+    .map((unit) => unit.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .concat(["[亿万](?![元名户笔家位个人张台次天万亿美欧港])"])
+    .join("|");
+  const digits = "零〇一二两三四五六七八九";
+  const number =
+    "(?:[+-]?(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?|负?[" +
+    digits +
+    "十百千]+(?:点[" +
+    digits +
+    "]+)?)";
+  const start = "(?<![\\d.,+\\-eE" + digits + "十百千万亿负])";
+  const expression = new RegExp(
+    start +
+      "(?:(?<from>" +
+      number +
+      ")\\s*(?<fromUnit>" +
+      suffix +
+      ")?\\s*(?:至|到|~)\\s*)?(?:(?<prefix>百分之|比值)\\s*(?<ratio>" +
+      number +
+      ")|(?<value>" +
+      number +
+      ")\\s*(?<unit>" +
+      suffix +
+      "))",
+    "gu",
+  );
+
+  const values: Threshold[] = [];
+  for (const match of text.matchAll(expression)) {
+    const g = match.groups!;
+    let left = text.slice(0, match.index).trimEnd();
+    const right = text.slice(match.index + match[0].length).trimStart();
+    let operator: Operator | undefined;
+    for (const [op, token] of operators) {
+      const cmp = token.exec(left);
+      if (!cmp) continue;
+      left = left.slice(0, cmp.index).trimEnd();
+      const negative = /(?:没有|并非|不得|不|没|未)$/.exec(left);
+      operator = negative ? complement[op] : op;
+      if (negative) left = left.slice(0, negative.index).trimEnd();
+      break;
+    }
+    const postfix = /^(及?以上|及?以下|以内)/.exec(right);
+    operator ??= (postfix && (postfix[1]!.endsWith("以上") ? "gte" : "lte")) || undefined;
+    const metric = adjacentMetric(
+      left.replace(/(?:介于|在)$/, "").trimEnd(),
+      right.slice(postfix?.[0].length ?? 0).replace(/^的\s*/, ""),
+      names,
+    );
+    const unit = g.unit ?? (g.prefix === "百分之" ? "%" : "比值");
+    const value = decimalToken(g.value ?? g.ratio!);
+    if (value === undefined) continue;
+    const upperKey = quantityKey(value, unit);
+    const from = g.from && decimalToken(g.from);
+    const lowerUnit = g.fromUnit ?? unit;
+    const range = from !== undefined && (/(?:介于|在)$/.test(left) || right.startsWith("之间"));
+    const lowerKey = from === undefined ? undefined : quantityKey(from, lowerUnit);
+    if (lowerKey)
+      values.push({
+        key: lowerKey,
+        family: dimension(canonicalFilterUnit(lowerUnit)),
+        ...(metric ? { metric } : {}),
+        ...(range ? { operator: "gte", pairedKey: upperKey } : {}),
+      });
+    values.push({
+      key: upperKey,
+      family: dimension(canonicalFilterUnit(unit)),
+      ...(metric ? { metric } : {}),
+      ...(range && lowerKey
+        ? { operator: "lte", pairedKey: lowerKey }
+        : operator
+          ? { operator }
+          : {}),
+    });
+  }
+  return values;
 }
 
 export function filterCriteriaGrounded(
@@ -116,8 +202,8 @@ export function filterCriteriaGrounded(
   question: string,
   previous: readonly AnalysisCriterion[],
   preserveConditions: boolean,
+  names: MetricNames,
 ): boolean {
-  // 同目标只调整某一项时不能悄悄丢掉其余指标；新目标没有继承的条件。
   if (
     preserveConditions &&
     previous.some(
@@ -127,20 +213,36 @@ export function filterCriteriaGrounded(
     )
   )
     return false;
-  const units = new Set(criteria.map((item) => canonicalFilterUnit(item.unit)));
-  const stated = statedQuantities(question, units);
+
+  const stated = statedThresholds(question, criteria, names);
   const key = (c: AnalysisCriterion) => quantityKey(c.value, c.unit);
-  return criteria.every((item) => {
-    const mentioned = stated.get(dimension(canonicalFilterUnit(item.unit)));
-    if (mentioned?.has(key(item))) return true;
-    // 同量纲的新阈值不能被旧条件悄悄替换；其他指标确实沿用的阈值仍可保留。
-    if (mentioned && [...mentioned].some((value) => !criteria.some((c) => key(c) === value)))
-      return false;
-    return previous.some(
-      (old) =>
-        old.metric_ref === item.metric_ref &&
-        old.operator === item.operator &&
-        key(old) === key(item),
+  const family = (c: AnalysisCriterion) => dimension(canonicalFilterUnit(c.unit));
+  return criteria.every((c) => {
+    const scoped = stated.filter(
+      (t) => t.family === family(c) && (!t.metric || t.metric === c.metric_ref),
+    );
+    const prior = previous.filter((old) => old.metric_ref === c.metric_ref);
+    const oldDirection = prior.some((old) => old.operator === c.operator);
+    const sameDimension = criteria.filter((other) => family(other) === family(c));
+    if (
+      scoped.some(
+        (t) =>
+          t.key === key(c) &&
+          (t.metric || sameDimension.every((other) => other.metric_ref === c.metric_ref)) &&
+          (t.operator ? t.operator === c.operator : !prior.length || oldDirection) &&
+          (!t.pairedKey ||
+            criteria.some(
+              (other) =>
+                other.metric_ref === c.metric_ref &&
+                key(other) === t.pairedKey &&
+                other.operator === (t.operator === "gte" ? "lte" : "gte"),
+            )),
+      )
+    )
+      return true;
+    // 新写出的门槛不能被旧值顶替；没有涉及本指标时只沿用已核实的原条件。
+    return (
+      !scoped.length && prior.some((old) => old.operator === c.operator && key(old) === key(c))
     );
   });
 }

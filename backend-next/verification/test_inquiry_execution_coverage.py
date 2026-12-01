@@ -117,3 +117,49 @@ def test_query_budget_exhaustion_does_not_create_successful_task():
     assert "coverage_checks" not in evidence
     assert evidence["complete"] is False
     service.execution.execute.assert_not_called()
+
+
+def test_deadline_after_month_checks_keeps_facts_without_requery(monkeypatch):
+    from ask_metric.application import analysis_execution as execution
+
+    service, semantics, actor = setup_service()
+    service._save = Mock()
+    service.execution.planner = SimpleNamespace(dialect="mysql", max_limit=100)
+    payload = request(semantics, date_selection="available_in_range", execution_mode="inquiry",
+                      start="2026-07-01", end="2026-09-30")
+    step = payload.plan.steps[0]
+    metric = {"code": "m1", "name": "余额", "unit": "元"}
+    context = {"payload": payload, "actor": actor, "run_id": "r", "lease": "l", "deadline": 10,
+               "today": date(2026, 10, 26), "org_codes": ["A"], "org_names": {"A": "甲行"},
+               "semantics": semantics, "bindings": {step.metric_refs[0]: metric},
+               "state": {"coverage": {}, "query_count": 0, "query_results": {}}}
+    now = [0]
+
+    def coverage(spec, *_args):
+        return {"groups": [{"latest": str(spec.end)}], "request": spec.model_dump(mode="json")}
+
+    query_days = []
+
+    def submit(command):
+        day = str(command.basic_query.time.end)
+        query_days.append(day)
+        return SimpleNamespace(task_id=day, version=1)
+
+    def fetch(command):
+        day = command.task_id
+        if day == "2026-08-31":
+            now[0] = 11
+        fact = {"fact_id": day, "org_code": "A", "org_name": "甲行", "metric_code": "m1",
+                "date": day, "unit": "元", "value": "12"}
+        return QueryExecutionResult(task_id=day, status="succeeded", truncated=False,
+                                    query_shape="basic_query", facts=[fact])
+
+    service.tasks.submit_question = submit
+    service.execution.execute = fetch
+    monkeypatch.setattr(execution, "execute_availability", coverage)
+    monkeypatch.setattr(execution.time, "monotonic", lambda: now[0])
+    result = service._execute_step(context, step)
+    assert query_days == ["2026-07-31", "2026-08-31"]
+    assert [f["date"] for f in result["facts"]] == query_days
+    assert len(result["tasks"]) == 2
+    assert any("2026-09" in gap and "预算" in gap for gap in result["gaps"])
