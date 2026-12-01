@@ -37,6 +37,7 @@ from ask_metric.domain.calculation import (
     CalculationScope,
     FactBinding,
 )
+from ask_metric.domain.query_execution import MAX_TARGET_DATES
 from ask_metric.domain.metric_value_semantics import (
     comparison_encoding_confirmed,
     is_ordinal_metric,
@@ -426,11 +427,17 @@ class GeneralAnalysisService:
             selection=selection,
         )
         signature = digest(spec.model_dump(mode="json"))
+        period = (
+            "、".join(str(day) for day in sorted(set(dates)))
+            if selection == "exact" else "本次统计期"
+        )
         state = context["state"]
         if signature in state["query_results"]:
             return state["query_results"][signature]
         if state["query_count"] >= 40 or time.monotonic() >= context["deadline"]:
-            return {"facts": [], "tasks": [], "gaps": ["达到本轮查询或时间预算，本项尚未执行。"]}
+            return {"facts": [], "tasks": [], "gaps": [
+                f"{metric['name']}在{period}达到本轮查询或时间预算，本项尚未执行。",
+            ]}
         state["query_count"] += 1
         self._save(context["run_id"], context["lease"], state)
         step_key = digest({"run": context["run_id"], "query": signature})
@@ -460,7 +467,7 @@ class GeneralAnalysisService:
                 actor=context["actor"],
             )
         )
-        valid = query.status == "succeeded" and not query.truncated
+        valid = query.status == "succeeded"
         facts = [fact for fact in query.facts if fact.get("value") is not None] if valid else []
         conflicts = query.evidence.get("fact_conflicts", []) if valid else []
         result = {
@@ -469,15 +476,15 @@ class GeneralAnalysisService:
                        "request": spec.model_dump(mode="json"),
                        "truncated": query.truncated, "error_code": query.error_code}],
             "conflicts": conflicts,
-            "gaps": query.evidence.get("data_conflict_notices", [])
+            "gaps": list(query.evidence.get("data_conflict_notices", []))
             if valid
-            else [f"查询未取得完整可核验结果：{query.error_code or query.status}"],
+            else [f"{metric['name']}在{period}未取得可核验结果（{query.error_code or query.status}）。"],
         }
-        if valid and not facts and not conflicts:
-            period = (
-                "、".join(str(day) for day in sorted(set(dates)))
-                if selection == "exact" else "本次统计期"
+        if valid and query.truncated:
+            result["gaps"].append(
+                f"{metric['name']}在{period}的查询达到行数上限，只交付已返回并核验的记录，其余记录未查完。"
             )
+        if valid and not query.truncated and not facts and not conflicts:
             result["gaps"].append(f"{metric['name']}在{period}没有可用数据。")
         state["query_results"][signature] = result
         self._save(context["run_id"], context["lease"], state)
@@ -603,8 +610,8 @@ class GeneralAnalysisService:
                     result["notices"].append(f"{metric['name']}较新记录无有效值，回查至{day}。")
                 return day
             # 服务失败和预算耗尽不能伪装成无数据，保留真实错误。
-            if any(item["status"] != "succeeded" for item in checked["tasks"]) or any(
-                "未取得完整" in gap or "预算" in gap for gap in checked["gaps"]
+            if not checked["tasks"] or any(
+                item["status"] != "succeeded" or item["truncated"] for item in checked["tasks"]
             ):
                 result["gaps"].extend(checked["gaps"])
                 return None
@@ -633,6 +640,7 @@ class GeneralAnalysisService:
             if time.monotonic() >= context["deadline"]:
                 result["gaps"].append(f"{metric['name']}：执行时间预算已用尽。")
                 continue
+            gap_count = len(result["gaps"])
             end = min(payload.end or payload.anchor_date or today, today)
             start = payload.start
             latest = None
@@ -670,7 +678,8 @@ class GeneralAnalysisService:
             else:
                 dates = [latest] if latest else []
             if not dates:
-                result["gaps"].append(f"{metric['name']}在目标范围没有可用记录。")
+                if len(result["gaps"]) == gap_count:
+                    result["gaps"].append(f"{metric['name']}在目标范围没有可用记录。")
                 continue
             query_dates = set(dates)
             comparison_dates = {}
@@ -686,11 +695,16 @@ class GeneralAnalysisService:
                         query_dates.add(comparison_day)
             # 根据机构数量分批，避免大集合乘多个日期后被基础查询行数上限截断。
             batch_size = max(
-                1, min(36, self.execution.planner.max_limit // len(context["org_codes"]))
+                1, min(MAX_TARGET_DATES, self.execution.planner.max_limit // len(context["org_codes"]))
             )
             ordered = sorted(query_dates)
-            batches = [self._query(context, metric, ordered[index:index + batch_size])
-                       for index in range(0, len(ordered), batch_size)]
+            date_batches = [ordered[index:index + batch_size]
+                            for index in range(0, len(ordered), batch_size)]
+            batches = [self._query(context, metric, days) for days in date_batches]
+            truncated_dates = {
+                day for days, batch in zip(date_batches, batches, strict=True)
+                if any(task["truncated"] for task in batch["tasks"]) for day in days
+            }
             query = {name: [item for batch in batches for item in batch[name]]
                      for name in ("tasks", "gaps", "facts")}
             conflicts = [item for batch in batches for item in batch.get("conflicts", [])]
@@ -732,8 +746,13 @@ class GeneralAnalysisService:
                         if conflict_date == str(day)
                     }
                     if missing:
+                        ranking_notice = (
+                            "排名仅覆盖实际有数据的机构。"
+                            if step.method == "ranking" and day not in truncated_dates
+                            else ""
+                        )
                         result["gaps"].append(
-                            f"{metric['name']}在{day}有{len(missing)}家机构未取得有效值；排名仅覆盖实际有数据的机构。"
+                            f"{metric['name']}在{day}有{len(missing)}家机构未取得有效值。{ranking_notice}"
                         )
             if step.method == "ranking":
                 if len(context["org_codes"]) < 2:
@@ -741,6 +760,9 @@ class GeneralAnalysisService:
                         "排名需要明确多个机构或授权集合；当前只有单一机构，已展示取值。"
                     )
                 for day in dates:
+                    if day in truncated_dates:
+                        result["gaps"].append(f"{metric['name']}在{day}尚未查完，无法确认该日排名。")
+                        continue
                     if any(item["stat_date"] == str(day) for item in conflicts):
                         result["gaps"].append(
                             f"{metric['name']}在{day}的比较范围内存在数值冲突，暂无法确认该指标的排名。"
