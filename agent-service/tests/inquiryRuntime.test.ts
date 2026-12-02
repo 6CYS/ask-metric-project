@@ -14,7 +14,7 @@ import {
   inquirySystemPrompt,
   inquiryToolAdmission,
 } from "../src/inquiry/runtime.js";
-import { CONVERSATION_REPLY } from "../src/tools/turnContract.js";
+import { CONVERSATION_REPLY, CONVERSATION_ROUTE_CORRECTION, conversationRouteCorrectionId } from "../src/tools/turnContract.js";
 import { createPartialAnalysisTool, PARTIAL_ANALYSIS } from "../src/tools/partialAnalysis.js";
 import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
 
@@ -908,6 +908,44 @@ describe("连续无进展的原生工具批次", () => {
     expect(inquiryToolAdmission(messages, "metric_query", {})).toMatchObject({ block: { terminate: false } });
     expect(inquiryToolAdmission(messages, "metric_search", { keywords: ["余额"] })).toBeUndefined();
     expect(inquiryToolAdmission(messages, "metric_query", { metric_refs: ["k1"] })).toBeUndefined();
+  });
+
+  it.each([
+    {tool: "metric_query", args: {date: "待确定期间"}, code: "ANALYSIS_DATE_UNRESOLVED", evidence: false},
+    {tool: "metric_availability", args: {page: 1}, code: "BACKEND_UNAVAILABLE", evidence: false},
+    {tool: "analysis_chart", args: {}, code: undefined, evidence: true},
+  ])("连续拒绝相同 $tool 后只纠正一次，仍允许有进展的恢复", ({tool, args, code, evidence}) => {
+    const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
+    const attempted = {name: tool, args, details: code ? {kind: "inquiry_query_error", status: "error", code} : undefined};
+    const messages = evidence ? batch("query", [{failed: false, details: {
+      kind: "analysis_evidence", status: "succeeded", execution_turn_id: request.operationId, run_ref: "checked",
+    }}]) : [];
+    messages.push(...batch("first", [attempted]), ...batch("second", [attempted]), ...batch("third", [attempted]));
+    const propose = (calls: Parameters<typeof batch>[1]) => {
+      const next = batch("next", calls)[0];
+      if (next?.role !== "assistant") throw new Error("缺少本轮工具选择");
+      return inquiryResponse({...next, stopReason: "toolUse"}, request, messages);
+    };
+    const correction = propose([attempted]);
+    expect(correction.content).toMatchObject([{name: CONVERSATION_REPLY, id: conversationRouteCorrectionId(request.operationId)}]);
+    expect(request.conversationReplyRecovery?.reason).toBe("route_correction");
+
+    messages.push({role: "toolResult", toolName: CONVERSATION_REPLY, toolCallId: conversationRouteCorrectionId(request.operationId),
+      isError: false, content: [], timestamp: 0, details: {kind: CONVERSATION_ROUTE_CORRECTION, status: "retry"}});
+    const fixed = {name: tool, args: {date: "2026-07-31"}};
+    const mixed = propose([attempted, fixed]);
+    expect(mixed.content).toMatchObject([{name: tool, arguments: args}, {name: tool, arguments: fixed.args}]);
+    const reply = code === "ANALYSIS_DATE_UNRESOLVED"
+      ? {name: CONVERSATION_REPLY, args: {reply_type: "clarification", missing: ["period"]}}
+      : {name: "analysis_answer", args: {body: "按已核对的证据回答。"}};
+    if (evidence || code === "ANALYSIS_DATE_UNRESOLVED")
+      expect(propose([reply]).content).toMatchObject([{name: reply.name, arguments: reply.args}]);
+    const stopped = propose([attempted]);
+    if (evidence) expect(stopped.content).toMatchObject([{name: PARTIAL_ANALYSIS, arguments: {reason: "action_incomplete"}}]);
+    else {
+      expect(stopped.content).toMatchObject([{name: CONVERSATION_REPLY, arguments: {reply_type: "runtime_recovery"}}]);
+      expect(request.conversationReplyRecovery?.reason).toBe("incomplete");
+    }
   });
 
   it("SDK参数失败计入总预算，失败耗尽后不能用操作承诺标记回答成功", () => {

@@ -16,15 +16,16 @@ from ask_metric.domain.calculation import CalculationRequest
 from ask_metric.domain.semantics import MetricCatalogItem
 
 
-def comparison_fixture(current_value, base_value, *, unit="%", encoding="ratio"):
+def comparison_fixture(current_value, base_value, *, unit="%", encoding="ratio",
+                       policy="catalog_units_v1"):
     actor = SimpleNamespace(user_id="test-owner", subject="test-owner")
-    catalog = MetricCatalogItem(code="M1", name="隔离测试指标", unit=unit)
+    catalog = MetricCatalogItem(code="M1", name="隔离测试指标", unit=unit, value_policy=policy)
     metric = {**catalog.model_dump(), "binding_ref": "test-binding", "value_encoding": encoding,
               "metadata_version": "test-version", "limitations": []}
     facts = [{"fact_id": f"fact:test-task:{index}:metric_value", "task_id": "test-task",
               "field": "metric_value", "value": value, "unit": unit, "metric_code": "M1",
               "metric_name": catalog.name, "org_code": "A", "org_name": "甲行",
-              "date": day, "role": role, "binding_ref": "test-binding"}
+              "date": day, "role": role, "binding_ref": "test-binding", "value_policy": policy}
              for index, (value, day, role) in enumerate([
                  (current_value, "2026-08-31", "current"), (base_value, "2026-07-31", "base")])]
     task = SimpleNamespace(id="test-task", conversation_id="test-conversation", status="SUCCEEDED",
@@ -127,6 +128,62 @@ def test_money_comparison_retains_difference_and_positive_base_rate(current, bas
     else:
         assert len(rates) == 1
         assert Decimal(rates[0]["value"]) == Decimal(rate)
+
+
+@pytest.mark.parametrize(("unit", "policy", "source_encoding", "current", "base", "percent"), [
+    ("元", "catalog_units_v1", None, "120", "100", "20%"),
+    (None, "source_raw_v1", None, "80", "100", "-20%"),
+    (None, "source_raw_v1", "ratio", "0.03", "0.02", "50%"),
+    (None, "source_raw_v1", "percent", "3", "2", "50%"),
+])
+def test_compare_rate_uses_the_calculator_encoding_in_report(
+    unit, policy, source_encoding, current, base, percent
+):
+    service, context, metric, facts, _ = comparison_fixture(
+        current, base, unit=unit, encoding=None, policy=policy,
+    )
+    metric["source_value_encoding"] = source_encoding
+    calculation = service._calculate(context, metric, facts[0], facts[1], "mom")
+    context["state"]["completed_steps"]["s1"] = {
+        "step_id": "s1", "answers": ["q1"], "facts": facts, "calculations": [calculation],
+        "observations": [], "tasks": [{"task_id": "test-task"}], "gaps": [],
+    }
+    evidence = service._finish(context)
+    rate = next(a for a in evidence["evidence_items"] if a.get("name") == "change_rate")
+    assert Decimal(rate["value"]) * 100 == Decimal(percent[:-1])
+    answer = report("取值变化率为{{" + rate["ref"] + "}}。", source=evidence,
+                    value_formats=[{"ref": rate["ref"], "kind": "ratio"}])
+    assert answer["report"]["summary"] == f"取值变化率为{percent}。"
+
+
+@pytest.mark.parametrize(("changes", "old_encoding", "expected_encoding"), [
+    ({}, None, "ratio"),
+    ({"name": "share"}, None, None),
+    ({"value": "20"}, None, None),
+    ({"display": "number"}, None, None),
+    ({"display_value": None}, None, None),
+    ({}, "percent", "percent"),
+])
+def test_history_uses_only_the_original_calculator_receipt(
+    changes, old_encoding, expected_encoding,
+):
+    service, context, *_ = comparison_fixture("120", "100", unit="元", encoding=None)
+    atom = {"ref": "c", "type": "calculation", "calculation_id": "calc1", "name": "change_rate",
+            "value": "0.2", "unit": "%", "display": "20.00%"}
+    if old_encoding:
+        atom["value_encoding"] = old_encoding
+    item = {"name": "change_rate", "value": "0.2", "unit": "%", "display": "percent",
+            "display_value": "20.00", **changes}
+    if item.get("display_value") is None:
+        item.pop("display_value")
+    state = {"status": "completed", "completed_steps": {"s": {"calculations": [
+        {"calculation_id": "calc1", "results": [item]},
+    ]}}, "result": {"tasks": [], "metric_descriptors": [], "evidence_items": [atom]}}
+    service._read_run = Mock(return_value=state)
+    service.semantics = Mock(return_value=context["semantics"])
+    recovered = service.authorized_evidence(context["actor"], "run")
+    assert recovered["evidence_items"][0].get("value_encoding") == expected_encoding
+    assert atom.get("value_encoding") == old_encoding
 
 
 def test_saved_calculation_replay_keeps_original_receipt_and_precision():

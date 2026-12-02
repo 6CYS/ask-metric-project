@@ -139,7 +139,7 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
         if (recovery.reason === "route_correction") {
           // 这条回执仅指导同一轮继续使用工具，不构成交付或新的调查证据。
           return {
-            content: [{type: "text", text: "这一步只需调用工具。依据本轮原问题、已授权上下文和现有回执处理业务要求，静默略过无关子请求。查数用业务工具，重述已查结果先授权回读，解释口径先读取正式资料，缺条件用普通回复工具澄清。整轮只有闲聊或无关请求时选择对应的普通回复类型。"}],
+            content: [{type: "text", text: "这一步只需调用工具。依据本轮原问题、已授权上下文和现有回执处理业务要求，静默略过无关子请求。已有本轮取数回执用analysis_answer交付，历史结果先授权回读。相同失败参数不再提交；确有新条件才补查，所问条件需要用户确认时用普通回复工具澄清。解释口径先读取正式资料。整轮只有闲聊或无关请求时选择对应的普通回复类型。"}],
             details: {kind: CONVERSATION_ROUTE_CORRECTION, status: "retry", no_new_evidence: true},
           };
         }

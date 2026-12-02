@@ -195,19 +195,22 @@ def test_empty_topic_snapshot_is_not_reloaded_during_scoped_construction(scoped_
     assert scoped.descriptor("rate")["value_encoding"] is None
 
 
-def test_single_difference_filter_uses_its_unique_catalog_base_in_query_and_details(scoped_service):
+@pytest.mark.parametrize("basis", ["较同期", "较上季"])
+def test_single_difference_filter_uses_its_unique_catalog_base_in_query_and_details(
+    scoped_service, basis,
+):
     service, actor, engine, _config, _topics = scoped_service
     base = {"metric_code": "formal-base", "metric_name": "营业利润金额当日数",
             "source_metric_code": "profit-source", "base_name": "营业利润金额",
             "value_basis": "当日数"}
-    delta = {**base, "metric_code": "formal-diff", "metric_name": "营业利润金额较同期",
-             "value_basis": "较同期"}
+    delta = {**base, "metric_code": "formal-diff", "metric_name": f"营业利润金额{basis}",
+             "value_basis": basis}
     with engine.begin() as connection:
         connection.execute(insert(MetricTerm), [base, delta, {**base, "metric_code": "unrelated",
                                                                "source_metric_code": "other"}])
     full = service.semantics(actor)
     previous = full.descriptor("formal-diff")
-    ref = full.binding(previous, "同比减少")
+    ref = full.binding(previous, f"{basis}差额")
     only_delta = service.semantics(actor, metric_codes={"formal-diff"})
     descriptor = only_delta.resolve(ref)
     assert "unrelated" not in only_delta.items

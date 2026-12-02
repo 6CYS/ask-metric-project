@@ -1413,7 +1413,7 @@ class GeneralAnalysisService:
             ),
         }
 
-        return _with_ranking_counts(evidence)
+        return _with_ranking_counts(_with_calculated_percent_encoding(evidence, state))
 
     def _refresh_evidence(self, actor, state, semantics, bindings):
         """复核原始查询快照后复用原证据生成器；不改写旧运行或重放历史计算。"""
@@ -1617,7 +1617,7 @@ class GeneralAnalysisService:
             evidence = _project_current_metric_evidence(evidence, withdrawn)
         elif any(ref != metric["binding_ref"] for ref, metric in bindings.items()):
             evidence = self._refresh_evidence(actor, state, semantics, bindings)
-        return _with_ranking_counts(evidence)
+        return _with_ranking_counts(_with_calculated_percent_encoding(evidence, state))
 
     def run_status(self, actor, key, conversation_id):
         run_id = "analysis:" + digest({"actor": actor.user_id or actor.subject, "key": key})[:56]
@@ -1629,6 +1629,34 @@ class GeneralAnalysisService:
         if state["status"] == "completed":
             return {"status": "succeeded", "evidence": self.authorized_evidence(actor, run_id)}
         return {"status": state["status"], "run_ref": run_id}
+
+
+def _with_calculated_percent_encoding(evidence, state):
+    """内置比较的新旧回执共用计算器的展示契约；金额差额仍使用原指标的单位。"""
+    pending = [atom for atom in evidence.get("evidence_items", [])
+               if atom.get("type") == "calculation" and atom.get("unit") == "%"
+               and atom.get("calculation_id") and "value_encoding" not in atom
+               and "value_policy" not in atom]
+    if not pending:
+        return evidence
+    # value 是公式原值，只有 display_value 已乘 100。旧回执缺少原计算结果时不推断。
+    calculator_values = {
+        (calculation["calculation_id"], item["name"], item["value"], f"{item['display_value']}%")
+        for step in state.get("completed_steps", {}).values()
+        for calculation in step.get("calculations", []) if calculation.get("calculation_id")
+        for item in calculation.get("results", [])
+        if item.get("display") == "percent" and item.get("unit") == "%" and item.get("name")
+        and item.get("value") is not None and item.get("display_value") is not None
+    }
+    confirmed = {atom["ref"] for atom in pending
+                 if (atom["calculation_id"], atom.get("name"), atom.get("value"),
+                     atom.get("display")) in calculator_values}
+    if not confirmed:
+        return evidence
+    return {**evidence, "evidence_items": [
+        {**atom, "value_policy": "derived_v1", "value_encoding": "ratio"}
+        if atom["ref"] in confirmed else atom for atom in evidence["evidence_items"]
+    ]}
 
 
 def _with_ranking_counts(evidence):

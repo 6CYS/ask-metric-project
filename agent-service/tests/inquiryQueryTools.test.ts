@@ -1420,6 +1420,26 @@ describe("普通追问的执行目标绑定", () => {
     expect(f.backend.analysisExecute.mock.calls.at(-1)?.[0]).toMatchObject({ start: "2025-12-31", end: "2025-12-31" });
     expect(readInquiryTargetSnapshot(compared.details.inquiry_target_snapshot)?.time).toMatchObject(calendar);
   });
+  it.each([
+    {expression: "最近一期", value: {preset: "latest"}, wrong: "latest_in_range", right: "latest", selected: "latest_snapshot"},
+    {expression: "上半年", value: {start: "2026-01-01", end: "2026-06-30"}, wrong: "latest", right: "latest_in_range", selected: "latest_in_range"},
+  ])("策略与已解析期间冲突时保留结果，修正策略后按原期间取数：$expression", async ({expression, value, wrong, right, selected}) => {
+    const f = fixture();
+    f.request.inquiryTargetContext = {version: 1, time_contract: 2};
+    await f.call("metric_search", {keywords: ["余额"]});
+    f.resolveDate.mockResolvedValue({status: "resolved", value});
+    const change = {mode: "new", topic: "余额", time: {expression},
+      organizations: {mode: "replace", scope: "named", names: ["3200"]}};
+    const rejected = await f.call("metric_query", {...goalQuery, target_change: {...change, selection: wrong}});
+    expect(rejected.details).toMatchObject({code: "INQUIRY_TARGET_INVALID", correction_fields: ["target_change"],
+      validation_stage: "target_time_selection", resolution: {status: "resolved", expression, value}});
+    expect(JSON.parse(rejected.content[0].text)).toMatchObject({resolution: {expression, value}});
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+    const fixed = await f.call("metric_query", {...goalQuery, target_change: {...change, selection: right}});
+    expect(fixed.isError, JSON.stringify(fixed.content)).not.toBe(true);
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({date_selection: selected});
+  });
+
   it("新运行不能通过旧date入口跳过原期间声明", async () => {
     const f = fixture();
     f.request.inquiryTargetContext = { version: 1, time_contract: 2 };
@@ -1544,6 +1564,49 @@ describe("普通追问的执行目标绑定", () => {
       details: { code: "ANALYSIS_DATE_UNRESOLVED", correction_fields: ["date", "date_calendar"] },
     });
     expect(f.backend.analysisExecute).toHaveBeenCalledTimes(before);
+  });
+  it.each([
+    {question: "查上个月月末，也就是上上个月月末的余额", source: "model", accepted: false},
+    {question: "查上个月月末和上上个月月末的余额", source: "model", accepted: true},
+    {question: "查10月末、11月末的余额", source: "deterministic", accepted: true},
+  ])("新目标多点换算仅校验模型兜底的原文来源：$question", async ({question, source, accepted}) => {
+    const f = fixture();
+    f.request.originalMessage = question;
+    f.request.inquiryTargetContext = {version: 1, time_contract: 2};
+    await f.call("metric_search", {keywords: ["余额"]});
+    const calendar = {start: "2026-10-31", end: "2026-11-30", dates: ["2026-10-31", "2026-11-30"]};
+    f.resolveDate.mockResolvedValue({status: "resolved", value: calendar, metadata: {resolution_source: source}});
+    const result = await f.call("metric_query", {...goalQuery, target_change: {mode: "new", topic: "余额",
+      organizations: {mode: "replace", scope: "named", names: ["3200"]},
+      time: {expression: "上个月月末和上上个月月末", calendar}, selection: "exact"}});
+    if (accepted) {
+      expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+      expect(f.backend.analysisExecute).toHaveBeenCalledOnce();
+    } else {
+      expect(result.details).toMatchObject({code: "ANALYSIS_DATE_UNRESOLVED", resolution_status: "needs_confirmation"});
+      expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+    }
+  });
+  it("新一轮可沿用已核对的多时点目标，无须用户重述原日期", async () => {
+    const f = fixture();
+    const expression = "上个月月末和上上个月月末";
+    f.request.originalMessage = `请查${expression}的存款余额`;
+    f.request.inquiryTargetContext = {version: 1, time_contract: 2};
+    await f.call("metric_search", {keywords: ["余额"]});
+    const calendar = {start: "2026-10-31", end: "2026-11-30", dates: ["2026-10-31", "2026-11-30"]};
+    f.resolveDate.mockResolvedValue({status: "resolved", value: calendar, metadata: {resolution_source: "model"}});
+    const result = await f.call("metric_query", {...goalQuery, target_change: {mode: "new", topic: "余额",
+      organizations: {mode: "replace", scope: "named", names: ["3200"]}, time: {expression, calendar}}});
+    const baseline = readInquiryTargetSnapshot(result.details.inquiry_target_snapshot)!;
+    const next = fixture();
+    next.request.operationId = "next-period";
+    next.request.originalMessage = "沿用刚才的两个日期再查一下";
+    next.request.inquiryTargetContext = {version: 1, time_contract: 2, baseline};
+    await next.call("metric_search", {keywords: ["余额"]});
+    const continued = await next.call("metric_query", {...goalQuery, target_change: {mode: "continue", base_ref: baseline.ref}});
+    expect(continued.isError, JSON.stringify(continued.content)).not.toBe(true);
+    expect(next.resolveDate).not.toHaveBeenCalled();
+    expect(next.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({dates: calendar.dates});
   });
   it("显式日期的确定性解析结果优先于模型换算", async () => {
     const f = fixture();

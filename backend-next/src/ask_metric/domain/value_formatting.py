@@ -168,18 +168,19 @@ def value_presentations(
     if not formats and not fallback:
         return {}  # 历史请求沿用原协议，不重新解释已保存正文。
     atoms, metrics, identities = {}, {}, {}
-    recovery_formats = {}
+    amount_facts: set[str] = set()
     for source in sources:
         catalog = {item["code"]: item for item in source["metric_descriptors"]}
+        amount_codes = {
+            code for code, metric in catalog.items()
+            if is_raw_amount_base(metric) or is_raw_amount_difference(metric, catalog.values())
+        }
         for atom in source["evidence_items"]:
             ref = atom["ref"]
             metric = catalog.get(atom.get("metric_code"), {})
             atoms[ref], metrics[ref] = atom, metric
-            # 恢复回答没有模型声明的格式。只沿用本次回执能够证明的原始金额单位。
-            if fallback and atom.get("type") == "fact" and (
-                is_raw_amount_base(metric) or is_raw_amount_difference(metric, catalog.values())
-            ):
-                recovery_formats[ref] = ValueFormat(ref=ref, kind="money")
+            if atom.get("type") == "fact" and atom.get("metric_code") in amount_codes:
+                amount_facts.add(ref)
             derived_percent = (
                 atom.get("type") == "calculation"
                 and atom.get("unit") == "%"
@@ -228,12 +229,30 @@ def value_presentations(
                 status_code=422,
             )
         selected[identity] = spec
-    resolved = {ref: selected.get(identity, recovery_formats.get(ref))
-                for ref, identity in identities.items()}
+    resolved: dict[str, ValueFormat | None] = {}
+    for ref, identity in identities.items():
+        spec = selected.get(identity)
+        if ref in amount_facts:
+            if spec and spec.kind in {"ratio", "count", "ranking"}:
+                name = metrics[ref].get("name") or metrics[ref]["code"]
+                guidance = (
+                    "需要增幅时，请查询正式增幅指标或按可比基数计算。"
+                    if spec.kind == "ratio"
+                    else "需要数量或名次时，请引用对应的数量事实或排名结果。"
+                )
+                raise ApplicationError(
+                    "ANALYSIS_REPORT_FORMAT",
+                    f"「{name}」是金额，请按金额或原数值展示。{guidance}",
+                    status_code=422,
+                )
+            if fallback and spec is None:
+                spec = ValueFormat(ref=ref, kind="money")
+        resolved[ref] = spec
     if formats_by_ref is not None:
         formats_by_ref.update(resolved)
     return {
         ref: result
         for ref, atom in atoms.items()
-        if (formats or resolved[ref]) and (result := format_value(atom, metrics[ref], resolved[ref]))
+        if (formats or resolved[ref])
+        and (result := format_value(atom, metrics[ref], resolved[ref]))
     }

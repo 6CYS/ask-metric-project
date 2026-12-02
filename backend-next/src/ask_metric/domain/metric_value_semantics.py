@@ -3,6 +3,8 @@
 from collections.abc import Collection
 
 COMPARISON_PERIODS = {"较同期": "yoy", "较上月": "mom", "较年初": "ytd"}
+# 正式金额差额还包括季度口径；通用分析步骤支持的比较方法仍按其既有契约。
+AMOUNT_DIFFERENCE_PERIODS = {**COMPARISON_PERIODS, "较上季": "qoq"}
 
 
 def _allows_raw_amount(metric: dict) -> bool:
@@ -17,7 +19,7 @@ def is_raw_amount_base(metric: dict) -> bool:
 
 
 def raw_amount_difference_base(metric: dict, bindings: Collection[dict]) -> str | None:
-    period = COMPARISON_PERIODS.get(metric.get("value_basis") or "")
+    period = AMOUNT_DIFFERENCE_PERIODS.get(metric.get("value_basis") or "")
     source, base_name = metric.get("source_metric_code"), metric.get("base_name")
     hint = metric.get("analysis_hint") or {}
     if (not _allows_raw_amount(metric) or not period or not source or not base_name

@@ -17,7 +17,11 @@ from ask_metric.application.metric_relationships import project_topic_relationsh
 from ask_metric.core.errors import ApplicationError
 from ask_metric.core.runtime_resources import runtime_config_dir
 from ask_metric.domain.metric_relationships import MetricRelation
-from ask_metric.domain.metric_value_semantics import COMPARISON_PERIODS, is_raw_amount_base
+from ask_metric.domain.metric_value_semantics import (
+    AMOUNT_DIFFERENCE_PERIODS,
+    COMPARISON_PERIODS,
+    is_raw_amount_base,
+)
 
 CONFIG_DIR = runtime_config_dir()
 METHOD_VERSION = "general-analysis-v1"
@@ -245,7 +249,7 @@ class MetricSemantics:
             value["limitations"].append(
                 "统计频率未审核，历史取值比较不等于单月发生额或完整月度增速。"
             )
-        if raw and item.value_basis in COMPARISON_PERIODS:
+        if raw and item.value_basis in AMOUNT_DIFFERENCE_PERIODS:
             bases = self.source_bases.get((item.source_metric_code or "", item.base_name or ""), [])
             value["source_amount_base_code"] = (
                 bases[0] if len(bases) == 1 and is_raw_amount_base(self.descriptor(bases[0]))

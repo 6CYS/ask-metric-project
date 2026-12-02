@@ -243,9 +243,9 @@ describe("普通调查终态与无证据回答的实际链路", () => {
     expect(result.receipts.at(-1)?.details).toMatchObject({kind: "conversation_reply", status: "answered"});
   });
 
-  it("空查询参数用完调查预算后明确未完成，不把查询承诺当成功", async () => {
+  it("相同空参数经一次路线纠正仍未修正时提前结束，并明确未完成", async () => {
     const result = await runScenario("query-schema-invalid");
-    expect(result).toMatchObject({operationStatus: "completed", modelCalls: 17, reportCalls: 0, queryPhases: []});
+    expect(result).toMatchObject({operationStatus: "completed", modelCalls: 5, reportCalls: 0, queryPhases: []});
     expect(result.receipts.at(-1)?.details).toMatchObject({kind: "runtime_delivery", outcome: "incomplete"});
     expect(result.answers).toContain("本次未能完成回答，请稍后重试。");
   });
@@ -265,9 +265,9 @@ describe("普通调查终态与无证据回答的实际链路", () => {
     expect(result.receipts.at(-1)?.details).toMatchObject({kind: "runtime_delivery", outcome: "incomplete"});
   });
 
-  it("无效参数耗尽调查预算后仅交付重新核验的当前事实并明确未完成", async () => {
+  it("同一无效参数经纠正仍重复时仅交付重新核验的当前事实并明确未完成", async () => {
     const result = await runScenario("query-schema-stalled-evidence");
-    expect(result).toMatchObject({operationStatus: "completed", modelCalls: 17, reportCalls: 1, queryPhases: ["initial"]});
+    expect(result).toMatchObject({operationStatus: "completed", modelCalls: 6, reportCalls: 1, queryPhases: ["initial"]});
     const partial = result.receipts.find(item => item.toolName === PARTIAL_ANALYSIS);
     expect(partial?.details).toMatchObject({kind: "business_report", partial_analysis: true,
       fallback_reason: "action_incomplete"});

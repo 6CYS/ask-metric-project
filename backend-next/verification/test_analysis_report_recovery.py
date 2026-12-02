@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 from test_analysis_report_claims import evidence, report
+from test_analysis_report_tables import ranking_source
 
 from ask_metric.application.analysis_report import AnalysisReportRequest, compose_analysis_report
 from ask_metric.application.metric_semantics import MetricSemantics
@@ -47,6 +48,59 @@ def test_recovery_formats_a_difference_only_with_a_confirmed_amount_base(base_co
         assert "158.01万元" not in result["public_answer"]
 
 
+def amount_source(value, basis):
+    source = evidence(value)
+    metric = source["metric_descriptors"][1]
+    metric.update(value_policy="source_raw_v1", base_name="单位存款余额", value_basis=basis,
+                  name=f"单位存款余额{basis}", source_metric_code="deposits",
+                  source_amount_base_code="deposits")
+    ref = metric["code"]
+    fact = next(item for item in source["evidence_items"] if item["ref"] == ref)
+    fact.update(value_policy="source_raw_v1", display=fact["value"], metric_name=metric["name"])
+    return source, ref
+
+
+@pytest.mark.parametrize("basis", ["当日数", "较上月", "较上季"])
+def test_ratio_format_requires_a_ratio_fact_not_a_verified_amount(basis):
+    source, ref = amount_source("53374170.1300001140", basis)
+    with pytest.raises(ApplicationError, match="金额") as rejected:
+        report("增长率为{{" + ref + "}}。", source=source,
+               value_formats=[{"ref": ref, "kind": "ratio"}], value_refs=[ref])
+    assert rejected.value.code == "ANALYSIS_REPORT_FORMAT"
+    result = report("金额为{{" + ref + "}}。", source=source,
+                    value_formats=[{"ref": ref, "kind": "money"}])
+    assert "5,337.42万元" in result["public_answer"]
+
+
+@pytest.mark.parametrize("format_spec", [{"kind": "count", "unit": "户"}, {"kind": "ranking"}])
+def test_integer_amount_cannot_be_displayed_as_count_or_rank(format_spec):
+    source, ref = amount_source("100000", "较上季")
+    with pytest.raises(ApplicationError, match="金额") as rejected:
+        report("该指标为{{" + ref + "}}。", source=source,
+               value_formats=[{"ref": ref, **format_spec}])
+    assert rejected.value.code == "ANALYSIS_REPORT_FORMAT"
+
+
+@pytest.mark.parametrize(("kind", "expected"), [("raw", "100000.00"), ("number", "100,000")])
+def test_amount_allows_unitless_numeric_formats(kind, expected):
+    source, ref = amount_source("100000.00", "较上季")
+    result = report("该指标为{{" + ref + "}}。", source=source,
+                    value_formats=[{"ref": ref, "kind": kind}])
+    assert result["report"]["summary"] == f"该指标为{expected}。"
+
+
+def test_verified_rank_of_an_amount_can_be_displayed_as_a_rank():
+    source = ranking_source()
+    metric = next(item for item in source["metric_descriptors"] if item["code"] == "total_mom")
+    metric.update(value_policy="source_raw_v1", base_name="各项存款余额",
+                  source_metric_code="deposit", source_amount_base_code="deposit")
+    rank = next(atom for atom in source["evidence_items"] if atom["ref"] == "rank-1")
+    rank["metric_code"] = metric["code"]
+    result = report("该机构排名为{{rank-1}}。", source=source,
+                    value_formats=[{"ref": "rank-1", "kind": "ranking"}])
+    assert result["report"]["summary"] == "该机构排名为第1名。"
+
+
 @pytest.mark.parametrize("approved", [
     {"quantity_kind": "ratio"}, {"value_encoding": "percent"}, {"quantity_kind": "ranking"},
 ])
@@ -54,8 +108,12 @@ def test_recovery_preserves_a_comparison_with_confirmed_nonmonetary_semantics(ap
     source = evidence("2")
     base = {"base_name": "各项存款余额", "source_metric_code": "balance_source",
             "value_policy": "source_raw_v1"}
-    catalog = [MetricCatalogItem(code="total", name="各项存款余额当日数", value_basis="当日数", **base),
-               MetricCatalogItem(code="total_mom", name="各项存款余额较上月", value_basis="较上月", **base)]
+    catalog = [
+        MetricCatalogItem(code="total", name="各项存款余额当日数", value_basis="当日数", **base),
+        MetricCatalogItem(
+            code="total_mom", name="各项存款余额较上月", value_basis="较上月", **base,
+        ),
+    ]
     semantics = MetricSemantics(catalog, secret="test", actor_id="test", topics={},
                                 extensions_document={"metrics": {"total_mom": {
                                     "status": "approved", "source": "隔离指标字典", **approved}}})

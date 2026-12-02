@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, defer, undefer_group
 from sqlalchemy.sql.elements import ColumnElement
 
 from ask_metric.application.org_aliases import derive_org_aliases
-from ask_metric.domain.metric_value_semantics import COMPARISON_PERIODS
+from ask_metric.domain.metric_value_semantics import AMOUNT_DIFFERENCE_PERIODS
 from ask_metric.domain.semantics import MetricCatalogItem, OrganizationCatalogItem
 from ask_metric.infrastructure.db.models import (
     MetricSynonym,
@@ -125,7 +125,7 @@ class SqlAlchemyMetricCatalogRepository:
             # 差额回执复核同源的全部当日口径，包括编码和名称都不同的候选。
             sources = select(MetricTerm.source_metric_code).where(
                 MetricTerm.enabled.is_(True), or_(*matches),
-                MetricTerm.value_basis.in_(COMPARISON_PERIODS),
+                MetricTerm.value_basis.in_(AMOUNT_DIFFERENCE_PERIODS),
             ).correlate(None)
             matches.append(and_(MetricTerm.value_basis == "当日数",
                                 MetricTerm.source_metric_code.in_(sources)))

@@ -62,6 +62,69 @@ def test_longer_formal_name_still_wins_over_alias(catalog):
     assert mentions[0]["resolution"]["value"]["codes"] == ["term"]
 
 
+@pytest.fixture
+def quarter_catalog():
+    return [
+        MetricCatalogItem(code=code, name=base + basis, source_metric_code=source,
+                          base_name=base, value_basis=basis)
+        for code, source, base, basis in [
+            ("balance", "balance", "个人活期存款余额", "当日数"),
+            ("difference", "balance", "个人活期存款余额", "较上季"),
+            ("rate", "balance", "个人活期存款余额", "较上季增幅"),
+            ("rank", "balance", "个人活期存款余额", "较上季增幅排名"),
+            ("other", "other", "对公存款余额", "较上季"),
+        ]
+    ]
+
+
+@pytest.mark.parametrize(("basis", "code"), [
+    ("较上季的增幅", "rate"), ("较上季的增幅排名", "rank"),
+    ("较上季", "difference"), ("较上季增幅", "rate"),
+])
+def test_connected_basis_preserves_the_complete_catalog_member(quarter_catalog, basis, code):
+    phrase = "个人活期存款余额" + basis
+    mentions = MetricCandidateIndex(quarter_catalog).mentions(f"扬中农商行最近一期{phrase}是多少？")
+    assert [(m["text"], m["resolution"].get("value", {}).get("codes")) for m in mentions] == [
+        (phrase, [code])
+    ]
+
+
+def test_connected_basis_uses_only_matching_source_members(quarter_catalog):
+    mentions = MetricCandidateIndex(quarter_catalog).mentions("对公存款余额较上季的增幅")
+    assert len(mentions) == 1
+    assert mentions[0]["resolution"]["status"] == "needs_confirmation"
+    assert mentions[0]["resolution"]["candidates"] == []
+
+
+def test_connected_basis_keeps_duplicate_formal_members_ambiguous(quarter_catalog):
+    duplicate = quarter_catalog[2].model_copy(update={"code": "other_rate"})
+    index = MetricCandidateIndex([*quarter_catalog, duplicate])
+    mentions = index.mentions("个人活期存款余额较上季的增幅")
+    resolution = mentions[0]["resolution"]
+    assert resolution["status"] == "ambiguous"
+    assert {c["code"] for c in resolution["candidates"]} == {"rate", "other_rate"}
+
+
+@pytest.mark.parametrize("tail", ["的，增幅", "，的增幅", "和增幅", "的并非增幅", "的增，幅"])
+def test_connected_basis_does_not_join_across_clause_boundaries(quarter_catalog, tail):
+    mentions = MetricCandidateIndex(quarter_catalog).mentions("个人活期存款余额较上季" + tail)
+    assert all("rate" not in m["resolution"].get("value", {}).get("codes", []) for m in mentions)
+
+
+def test_connected_basis_does_not_extend_a_fragment_split_from_its_base(quarter_catalog):
+    mentions = MetricCandidateIndex(quarter_catalog).mentions("个人活期存款余额，较上季的增幅")
+    assert all("，" not in m["text"] for m in mentions
+               if m["resolution"].get("value", {}).get("codes") == ["rate"])
+
+
+def test_connected_basis_in_a_list_keeps_both_requested_members(quarter_catalog):
+    index = MetricCandidateIndex(quarter_catalog)
+    mentions = index.mentions("个人活期存款余额较上季和较上季的增幅")
+    assert [m["resolution"].get("value", {}).get("codes") for m in mentions] == [
+        ["difference"], ["rate"],
+    ]
+
+
 @pytest.mark.parametrize("question", [
     "个人定期存款余額", "个人定期存款余款",
     "个人定期存款余額有多少", "个人定期存款余款是多少",

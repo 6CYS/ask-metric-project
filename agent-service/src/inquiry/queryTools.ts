@@ -28,6 +28,7 @@ import { businessDate } from "../business-context/resolvers.js";
 import { inquiryCatalogView, inquiryEvidenceView, inquiryMetadataBlockers, type InquiryMetadataBlocker } from "./view.js";
 import { MAX_QUERY_METRICS, PLAN_METRIC_LIMIT } from "./limits.js";
 import { isCalendarDate } from "../tools/shared.js";
+import { hasInputEvidence } from "../business-context/inputEvidence.js";
 import { currentTurnMessages } from "../tools/turnContract.js";
 import type { InquiryAcceptedTarget } from "./admission.js";
 import { availabilityScopeKey, reusableAvailability } from "./availabilityReuse.js";
@@ -264,7 +265,7 @@ function error(
 function dateResolutionMessage(resolution: FieldResolution): string {
   switch (resolution.metadata?.reason) {
     case "unsupported_expression":
-      return "日期表达暂不支持直接解析。保留期间原表达，按业务日期提供对应日历换算后重试；含义不明确时只澄清该期间，不能改查latest。";
+      return "本次日期表达未能解析。只摘录原问题中的时间条件，保留全部日期、范围及先后关系；比较方式、机构和筛选门槛分别放入业务参数。原文只要求最近一期时，保留表示最新的时间表达，选择latest；有界期间须保留上下界，必要时附日历换算，不能改查全局最新。时点互相矛盾时请用户确认。";
     case "invalid_calendar":
       return "日期的日历值不合法，请核对并修正原日期；日期换算不能替代非法日历，不能改查latest。";
     case "incomplete_range":
@@ -1086,10 +1087,12 @@ async function executeWithInquiryTarget(
   }
   let target: InquiryTargetSnapshot;
   let timeAlternative: TimeAlternative | undefined;
+  let targetDateResolution: (FieldResolution & {expression: string}) | undefined;
   const resolveTime = async (
     value: string,
     calendar?: DateModelValue,
     sourceQuestion = value,
+    verifyNewTargetExpression = false,
   ): Promise<QueryDate> => {
     const resolution = await request.backend.resolveBusinessField(
       "date",
@@ -1110,6 +1113,17 @@ async function executeWithInquiryTarget(
         undefined,
         { ...resolution, expression: value },
       );
+    targetDateResolution = {...resolution, expression: value};
+    // 多个离散日若依赖模型换算，先核对它引用的期间原文，避免改写两个时点的关系。
+    if (verifyNewTargetExpression && resolution.metadata?.resolution_source === "model" &&
+        (date.dates?.length ?? 0) > 1 && !hasInputEvidence(request.originalMessage, value)) {
+      throw new InquiryTargetError(
+        "ANALYSIS_DATE_UNRESOLVED",
+        "多时点换算的期间表述与用户原文不一致。请保留连接这些时点的原话；仅在用户明确并列查询时提交多个日期，若同一时点有不同解释，先请用户确认期间。",
+        undefined,
+        { status: "needs_confirmation", expression: value, metadata: { reason: "period_expression_not_grounded" } },
+      );
+    }
     timeAlternative = resolvedTimeAlternative(resolution, date);
     return date;
   };
@@ -1141,7 +1155,9 @@ async function executeWithInquiryTarget(
           );
         return resolved;
       },
-      resolveTime: (value, calendar) => resolveTime(value, calendar, request.originalMessage || value),
+      resolveTime: (value, calendar) => resolveTime(
+        value, calendar, request.originalMessage || value, change.mode === "new" && !request.timeOverride,
+      ),
     });
     if (request.timeOverride)
       target.time = dateValue({
@@ -1167,18 +1183,23 @@ async function executeWithInquiryTarget(
       target = { ...target, ...(current.parentRef ? { parentRef: current.parentRef } : {}) };
     }
   } catch (cause) {
-    if (cause instanceof InquiryTargetError)
+    if (cause instanceof InquiryTargetError) {
+      const selectionConflict = cause.validationStage === "target_time_selection";
+      const resolved = selectionConflict ? targetDateResolution : undefined;
       return error(
         cause.code,
-        cause.message,
-        cause.resolution,
-        cause.code === "ANALYSIS_DATE_UNRESOLVED"
+        resolved
+          ? "期间已经解析，请保留原时间表达，只修正target_change.selection或省略它以使用解析结果。" + cause.message
+          : cause.message,
+        cause.resolution ?? resolved,
+        cause.code === "ANALYSIS_DATE_UNRESOLVED" || selectionConflict
           ? ["target_change"]
           : cause.validationStage ? [] : undefined,
         cause.code === "ANALYSIS_DATE_UNRESOLVED"
           ? { validation_stage: "target_date" }
           : cause.validationStage ? { validation_stage: cause.validationStage } : undefined,
       );
+    }
     throw cause;
   }
   let result: AgentToolResult<unknown>;

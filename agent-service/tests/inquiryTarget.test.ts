@@ -589,3 +589,92 @@ describe("明确日期集合按机构累计查询覆盖", () => {
     });
   });
 });
+
+describe("最近时点以日期覆盖和有效事实共同证明", () => {
+  const day = "2026-07-31";
+  const anchor = "2026-12-02";
+  const orgs = ["A", "B"];
+  const metrics = ["P", "Q"];
+  const target: InquiryTargetSnapshot = {
+    ...baseline, organizations: { codes: orgs, names: ["甲", "乙"] },
+    time: { date_selection: "latest_snapshot", anchor_date: anchor },
+  };
+  const spec = { dimension: "dates", org_codes: orgs, metric_codes: metrics, match: "any", page: 1 };
+  const facts = orgs.flatMap(org_code => metrics.map(metric_code => ({
+    ref: `${org_code}-${metric_code}`, type: "fact", org_code, metric_code, date: day, value: "0.00",
+  })));
+  function receipt(toolName: string, details: Record<string, unknown>): Extract<AgentMessage, {role: "toolResult"}> {
+    return { role: "toolResult", toolCallId: toolName, toolName, timestamp: 1,
+      content: [], isError: false, details: { status: "succeeded", execution_turn_id: target.operationId,
+        inquiry_target_snapshot: target, ...details } };
+  }
+  function availability(overrides: Record<string, unknown> = {}) {
+    return receipt("metric_availability", { kind: "data_availability", request: spec, mode: "overview",
+      org_count: 2, metric_count: 2, groups: [{ scope: "any", date_count: 1, latest: day, dates: [day], has_more: false }],
+      ...overrides });
+  }
+  function exact(overrides: Record<string, unknown> = {}) {
+    return receipt("metric_query", { kind: "analysis_evidence", run_ref: "run:cases", org_codes: orgs,
+      inquiry_date: { date_selection: "exact", start: day, end: day },
+      metric_descriptors: metrics.map(code => ({ code })), evidence_items: facts, complete: true, ...overrides });
+  }
+  const complete = (messages: AgentMessage[]) => inquiryTargetCoverage(messages, target).complete;
+
+  it("同日查实每家每项有效值，日期并集上界证明该日也是共同的最近日", () => {
+    expect(complete([availability(), exact()])).toBe(true);
+    // 日期列表可分页，正式回执的 latest 是分页前汇总的最大值。
+    expect(complete([availability({ groups: [{scope: "any", date_count: 25, latest: day, dates: [day], has_more: true}] }), exact()])).toBe(true);
+  });
+  it("区间必须覆盖候选日至业务锚点；旧区间内最后一天不能充当全局最新", () => {
+    expect(complete([availability({request: {...spec, start: day, end: anchor}}), exact()])).toBe(true);
+    expect(complete([availability({request: {...spec, start: day, end: day}}), exact()])).toBe(false);
+    expect(complete([availability({groups: [{scope: "any", latest: "2026-08-01", dates: [day]}]}), exact()])).toBe(false);
+  });
+  it("机构与指标分批取得的同日事实可以共同满足完整目标", () => {
+    const byMetric = (code: string) => ({
+      metric_descriptors: [{ code }], evidence_items: facts.filter(fact => fact.metric_code === code),
+    });
+    const byOrg = (code: string) => ({
+      org_codes: [code], evidence_items: facts.filter(fact => fact.org_code === code),
+    });
+    expect(complete([availability(), exact(byMetric("P")), exact(byMetric("Q"))])).toBe(true);
+    expect(complete([availability(), exact(byOrg("A")), exact(byOrg("B"))])).toBe(true);
+    const partial = receipt("metric_query", {kind: "semantic_results", status: "partial",
+      query_progress: {requested_metric_codes: metrics, pending_metric_codes: ["Q"]},
+      results: [exact(byMetric("P")).details]});
+    expect(complete([partial, availability({request: {...spec, metric_codes: ["P"]}, metric_count: 1})])).toBe(false);
+    expect(complete([partial, availability(), exact(byMetric("Q"))])).toBe(true);
+    for (const unusable of [
+      { complete: false }, { inquiry_scope_role: "reference" }, { execution_turn_id: "other" },
+      { inquiry_date: { date_selection: "exact", start: anchor, end: anchor } },
+      { inquiry_target_snapshot: { ...target, time: { ...target.time, anchor_date: day } } },
+      { metric_descriptors: [{ code: "P" }] }, { org_codes: ["A"] },
+    ]) {
+      expect(complete([availability(), exact(byMetric("P")), exact({ ...byMetric("Q"), ...unusable })])).toBe(false);
+    }
+    expect(complete([availability(), exact(byMetric("P")), exact(byMetric("P"))])).toBe(false);
+  });
+  it("日期登记及同日部分事实不能证明每个机构指标组合有数", () => {
+    for (const values of [facts.slice(1), [...facts.slice(1), {...facts[0], type: "finding"}],
+      [...facts.slice(1), {...facts[0], value: null}], [...facts.slice(1), {...facts[0], date: "2026-06-30"}]]) {
+      expect(complete([availability(), exact({evidence_items: values})])).toBe(false);
+    }
+    expect(complete([availability({request: {...spec, org_codes: ["A"]}}), exact()])).toBe(false);
+    expect(complete([availability({request: {...spec, metric_codes: ["X", "Q"]}}), exact()])).toBe(false);
+    expect(complete([availability({request: {...spec, match: "all"}}), exact()])).toBe(false);
+  });
+  it("后续只探查并取得部分指标，不得缩减同一主目标此前已声明的指标集合", () => {
+    const one = availability({ request: { ...spec, metric_codes: ["P"] }, metric_count: 1 });
+    const oneFactSet = exact({ metric_descriptors: [{ code: "P" }], evidence_items: facts.filter(f => f.metric_code === "P") });
+    expect(complete([availability(), one, oneFactSet])).toBe(false);
+    expect(complete([one, exact({ complete: false }), oneFactSet])).toBe(false);
+    expect(complete([availability(), exact({ complete: false })])).toBe(false);
+  });
+  it("其他轮次、独立来源或其他目标的记录不能补足本轮目标", () => {
+    expect(complete([availability(), {role: "user", content: "继续", timestamp: 2}, exact()])).toBe(false);
+    expect(complete([availability({execution_turn_id: "other"}), exact()])).toBe(false);
+    expect(complete([availability({inquiry_target_snapshot: {...target, ref: "target:other"}}), exact()])).toBe(false);
+    expect(complete([availability(), exact({inquiry_scope_role: "reference"})])).toBe(false);
+    expect(complete([availability(), exact({org_codes: ["A"]})])).toBe(false);
+  });
+});

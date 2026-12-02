@@ -60,6 +60,23 @@ function validInterval(request: Record<string, unknown>): boolean {
   );
 }
 
+/** 日期并集的 latest 在服务端分页前计算。它只证明上界，不证明该日每个组合有有效值。 */
+export function isLatestRecordedDate(
+  availability: unknown, day: string, anchor: string, orgs: string[], metrics: string[],
+): boolean {
+  const details = record(availability), source = record(details.request);
+  if (details.kind !== "data_availability" || details.status !== "succeeded" || details.reused ||
+      details.mode !== "overview" || source.match !== "any" || source.dimension !== "dates" ||
+      !orgs.length || !metrics.length || details.org_count !== orgs.length || details.metric_count !== metrics.length ||
+      !sameSet(source.org_codes, orgs) || !sameSet(source.metric_codes, metrics) ||
+      !isCalendarDate(day) || day > anchor || !validInterval(source) ||
+      (typeof source.start === "string" && source.start > day) ||
+      (typeof source.end === "string" && source.end < anchor)) return false;
+  if (!Array.isArray(details.groups) || details.groups.length !== 1) return false;
+  const group = record(details.groups[0]);
+  return group.scope === "any" && group.latest === day;
+}
+
 function completeResult(details: Record<string, unknown>): AvailabilityResult | undefined {
   const source = record(details.request);
   if (

@@ -184,12 +184,25 @@ class MetricCandidateIndex:
     def display(self, key: _Key) -> str:
         return self.base_names[key[1]] if key[0] == "base" else self.items[key[1]].name
 
-    def _basis_at(self, text: str, start: int, boundary: int) -> tuple[int, set[str]] | None:
+    def _basis_at(self, text: str, start: int, boundary: int, *,
+                  positions: list[int] | None = None,
+                  phrase_start: int | None = None) -> tuple[int, set[str]] | None:
         """从 start 起的最长完整口径（含口径别名）。"""
         for length in range(min(self._basis_max, boundary - start), 0, -1):
-            canons = self.basis_terms.get(text[start : start + length])
+            end = start + length
+            prefix = text[start:end]
+            canons = self.basis_terms.get(prefix)
             if canons:
-                return start + length, canons
+                # 已有完整口径可用“的”接续为另一个完整目录口径；不跨原文停顿拼接。
+                if positions is not None and text.startswith("的", end, boundary):
+                    anchor = start if phrase_start is None else phrase_start
+                    for stop in range(min(boundary, start + self._basis_max + 1), end + 1, -1):
+                        if positions[stop - 1] - positions[anchor] != stop - anchor - 1:
+                            continue
+                        extended = self.basis_terms.get(prefix + text[end + 1:stop])
+                        if extended:
+                            return stop, extended
+                return end, canons
         return None
 
     def _longer_basis_canons(self, prefix: str, sources: Iterable[str]) -> set[str]:
@@ -228,7 +241,7 @@ class MetricCandidateIndex:
         members = []
         while cursor < boundary:
             start = _JOINERS.match(text, cursor, boundary).end()
-            hit = self._basis_at(text, start, boundary)
+            hit = self._basis_at(text, start, boundary, positions=positions)
             unfinished = self._unfinished_basis(
                 text, positions, start, boundary, sources, hit[0] if hit else start
             )
@@ -262,13 +275,14 @@ class MetricCandidateIndex:
             end += 2
         spans = [_Span(start, end, 2, sources=sources, base_end=end,
                        homophone=homophone, alias=alias)]
-        hit = self._basis_at(text, end, len(text))
+        hit = self._basis_at(text, end, len(text), positions=positions, phrase_start=start)
         if hit and self._unfinished_basis(text, positions, end, len(text), sources, hit[0]):
             # 口径没说完时，同位置的完整正式名称（如“…较同期”）不能代替用户未说完的口径。
             unfinished_names.add((start, hit[0]))
             return spans
         codes = self.codes_for(sources, hit[1]) if hit else set()
-        if codes:
+        if hit and (codes or text[end:hit[0]] not in self.basis_terms):
+            # 连读表达命中了已知完整口径，但本指标没有它时，保留整个原文交给来源校验。
             spans.append(_Span(start, hit[0], 1, frozenset(codes), sources, end,
                                frozenset(hit[1]), homophone=homophone, alias=alias))
         return spans
@@ -641,17 +655,13 @@ class _Parse:
     def _base_span(self, span: _Span, boundary: int) -> None:
         sources = span.sources
         codes = span.codes
-        if span.kind == 1:
+        if span.kind == 1 and codes:
             sources = frozenset(self.index.source_by_code[code] for code in codes)
         group = self._group(sorted(sources)[0])
         match = self._match(span, self.index.base_names[sorted(sources)[0]])
         canons = set(span.canons)
         if span.kind == 1:
-            if len(codes) == 1:
-                resolution = self._resolved(codes, **match)
-            else:
-                status = "needs_confirmation" if len(sources) > 1 else "ambiguous"
-                resolution = self._listing(status, codes)
+            resolution = self._member(sources, span.canons, False, **match)
             self._emit(span.start, span.end, resolution, "catalog_base_basis", group)
             if resolution["status"] == "resolved":
                 sources = frozenset({self.index.source_by_code[resolution["value"]["codes"][0]]})

@@ -3,6 +3,7 @@ import { Check } from "typebox/value";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ResolvedOrganizations } from "../business-context/types.js";
 import type { QueryDate } from "./sourceConditions.js";
+import { isLatestRecordedDate } from "./availabilityReuse.js";
 import { isCalendarDate } from "../tools/shared.js";
 import { businessEvidences } from "../answerEvidence.js";
 import type { AnalysisEvidence } from "../analysis/tools.js";
@@ -258,6 +259,22 @@ export interface InquiryTargetCoverage {
   complete: boolean;
 }
 
+function collectExactDayFacts(
+  byDay: Map<string, Map<string, Set<string>>>, day: string, evidence: AnalysisEvidence,
+  orgs: string[], metrics: Set<string>,
+): void {
+  const observed = byDay.get(day) ?? new Map<string, Set<string>>();
+  for (const fact of evidence.evidence_items ?? []) {
+    if (fact.type !== "fact" || fact.date !== day || !fact.org_code || !fact.metric_code ||
+        !orgs.includes(fact.org_code) || !metrics.has(fact.metric_code) ||
+        typeof fact.value !== "string" || !fact.value.trim() || !Number.isFinite(Number(fact.value))) continue;
+    const codes = observed.get(fact.org_code) ?? new Set<string>();
+    codes.add(fact.metric_code);
+    observed.set(fact.org_code, codes);
+  }
+  byDay.set(day, observed);
+}
+
 /** 查询准入与报告收尾共用实际执行覆盖，局部查询的目标快照不代表整个目标已查完。 */
 export function inquiryTargetCoverage(
   messages: readonly AgentMessage[],
@@ -269,21 +286,42 @@ export function inquiryTargetCoverage(
       ? [...new Set(target.time.dates)].sort()
       : undefined;
   const coveredDates = new Map<string, Set<string>>();
-  for (const message of currentTurnMessages([...messages])) {
-    if (
-      message.role !== "toolResult" ||
-      message.isError ||
-      !["metric_query", "topic_query", "analysis_read"].includes(message.toolName)
-    )
+  const latest = target.time.date_selection === "latest_snapshot";
+  const availability: unknown[] = [];
+  const requiredMetrics = new Set<string>();
+  const factsByDay = new Map<string, Map<string, Set<string>>>();
+  const sameLatestTarget = (origin?: InquiryTargetSnapshot) => latest &&
+    origin?.operationId === target.operationId && origin.ref === target.ref &&
+    origin.time.date_selection === "latest_snapshot" && origin.time.anchor_date === target.time.anchor_date;
+  for (const message of currentTurnMessages(messages)) {
+    if (message.role !== "toolResult" || message.isError) continue;
+    if (message.toolName === "metric_availability" && latest) {
+      const details = message.details as { status?: string; execution_turn_id?: string; inquiry_target_snapshot?: unknown;
+        request?: { metric_codes?: string[] }; inquiry_scope_role?: string } | undefined;
+      const origin = readInquiryTargetSnapshot(details?.inquiry_target_snapshot);
+      if (details?.status === "succeeded" && !details.inquiry_scope_role && details.execution_turn_id === target.operationId &&
+          sameLatestTarget(origin)) {
+        availability.push(details);
+        for (const code of details.request?.metric_codes ?? []) requiredMetrics.add(code);
+      }
       continue;
+    }
+    if (!["metric_query", "topic_query", "analysis_read"].includes(message.toolName)) continue;
     // 本轮回读已核验来源归属与权限；覆盖沿用原查询期间，不伪造新的执行身份。
     const reread = message.toolName === "analysis_read";
-    const details = message.details as { inquiry_target_snapshot?: unknown } | undefined;
-    if (!reread && readInquiryTargetSnapshot(details?.inquiry_target_snapshot)?.ref !== target.ref)
+    const details = message.details as { inquiry_target_snapshot?: unknown; kind?: string;
+      query_progress?: {requested_metric_codes?: string[]} } | undefined;
+    const containerTarget = readInquiryTargetSnapshot(details?.inquiry_target_snapshot);
+    if (!reread && containerTarget?.ref !== target.ref)
       continue;
+    if (message.toolName === "metric_query" && details?.kind === "semantic_results" && sameLatestTarget(containerTarget)) {
+      // 失败或尚未执行的分批没有事实描述，仍属于本轮查询已声明的指标。
+      for (const code of details.query_progress?.requested_metric_codes ?? []) requiredMetrics.add(code);
+    }
     for (const evidence of businessEvidences(message.details)) {
       if (evidence.kind !== "analysis_evidence" || evidence.status !== "succeeded") continue;
       const receipt = evidence as AnalysisEvidence & {
+        complete?: boolean;
         inquiry_date?: QueryDate;
         inquiry_scope?: ResolvedOrganizations;
         inquiry_target_snapshot?: InquiryTargetSnapshot;
@@ -326,6 +364,16 @@ export function inquiryTargetCoverage(
         }
         continue;
       }
+      if (message.toolName === "metric_query" && sameLatestTarget(origin ?? containerTarget) && !receipt.inquiry_scope_role &&
+          (!receipt.scope_id || receipt.scope_id === target.operationId)) {
+        const metrics = new Set((receipt.metric_descriptors ?? []).map(metric => metric.code));
+        for (const code of metrics) requiredMetrics.add(code);
+        if (receipt.complete === true && time.date_selection === "exact" && time.start && time.start === time.end &&
+            (!time.dates?.length || time.dates.every(date => date === time.start)) &&
+            codes?.length && codes.every(code => target.organizations.codes.includes(code))) {
+          collectExactDayFacts(factsByDay, time.start, receipt, codes, metrics);
+        }
+      }
       if (
         time.date_selection !== target.time.date_selection ||
         time.start !== target.time.start ||
@@ -338,6 +386,15 @@ export function inquiryTargetCoverage(
         continue;
       // 正常缺数也证明请求已执行，覆盖取自请求机构而非有值行。
       for (const code of codes) covered.add(code);
+    }
+  }
+  // 全轮已声明的指标均须有同日实值，后续缩小探查范围不能抹去较早声明的指标。
+  const metrics = [...requiredMetrics], orgs = target.organizations.codes, anchor = target.time.anchor_date;
+  for (const [day, observed] of factsByDay) {
+    if (anchor && orgs.every(org => metrics.every(metric => observed.get(org)?.has(metric))) &&
+        availability.some(item => isLatestRecordedDate(item, day, anchor, orgs, metrics))) {
+      for (const code of orgs) covered.add(code);
+      break;
     }
   }
   const unresolved = target.organizations.unresolved_names ?? [];
