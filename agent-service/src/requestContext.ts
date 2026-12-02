@@ -101,6 +101,8 @@ export interface AskMetricRequestContext {
   historyTaskChecks?: Map<string, Promise<string | undefined>>;
   /** 本次模型实际看到的正式历史来源；普通回答复述也随回执保存权限来源。 */
   replyHistorySources?: HistoryReadSources;
+  /** after_response 为本轮生成的分流纠正或收尾，执行后消耗。模型参数不能创建。 */
+  conversationReplyRecovery?: import("./tools/turnContract.js").ConversationRecovery;
   /** 完整 PromptInput 的确定性指纹（宿主计算） */
   promptFingerprint: string;
   sessionId: string;

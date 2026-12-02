@@ -16,6 +16,7 @@ import type {AnswerReceipt, QuestionStatus} from "./semantic-task/questions.js";
 import {factualReceiptAnswer, lastReceiptDelivery, receiptDelivery, RUNTIME_INCOMPLETE} from "./runtime/delivery.js";
 import {LEGACY_OPERATION_INTERRUPTED_MESSAGE} from "./inquiry/legacyRecovery.js";
 import {AUTHENTICATION_REQUIRED, authenticationFailure} from "./runtime/authentication.js";
+import {isConversationRouteCorrection} from "./tools/turnContract.js";
 
 /** 同一正式回执同时投影任务状态和结果表；不从模型正文重建业务结果。 */
 function browserToolDetails(details: unknown): unknown {
@@ -74,11 +75,9 @@ function visibleText(content: unknown): string {
   return "";
 }
 
-function toolCallNames(content: unknown): string[] {
+function messageToolCalls(content: unknown): MessageContentBlock[] {
   if (!Array.isArray(content)) return [];
-  return (content as MessageContentBlock[])
-    .filter((block) => block?.type === "toolCall")
-    .map((block) => block.name ?? "");
+  return (content as MessageContentBlock[]).filter((block) => block?.type === "toolCall");
 }
 
 /** 本轮未完成时的固定说明；模型服务超时（含自动重试后仍失败）单独说明，不让用户误以为条件有误。 */
@@ -168,7 +167,11 @@ export function projectEntries(entries: Entry[], results: readonly OperationResu
       question = visibleText(message.content);
       messages.push({ role: "user", ...(message.inquiryAdmission?.answerReceipts.length ? {answer_receipts: message.inquiryAdmission.answerReceipts} : {}), text: typeof message.displayText === "string" ? message.displayText : visibleText(message.content), timestamp, entry_id: entry.id });
     } else if (message.role === "assistant") {
-      if (directTurnAnswerId && !toolCallNames(message.content).length) {
+      const rawCalls = messageToolCalls(message.content);
+      const calls = rawCalls.filter(call => !isConversationRouteCorrection(call.name, call.id));
+      // 分流纠正保留在原生会话供模型续跑，页面只显示实际查询与交付。
+      if (rawCalls.length && !calls.length) continue;
+      if (directTurnAnswerId && !calls.length) {
         // 正式交付已持久化；非相邻的重放和旧兜底正文也不能再生成第二份答案。
         if (!message.errorMessage && message.stopReason !== "aborted") continue;
         const saved = messages.findIndex(item => item.entry_id === directTurnAnswerId);
@@ -177,13 +180,13 @@ export function projectEntries(entries: Entry[], results: readonly OperationResu
         directTurnAnswerId = undefined;
       }
       // 旧会话在普通回答后仍有一次模型往返，其正文已被宿主替换为同一回答；保留原记录，不重复展示。
-      if (conversationAnswerAt === messages.length - 1 && !toolCallNames(message.content).length) messages.pop();
+      if (conversationAnswerAt === messages.length - 1 && !calls.length) messages.pop();
       conversationAnswerAt = undefined;
       const failure = message.errorMessage && message.stopReason !== "aborted"
         ? incompleteFailure(message.errorMessage) : undefined;
       messages.push({
         role: "assistant",
-        text: message.stopReason === "aborted" ? "已停止生成。" : toolCallNames(message.content).length ? "" : frameTurn && message.errorMessage
+        text: message.stopReason === "aborted" ? "已停止生成。" : calls.length ? "" : frameTurn && message.errorMessage
           ? failure?.message ?? ""
           : frameTurn ? lastReceiptDelivery(turnReceipts) ?? factualReceiptAnswer(turnReceipts) ?? RUNTIME_INCOMPLETE : visibleText(message.content) === EVIDENCE_BLOCKED_ANSWER
           ? EVIDENCE_BLOCKED_ANSWER : visibleText(message.content) === TOOL_LIMIT_ANSWER
@@ -194,14 +197,13 @@ export function projectEntries(entries: Entry[], results: readonly OperationResu
           error: failure.message, error_code: failure.code, retryable: failure.retryable,
         } : {}),
         ...(frameTurn ? {business_protocol: "frame_v1" as const} : {}),
-        tools: toolCallNames(message.content),
-        tool_calls: Array.isArray(message.content) ? (message.content as MessageContentBlock[])
-          .filter(block => block.type === "toolCall" && block.id && block.name)
-          .map(block => ({id: block.id!, tool: block.name!})) : [],
+        tools: calls.map(block => block.name ?? ""),
+        tool_calls: calls.flatMap(block => block.id && block.name ? [{id: block.id, tool: block.name}] : []),
         timestamp,
         entry_id: entry.id,
       });
     } else if (message.role === "toolResult") {
+      if (isConversationRouteCorrection(message.toolName, message.toolCallId)) continue;
       turnReceipts.push({role: "toolResult", toolName: message.toolName ?? "", isError: !!message.isError, details: message.details});
       // 新协议保存 Pi 正文；旧历史继续按其原交付契约回放。
       if (["resolve_business_turn", "business_context_read", "execute_business_frame", "read_business_result"].includes(message.toolName ?? "")) frameTurn = true;
@@ -389,6 +391,7 @@ export function projectWatchEvent(event: {
   }
   if (event.type === "message_end") return null;
 
+  if (isConversationRouteCorrection(event.toolName, event.toolCallId)) return null;
   if (event.type === "tool_start") {
     return { type: "tool_start", tool: event.toolName ?? "", tool_call_id: event.toolCallId ?? "" };
   }

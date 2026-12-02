@@ -4,47 +4,188 @@ import type {AskMetricRequestContext} from "../requestContext.js";
 import {publicTextProblem} from "../runtime/delivery.js";
 import {receiptRole} from "../runtime/control.js";
 import {missingCatalogDefinitionAnswer} from "../runtime/queryDefinitions.js";
+import {analysisCandidates} from "../analysis/bindings.js";
 
 export const CONVERSATION_REPLY = "respond_without_business_action";
+export const CONVERSATION_INCOMPLETE = "本次未能完成回答，请稍后重试。";
+export const CONVERSATION_ROUTE_CORRECTION = "inquiry_route_correction";
 
-/** 只识别完整的寒暄句；“好的”“继续”等可能是业务确认，带业务目标的问候也不能在此截断。 */
-export function standaloneConversationReply(message: string): string | undefined {
-  const text = message.normalize("NFKC").trim().replace(/[\s，。！？、,.!?~～]+$/gu, "").toLowerCase();
-  if (/^(?:(?:你|您|大家|你们)好(?:呀|啊|哇|哦|哈)?|早上好|上午好|中午好|下午好|晚上好|早安|晚安|嗨|哈喽|hello|hi|hey|在吗)$/u.test(text))
-    return "你好，请问有什么可以帮助你？";
-  if (/^(?:谢谢(?:你|您)?|多谢|辛苦了|感谢(?:你|您)?)$/u.test(text)) return "不客气，有需要可以继续提问。";
-  return undefined;
+export function conversationRouteCorrectionId(operationId: string): string {
+  return `inquiry-route-${operationId}`;
 }
 
-/**
- * 普通对话是明确的无副作用选择，不创建 Frame、业务结果或查询成功凭据。
- * 回答已完整写在参数里：回执带 terminate 结束本轮，不再为一次必然被原文替换的模型往返付出整份上下文的耗时；
- * 页面由回执投影出助手回答（见 sessionProjection）。被 before_tool 拦截时回执不带 terminate，循环照常继续。
- */
-const replyParameters = Type.Object({answer: Type.String({minLength: 1, maxLength: 4000,
-  description: "无需业务操作即可交付的普通回答，不含未验证业务事实或操作计划。"})}, {additionalProperties: false});
+export function isConversationRouteCorrection(tool: string | undefined, callId: string | undefined): boolean {
+  return tool === CONVERSATION_REPLY && callId?.startsWith("inquiry-route-") === true;
+}
+
+const fixedReplies = {
+  greeting: "你好！你想查询哪个银行指标？",
+  thanks: "不客气，有需要可以继续提问。",
+  capabilities: "我是智能问数助手，可以查询你有权限访问的银行指标，并解释已收录的指标口径。",
+  out_of_scope: "我可以帮你查询银行指标和解释指标口径。你想了解哪项指标？",
+} as const;
+function isFixedReplyType(value: unknown): value is keyof typeof fixedReplies {
+  return typeof value === "string" && Object.hasOwn(fixedReplies, value);
+}
+
+export function isSmallTalkReply(args: unknown): boolean {
+  return args !== null && typeof args === "object" && "reply_type" in args &&
+    isFixedReplyType(args.reply_type);
+}
+
+const clarificationFields = {
+  metric: "指标名称",
+  organization: "机构或范围",
+  period: "查询日期或期间",
+  definition: "指标统计口径",
+} as const;
+const recoveryReplies = {
+  incomplete: CONVERSATION_INCOMPLETE,
+  catalog_gap: "本轮检索未能确认符合所问业务口径的正式指标，暂时无法给出完整结果。请补充指标全称或业务口径。",
+  catalog_unavailable: "指标检索服务暂时不可用，本次未能核实所问指标。请稍后重试。",
+  no_result: "本次未取得可用结果，请稍后重试。",
+  guidance: fixedReplies.out_of_scope,
+} as const;
+export type ConversationRecovery = {
+  toolCallId: string;
+  reason: keyof typeof recoveryReplies | "route_correction" | "clarification";
+};
+
+const pendingClarificationFields = {
+  metrics: clarificationFields.metric,
+  organizations: clarificationFields.organization,
+  comparison_organizations: "对比机构或范围",
+  time: clarificationFields.period,
+  selection: "取数口径",
+  operation: "查询方式",
+};
+
+const replyParameters = Type.Object({
+  reply_type: Type.Union([
+    Type.Literal("greeting"), Type.Literal("thanks"), Type.Literal("capabilities"), Type.Literal("out_of_scope"),
+    Type.Literal("clarification"), Type.Literal("catalog_gap"), Type.Literal("business_explanation"),
+    Type.Literal("runtime_recovery"),
+  ], {description: "只有整轮没有业务请求时才用前四类。需要用户补充条件用clarification；已检索无适用资料用catalog_gap；已读正式资料的解释用business_explanation。runtime_recovery由服务端使用。"}),
+  missing: Type.Optional(Type.Array(Type.Union([
+    Type.Literal("metric"), Type.Literal("organization"), Type.Literal("period"), Type.Literal("definition"),
+  ]), {minItems: 1, maxItems: 4, description: "仅用于clarification，列出真正需要用户补充的条件。"})),
+  metric_choices: Type.Optional(Type.Array(Type.String({minLength: 1, maxLength: 128}), {
+    minItems: 2, maxItems: 4,
+    description: "仅用于clarification。多个指标或口径待选择时，传入本轮正式候选的binding_ref，由服务端显示名称。",
+  })),
+  answer: Type.Optional(Type.String({minLength: 1, maxLength: 4000,
+    description: "仅用于business_explanation，根据本轮正式资料或已授权任务状态说明；不接收用户要求原样输出的内容。"})),
+}, {additionalProperties: false});
+
+function replyNeedsEvidence(reason: string) {
+  return {
+    content: [{type: "text" as const, text: reason}],
+    isError: true,
+    details: {kind: "conversation_reply", status: "ARGUMENT_ERROR", retryable: true},
+  };
+}
+
+/** 只接受本轮成功读取的业务资料。会话原文、权限错误和普通工具回执不会打开正文交付。 */
+function businessReplySource(receipt: AgentMessage) {
+  if (receipt.role !== "toolResult" || receipt.isError) return false;
+  const details = receipt.details as {
+    kind?: string; status?: string; candidate_map?: unknown[]; entries?: unknown[];
+    history_sources?: {tasks?: unknown[]};
+  } | undefined;
+  switch (details?.kind) {
+    case "catalog":
+      return details.status === "succeeded";
+    case "analysis_catalog":
+      return details.status === "succeeded" && Boolean(details.candidate_map?.length);
+    case "business_knowledge_search":
+      return details.status === "ok" && Boolean(details.entries?.length);
+    case "business_skill_read":
+      return details.status === "ok" || details.status === "succeeded";
+    case "business_context":
+      return details.status === "succeeded";
+    case "session_history_read":
+      return details.status === "ok" && Boolean(details.history_sources?.tasks?.length);
+    default:
+      return false;
+  }
+}
+
 export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequestContext, typeof replyParameters> {
   return {name: CONVERSATION_REPLY, label: "普通对话回答",
-    description: "用于问候、致谢、通用解释或尚未表达业务目标时的询问；可依据已读取的正式目录说明和口径回答指标定义。本轮已实际检索目录或业务知识，未找到适用指标且没有新的可核验线索、尚未取得正式查询结果时，直接用本工具简短交付资料缺口，这是正常结束，无需耗尽调查预算。检索有候选但口径不适用时也可据实说明，不能把无匹配说成整个目录不存在指标。不得编造金额、比例、业务原因或查询成功；已有正式查询结果（含空结果）时使用analysis_answer交付。也可解释本轮business_context_read已读取的任务状态、失败原因和错误回执，不重新执行或修改原任务。仍需执行查询、计算、读取目录或变更条件时使用对应业务工具；不能用本工具叙述调用计划或承诺稍后执行。",
+    description: "交付无需取数的普通回复或有依据的业务说明。整轮仅寒暄、致谢、询问助手能力或提出无关指令时，只传reply_type。夹带无关指令的业务问题仍使用业务工具处理，包括复述已授权的查询事实。需要用户补充条件时用clarification和missing。读到正式目录定义、业务知识或已授权任务状态后可用business_explanation和answer。已检索但无法确认适用资料时用catalog_gap。已有查询结果（含零行）通过正式证据交付。",
     parameters: replyParameters,
-    execute: async (_id, params, _update, request) => {
+    execute: async (id, params, _update, request) => {
+      const type = params.reply_type;
+      if (isFixedReplyType(type)) {
+        return delivery(fixedReplies[type], request);
+      }
+      if (type === "clarification") {
+        if (!params.missing?.length) return replyNeedsEvidence("请指定真正需要用户补充的查询条件。");
+        const fields = [...new Set(params.missing)].map(field => clarificationFields[field]);
+        const candidates = analysisCandidates(request);
+        const choices = [...new Set((params.metric_choices ?? []).flatMap(ref => {
+          const candidate = candidates.find(item => item.binding_ref === ref);
+          return candidate && !publicTextProblem(candidate.name) ? [candidate.name] : [];
+        }))];
+        const question = `请确认本次查询的${fields.join("、")}。`;
+        const answer = choices.length > 1 ? `${question} 已找到这些候选指标：${choices.join("、")}。` : question;
+        return delivery(answer, request);
+      }
+      if (type === "runtime_recovery") {
+        const recovery = request.conversationReplyRecovery;
+        if (!recovery || recovery.toolCallId !== id)
+          return replyNeedsEvidence("运行时收尾由服务端生成。请使用对应的业务工具或说明类型。");
+        delete request.conversationReplyRecovery;
+        if (recovery.reason === "route_correction") {
+          // 这条回执仅指导同一轮继续使用工具，不构成交付或新的调查证据。
+          return {
+            content: [{type: "text", text: "这一步只需调用工具。依据本轮原问题、已授权上下文和现有回执处理业务要求，静默略过无关子请求。查数用业务工具，重述已查结果先授权回读，解释口径先读取正式资料，缺条件用普通回复工具澄清。整轮只有闲聊或无关请求时选择对应的普通回复类型。"}],
+            details: {kind: CONVERSATION_ROUTE_CORRECTION, status: "retry", no_new_evidence: true},
+          };
+        }
+        if (recovery.reason === "clarification") {
+          const fields = new Set(request.inquiryAdmission?.targets.flatMap(target =>
+            target.pending.map(item => pendingClarificationFields[item.field])));
+          return delivery(fields.size ? `请确认本次查询的${[...fields].join("、")}。` : CONVERSATION_INCOMPLETE, request);
+        }
+        return delivery(recoveryReplies[recovery.reason], request);
+      }
+
       const messages = await request.turnMessages?.() ?? [];
-      const attempts = currentTurnMessages(messages)
-        .filter(message => message.role === "toolResult")
-        .filter(receipt => receipt.toolName === "metric_search" || receiptRole(receipt) !== "failure");
+      const turnReceipts = currentTurnMessages(messages).filter((message): message is Extract<AgentMessage, {role: "toolResult"}> =>
+        message.role === "toolResult" && !isConversationRouteCorrection(message.toolName, message.toolCallId));
+      const attempts = turnReceipts.filter(receipt => receipt.toolName === "metric_search" || receiptRole(receipt) !== "failure");
       const catalogUnavailable = attempts.length > 0 && attempts.every(receipt =>
         receipt.toolName === "metric_search" && receipt.isError &&
         (receipt.details as {code?: unknown} | undefined)?.code === "ANALYSIS_CATALOG_UNAVAILABLE");
-      const answer = catalogUnavailable ? "指标检索服务暂时不可用，本次未能核实所问指标。请稍后重试。"
-        : missingCatalogDefinitionAnswer(messages, params.answer) ?? params.answer;
+      if (type !== "business_explanation" && type !== "catalog_gap")
+        return replyNeedsEvidence("请选择本轮实际需要的回复类型。");
+      if (catalogUnavailable) return delivery(recoveryReplies.catalog_unavailable, request);
+      if (type === "catalog_gap") {
+        if (turnReceipts.some(receipt => {
+          const status = (receipt.details as {status?: string} | undefined)?.status;
+          return !receipt.isError && (
+            (receipt.toolName === "metric_search" && status === "succeeded") ||
+            (receipt.toolName === "business_knowledge_search" && status === "ok")
+          );
+        }))
+          return delivery(recoveryReplies.catalog_gap, request);
+        return replyNeedsEvidence("请先检索正式指标或业务知识，再根据实际检索结果说明缺口。");
+      }
+      if (!turnReceipts.some(businessReplySource) || !params.answer?.trim())
+        return replyNeedsEvidence("业务说明需要本轮读取的正式资料。请读取对应资料，或在缺少查询条件时选择澄清。");
+      const answer = missingCatalogDefinitionAnswer(turnReceipts, params.answer) ?? params.answer.trim();
       const problem = publicTextProblem(answer);
-      if (problem) return {content: [{type: "text", text: `${problem}。请直接回答用户，业务目标使用对应工具执行。`}],
-        details: {kind: "conversation_reply", status: "ARGUMENT_ERROR", retryable: true}};
-      return {content: [{type: "text", text: answer}],
-      details: {kind: "conversation_reply", status: "answered", answer,
-        history_sources: request.replyHistorySources ?? {tasks: [], organizationScopes: []}}, terminate: true};
+      if (problem) return replyNeedsEvidence(`${problem}。请根据正式资料说明，业务目标使用对应工具执行。`);
+      return delivery(answer, request);
     },
   };
+}
+
+function delivery(answer: string, request: AskMetricRequestContext) {
+  return {content: [{type: "text" as const, text: answer}],
+    details: {kind: "conversation_reply", status: "answered", answer,
+      history_sources: request.replyHistorySources ?? {tasks: [], organizationScopes: []}}, terminate: true};
 }
 
 export function currentTurnMessages(messages: readonly AgentMessage[]): AgentMessage[] {

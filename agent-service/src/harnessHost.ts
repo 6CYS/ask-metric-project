@@ -807,7 +807,8 @@ export class HarnessHost {
         await currentLaneMessages(lane, context),
         event.toolName,
         event.args,
-        { operationId: request.operationId, toolCallId: event.toolCallId },
+        { operationId: request.operationId, toolCallId: event.toolCallId,
+          ...(request.conversationReplyRecovery ? {conversation: request.conversationReplyRecovery} : {}) },
       );
       auditToolCall(
         request,
