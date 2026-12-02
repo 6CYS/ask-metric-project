@@ -66,10 +66,15 @@ export function parseNarrativeReference(value: string) {
   if (!ref) throw new NarrativeReferenceError("引用缺少事实编号。");
   const coordinates: Record<string, string> = {};
   let citation = false;
-  let comparison: "change" | "signed" | undefined;
+  let comparison: "change" | "signed" | "higher_count" | "lower_count" | "equal_count" | undefined;
   let format: "money" | "count" | "ranking" | "ratio" | "number" | "raw" | undefined;
   let unit: "个" | "户" | "人" | "笔" | "家" | "张" | "台" | "次" | "天" | undefined;
   for (const field of fields) {
+    if (field === "higher_count" || field === "lower_count" || field === "equal_count") {
+      if (fields.length !== 1) throw new NarrativeReferenceError("排名比较家数须单独引用，已含单位。");
+      comparison = field;
+      continue;
+    }
     if ((field === "change" || field === "signed") && !comparison && !citation) {
       comparison = field;
       continue;

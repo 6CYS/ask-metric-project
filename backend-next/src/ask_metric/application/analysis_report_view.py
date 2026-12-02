@@ -521,9 +521,53 @@ def raw_report_value(atom: dict, presentation: dict | None) -> str | None:
         return None
 
 
-def report_rows(sources: list[dict], presentations: dict[str, dict] | None = None) -> list[dict]:
+def _detail_ranks(
+    sources: list[dict], rankings_by_fact: dict[str, list[dict]],
+) -> dict[tuple[str, str, str], tuple[int, str]]:
+    """同一指标、日期的明细只能展示一个比较范围、一个方向及无冲突的签发序号。"""
+    boards: dict[tuple, set] = defaultdict(set)
+    positions: dict[tuple, set] = defaultdict(set)
+    for source in sources:
+        facts = {a["ref"]: a for a in source["evidence_items"] if a["type"] == "fact"}
+        observations = {o["ref"]: o for o in source["observations"]
+                        if o.get("type") == "ranking" and o.get("ref")}
+        if not observations:
+            continue
+        scope = frozenset(source["org_codes"])
+        for ref, fact in facts.items():
+            group = (fact["metric_code"], fact["date"])
+            for judgment in rankings_by_fact.get(ref, []):
+                observation = observations.get(judgment["ref"])
+                if not observation:
+                    continue
+                inputs = [facts[item] for item in judgment["input_refs"] if item in facts]
+                members = frozenset(item["org_code"] for item in inputs)
+                if (len(inputs) != len(judgment["input_refs"]) or len(members) != len(inputs)
+                        or judgment["rank"] > len(members)
+                        or {i.get("fact_id") for i in inputs}
+                        != set(observation["comparison_fact_refs"])
+                        or any((i["metric_code"], i["date"]) != group for i in inputs)):
+                    continue
+                boards[group].add((scope, members, judgment["position"]))
+                positions[group].add((fact["org_code"], judgment["rank"]))
+    ranks = {}
+    for group, entries in positions.items():
+        if (len(boards[group]) != 1 or len({org for org, _ in entries}) != len(entries)
+                or len({rank for _, rank in entries}) != len(entries)):
+            continue
+        _, _, direction = next(iter(boards[group]))
+        for org, rank in entries:
+            ranks[(*group, org)] = (rank, direction)
+    return ranks
+
+
+def report_rows(sources: list[dict], presentations: dict[str, dict] | None = None,
+                rankings_by_fact: dict[str, list[dict]] | None = None) -> list[dict]:
     """表格保留原展示文本，图表另取同一事实的原始值和单位，不解析带单位文案。"""
     rows = {}
+    ranks = _detail_ranks(sources, rankings_by_fact) if rankings_by_fact else {}
+    ranked_groups: dict[tuple, int] = {}
+    rank_order = {}
     for row, facts, distinguishable in _rows_with_source_facts(sources):
         if not distinguishable:
             continue
@@ -531,7 +575,7 @@ def report_rows(sources: list[dict], presentations: dict[str, dict] | None = Non
         for atom in facts:
             if atom.get("display") != row["metric_value"]:
                 continue
-            presentation = presentations.get(atom.get("ref")) if presentations else None
+            presentation = presentations.get(atom.get("ref", "")) if presentations else None
             value = raw_report_value(atom, presentation)
             if value is None:
                 continue
@@ -540,7 +584,8 @@ def report_rows(sources: list[dict], presentations: dict[str, dict] | None = Non
             values.add((
                 value, atom.get("unit"), atom.get("value_policy"), atom.get("metric_code"),
             ))
-        result = {name: value for name, value in row.items() if name not in {"raw_value", "unit"}}
+        result = {name: value for name, value in row.items()
+                  if name not in {"raw_value", "unit", "rank", "rank_position"}}
         if len(values) == 1:
             raw_value, unit, policy, code = next(iter(values))
             result.update(raw_value=raw_value, unit=unit)
@@ -551,7 +596,16 @@ def report_rows(sources: list[dict], presentations: dict[str, dict] | None = Non
         fact = facts[0] if facts else {}
         row_key = (fact.get("metric_code") or row["metric_name"],
                    fact.get("org_code") or row["org_name"], row["stat_date"], row["value_role"])
+        group = (row_key[0], row_key[2])
+        rank = ranks.get((*group, row_key[1])) if fact else None
+        if rank and row["value_role"] == "分析时点" and fact.get("display") == row["metric_value"]:
+            result["rank"], result["rank_position"] = rank
+            rank_order[row_key] = (ranked_groups.setdefault(group, len(ranked_groups)), rank[0])
         rows[row_key] = result
+    if rank_order:
+        return [rows[key] for key in sorted(
+            rows, key=lambda key: rank_order.get(key, (len(ranked_groups), 0)),
+        )]
     return list(rows.values())
 
 

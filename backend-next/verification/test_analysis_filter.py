@@ -361,3 +361,222 @@ def test_raw_filter_reads_units_once_and_only_for_money():
     assert service._filter_units(filter_step([MONEY]), context) == {"cash": "元"}
     assert service._filter_units(filter_step([MONEY, RISK]), context) == {"cash": "元"}
     registry.assert_called_once()
+
+
+def ranked_source(*, rank_status="succeeded", truncated=False, rank_limit=3, use_members=True,
+                  sign_difference=False):
+    service, semantics, actor = setup_service()
+    service.execution.planner = SimpleNamespace(max_limit=100)
+    metrics = deepcopy(METRICS)
+    criterion = {**RISK, "operator": "gt", "value": "0"}
+    if sign_difference:
+        metrics["rate"].update(name="正式余额较同期", base_name="正式余额", value_basis="较同期",
+                               source_metric_code="M", source_amount_base_code="M",
+                               source_value_encoding=None)
+        criterion.update(unit="原值", basis="sign")
+    steps = [
+        {"id": "rank", "method": "ranking", "metric_refs": ["cash"], "position": "top",
+         "top_n": rank_limit, "answers": ["q1"], "rationale": "按余额降序取榜单"},
+        {**filter_step([criterion]).model_dump(),
+         "depends_on": ["rank"], **({"ranking_scope_step": "rank"} if use_members else {})},
+    ]
+    payload = request(semantics, date_selection="exact", start=DAY, end=DAY,
+                      plan={"objective": "榜内正增长", "scope_notice": "机构集合",
+                            "requirements": [{"id": "q1", "question": "榜内正增长"}],
+                            "steps": steps})
+    values = {"M": {"A": "100.004", "B": "100.003", "C": "100.003", "D": "10"},
+              "R": {"A": "-0.02", "B": "0.3", "C": "0.2", "D": "0.99"}}
+    context = {"state": {"completed_steps": {}, "query_count": 0}, "payload": payload,
+               "bindings": {ref: {**metric, "binding_ref": ref, "limitations": [],
+                                   "metadata_version": "v1"} for ref, metric in metrics.items()},
+               "org_codes": ["D", "C", "B", "A"], "org_names": dict.fromkeys("ABCD", "同名行"),
+               "today": DAY, "deadline": float("inf"), "run_id": "analysis:rank-filter",
+               "semantics": SimpleNamespace(comparison_candidates=lambda _: [])}
+    calls = []
+
+    def query(ctx, metric, days):
+        code, orgs = metric["code"], ctx["org_codes"]
+        calls.append((code, list(orgs), days))
+        return {"facts": [{"fact_id": f"{code}-{org}", "metric_code": code, "org_code": org,
+                           "org_name": ctx["org_names"][org], "date": str(DAY),
+                           "value": values[code][org], "unit": None} for org in orgs],
+                "tasks": [{"task_id": code, "status": rank_status if code == "M" else "succeeded",
+                           "truncated": code == "M" and truncated,
+                           "request": {"metric_codes": [code], "org_codes": list(orgs),
+                                       "time": {"start": str(DAY), "end": str(DAY)}}}],
+                "gaps": []}
+
+    service._query = query
+    for step in payload.plan.steps:
+        context["state"]["completed_steps"][step.id] = service._execute_step(context, step)
+    return service, actor, calls, service._finish(context)
+
+
+def test_dependent_filter_queries_only_issued_rank_members_and_reports_original_places():
+    from ask_metric.application.analysis_filter_report import companion_refs, filter_narrative
+
+    _, _, calls, source = ranked_source()
+    assert calls[1] == ("R", ["A", "B", "C"], [DAY])
+    filtered, = (o for o in source["observations"] if o["type"] == "filter")
+    assert filtered["matched_org_codes"] == ["B", "C"]
+    assert filtered["ranking_step_id"] == "rank"
+    assert set(filtered["fact_refs"]) == {"M-A", "M-B", "M-C", "M-D", "R-A", "R-B", "R-C"}
+    paragraphs, rows = filter_narrative(source, {})
+    assert "排名" in paragraphs[-1]["text"] and "正式余额当日数" in paragraphs[-1]["text"]
+    assert [r["org_code"] for r in rows if r["metric_code"] == "M"] == ["B", "C"]
+    assert {r["org_code"] for r in rows} == {"B", "C"}
+    assert not any(companion_refs(source))
+    assert "| 2 |" in paragraphs[-1]["text"] and "| 3 |" in paragraphs[-1]["text"]
+
+
+@pytest.mark.parametrize("status,truncated", [("failed", False), ("succeeded", True)])
+def test_dependent_filter_never_expands_an_unverified_ranking(status, truncated):
+    _, _, calls, source = ranked_source(rank_status=status, truncated=truncated)
+    assert [c[0] for c in calls] == ["M"]
+    assert not any(o["type"] in {"ranking", "filter"} for o in source["observations"])
+    assert source["gaps"]
+
+
+def test_rank_counts_use_raw_comparison_values_and_recheck_historical_tasks():
+    service, actor, _, source = ranked_source(rank_limit=2)
+    counts = ("higher_count", "lower_count", "equal_count")
+    for items in (source["observations"], source["evidence_items"]):
+        row, = (item for item in items if item.get("org_code") == "B" and
+                (item.get("type") == "ranking" or item.get("judgment_kind") == "ranking"))
+        assert tuple(row[k] for k in counts) == (1, 1, 2)
+    for item in source["observations"] + source["evidence_items"]:
+        for key in counts:
+            item.pop(key, None)
+    del service.authorized_evidence
+    service._read_run = Mock(return_value={"status": "completed", "result": source})
+    service.semantics.return_value = SimpleNamespace(refresh_snapshot_descriptor=lambda m: m)
+    service.tasks.get_task = Mock()
+    reread = service.authorized_evidence(actor, source["run_ref"])
+    peer = next(o for o in reread["observations"]
+                if o["type"] == "ranking" and o["org_code"] == "B")
+    assert tuple(peer[k] for k in counts) == (1, 1, 2)
+    assert {call.args[0] for call in service.tasks.get_task.call_args_list} == {"M", "R"}
+    service.tasks.get_task.side_effect = ApplicationError(
+        "ANALYSIS_FORBIDDEN", "权限变更", status_code=403
+    )
+    with pytest.raises(ApplicationError, match="权限变更"):
+        service.authorized_evidence(actor, source["run_ref"])
+
+
+def test_ordering_dependency_preserves_independent_filter_scope_and_legacy_plan():
+    from ask_metric.application.analysis_filter_report import companion_refs
+
+    _, _, calls, source = ranked_source(use_members=False)
+    assert calls[1][1] == ["D", "C", "B", "A"]
+    filtered, = (o for o in source["observations"] if o["type"] == "filter")
+    assert filtered["matched_org_codes"] == ["D", "C", "B"]
+    assert "ranking_scope_step" not in source["plan"]["steps"][1]
+    assert companion_refs(source)[1]
+
+
+def test_report_displays_strict_counts_only_for_verified_rank_member():
+    from test_analysis_report_claims import report
+    from test_analysis_report_tables import ranking_source
+
+    source = ranking_source()
+    for row in [*source["observations"], *source["evidence_items"]]:
+        if row["ref"] == "rank-1":
+            row.update(higher_count=1, lower_count=0, equal_count=1)
+    dest = report("严格高于本行{{rank-1|higher_count}}家、低于{{rank-1|lower_count}}、"
+                  "同值{{rank-1|equal_count}}。", source=source)
+    assert "严格高于本行1家、低于0家、同值1家。" in dest["public_answer"]
+    body = "| 基准 | 严格高于 |\n|---|---|\n| 甲行 | {{rank-1|higher_count}} |"
+    assert "| 甲行 | 1家 |" in report(body, source=source)["public_answer"]
+    for wrong in ("rank-2", "total_mom"):
+        with pytest.raises(ApplicationError) as exc:
+            report("比本行高{{" + wrong + "|higher_count}}。", source=source)
+        assert exc.value.code == "ANALYSIS_REPORT_NUMBER"
+
+
+@pytest.mark.parametrize("metric,operator,expected", [
+    ({"value_basis": "较同期", "base_name": "正式余额", "source_metric_code": "source",
+      "source_amount_base_code": "base"}, "gt", ["C"]),
+    ({"value_basis": "较同期增幅", "source_value_encoding": "ratio",
+      "analysis_hint": {"comparison": "yoy", "comparison_role": "rate"}}, "lt", ["A"]),
+    ({"value_basis": "当日数", "source_value_encoding": "ratio"}, "gt", None),
+    ({"value_basis": "较同期增幅",
+      "analysis_hint": {"comparison": "yoy", "comparison_role": "rate"}}, "gt", None),
+    ({"value_basis": "较同期", "source_metric_code": "foreign", "base_name": "未知差额"},
+     "gt", None),
+])
+def test_sign_filter_requires_formal_change_identity_and_never_needs_a_currency_scale(
+    metric, operator, expected,
+):
+    descriptor = {"code": "UNKNOWN_UNIT", "name": "正式指标", "unit": None,
+                  "value_policy": "source_raw_v1", **metric}
+    criterion = {"metric_ref": "delta", "operator": operator, "value": "0",
+                 "unit": "原值", "basis": "sign"}
+    values = {"UNKNOWN_UNIT": [("A", "-0.0001"), ("B", "0"), ("C", "0.0001")]}
+    rows, gaps = execute([criterion], values, metrics={"delta": descriptor})
+    if expected is None:
+        assert not rows and gaps
+    else:
+        assert rows[0]["matched_org_codes"] == expected and not gaps
+        assert rows[0]["criteria"] == [criterion] and "0原值" not in rows[0]["text"]
+
+
+@pytest.mark.parametrize("change", [{"value": "1"}, {"unit": "万元"}, {"operator": "gte"}])
+def test_sign_filter_cannot_bypass_an_explicit_quantity_or_nonstrict_bound(change):
+    with pytest.raises(ValidationError):
+        filter_step([{"metric_ref": "delta", "operator": "gt", "value": "0",
+                      "unit": "原值", "basis": "sign", **change}])
+
+
+def test_signed_change_filter_reports_original_difference_without_inventing_a_currency_unit():
+    from test_analysis_report_claims import report
+
+    from ask_metric.application.analysis_filter import source_threshold
+    from ask_metric.domain.analysis_methods import FilterCriterion
+
+    _, _, _, source = ranked_source(sign_difference=True)
+    source["run_ref"] = "run-1"
+    result = report("", source=source, fallback=True)
+    assert "正式余额较同期为正" in result["report"]["summary"]
+    assert "正式余额较同期（原值）" in result["report"]["summary"]
+    assert "| 0.3 |" in result["report"]["summary"] and "0.3元" not in result["report"]["summary"]
+    metric = next(m for m in source["metric_descriptors"] if m["code"] == "R")
+    assert source_threshold(FilterCriterion(metric_ref="rate", operator="gt", value="0", unit="元"),
+                            metric) is None
+
+
+@pytest.mark.parametrize("parent_change,child_change", [
+    ({}, {"depends_on": []}),
+    ({"method": "observe"}, {}),
+    ({"metric_refs": ["cash", "other"]}, {}),
+    ({}, {"ranking_scope_step": "missing"}),
+])
+def test_rank_scope_only_accepts_a_preceding_single_metric_ranking(parent_change, child_change):
+    from ask_metric.domain.analysis_methods import AnalysisPlan
+
+    _, _, _, source = ranked_source()
+    plan = source["plan"]
+    plan["steps"][0].update(parent_change)
+    plan["steps"][1].update(child_change)
+    with pytest.raises(ValidationError):
+        AnalysisPlan.model_validate(plan)
+
+
+def test_historical_counts_require_complete_untruncated_scope_and_all_comparison_facts():
+    from ask_metric.application.analysis_execution import _with_ranking_counts
+
+    _, _, _, source = ranked_source()
+    for row in source["observations"] + source["evidence_items"]:
+        for key in ("higher_count", "lower_count", "equal_count"):
+            row.pop(key, None)
+    for partial in ("incomplete", "truncated", "missing_peer"):
+        damaged = deepcopy(source)
+        if partial == "incomplete":
+            damaged["tasks"][0]["request"]["org_codes"] = ["A", "B"]
+        elif partial == "truncated":
+            damaged["tasks"][0]["truncated"] = True
+        else:
+            damaged["evidence_items"] = [
+                a for a in damaged["evidence_items"] if a.get("fact_id") != "M-D"
+            ]
+        result = _with_ranking_counts(damaged)
+        assert not any("higher_count" in o for o in result["observations"])

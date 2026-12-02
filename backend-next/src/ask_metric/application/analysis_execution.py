@@ -3,10 +3,12 @@
 import calendar
 import json
 import time
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
 from collections.abc import Callable, Collection
 from copy import deepcopy
 from datetime import UTC, date, datetime
-from decimal import Decimal, localcontext
+from decimal import Decimal, InvalidOperation, localcontext
 from itertools import groupby
 from pathlib import Path
 from typing import Literal, NoReturn
@@ -808,6 +810,9 @@ class GeneralAnalysisService:
             ),
         }
         payload, today = context["payload"], context["today"]
+        if step.ranking_scope_step:
+            parent = next(p for p in payload.plan.steps if p.id == step.ranking_scope_step)
+            return self._filter_rank_members(context, step, parent, result)
         result["gaps"].extend(context["state"].get("step_gaps", {}).get(step.id, []))
         if context["state"].get("scope_gap"):
             result["gaps"].append(context["state"]["scope_gap"])
@@ -966,7 +971,7 @@ class GeneralAnalysisService:
                         "排名需要明确多个机构或授权集合；当前只有单一机构，已展示取值。"
                     )
                 for day in dates:
-                    if day in truncated_dates:
+                    if day not in verified_dates:
                         result["gaps"].append(f"{metric['name']}在{day}尚未查完，无法确认该日排名。")
                         continue
                     if any(item["stat_date"] == str(day) for item in conflicts):
@@ -1117,6 +1122,41 @@ class GeneralAnalysisService:
                         )
         return result
 
+    def _filter_rank_members(self, context, step, parent, result):
+        completed = context["state"]["completed_steps"].get(parent.id, {})
+        by_date = defaultdict(list)
+        for row in completed.get("observations", []):
+            if row["type"] == "ranking":
+                by_date[row["date"]].append(row)
+        if not by_date:
+            result["gaps"].append("前置排名尚未取得可核验的榜单，无法确定榜内达标机构。")
+            return result
+        for day, members in by_date.items():
+            codes = [row["org_code"] for row in members]
+            at = date.fromisoformat(day)
+            payload = context["payload"].model_copy(update={
+                "date_selection": "exact", "start": at, "end": at, "dates": [at],
+            })
+            scoped = self._execute_step(
+                {**context, "payload": payload, "org_codes": codes},
+                step.model_copy(update={"ranking_scope_step": None}),
+            )
+            for observation in scoped["observations"]:
+                if observation["type"] == "filter":
+                    observation["ranking_step_id"] = parent.id
+                    name = context["bindings"][parent.metric_refs[0]]["name"]
+                    position = "前" if parent.position == "top" else "后"
+                    observation["text"] = (
+                        f"按{name}取{position}{parent.top_n}名作为筛选范围。{observation['text']}"
+                    )
+                    observation["fact_refs"] = list(dict.fromkeys(
+                        [*members[0]["comparison_fact_refs"], *observation["fact_refs"]]
+                    ))
+            for field in ("facts", "calculations", "observations", "tasks", "gaps", "notices",
+                          "fact_conflicts", "inquiry_issues"):
+                result[field].extend(scoped[field])
+        return result
+
     def _filter_units(self, step, context):
         metrics = context["bindings"]
         refs = {c.metric_ref for c in step.criteria if c.unit in {"元", "万元", "亿元", "万", "亿"}
@@ -1144,6 +1184,7 @@ class GeneralAnalysisService:
         observations: list[dict] = []
         rows, tasks, gaps = [], [], []
         fact_atoms: dict[str, dict] = {}
+        filter_inputs: dict[str, list[str]] = {}
         for step in state["completed_steps"].values():
             gaps.extend(step["gaps"])
             tasks.extend(step["tasks"])
@@ -1234,9 +1275,8 @@ class GeneralAnalysisService:
                         "step_ids": [step["step_id"]]}
                 if observation["type"] == "filter":
                     # 名单和家数依赖整个有效比较集合，未命中机构的事实也属于依据。
-                    atom.update(judgment_kind="filter", date=observation["date"],
-                                input_refs=[fact_atoms[fact_id]["ref"]
-                                            for fact_id in observation["fact_refs"]])
+                    atom.update(judgment_kind="filter", date=observation["date"])
+                    filter_inputs[ref] = observation["fact_refs"]
                 if observation["type"] == "ranking":
                     compared = set(observation["comparison_fact_refs"])
                     inputs = [item["ref"] for item in atoms
@@ -1245,6 +1285,11 @@ class GeneralAnalysisService:
                                 date=observation["date"], org_code=observation["org_code"],
                                 rank=observation.get("rank"), position=observation.get("position"))
                 atoms.append(atom)
+        # 重放后步骤字典的物理顺序可变，跨步骤筛选须待所有排名事实编好引用再链接。
+        for atom in atoms:
+            if atom["ref"] in filter_inputs:
+                atom["input_refs"] = [fact_atoms[fact_id]["ref"]
+                                      for fact_id in filter_inputs[atom["ref"]]]
         dispositions = []
         for requirement in payload.plan.requirements:
             related = [
@@ -1287,7 +1332,7 @@ class GeneralAnalysisService:
             ) if key in item}
             for item in state.get("coverage", {}).values() if item.get("request")
         ]
-        return {
+        evidence = {
             "kind": "analysis_evidence",
             "status": "succeeded",
             "delivery": "business_evidence_v1",
@@ -1367,6 +1412,8 @@ class GeneralAnalysisService:
                 f"已完成{len(rows)}条事实记录的查询，正在依据事实组织分析；请查看数据明细和缺口。"
             ),
         }
+
+        return _with_ranking_counts(evidence)
 
     def _refresh_evidence(self, actor, state, semantics, bindings):
         """复核原始查询快照后复用原证据生成器；不改写旧运行或重放历史计算。"""
@@ -1567,10 +1614,10 @@ class GeneralAnalysisService:
                 metric["code"]: metric["name"] for ref, metric in bindings.items()
                 if ref != metric["binding_ref"]
             })
-            return _project_current_metric_evidence(evidence, withdrawn)
-        if any(ref != metric["binding_ref"] for ref, metric in bindings.items()):
-            return self._refresh_evidence(actor, state, semantics, bindings)
-        return evidence
+            evidence = _project_current_metric_evidence(evidence, withdrawn)
+        elif any(ref != metric["binding_ref"] for ref, metric in bindings.items()):
+            evidence = self._refresh_evidence(actor, state, semantics, bindings)
+        return _with_ranking_counts(evidence)
 
     def run_status(self, actor, key, conversation_id):
         run_id = "analysis:" + digest({"actor": actor.user_id or actor.subject, "key": key})[:56]
@@ -1582,6 +1629,69 @@ class GeneralAnalysisService:
         if state["status"] == "completed":
             return {"status": "succeeded", "evidence": self.authorized_evidence(actor, run_id)}
         return {"status": state["status"], "run_ref": run_id}
+
+
+def _with_ranking_counts(evidence):
+    """用已签发排名的原始比较集合计算严格大小与同值家数，兼容历史回执。"""
+    rankings = [o for o in evidence.get("observations", []) if o["type"] == "ranking"
+                and o.get("metric") and o.get("comparison_fact_refs") and o.get("fact_refs")
+                and "higher_count" not in o]
+    if not rankings:
+        return evidence
+    atoms = {a["ref"]: a for a in evidence["evidence_items"]}
+    facts = {a["fact_id"]: a for a in atoms.values() if a.get("fact_id") and a["type"] == "fact"}
+    distributions: dict[
+        tuple[str, str, tuple[str, ...]], tuple[list[Decimal], set[str]] | None
+    ] = {}
+    counts = {}
+    for row in rankings:
+        key = (row["metric"], row["date"], tuple(row["comparison_fact_refs"]))
+        atom = atoms.get(row["ref"], {})
+        if key not in distributions:
+            metric, day, ids = key
+            group = [facts[i] for i in ids if i in facts]
+            # 旧记录只有在该日指标的查询完整且原值能逐行还原时才补签比较。
+            tasks = []
+            for task in evidence.get("tasks", []):
+                spec = task.get("request") or {}
+                period = spec.get("time") or {}
+                if (metric in spec.get("metric_codes", []) and
+                        (period.get("start") or "") <= day <= (period.get("end") or "") and
+                        (not period.get("dates") or day in period["dates"])):
+                    tasks.append(task)
+            target = set(evidence.get("org_codes", []))
+            requested = {org for t in tasks for org in t["request"].get("org_codes", [])}
+            if (target and target <= requested
+                    and all(t.get("status") == "succeeded" and t.get("truncated") is False
+                            for t in tasks)
+                    and len(group) == len(ids) == len({f["org_code"] for f in group})
+                    and all(f["metric_code"] == metric and f["date"] == day for f in group)):
+                try:
+                    values = [Decimal(f["value"]) for f in group]
+                except (InvalidOperation, ValueError, TypeError):
+                    values = []
+                if values and all(v.is_finite() for v in values):
+                    distributions[key] = sorted(values), {f["ref"] for f in group}
+            distributions.setdefault(key, None)
+        distribution = distributions[key]
+        if not distribution or len(row["fact_refs"]) != 1:
+            continue
+        values, refs = distribution
+        fact = facts.get(row["fact_refs"][0], {})
+        if (atom.get("judgment_kind") != "ranking" or set(atom.get("input_refs", [])) != refs
+                or fact.get("ref") not in refs or fact["org_code"] != row["org_code"]):
+            continue
+        value = Decimal(fact["value"])
+        lo, hi = bisect_left(values, value), bisect_right(values, value)
+        counts[row["ref"]] = {"higher_count": len(values) - hi, "lower_count": lo,
+                              "equal_count": hi - lo}
+    if not counts:
+        return evidence
+    return {**evidence, **{
+        field: [{**item, **counts[item["ref"]]} if item["ref"] in counts else item
+                for item in evidence[field]]
+        for field in ("observations", "evidence_items")
+    }}
 
 
 def _project_current_metric_evidence(evidence, withdrawn):

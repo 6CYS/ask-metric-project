@@ -150,7 +150,11 @@ def format_value(atom: dict, metric: dict, spec: ValueFormat | None) -> dict | N
             elif encoding == "ratio":
                 result = _display(value, 4, "", prefix="比值")
             else:
-                result = _display(value, 4, "", prefix="原值", notice="，比例口径待确认")
+                # 未确认编码只能交付实际源值；截取小数位后就不能再标为原值。
+                exact = format(value, "f")
+                notice = "，比例口径待确认"
+                result = {"display": "原值" + exact + notice, "value": exact, "unit": "原值",
+                          "rounded": False, "notice": notice, "encoding_unconfirmed": True}
         else:
             result = _display(value, 4, "")
         return {**result, "kind": kind}

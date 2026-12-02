@@ -147,7 +147,8 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
         if (!rankingOrder.has(ref)) rankingOrder.set(ref, rankingOrder.size);
       }
       return {ref: aliases.get(text(atom.ref)) ?? text(atom.ref),
-        ...pick(atom, ["judgment_kind", "display", "rank", "position", "org_code", "date", "step_ids"]),
+        ...pick(atom, ["judgment_kind", "display", "rank", "position", "org_code", "date", "step_ids",
+          "higher_count", "lower_count", "equal_count"]),
         ...(subject ? {metric_code: subject.metric_code} : {}),
         input_refs: (subject ? [text(subject.ref)] : refs).map(ref => aliases.get(ref) ?? ref)};
     });

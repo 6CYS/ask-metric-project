@@ -239,11 +239,12 @@ describe("调查模型紧凑证据视图", () => {
     atoms.push({ref: "r.c1", type: "calculation", metric_code: "M1", metric_name: "差额", org_code: "A", org_name: "机构A",
       date: "2026-07-31", unit: "元", value: "1", display: "1元", input_refs: ["r.f1", "r.f3"], calculation: {method: "difference"}},
     {ref: "r.j1", type: "observation", judgment_kind: "ranking", rank: 1, position: "top", display: "机构B排名首位",
-      input_refs: ["r.f1", "r.f3"], date: "2026-07-31", org_code: "B"},
+      input_refs: ["r.f1", "r.f3"], date: "2026-07-31", org_code: "B", higher_count: 0, lower_count: 1, equal_count: 1},
     {ref: "r.o1", type: "observation", display: "机构A，2026-07-31，测试金额为1.23亿元。"});
     source.observations = [{type: "value", text: "重复的逐值说明"}];
     const result = view(source);
-    expect(result.findings).toMatchObject([{ref: "e1.j1", input_refs: ["e1.v3"], metric_code: "M1", rank: 1, position: "top"}]);
+    expect(result.findings).toMatchObject([{ref: "e1.j1", input_refs: ["e1.v3"], metric_code: "M1", rank: 1,
+      position: "top", higher_count: 0, lower_count: 1, equal_count: 1}]);
     expect(result.calculations).toMatchObject([{ref: "e1.v4", input_refs: ["e1.v1", "e1.v3"], calculation: {method: "difference"}}]);
     expect(JSON.stringify(result)).not.toContain("重复的逐值说明");
   });

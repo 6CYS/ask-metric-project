@@ -920,6 +920,18 @@ describe("普通调查的事实回答出口", () => {
       run_refs: ["run-1"],
     });
   });
+  it("将历史榜单相对指定机构的严格比较家数交给报告核验", async () => {
+    const test = harness();
+    const evidence = source();
+    test.request.answerEvidence = () => Promise.resolve([{ref: "e1", evidence: {
+      ...evidence, evidence_items: [...evidence.evidence_items, {ref: "run-1.j1", type: "observation",
+        judgment_kind: "ranking", higher_count: 2, input_refs: evidence.evidence_items.map(atom => atom.ref)}],
+    }}]);
+    await runTool(createInquiryReportTool(), {body: "比这家机构高的有{{e1.j1|higher_count}}。"}, test.request);
+    expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({
+      summary: "比这家机构高的有{{run-1.j1|higher_count}}。",
+    });
+  });
 
   it("允许同一指标和机构不限定日期查覆盖，不把实际可用日期作为模型提交的事实", async () => {
     const test = harness();
@@ -2074,5 +2086,90 @@ describe("增量正文预览", () => {
     const error = new BackendApiError(403, "权限已变更", "FORBIDDEN");
     test.analysisReport.mockRejectedValueOnce(error);
     await expect(test.preview("甲行{{e1.v1}}。\n\n说明。", test.request)).rejects.toBe(error);
+  });
+});
+
+describe("普通取值按逐项格式交付", () => {
+  it.each(["raw", "ratio"])("%s 原值草稿携带未经核实的换算时，正式、预览与恢复都交由来源事实生成", async (kind) => {
+    const receipt = source();
+    Object.assign(receipt.evidence_items[0]!, { value_policy: "source_raw_v1" });
+    const test = harness([{ref: "e1", evidence: receipt}]);
+    const body = `指标原值为{{e1.v1|format=${kind}}}（即较上年同期下降约5.91%）。`;
+    await executeInquiryReport({body}, test.request);
+    await executeInquiryReport({body}, test.request, undefined, true);
+    test.analysisReport.mockResolvedValue({kind: "analysis_report_preview", status: "succeeded", preview_text: "原值。"});
+    await createInquiryReportPreview()(body, test.request, undefined, false);
+    for (const [payload] of test.analysisReport.mock.calls) {
+      expect(payload).toMatchObject({value_refs: ["run-1.f1"], value_formats: [{ref: "run-1.f1", kind}]});
+    }
+  });
+
+  it.each(["", "|signed"])("未知编码的正式增幅使用普通引用 %s 时仍交付精确原值", async (modifier) => {
+    const receipt = source();
+    Object.assign(receipt.metric_descriptors[0]!, {
+      value_basis: "较同期增幅", value_policy: "source_raw_v1", source_value_encoding: null,
+    });
+    const test = harness([{ref: "e1", evidence: receipt}]);
+    const body = `指标为{{e1.v1${modifier}}}。\n\n换算后下降5.91%。`;
+    await executeInquiryReport({body}, test.request);
+    await executeInquiryReport({body}, test.request, undefined, true);
+    test.analysisReport.mockResolvedValue({kind: "analysis_report_preview", status: "succeeded", preview_text: "原值。"});
+    await createInquiryReportPreview()(body, test.request, undefined, false);
+    for (const [payload] of test.analysisReport.mock.calls) {
+      expect(payload).toMatchObject({value_refs: ["run-1.f1"], value_formats: [{ref: "run-1.f1", kind: "ratio"}]});
+    }
+  });
+
+  it.each([
+    {value_basis: "较同期增幅", source_value_encoding: "ratio"},
+    {value_basis: "当日数", source_value_encoding: null},
+  ])("已知编码和普通金额保持原有正文", async (metadata) => {
+    const receipt = source();
+    Object.assign(receipt.metric_descriptors[0]!, {value_policy: "source_raw_v1", ...metadata});
+    const test = harness([{ref: "e1", evidence: receipt}]);
+    await executeInquiryReport({body: "指标为{{e1.v1}}。"}, test.request);
+    expect(test.analysisReport.mock.calls[0]![0]).not.toHaveProperty("value_refs");
+    expect(test.analysisReport.mock.calls[0]![0]).not.toHaveProperty("value_formats");
+  });
+
+  it("流式补充换算句时重新核验累计事实，不接上未证实的句子", async () => {
+    const receipt = source();
+    Object.assign(receipt.metric_descriptors[0]!, {value_policy: "source_raw_v1"});
+    const test = harness([{ref: "e1", evidence: receipt}]);
+    const preview = createInquiryReportPreview();
+    test.analysisReport.mockResolvedValue({
+      kind: "analysis_report_preview", status: "succeeded", preview_text: "甲行的指标原值为-0.0591469949。",
+      body_evidence: [{paragraph: 1, evidence_refs: ["run-1.f1"]}],
+    });
+    const body = "甲行原值{{e1.v1|format=raw}}。";
+    const first = await preview(body, test.request, undefined, false);
+    const second = await preview(body + "\n\n相当于下降约5.91%。", test.request, undefined, false);
+    expect(second).toBe(first);
+    expect(test.analysisReport.mock.calls[1]![0]).toMatchObject({
+      value_refs: ["run-1.f1"], summary: "甲行原值{{run-1.f1}}。\n\n相当于下降约5.91%。",
+    });
+  });
+
+  it("混合分析恢复保留经来源证实的原值，历史来源不支持的原值格式仍可恢复", async () => {
+    const receipt = source();
+    receipt.plan.steps[0]!.method = "ranking";
+    Object.assign(receipt.evidence_items[0]!, {value_policy: "source_raw_v1"});
+    const test = harness([{ref: "e1", evidence: receipt}]);
+    await executeInquiryReport({body: "原值{{e1.v1|format=raw}}。"}, test.request, undefined, true);
+    expect(test.analysisReport.mock.calls[0]![0]).toMatchObject({value_formats: [{ref: "run-1.f1", kind: "raw"}]});
+    expect(test.analysisReport.mock.calls[0]![0]).not.toHaveProperty("value_refs");
+    const historical = harness();
+    await executeInquiryReport({body: "原值{{e1.v1|format=raw}}。"}, historical.request, undefined, true);
+    expect(historical.analysisReport.mock.calls[0]![0]).not.toHaveProperty("value_formats");
+    expect(historical.analysisReport.mock.calls[0]![0]).not.toHaveProperty("value_refs");
+  });
+
+  it("同一报告中的排名判断仍按分析正文交付", async () => {
+    const receipt = source();
+    receipt.plan.steps[0]!.method = "ranking";
+    Object.assign(receipt.evidence_items[0]!, { value_policy: "source_raw_v1" });
+    const test = harness([{ref: "e1", evidence: receipt}]);
+    await executeInquiryReport({body: "原值{{e1.v1|format=raw}}，排名解读。"}, test.request);
+    expect(test.analysisReport.mock.calls[0]![0]).not.toHaveProperty("value_refs");
   });
 });

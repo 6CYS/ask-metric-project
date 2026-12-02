@@ -15,6 +15,7 @@ from ask_metric.application.analysis_filter_report import (
     companion_refs,
     filter_narrative,
     filter_report_sources,
+    ranking_filter_steps,
 )
 from ask_metric.application.analysis_report_view import (
     NarrativeCoverage,
@@ -46,6 +47,8 @@ from ask_metric.domain.value_formatting import ValueFormat, format_value, value_
 # 宿主每轮最多调查16次；每次最多100指标、按32项分批，最多产生4个运行。
 # 此处容纳既有调查预算内的完整来源，不增加调查次数。
 REPORT_SOURCE_LIMIT = 64
+RANK_COUNT_FIELDS = ("higher_count", "lower_count", "equal_count")
+REFERENCE_MODES = "|".join(("cite", "signed", "change", *RANK_COUNT_FIELDS))
 
 
 class ReportSection(BaseModel):
@@ -98,6 +101,7 @@ class AnalysisReportRequest(BaseModel):
     preview: bool = False
     explicit_comparison_values: bool = False
     value_formats: list[ValueFormat] = Field(default_factory=list, max_length=100)
+    value_refs: list[str] = Field(default_factory=list, max_length=300)
 
 
 def _presentation_plan(
@@ -274,7 +278,9 @@ def report_table_rows(text: str):
     header, previous, offset = None, None, 0
     for line in text.splitlines(keepends=True):
         borders = [
-            match.start() for match in re.finditer(r"(?<!\\)\|(?!(?:cite|signed|change)\}\})", line)
+            match.start() for match in re.finditer(
+                r"(?<!\\)\|(?!(?:" + REFERENCE_MODES + r")\}\})", line
+            )
         ]
         cells = []
         if borders:
@@ -481,7 +487,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         lost_focus = focus_changed and not remaining_focus
         request = request.model_copy(update={
             "fallback": True, "summary": "", "sections": [], "fact_bindings": [],
-            "calculation_refs": [], "value_formats": [],
+            "calculation_refs": [], "value_formats": [], "value_refs": [],
             "focus_refs": remaining_focus,
             "availability_requests": [],
         })
@@ -679,11 +685,12 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 "事实引用必须完整闭合且非空，请检查 {{...}} 格式。",
                 status_code=422,
             )
-        return [re.sub(r"\|(?:cite|change|signed)$", "", ref)
+        return [re.sub(r"\|(?:" + REFERENCE_MODES + ")$", "", ref)
                 for ref in re.findall(r"\{\{([^{}]+)\}\}", text)]
 
     # 名次沿用执行器的排序结果，不按报告文字重新排序；历史回执缺字段时不猜名次。
     rankings_by_fact: dict[str, list[dict]] = {}
+    ranking_judgments = set()
     for source in sources:
         source_atoms = {atom["ref"]: atom for atom in source["evidence_items"]}
         facts_by_id = {
@@ -721,6 +728,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             ):
                 continue
             rankings_by_fact.setdefault(fact["ref"], []).append(atom)
+            ranking_judgments.add(atom["ref"])
 
     for binding in request.fact_bindings:
         atom = atoms.get(binding.ref)
@@ -952,6 +960,12 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             if mode == "|cite":
                 return ""
             atom = atoms[match[1]]
+            field = mode[1:] if mode else None
+            if field in RANK_COUNT_FIELDS:
+                count = atom.get(field)
+                if match[1] not in ranking_judgments or type(count) is not int or count < 0:
+                    reject_number("该排名判断缺少已核验的比较家数")
+                return f"{count}家"
             display = presentations.get(match[1], {}).get("display", atom["display"])
             # “第{{名次引用}}位”是引用的排版包装，只去掉展示中的重复量词，不改变名次。
             presentation = presentations.get(match[1], {})
@@ -1003,7 +1017,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
 
         fragments = []
         cursor = 0
-        for match in re.finditer(r"\{\{([^{}]+?)(\|cite|\|signed|\|change)?\}\}", value_text):
+        for match in re.finditer(r"\{\{([^{}|]+)(\|(?:" + REFERENCE_MODES + r"))?\}\}", value_text):
             displayed_value = display_reference(match)
             fragments.extend((value_text[cursor:match.start()], displayed_value))
             cursor = match.end()
@@ -1021,7 +1035,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                             status_code=422,
                         )
                     continue
-                unit = shown.get("unit") or atoms[match[1]].get("unit")
+                unit = ("家" if match[2] and match[2][1:] in RANK_COUNT_FIELDS
+                        else shown.get("unit") or atoms[match[1]].get("unit"))
                 if not unit and (quantity := parse_quantity(atoms[match[1]]["display"])):
                     unit = quantity.unit
                 # 引用已自带的单位只消费紧跟该引用的重复单位，不改动其他文字。
@@ -1063,15 +1078,34 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     summary_refs.update(used)
                     body_evidence.append({"paragraph": len(body), "evidence_refs": sorted(used)})
 
+    value_refs = list(dict.fromkeys(request.value_refs))
+    if value_refs:
+        selected = set(value_refs)
+        if (request.sections or request.calculation_refs
+                or any(source.get("topic_execution") or source["plan"].get("inquiry")
+                       or any(step["method"] != "observe" for step in source["plan"]["steps"])
+                       for source in (coverage_sources or sources))
+                or not any(spec.kind in {"raw", "ratio"} and spec.ref in selected for spec in request.value_formats)
+                or any(spec.ref not in selected for spec in request.value_formats)
+                or (not request.fallback and selected != set(prose_refs(request.summary)))
+                or (request.fallback and not selected <= set(request.focus_refs))):
+            raise ApplicationError(
+                "ANALYSIS_REPORT_REFERENCE", "取值清单须对应本次普通查询所选的原值及其他数值。", status_code=422
+            )
+
     # 没有可用事实且存在冲突或取数异常时，按原始任务区分已查空和未完成。
     if filter_sources and not (empty_inquiry and (has_fact_conflicts or execution_uncertain)):
         paragraphs = []
         sections = []
         filter_views = []
         included_filter_coordinates = set()
+        ranking_filter_refs = set()
         for source in filter_sources:
             detail, rows = filter_narrative(source, presentations)
             filter_views.append({**source, "rows": rows})
+            scope_steps = ranking_filter_steps(source)
+            ranking_filter_refs.update(a["ref"] for a in source["evidence_items"]
+                                       if scope_steps.intersection(a.get("step_ids", [])))
             included_filter_coordinates.update(
                 (row["metric_code"], row["org_code"], row["stat_date"]) for row in rows
             )
@@ -1091,7 +1125,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         for text in [request.summary, *(s.text for s in request.sections)]:
             for ref in re.findall(r"\{\{([^{}|]+)\}\}", text):
                 atom = atoms[ref]
-                if atom["type"] == "fact" and (
+                # 比较集合和阈值核验都包含未入选者；另有取值子问时由独立步骤交付。
+                if atom["type"] == "fact" and ref not in ranking_filter_refs and (
                     atom["metric_code"], atom["org_code"], atom["date"]
                 ) not in included_filter_coordinates:
                     selected.add(ref)
@@ -1124,6 +1159,32 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 supplemental[0]["text"] = "补充取值\n" + supplemental[0]["text"]
             append_factual_paragraphs(paragraphs, supplemental)
         summary = "\n\n".join(paragraphs)
+    elif value_refs and not empty_inquiry and any(
+        presentations.get(ref, {}).get("kind") == "raw" or presentations.get(ref, {}).get("encoding_unconfirmed")
+        for ref in value_refs
+    ):
+        paragraphs = []
+        described = set()
+        for ref in value_refs:
+            atom = atoms.get(ref, {})
+            if atom.get("type") != "fact" or atom.get("value") is None:
+                raise ApplicationError(
+                    "ANALYSIS_REPORT_REFERENCE", "取值展示须引用已核验的来源事实。", status_code=422
+                )
+            metric = metrics[atom["metric_code"]]
+            raw = presentations.get(ref, {}).get("kind") == "raw"
+            label = "原值为" if raw else "为"
+            text = f"{atom['date']}，{atom['org_name']}的{metric['name']}{label}" + "{{" + ref + "|signed}}。"
+            append_factual_paragraphs(paragraphs, [{"text": text, "evidence_refs": [ref]}])
+            if (raw or presentations.get(ref, {}).get("encoding_unconfirmed")) and metric["code"] not in described:
+                # 定义与业务说明随签发的目录返回，同一指标跨期、跨机构时只说明一次。
+                notes = dict.fromkeys(" ".join(note.split()).rstrip("。") for note in (
+                    metric.get("description"), metric.get("explanation")
+                ) if note and note.strip())
+                if notes:
+                    paragraphs[-1] += "指标口径：" + "。".join(notes) + "。"
+                described.add(metric["code"])
+        summary, sections = "\n\n".join(paragraphs), []
     elif request.fallback or empty_inquiry:
         # 重写仍失败时只从已授权事实重建；不能拼接草稿残句改变原来的指代和因果。
         if empty_inquiry:
@@ -1321,7 +1382,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 "sections": titles,
             }
         )
-    rows = report_rows(filter_views if filter_views is not None else sources, presentations)
+    rows = report_rows(filter_views if filter_views is not None else sources,
+                       presentations, rankings_by_fact)
     metric_names = {code: item.name for code, item in semantics.items.items()}
     gaps = list(
         dict.fromkeys(
@@ -1506,7 +1568,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         "analysis_date": max(dates) if dates else None,
         "rows": rows,
         "row_count": len(rows),
-        "columns": first["columns"],
+        "columns": list(dict.fromkeys([*first["columns"], "rank"]))
+        if any("rank" in row for row in rows) else first["columns"],
         "gaps": gaps,
         "report": {
             "summary": summary,

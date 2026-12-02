@@ -85,7 +85,7 @@ def evidence(comparison="3", personal_comparison=None):
 
 def report(
     body, *, source=None, sections=None, fallback=False, organizations=(), bindings=None,
-    explicit_comparison_values=False, value_formats=(),
+    explicit_comparison_values=False, value_formats=(), value_refs=(), focus_refs=(),
 ):
     source = source or evidence()
     semantics = SimpleNamespace(
@@ -113,6 +113,7 @@ def report(
             fallback=fallback,
             explicit_comparison_values=explicit_comparison_values,
             value_formats=list(value_formats),
+            value_refs=list(value_refs), focus_refs=list(focus_refs),
         ),
     )
 
@@ -625,3 +626,84 @@ def test_raw_amount_accepts_its_proven_source_scale_only():
     with pytest.raises(ApplicationError) as caught:
         report("原值{{total}}万元。", **options)
     assert caught.value.code == "ANALYSIS_REPORT_FORMAT"
+
+
+@pytest.mark.parametrize("tail", ["（即较上年同期下降约5.91%）。", "。\n\n换算后为5.91%。"])
+@pytest.mark.parametrize("kind", ["raw", "ratio"])
+def test_source_values_render_the_selected_observations_without_unproven_conversions(tail, kind):
+    source = evidence("-0.0591469949")
+    ref = "total_mom"
+    fact = next(atom for atom in source["evidence_items"] if atom["ref"] == ref)
+    fact.update(value_policy="source_raw_v1", unit=None, display="-0.0591469949",
+                metric_name="营业收入金额较同期增幅")
+    ratio = next(item for item in source["metric_descriptors"] if item["code"] == ref)
+    ratio.update(value_policy="source_raw_v1", value_basis="较同期增幅", name="营业收入金额较同期增幅")
+    metrics = {item["code"]: item for item in source["metric_descriptors"]}
+    metrics["total"]["unit"] = "元"
+    metrics["personal"].update(unit="%", quantity_kind="ratio", value_encoding="percent", name="个人存款占比")
+    share = next(atom for atom in source["evidence_items"] if atom["ref"] == "personal")
+    share.update(metric_name="个人存款占比", display="60%", unit="%", value_encoding="percent")
+    refs = [ref, "total", "personal"]
+    result = report(
+        "指标原值为{{total_mom}}" + tail + " 同时查询存款{{total}}、占比{{personal}}。", source=source,
+        value_formats=[{"ref": ref, "kind": kind}, {"ref": "total", "kind": "money"},
+                       {"ref": "personal", "kind": "ratio"}], value_refs=refs,
+    )
+    summary = result["report"]["summary"]
+    assert "-0.0591469949" in summary and "5.91%" not in summary
+    assert "0.01万元" in summary and "60%" in summary and "测试机构" in summary and "2026-08-27" in summary
+    assert [paragraph["evidence_refs"] for paragraph in result["report"]["body_evidence"]] == [[r] for r in refs]
+
+
+def test_source_values_preserve_raw_format_in_recovery():
+    source = evidence("-0.0591469949")
+    fact = next(atom for atom in source["evidence_items"] if atom["ref"] == "total_mom")
+    fact.update(value_policy="source_raw_v1", display="-0.0591469949")
+    result = report("", fallback=True, source=source, value_refs=["total_mom"], focus_refs=["total_mom"],
+                    value_formats=[{"ref": "total_mom", "kind": "raw"}])
+    assert "-0.0591469949" in result["report"]["summary"]
+    assert result["report"]["body_evidence"] == [{"paragraph": 1, "evidence_refs": ["total_mom"]}]
+
+
+def test_observed_raw_value_and_business_meaning_use_signed_catalog_metadata():
+    source = evidence("-0.0591469949")
+    metric = next(item for item in source["metric_descriptors"] if item["code"] == "total_mom")
+    fact = next(item for item in source["evidence_items"] if item["ref"] == "total_mom")
+    metric.update(value_policy="source_raw_v1", description="按同一统计范围比较两个时点的余额。",
+                  explanation="用于观察两期余额的变化。")
+    fact.update(value_policy="source_raw_v1")
+    result = report("指标原值{{total_mom}}。请结合目录口径理解其经营含义。", source=source,
+                    value_formats=[{"ref": "total_mom", "kind": "raw"}], value_refs=["total_mom"])
+    assert "-0.0591469949" in result["public_answer"]
+    assert metric["description"] in result["public_answer"] and metric["explanation"] in result["public_answer"]
+
+
+@pytest.mark.parametrize("mismatch", ["refs", "sections", "analysis", "raw"])
+def test_source_values_cannot_hide_a_selected_source_or_an_independent_analysis(mismatch):
+    source = evidence("-0.0591469949")
+    fact = next(item for item in source["evidence_items"] if item["ref"] == "total_mom")
+    fact["value_policy"] = "source_raw_v1"
+    formats = [{"ref": "total_mom", "kind": "raw"}] if mismatch != "raw" else []
+    body = "{{total_mom}}" + ("，{{personal}}" if mismatch == "refs" else "")
+    sections = [{"title": "另一项", "text": "{{personal}}", "evidence_refs": ["personal"]}] if mismatch == "sections" else []
+    if mismatch == "analysis":
+        source["plan"]["steps"][0]["method"] = "compare"
+    with pytest.raises(ApplicationError) as caught:
+        report(body, source=source, sections=sections, value_formats=formats, value_refs=["total_mom"])
+    assert caught.value.code == "ANALYSIS_REPORT_REFERENCE"
+
+
+@pytest.mark.parametrize(("encoding", "expected"), [
+    (None, "原值-0.0591469949，比例口径待确认"), ("ratio", "比值-0.0591"), ("percent", "-0.06%"),
+])
+def test_unconfirmed_ratio_precision_is_preserved_in_normal_narrative_and_known_formats(encoding, expected):
+    source = evidence("-0.0591469949")
+    metric = next(item for item in source["metric_descriptors"] if item["code"] == "total_mom")
+    metric.update(value_policy="source_raw_v1", source_value_encoding=encoding)
+    fact = next(item for item in source["evidence_items"] if item["ref"] == "total_mom")
+    fact["value_policy"] = "source_raw_v1"
+    result = report("结果为{{total_mom|signed}}。", source=source,
+                    value_formats=[{"ref": "total_mom", "kind": "ratio"}])
+    assert expected in result["report"]["summary"]
+    if encoding is None:
+        assert result["value_presentations"]["total_mom"]["rounded"] is False

@@ -16,14 +16,27 @@ def filter_report_sources(sources: list[dict]) -> list[dict]:
             if any(step["method"] == "filter" for step in source["plan"]["steps"])]
 
 
+def ranking_filter_steps(source: dict) -> set[str]:
+    """榜内筛选及仅为这些子问提供候选名单的排名步骤。"""
+    steps = source["plan"]["steps"]
+    children = [step for step in steps if step.get("ranking_scope_step")]
+    requirements: dict[str, set[str]] = {}
+    for child in children:
+        requirements.setdefault(child["ranking_scope_step"], set()).update(child["answers"])
+    providers = {step["id"] for step in steps
+                 if step["id"] in requirements and set(step["answers"]) <= requirements[step["id"]]}
+    return providers | {child["id"] for child in children}
+
+
 def companion_refs(source: dict) -> tuple[set[str], set[str], list[str]]:
     """按实际执行步骤取并列子问的事实、计算和判断，跨步骤共用事实仍保留引用。"""
     facts_and_calculations: set[str] = set()
     judgments: set[str] = set()
     gaps = []
+    scope_steps = ranking_filter_steps(source)
     for step in source["plan"]["steps"]:
         method = step["method"]
-        if method == "filter":
+        if method == "filter" or step["id"] in scope_steps:
             continue
         codes = {m["code"] for m in source["metric_descriptors"]
                  if m["binding_ref"] in step["metric_refs"]}
@@ -50,12 +63,15 @@ def filter_narrative(
     paragraphs: list[NarrativeParagraph] = []
     detail_rows: dict[str, dict] = {}
     metrics = {m["binding_ref"]: m for m in source["metric_descriptors"]}
+    metric_names = {m["code"]: m["name"] for m in metrics.values()}
     names = dict(zip(source["org_codes"], source["org_names"], strict=True))
     facts = {
         (a["date"], a["org_code"], a["metric_code"]): a
         for a in source["evidence_items"]
         if a["type"] == "fact"
     }
+    ranks = {(o["step_id"], o["date"], o["org_code"]): o for o in source["observations"]
+             if o["type"] == "ranking"}
     for observation in source["observations"]:
         if observation["type"] != "filter":
             continue
@@ -63,11 +79,17 @@ def filter_narrative(
         paragraphs.append({"text": observation["text"], "evidence_refs": [observation["ref"]]})
         if not observation["matched_org_codes"]:
             continue
-        columns = {}
+        columns: dict[str, tuple[str, str, Decimal | None]] = {}
         for raw in observation["criteria"]:
             criterion = FilterCriterion.model_validate(raw)
             metric = metrics[criterion.metric_ref]
             if metric["code"] not in columns:
+                if criterion.basis == "sign":
+                    label = metric["name"]
+                    if metric.get("value_policy") == "source_raw_v1":
+                        label += "（原值）"
+                    columns[metric["code"]] = (label, "", None)
+                    continue
                 # 比较和展示共用同一单位协议，按用户阈值单位还原未舍入值。
                 # 旧版已签发的金额筛选按元比较，新回执使用执行时冻结的源单位。
                 source_units = observation.get("source_units")
@@ -81,22 +103,44 @@ def filter_narrative(
                         "ANALYSIS_REPORT_REFERENCE", "指标单位已变更，请重新筛选。", status_code=422
                     )
                 columns[metric["code"]] = (metric["name"], criterion.unit, scale)
-        table = [["机构", *(name for name, _, _ in columns.values())]]
+        rank_step = observation.get("ranking_step_id")
+        rank_headers = []
+        if rank_step:
+            first = ranks[rank_step, day, observation["matched_org_codes"][0]]
+            rank_fact = facts[day, first["org_code"], first["metric"]]
+            rank_name = metric_names[rank_fact["metric_code"]]
+            if rank_fact.get("value_policy") == "source_raw_v1":
+                rank_name += "（原值）"
+            rank_headers = ["原排名", rank_name]
+        table = [["机构", *rank_headers, *(name for name, _, _ in columns.values())]]
         refs = [observation["ref"]]
         for org in observation["matched_org_codes"]:
             cells = [names[org]]
-            for code, (metric_name, unit, scale) in columns.items():
+            row_facts = []
+            if rank_step:
+                ranked = ranks[rank_step, day, org]
+                rank_fact = facts[day, org, ranked["metric"]]
+                cells.extend([str(ranked["rank"]), rank_fact["display"]])
+                refs.append(ranked["ref"])
+                row_facts.append(rank_fact)
+            for code, (_, unit, scale) in columns.items():
                 fact = facts[day, org, code]
+                row_facts.append(fact)
+                if scale is None:
+                    cells.append(fact["display"])
+                    continue
                 value = Decimal(fact["value"])
                 with localcontext() as ctx:
                     ctx.prec = max(64, len(value.as_tuple().digits) + 16)
                     number = format(value / scale, ",f")
                 number = number.rstrip("0").rstrip(".") if "." in number else number
                 cells.append(number + unit)
+            for fact in row_facts:
                 refs.append(fact["ref"])
                 detail = {
-                    "org_code": org, "org_name": names[org], "metric_code": code,
-                    "metric_name": metric_name, "stat_date": day, "metric_value": fact["display"],
+                    "org_code": org, "org_name": names[org], "metric_code": fact["metric_code"],
+                    "metric_name": metric_names[fact["metric_code"]], "stat_date": day,
+                    "metric_value": fact["display"],
                     "value_role": "分析时点",
                 }
                 presentation = presentations.get(fact["ref"])

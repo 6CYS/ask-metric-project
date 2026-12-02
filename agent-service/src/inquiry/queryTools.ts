@@ -144,6 +144,8 @@ const queryParameters = Type.Object(
       Type.Array(Type.Integer({minimum: 1, maximum: 12}), {minItems: 1, maxItems: 12, uniqueItems: true}),
       {minItems: 1, maxItems: 12, description: "一次回答多个筛选子问时，每组列出属于该子问的criteria序号（从1开始）。每个条件恰好列一次；每组独立计算一份名单和家数。单一交集可省略，沿用父目标时默认保持已执行分组。"},
     )),
+    rank_by: Type.Optional(Type.String({minLength: 1, description:
+      "仅用于先排名再筛选。引用metric_refs中的排名指标，配合top_n和position限定候选名单；criteria只填写名单内需要核验的条件。筛选保留原排名，不补位。"})),
     comparisons: Type.Optional(
       Type.Array(Type.Union([Type.Literal("mom"), Type.Literal("yoy"), Type.Literal("ytd")]), {
         minItems: 1,
@@ -570,6 +572,7 @@ function queryIdentity(
         method: input.method,
         comparisons: [...(input.comparisons ?? [])].sort(),
         ...(input.method === "filter" ? { criteria: input.criteria } : {}),
+        ...(input.rank_by ? {rank_by: input.rank_by, rank_limit: input.top_n, rank_position: input.position ?? "top"} : {}),
         ...(independentFilterSteps ? {filter_groups: independentFilterSteps.map(step => step.criteria)} : {}),
         position: input.method === "ranking" ? (input.position ?? "top") : null,
         top_n: input.method === "ranking" ? rankingLimit(input, orgs) : null,
@@ -933,6 +936,13 @@ function acceptedQueryTarget(
   return target;
 }
 
+async function currentCatalogMetric(request: AskMetricRequestContext, code: string, signal?: AbortSignal) {
+  const catalog = await request.backend.analysisCatalog(code, 1, 30, {signal});
+  const items = records(catalog.items).filter((item): item is Record<string, unknown> & {binding_ref: string} =>
+    item.code === code && item.match_type !== "semantic" && typeof item.binding_ref === "string" && !!item.binding_ref.trim());
+  return items.length === 1 ? items[0] : undefined;
+}
+
 async function acceptedMetricRefs(
   request: AskMetricRequestContext,
   target: InquiryAcceptedTarget,
@@ -956,27 +966,14 @@ async function acceptedMetricRefs(
     matches.push(
       ...(await Promise.all(
         group.map(async (code) => {
-          let catalog;
           try {
-            catalog = await request.backend.analysisCatalog(code, 1, 30, { signal });
+            return await currentCatalogMetric(request, code, signal);
           } catch (cause) {
             if (signal?.aborted || !(cause instanceof BackendApiError) || cause.status < 500)
               throw cause;
             serviceErrors.set(code, cause);
             return undefined;
           }
-          const items = Array.isArray(catalog.items)
-            ? catalog.items
-                .map(record)
-                .filter(
-                  (item) =>
-                    item.code === code &&
-                    item.match_type !== "semantic" &&
-                    typeof item.binding_ref === "string" &&
-                    item.binding_ref.trim(),
-                )
-            : [];
-          return items.length === 1 ? items[0] : undefined;
         }),
       )),
     );
@@ -1554,6 +1551,43 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                 { target_ref: target.targetRef, method: "ranking" },
               );
           }
+          const baseline = request.inquiryTargetContext?.baseline;
+          const prior = input.method === "filter" && baseline && queryConditions?.parentRef === baseline.ref
+            ? [...receipts].reverse().find(source => {
+                const origin = inquirySourceContext(source);
+                return origin.inquiry_target_snapshot?.ref === baseline.ref && !origin.inquiry_scope_role
+                  && JSON.stringify(origin.inquiry_date) === JSON.stringify(baseline.time)
+                  && JSON.stringify([...(origin.inquiry_scope?.codes ?? [])].sort()) === JSON.stringify([...baseline.organizations.codes].sort())
+                  && source.plan.steps.some(step => step.method === "filter");
+              })
+            : undefined;
+          const preserve = !!baseline && queryConditions?.topic === baseline.topic;
+          const filterSteps = prior?.plan.steps.filter(step => step.method === "filter") ?? [];
+          let previous = filterSteps.flatMap(step => step.criteria?.length ? [step.criteria] : []);
+          const rankScopes = new Set(filterSteps.map(step => step.ranking_scope_step));
+          if (preserve && prior && filterSteps.some(step => step.ranking_scope_step)) {
+            const ranking = prior.plan.steps.find(step => step.method === "ranking" && rankScopes.has(step.id));
+            const metric = prior.metric_descriptors.find(item => item.binding_ref === ranking?.metric_refs[0]);
+            if (rankScopes.size !== 1 || ranking?.metric_refs.length !== 1 || !metric || !ranking.top_n || !ranking.position)
+              return error("ANALYSIS_FILTER_SOURCE_REQUIRED", "上次各筛选的排名范围未能唯一确认，请按子问明确排名指标、方向及名额后更新目标。", undefined, ["target_change"]);
+            const code = metric.code, aliases = catalogBindingState(request);
+            const isRankingMetric = (ref: string) => ref === code || aliases[ref] === metric.binding_ref
+              || (!!aliases[`code:${code}`] && aliases[ref] === aliases[`code:${code}`]);
+            if ((input.rank_by && !isRankingMetric(input.rank_by)) || (input.top_n && input.top_n !== ranking.top_n)
+                || (input.position && input.position !== ranking.position))
+              return error("ANALYSIS_FILTER_SOURCE_REQUIRED", "继承的排名范围与本次参数不同。若用户修改了榜单，请用target_change.update更新主题。", {rank_by: code, position: ranking.position, top_n: ranking.top_n}, ["target_change", "rank_by", "position", "top_n"]);
+            const currentMetric = await currentCatalogMetric(request, code, context.abortSignal);
+            if (!currentMetric)
+              return error("ANALYSIS_BINDING_INVALID", "当前目录无法核实原榜单的排名指标，请重新检索该正式指标后继续。", {metric_code: code}, ["rank_by", "metric_refs"]);
+            catalogBindingView(request, currentMetric);
+            previous = previous.map(group => group.map(c => c.metric_ref === metric.binding_ref
+              ? {...c, metric_ref: currentMetric.binding_ref} : c));
+            const metricRefs = input.metric_refs.map(ref => isRankingMetric(ref) ? code : ref);
+            if (!metricRefs.includes(code)) metricRefs.push(code);
+            input = {...input, metric_refs: metricRefs, rank_by: code, position: ranking.position, top_n: ranking.top_n,
+              ...(input.criteria ? {criteria: input.criteria.map(c =>
+                isRankingMetric(c.metric_ref) ? {...c, metric_ref: code} : c)} : {})};
+          }
           const bindings = catalogBindingState(request);
           const resolvedRefs = input.metric_refs.map(
             (ref) => bindings[ref] ?? bindings[`code:${ref}`],
@@ -1575,6 +1609,8 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               ["metric_refs"],
               { validation_stage: "binding_duplicates" },
             );
+          if (input.rank_by !== undefined && (input.method !== "filter" || !input.top_n))
+            return error("ANALYSIS_METHOD_INVALID", "排名后筛选需要filter、排名指标rank_by和明确的榜单长度top_n。", undefined, ["method", "rank_by", "top_n"]);
           if (input.method === "filter") {
             if (refs.length > STEP_METRIC_LIMIT)
               return error("ANALYSIS_METHOD_BATCH_UNSUPPORTED", "所有筛选指标和条件须在同一步中执行，不能拆分求交集。");
@@ -1585,8 +1621,16 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                 return error("ANALYSIS_BINDING_INVALID", "筛选条件必须引用本次查询所选的正式指标。", undefined, ["criteria", "metric_refs"]);
               criteria.push({metric_ref: binding, operator: criterion.operator, value: criterion.value, unit: canonicalFilterUnit(criterion.unit), ...(criterion.source ? {source: criterion.source} : {})});
             }
-            if (new Set(criteria.map(item => item.metric_ref)).size !== refs.length)
-              return error("ANALYSIS_METHOD_INVALID", "每一个筛选指标都需指定阈值、比较符和单位。", undefined, ["criteria", "metric_refs"]);
+            const selected = new Set(criteria.map(item => item.metric_ref));
+            if (input.rank_by) {
+              const rankingMetric = bindings[input.rank_by] ?? bindings[`code:${input.rank_by}`];
+              if (!rankingMetric || !refs.includes(rankingMetric))
+                return error("ANALYSIS_BINDING_INVALID", "排名指标须属于本次查询选定的正式指标。", undefined, ["rank_by", "metric_refs"]);
+              input = {...input, rank_by: rankingMetric};
+              selected.add(rankingMetric);
+            }
+            if (!criteria.length || selected.size !== refs.length)
+              return error("ANALYSIS_METHOD_INVALID", "每个筛选指标都需有门槛。若另一个指标用于先排出候选名单，请用rank_by和top_n声明该榜单。", undefined, ["criteria", "metric_refs", "rank_by"]);
             // AND 的次序不影响语义；正式绑定、阈值、单位及开闭边界共同决定复用身份。
             input = {...input, criteria};
           } else if (input.criteria !== undefined || input.filter_groups !== undefined) {
@@ -1788,22 +1832,9 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
             return error("ANALYSIS_DATE_AMBIGUOUS", "当前统计期间未确定，不能改为默认最新日期。");
           let independentFilters: Pick<AnalysisPlan, "requirements" | "steps"> | undefined;
           if (input.method === "filter" && input.criteria) {
-            const baseline = request.inquiryTargetContext?.baseline;
-            const prior = baseline && queryConditions?.parentRef === baseline.ref
-              ? [...receipts].reverse().find(source => {
-                  const origin = inquirySourceContext(source);
-                  return origin.inquiry_target_snapshot?.ref === baseline.ref && !origin.inquiry_scope_role
-                    && JSON.stringify(origin.inquiry_date) === JSON.stringify(baseline.time)
-                    && JSON.stringify([...(origin.inquiry_scope?.codes ?? [])].sort()) === JSON.stringify([...baseline.organizations.codes].sort())
-                    && source.plan.steps.some(step => step.method === "filter");
-                })
-              : undefined;
-            const previous = prior?.plan.steps.filter(step => step.method === "filter" && step.criteria?.length)
-              .map(step => step.criteria!) ?? [];
             const names = new Map(analysisCandidates(request).map(candidate =>
               [bindings[candidate.binding_ref] ?? candidate.binding_ref,
                 [candidate.name, candidate.base_name ?? "", ...(candidate.aliases ?? [])]] as const));
-            const preserve = !!baseline && queryConditions?.topic === baseline.topic;
             const comparisonMetrics = new Set(analysisCandidates(request)
               .filter(metric => {
                 const role = metric.analysis_hint?.comparison_role;
@@ -1822,19 +1853,26 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               return error("ANALYSIS_FILTER_SOURCE_REQUIRED", "请在同一次筛选中覆盖该目标的全部条件，逐项核对正式指标、阈值、单位及比较方向。缺少正式指标时先检索，沿用条件请核对上次已查询的范围。", undefined, ["criteria"]);
             // 分组序号按原参数顺序解释。执行请求与复用键只保存核验后的正式条件。
             input = {...input, criteria: filterGroups.flat().sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))};
-            if (filterGroups.length > 1) {
+            if (filterGroups.length > 1 || input.rank_by) {
+              if (input.rank_by && filterGroups.length > 11)
+                return error("ANALYSIS_METHOD_BATCH_UNSUPPORTED", "一个计划最多12步，请按独立结果分批提交排名及后续筛选。");
               const symbols = {gt: ">", gte: "≥", lt: "<", lte: "≤"} as const;
               const subquestions = filterGroups.map((group, index) => ({
                 id: `q${index + 1}`,
                 question: group.map(c => `${names.get(c.metric_ref)?.[0] ?? c.metric_ref}${symbols[c.operator]}${c.value}${c.unit}`).join("且") + "的机构名单及家数",
               }));
               const individualRequirements = subquestions.length <= PLAN_REQUIREMENT_LIMIT;
-              const requirements = individualRequirements ? subquestions : [{id: "q1", question: question.slice(0, 8000)}];
+              const requirements = individualRequirements && subquestions.length > 1 ? subquestions : [{id: "q1", question: question.slice(0, 8000)}];
               independentFilters = {requirements, steps: filterGroups.map((group, index) => ({
                 id: `s${index + 1}`, method: "filter", metric_refs: [...new Set(group.map(c => c.metric_ref))].sort(),
                 criteria: group, answers: [individualRequirements ? subquestions[index]!.id : "q1"],
                 rationale: subquestions[index]!.question.slice(0, 500),
+                ...(input.rank_by ? {depends_on: ["rank"], ranking_scope_step: "rank"} : {}),
               }))};
+              if (input.rank_by)
+                independentFilters.steps.unshift({id: "rank", method: "ranking", metric_refs: [input.rank_by],
+                  position: input.position ?? "top", top_n: rankingLimit(input, orgs), answers: requirements.map(item => item.id),
+                  rationale: "按指定排名确定各组筛选使用的候选机构。"});
             }
           }
           const matchingScope = current.filter(item => (item.evidence as InquiryEvidence).unresolved_org_notice === scopeGap);

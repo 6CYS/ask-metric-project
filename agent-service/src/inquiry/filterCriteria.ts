@@ -250,6 +250,14 @@ export function planFilterCriteria(
   comparisonMetrics: ReadonlySet<string> = new Set(),
 ): AnalysisCriterion[][] | undefined {
   const previous = previousGroups.flat();
+  criteria = criteria.map(c => {
+    if (c.source?.kind === "inherit" || (!c.source && c.unit === "原值")) {
+      const inherited = previous.find(old => old.basis === "sign" && old.metric_ref === c.metric_ref &&
+        old.operator === c.operator && old.value === c.value);
+      if (inherited) return {...c, ...inherited};
+    }
+    return c;
+  });
   const previousKeys = new Set(previous.map(criterionKey));
   const distinctCount = (items: AnalysisCriterion[], ref: string) =>
     new Set(items.filter(item => item.metric_ref === ref).map(criterionKey)).size;
@@ -362,8 +370,11 @@ export function planFilterCriteria(
       !group.some(other => other.metric_ref === c.metric_ref && valueKey(other) === t.pairedKey &&
         other.operator === (t.operator === "gte" ? "lte" : "gte"))))) return undefined;
   }
-  return result.map(group => group.map(({metric_ref, operator, value, unit}) =>
-    ({metric_ref, operator, value, unit})));
+  return result.map(group => group.map(({metric_ref, operator, value, unit, basis, source}) => {
+    if (basis === "sign" || source?.kind === "positive_change" || source?.kind === "negative_change")
+      return {metric_ref, operator, value, unit: "原值", basis: "sign"};
+    return {metric_ref, operator, value, unit};
+  }));
 }
 
 export function filterCriteriaGrounded(

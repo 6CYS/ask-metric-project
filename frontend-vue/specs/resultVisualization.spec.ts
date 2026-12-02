@@ -75,6 +75,17 @@ describe("按真实结果选择图表", () => {
 })
 
 describe("图表默认交付", () => {
+  it("排名明细显示签发的后序方向，常规名次沿用数字", async () => {
+    const input = response()
+    input.result = { type: "metric_query", table: { columns: ["rank"], rows: [
+      { rank: 1, rank_position: "bottom" }, { rank: 2, rank_position: "top" }, { rank: 3 },
+    ] } }
+    const html = await renderToString(createSSRApp(ChatResultContent, { response: input }))
+    expect(html).toContain(">后序第1位<")
+    expect(html).toContain(">2<")
+    expect(html).toContain(">3<")
+  })
+
   it("跨页同名机构在明细中显示各自编码，唯一机构和重复观测保留原名", async () => {
     const data = [
       { org_name: "同名行", org_code: "o1" }, { org_name: "唯一行", org_code: "o3" },

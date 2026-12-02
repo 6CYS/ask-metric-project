@@ -208,9 +208,9 @@ async function prepareInquiryReport(
       ...analysisEvidenceAliases(item.ref, item.evidence.evidence_items ?? []),
     ]),
   );
-  const known = new Set(
+  const known = new Map(
     sourcesWithCalculations.flatMap(
-      (item) => item.evidence.evidence_items?.map((atom) => atom.ref) ?? [],
+      (item) => item.evidence.evidence_items?.map((atom) => [atom.ref, atom] as const) ?? [],
     ),
   );
   const rawRef = (ref: string) => aliases.get(ref) ?? ref;
@@ -298,14 +298,47 @@ async function prepareInquiryReport(
     date: string;
   }> = [];
   const valueFormats: Array<{ref: string; kind: string; unit?: string}> = [];
+  let usesAnalysisModifier = false;
   const summary = narrative.summary.replace(/\{\{([^{}]+)\}\}/gu, (_full, value: string) => {
     const { ref, citation, binding, format, comparison } = parseNarrativeReference(value);
+    if (comparison && comparison !== "signed") usesAnalysisModifier = true;
     if (binding) factBindings.push({ ...binding, ref: rawRef(ref) });
     if (format && !valueFormats.some(item => item.ref === rawRef(ref)
       && item.kind === format.kind && item.unit === format.unit)) valueFormats.push({ref: rawRef(ref), ...format});
     const modifier = citation ? "cite" : comparison;
     return `{{${rawRef(ref)}${modifier ? "|" + modifier : ""}}}`;
   });
+  const directObservation = !input.report && !reportPlan && !usesAnalysisModifier
+    && !unknownDraftRefs.length && !selectedCalculations.length && refs.every(ref => {
+      const atom = known.get(ref);
+      return atom?.type === "fact" && atom.value !== undefined && atom.value !== null;
+    })
+    && usable.every(({evidence}) => !("topic_execution" in evidence) && !evidence.plan?.inquiry
+      && evidence.plan?.steps?.length && evidence.plan.steps.every(step => step.method === "observe"));
+
+  const rawFacts = new Map<string, AnalysisEvidence["metric_descriptors"][number]>();
+  for (const {evidence} of usable) {
+    const metrics = new Map((evidence.metric_descriptors ?? []).map(metric => [metric.code, metric]));
+    for (const atom of evidence.evidence_items ?? []) {
+      if (atom.type !== "fact" || !referenced.has(atom.ref)) continue;
+      const metric = metrics.get(atom.metric_code ?? "");
+      if (metric && (atom.value_policy ?? metric.value_policy) === "source_raw_v1")
+        rawFacts.set(atom.ref, metric);
+    }
+  }
+  if (directObservation) {
+    const formatted = new Set(valueFormats.map(format => format.ref));
+    for (const ref of refs) {
+      const metric = rawFacts.get(ref);
+      if (!metric || formatted.has(ref) || metric.source_value_encoding) continue;
+      // 取值口径来自签发目录。未知编码的比例在普通引用与显式比例引用中使用同一展示。
+      if (metric.quantity_kind === "ratio" || metric.analysis_hint?.comparison_role === "rate"
+          || metric.value_basis?.endsWith("增幅")) valueFormats.push({ref, kind: "ratio"});
+    }
+  }
+  const formats = fallback ? valueFormats.filter(({kind, ref}) => rawFacts.has(ref)
+    && (kind === "raw" || (kind === "ratio" && !rawFacts.get(ref)?.source_value_encoding))) : valueFormats;
+  const valueOnly = directObservation && formats.some(format => format.kind === "raw" || format.kind === "ratio");
   const availability = preview
     ? []
     : availabilityRequests(
@@ -391,7 +424,8 @@ async function prepareInquiryReport(
     summary,
     fact_bindings: factBindings,
     explicit_comparison_values: true,
-    ...(valueFormats.length ? {value_formats: valueFormats} : {}),
+    ...(valueOnly ? {value_refs: refs} : {}),
+    ...(formats.length ? {value_formats: formats} : {}),
     sections: narrative.sections,
     ...(selectedCalculations.length
       ? {
@@ -504,6 +538,7 @@ export function createInquiryReportPreview() {
         previous.operationId === request.operationId &&
         previous.callSeq === request.answerStream?.callSeq &&
         previous.backend === request.backend &&
+        !payload.value_refs?.length &&
         previous.context === context &&
         summary.startsWith(previous.summary + "\n\n")
           ? previous
@@ -621,7 +656,6 @@ export async function executeInquiryReport(
       targetCoverage,
       reportPlan,
     } = await prepareInquiryReport(input, request, { fallback, emptyDraftRun });
-    if (fallback) delete payload.value_formats;
     let details = await request.backend.analysisReport(
       fallback
         ? { ...payload, summary: "", sections: [], fact_bindings: [], fallback: true }

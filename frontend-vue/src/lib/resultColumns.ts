@@ -131,6 +131,7 @@ export function formatResultTableValue(value: unknown, column: string, row: Reco
   }
   if (typeof value !== "string" && typeof value !== "number") return null
   const text = String(value)
+  if (normalized === "rank" && row.rank_position === "bottom") return `后序第${text}位`
   if (!/^[+-]?\d+\.\d+$/.test(text)) return groupThousands(text)
   return groupThousands(text.replace(/0+$/, "").replace(/\.$/, ""))
 }

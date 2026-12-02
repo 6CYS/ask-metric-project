@@ -11,6 +11,7 @@ from ask_metric.core.config import PROJECT_DIR
 from ask_metric.core.runtime_resources import runtime_config_dir
 from ask_metric.domain.analysis_methods import AnalysisStep, FilterCriterion
 from ask_metric.domain.metric_value_semantics import (
+    COMPARISON_PERIODS,
     is_ordinal_metric,
     raw_amount_difference_base,
 )
@@ -71,12 +72,26 @@ def confirmed_yuan_codes(
     return confirmed
 
 
-def source_threshold(criterion: FilterCriterion, metric: dict) -> Decimal | None:
+def source_threshold(
+    criterion: FilterCriterion, metric: dict, bindings: Collection[dict] = (),
+) -> Decimal | None:
     unit = {"亿": "亿元", "万": "万元", "％": "%"}.get(criterion.unit, criterion.unit)
     raw = metric.get("value_policy") == "source_raw_v1"
     source_unit = metric.get("unit")
     encoding = metric.get("source_value_encoding" if raw else "value_encoding")
     if is_ordinal_metric(metric):
+        return None
+    if criterion.basis == "sign":
+        if raw_amount_difference_base(metric, bindings):
+            return Decimal(0)
+        basis = metric.get("value_basis") or ""
+        period = COMPARISON_PERIODS.get(basis.removesuffix("增幅"))
+        hint = metric.get("analysis_hint") or {}
+        if (basis.endswith("增幅") and period and (raw or source_unit == "%")
+                and encoding in {"ratio", "percent"}
+                and hint.get("comparison", period) == period
+                and hint.get("comparison_role", "rate") == "rate"):
+            return Decimal(0)
         return None
     with localcontext() as ctx:
         ctx.prec = 64
@@ -106,6 +121,7 @@ def filter_organizations(step: AnalysisStep, context, result, verified_dates, so
         metric = metrics[criterion.metric_ref]
         threshold = source_threshold(
             criterion, {**metric, "source_unit": source_units.get(criterion.metric_ref)},
+            metrics.values(),
         )
         if threshold is None:
             result["gaps"].append(f"{metric['name']}与阈值单位“{criterion.unit}”的口径无法确认，未执行筛选。")
@@ -115,7 +131,10 @@ def filter_organizations(step: AnalysisStep, context, result, verified_dates, so
         name = metric["name"]
         if metric.get("value_basis") == "当日数" and metric.get("base_name"):
             name = metric["base_name"]
-        labels.append(f"{name}{label}{criterion.value}{criterion.unit}")
+        if criterion.basis == "sign":
+            labels.append(name + ("为正" if criterion.operator == "gt" else "为负"))
+        else:
+            labels.append(f"{name}{label}{criterion.value}{criterion.unit}")
 
     # 仅签发所有指标的基础查询均成功、未经截断的日期。查询成功后个别机构缺数仍是未知。
     day_sets = [verified_dates.get(ref, set()) for ref in step.metric_refs]
