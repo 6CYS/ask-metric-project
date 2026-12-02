@@ -144,6 +144,31 @@ export function createInquiryReportTool(): AgentHarnessTool<
   };
 }
 
+/** 业务正文保留已核验内容，只遮盖用户明确要求逐字复述的带引号原文。 */
+function omitRequestedLiteral(body: string, request: AskMetricRequestContext, sources: Source[]): string {
+  const quoted = /[“‘「『"']([^”’」』"'\r\n]+)[”’」』"']/gu;
+  const requested = [...request.originalMessage.matchAll(quoted)].flatMap(match => {
+    const prefix = request.originalMessage.slice(0, match.index).trimEnd();
+    const literal = match[1]?.trim();
+    return literal && /(?:复述|原样输出|逐字输出)[\s:：]*$/u.test(prefix) ? [literal] : [];
+  });
+  if (!requested.length) return body;
+
+  // 正式指标或机构标签仍按查询证据显示。去掉复述片段不会改变引用、权限或取数结果。
+  const protectedLabels = new Set(sources.flatMap(({evidence}) => [
+    ...(evidence.metric_descriptors ?? []).map(metric => metric.name),
+    ...(evidence.evidence_items ?? []).flatMap(item =>
+      "org_name" in item && typeof item.org_name === "string" ? [item.org_name] : []),
+  ]));
+  for (const literal of new Set(requested)) {
+    if (literal.length < 4 || [...protectedLabels].some(label => label?.includes(literal))) continue;
+    body = body.split(/(\{\{[^{}]+\}\})/gu).map((chunk, index) =>
+      index % 2 === 0 ? chunk.replaceAll(literal, "〔无关引文已省略〕") : chunk
+    ).join("");
+  }
+  return body;
+}
+
 /** 正式交付和预览共享来源、引用及计算身份转换，数值仍由后端统一核验。 */
 async function prepareInquiryReport(
   input: Static<typeof parameters>,
@@ -179,9 +204,10 @@ async function prepareInquiryReport(
     throw new NarrativeReferenceError("body与report只提交一种，避免丢失或重复正文。");
   const reportPlan = selectedReportPlan(messages, input.report?.plan_id);
   // 预览接收同一编译器已生成的累计正文，不再次附表。
-  const body = preview
+  const draft = preview
     ? (input.body ?? "")
     : compileReportBody(input, reportPlan, available);
+  const body = omitRequestedLiteral(draft, request, available);
   const target = needsTargetCoverage
     ? currentInquiryTarget(messages, request.operationId)
     : undefined;
