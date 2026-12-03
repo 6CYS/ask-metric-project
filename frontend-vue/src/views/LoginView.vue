@@ -61,7 +61,7 @@ async function submit() {
       <div class="hidden border-r border-[#e2e8ef] bg-[#f8fafc] p-10 md:flex md:flex-col md:justify-between">
         <div>
           <BaseBadge variant="secondary" class="mb-6">安全数据工作台</BaseBadge>
-          <h1 class="text-3xl font-semibold tracking-tight text-[#1f3448]">驾驶舱智能问数</h1>
+          <h1 class="text-3xl font-semibold tracking-tight text-[#1f3448]">智能问数</h1>
           <p class="mt-4 max-w-sm text-sm leading-7 text-[#647587]">统一指标口径，安全查询经营数据。系统将根据账号所属机构自动控制数据访问范围。</p>
         </div>
         <div class="mt-12 space-y-4 text-sm text-[#526779]">
@@ -71,7 +71,7 @@ async function submit() {
       </div>
       <div class="p-6 sm:p-10">
         <div class="mb-8 md:hidden">
-          <BaseBadge variant="secondary" class="mb-4">驾驶舱智能问数</BaseBadge>
+          <BaseBadge variant="secondary" class="mb-4">智能问数</BaseBadge>
         </div>
         <h2 class="text-2xl font-semibold text-[#203548]">{{ administrator ? "管理员登录" : "用户登录" }}</h2>
         <p class="mt-2 text-sm text-muted-foreground">{{ administrator ? "使用系统管理员账号和密码维护系统" : "通过数字农商进入智能问数，按机构权限访问数据" }}</p>
