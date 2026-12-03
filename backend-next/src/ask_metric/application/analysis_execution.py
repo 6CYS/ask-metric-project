@@ -26,7 +26,11 @@ from ask_metric.application.analysis_filter import (
 )
 from ask_metric.application.catalog_references import explicit_catalog_references
 from ask_metric.application.commands import ExecuteQueryCommand, SubmitQuestionCommand
-from ask_metric.application.data_availability import AvailabilityRequest, execute_availability
+from ask_metric.application.data_availability import (
+    MAX_COMMON_COMBINATIONS,
+    AvailabilityRequest,
+    execute_availability,
+)
 from ask_metric.application.metric_semantics import (
     METHOD_VERSION,
     MetricSemantics,
@@ -64,7 +68,7 @@ class AnalysisRequest(BaseModel):
     scope_fingerprint: str | None = None
     date_selection: str = Field(
         default="latest_snapshot",
-        pattern=r"^(latest_snapshot|exact|available_in_range|all_in_range|latest_in_range)$",
+        pattern=r"^(latest_snapshot|latest_common|exact|available_in_range|all_in_range|latest_in_range)$",
     )
     start: date | None = None
     end: date | None = None
@@ -75,15 +79,20 @@ class AnalysisRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_range(self):
-        if self.date_selection != "latest_snapshot" and (not self.start or not self.end):
+        latest = self.date_selection in {"latest_snapshot", "latest_common"}
+        if self.date_selection == "latest_common" and any(
+            step.method != "observe" for step in self.plan.steps
+        ):
+            raise ValueError("最近共同统计日仅用于查询各指标同日取值")
+        if not latest and (not self.start or not self.end):
             raise ValueError("明确日期或期间必须提供起止日")
         if self.start and self.end and self.start > self.end:
             raise ValueError("起止日期顺序错误")
         if self.date_selection == "exact" and self.start != self.end and not self.dates:
             raise ValueError("精确日不能改成范围")
-        if self.date_selection == "latest_snapshot" and (self.start or self.end or self.dates):
+        if latest and (self.start or self.end or self.dates):
             raise ValueError("最近日期由实际覆盖决定，不能同时填写日期")
-        if self.anchor_date and self.date_selection != "latest_snapshot":
+        if self.anchor_date and not latest:
             raise ValueError("仅最近快照补查可以固定截至日")
         if self.dates and (
             sorted(set(self.dates)) != self.dates
@@ -408,7 +417,7 @@ class GeneralAnalysisService:
         semantics, bindings = self.validate_plan(
             payload.plan, actor, payload.calculation_context.user_question,
             require_all_explicit=payload.execution_mode != "inquiry",
-            gaps=step_gaps,
+            gaps=None if payload.date_selection == "latest_common" else step_gaps,
         )
         today = self.execution.today_provider()
         if payload.anchor_date and payload.anchor_date > today:
@@ -432,6 +441,15 @@ class GeneralAnalysisService:
                 "ANALYSIS_ORG_INVALID", "缺少唯一默认机构，或机构不在正式目录。", status_code=422
             )
         self._authorize(actor, org_codes)
+        if payload.date_selection == "latest_common":
+            if resolved.get("scope_gap"):
+                raise _analysis_scope_changed()
+            metric_codes = {metric["code"] for metric in bindings.values()}
+            if len(set(org_codes)) * len(metric_codes) > MAX_COMMON_COMBINATIONS:
+                raise ApplicationError(
+                    "ANALYSIS_SCOPE_TOO_LARGE", "共同日期查询超过机构与指标组合上限，请缩小范围。",
+                    status_code=422,
+                )
         run_id, lease, state = self._claim(
             payload, actor, key, org_codes,
             ignored_refs=sorted({ref for step in payload.plan.steps for ref in step.metric_refs}
@@ -458,6 +476,14 @@ class GeneralAnalysisService:
             "today": today,
         }
         try:
+            if payload.date_selection == "latest_common":
+                # 已保存步骤与后续步骤必须沿用同一次共同日期判定，恢复时不可重新挑选。
+                if "common_selection" not in state:
+                    proof = {"gaps": [], "inquiry_issues": []}
+                    day = self._latest_common_date(context, proof)
+                    state["common_selection"] = {**proof, "day": day.isoformat() if day else None}
+                selected = state["common_selection"]["day"]
+                context["common_day"] = date.fromisoformat(selected) if selected else None
             for step in payload.plan.steps:
                 if step.id in state["completed_steps"]:
                     continue
@@ -478,8 +504,8 @@ class GeneralAnalysisService:
             raise
 
     def _read_coverage(self, context, spec, result, *, retry=True):
-        code = spec.metric_codes[0]
-        name = context["semantics"].items[code].name
+        names = {code: context["semantics"].items[code].name for code in spec.metric_codes}
+        name = "、".join(names.values())
         transient = (TimeoutError, ConnectionError, DatabaseTimeout)
         recoverable = (*transient, DBAPIError)
         period = f"{spec.start}至{spec.end}" if spec.start else f"截至{spec.end}"
@@ -491,10 +517,15 @@ class GeneralAnalysisService:
                 gap = f"{name}在{period}的日期覆盖检查达到时间预算，未确认该期间。"
                 break
             try:
-                return execute_availability(
+                coverage = execute_availability(
                     spec, context["actor"], self.execution, self.execution.planner.dialect,
-                    {code: name}, context["org_names"],
+                    names, context["org_names"],
                 )
+                if spec.match == "all" and coverage["org_count"] != len(spec.org_codes):
+                    raise ApplicationError(
+                        "ANALYSIS_FORBIDDEN", "无权读取完整共同日期范围。", status_code=403,
+                    )
+                return coverage
             except (*recoverable, RuntimeError) as error:
                 # Inceptor 保留驱动异常作为 cause；权限和其他代码错误仍沿原路径处理。
                 cause = error.__cause__ if isinstance(error, RuntimeError) else error
@@ -515,14 +546,15 @@ class GeneralAnalysisService:
         })
         return None
 
-    def _coverage(self, context, code, start, end, step_result, *, retry=True):
+    def _coverage(self, context, codes, start, end, step_result, *, match="any", retry=True):
         state = context["state"]
-        signature = digest({"code": code, "orgs": context["org_codes"], "start": start, "end": end})
+        selection = {"code": codes[0]} if match == "any" else {"common_codes": sorted(codes)}
+        signature = digest({**selection, "orgs": context["org_codes"], "start": start, "end": end})
         if signature not in state["coverage"]:
             result = self._read_coverage(
                 context,
                 AvailabilityRequest(
-                    metric_codes=[code],
+                    metric_codes=codes, match=match,
                     org_codes=context["org_codes"],
                     start=start,
                     end=end,
@@ -735,7 +767,7 @@ class GeneralAnalysisService:
     def _latest_valid_date(self, context, metric, start, end, result, *, retry=True):
         """覆盖只说明存在记录；有限回查实际数值，精确日期不会进入本方法。"""
         for attempt in range(5):
-            latest = self._coverage(context, metric["code"], start, end, result, retry=retry)
+            latest = self._coverage(context, [metric["code"]], start, end, result, retry=retry)
             if not latest:
                 return None
             day = date.fromisoformat(latest)
@@ -759,6 +791,44 @@ class GeneralAnalysisService:
             if start and end < start:
                 return None
         result["gaps"].append(f"{metric['name']}连续记录无有效值，达到回查预算。")
+        return None
+
+    def _latest_common_date(self, context, proof):
+        """共同覆盖只证明同日有记录；逐项核实源值，遇到查询失败不能跳到更早一天。"""
+        metrics = {item["code"]: item for item in context["bindings"].values()}
+        orgs = set(context["org_codes"])
+        end = context["payload"].anchor_date or context["today"]
+        for _ in range(5):
+            latest = self._coverage(context, list(metrics), None, end, proof, match="all")
+            if not latest:
+                if not proof["inquiry_issues"]:
+                    proof["gaps"].append("在所查范围内未找到全部机构和指标均有有效值的共同统计日。")
+                return None
+            day = date.fromisoformat(latest)
+            for code, metric in metrics.items():
+                checked = self._query(context, metric, [day])
+                if (checked.get("conflicts") or not checked["tasks"]
+                        or any(task["status"] != "succeeded" or task["truncated"]
+                               for task in checked["tasks"])):
+                    proof["gaps"].extend(checked["gaps"])
+                    proof["gaps"].append(f"{metric['name']}在{day}的数值未能完整核实，暂无法判断最近共同统计日。")
+                    proof["inquiry_issues"].append({
+                        "stage": "query", "status": "unfinished", "metric_code": code,
+                        "dates": [latest],
+                    })
+                    return None
+                if {f["org_code"] for f in checked["facts"] if f["date"] == latest
+                        and f["metric_code"] == code} != orgs:
+                    break
+            else:
+                return day
+            if day == date.min:
+                break
+            end = date.fromordinal(day.toordinal() - 1)
+        proof["gaps"].append("已核查的共同记录日没有取得全部有效值，达到回查上限，更早日期尚未核实。")
+        proof["inquiry_issues"].append({
+            "stage": "coverage", "status": "unfinished", "reason": "budget",
+        })
         return None
 
     def _monthly_dates(self, context, metric, start, end, result):
@@ -820,12 +890,17 @@ class GeneralAnalysisService:
             result["gaps"].append(
                 "指标扩展语义配置暂不可用，取值依据正式指标目录，涉及扩展口径的结论须另行核对。"
             )
+        if payload.date_selection == "latest_common" and context["common_day"] is None:
+            result["gaps"].extend(context["state"]["common_selection"]["gaps"])
+            result["inquiry_issues"].extend(context["state"]["common_selection"]["inquiry_issues"])
+            return result
         verified_filter_dates: dict[str, set[str]] = {}
         for reference in step.metric_refs:
             metric = context["bindings"].get(reference)
             if metric is None:
                 continue
-            if time.monotonic() >= context["deadline"]:
+            if (time.monotonic() >= context["deadline"]
+                    and payload.date_selection != "latest_common"):
                 result["gaps"].append(f"{metric['name']}：执行时间预算已用尽。")
                 result["inquiry_issues"].append({
                     "stage": "execution", "status": "unfinished", "metric_code": metric["code"],
@@ -837,7 +912,9 @@ class GeneralAnalysisService:
             latest = None
             if payload.date_selection == "latest_snapshot" or step.method == "trend" and not start:
                 latest = self._latest_valid_date(context, metric, None, end, result)
-            if payload.date_selection == "exact":
+            if payload.date_selection == "latest_common":
+                dates = [context["common_day"]]
+            elif payload.date_selection == "exact":
                 dates = payload.dates or [payload.end]
             elif payload.date_selection == "all_in_range":
                 dates = self._range_dates(context, metric, start, end, result)
@@ -1290,6 +1367,20 @@ class GeneralAnalysisService:
             if atom["ref"] in filter_inputs:
                 atom["input_refs"] = [fact_atoms[fact_id]["ref"]
                                       for fact_id in filter_inputs[atom["ref"]]]
+        # 同一份覆盖回执同时用于交付缺口与报告复核；服务故障和预算耗尽不能证明已查空。
+        empty_coverages = [
+            item for item in state.get("coverage", {}).values()
+            if item.get("request") and item.get("date_count") == 0 and not item.get("dates")
+            and not item.get("has_more") and not item.get("gaps")
+        ]
+        selection = state.get("common_selection", {})
+        common_gap = None
+        if (payload.date_selection == "latest_common" and not selection.get("day")
+                and not selection.get("inquiry_issues") and len(selection.get("gaps", [])) == 1
+                and any(item.get("scope") == "common" and item["request"].get("match") == "all"
+                        for item in empty_coverages)):
+            common_gap = selection["gaps"][0]
+
         dispositions = []
         for requirement in payload.plan.requirements:
             related = [
@@ -1306,12 +1397,17 @@ class GeneralAnalysisService:
                 if any(step["gaps"] for step in related)
                 else "completed"
             )
+            reason = requirement.deferred_reason or requirement.gap_reason
+            if (status == "partial" and not reason and common_gap
+                    and all(step["gaps"] == [common_gap] and not step.get("inquiry_issues")
+                            for step in related)):
+                status, reason = "gap", common_gap
             dispositions.append(
                 {
                     "id": requirement.id,
                     "question": requirement.question,
                     "status": status,
-                    "reason": requirement.deferred_reason or requirement.gap_reason,
+                    "reason": reason,
                     "step_ids": [step["step_id"] for step in related],
                 }
             )
@@ -1349,7 +1445,8 @@ class GeneralAnalysisService:
             "requested_end": str(payload.end) if payload.end else None,
             "actual_dates": actual_dates,
             "analysis_date": max(actual_dates) if actual_dates else None,
-            "checked_on": str(context["today"]),
+            "checked_on": str(payload.anchor_date or context["today"])
+            if payload.date_selection == "latest_common" else str(context["today"]),
             "defaults_applied": (
                 ["用户未指定机构，采用当前认证账户所属机构。"]
                 if not payload.org_codes and not payload.organization_scope
@@ -1384,11 +1481,7 @@ class GeneralAnalysisService:
             "columns": ["metric_name", "org_name", "stat_date", "metric_value", "value_role"],
             "tasks": list({item["task_id"]: item for item in tasks}.values()),
             **({"coverage_checks": coverage_checks} if coverage_checks else {}),
-            # 日期覆盖已执行但无可查日期时没有数值任务，保留这份空结果的真实范围。
-            "empty_coverages": [item for item in state.get("coverage", {}).values()
-                                if item.get("request") and item.get("date_count") == 0
-                                and not item.get("dates") and not item.get("has_more")
-                                and not item.get("gaps")],
+            "empty_coverages": empty_coverages,
             **({"has_fact_conflicts": True} if any(
                 step.get("fact_conflicts") for step in state["completed_steps"].values()
             ) else {}),

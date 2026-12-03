@@ -67,6 +67,20 @@ function unavailableRecovery(reason: string, dataStatus: "present" | "missing"):
     : "已有源值，但格式或展示不可用，不能表述为没有数据；说明该限制并保留其他可用事实，不重复查询相同条件。";
 }
 
+/** 仅关联已执行子问的正式缺口和同一回执上签发的原子。 */
+export function commonDateGapRefs(evidence: Row): Map<string, string> {
+  const refs = new Map<string, string>();
+  if (evidence.date_selection !== "latest_common" || evidence.row_count !== 0 ||
+      (Array.isArray(evidence.inquiry_issues) && evidence.inquiry_issues.length) || evidence.has_fact_conflicts) return refs;
+  const atoms = rows(evidence.evidence_items);
+  for (const item of rows(evidence.requirement_dispositions)) {
+    if (!text(item.id) || item.status !== "gap" || !text(item.reason) || !strings(item.step_ids).length) continue;
+    const gap = atoms.find(atom => atom.type === "gap" && atom.display === item.reason);
+    if (gap && text(gap.ref)) refs.set(text(item.id), text(gap.ref));
+  }
+  return refs;
+}
+
 /** 只改变模型读取形式；原子身份、权限、原始精度及审计记录仍由原回执维护。 */
 export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object {
   const scope = pick(evidence, ["kind", "status", "run_ref", "scope_id", "frame_id", "execution_turn_id", "actual_dates", "analysis_date",
@@ -169,8 +183,18 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
   // 后续指标是目录入口而非已查询数值；仅发送本回执注册过的短引用描述。
   const followupMetrics = rows(evidence.candidate_map).filter(metric => followupCodes.has(text(metric.code)));
   const recovery = [...new Set([...missing.values()].map(metric => unavailableRecovery(metric.reason, metric.data_status)))];
-  if (evidence.row_count === 0 && numericAtoms.length === 0)
-    recovery.push("查询已执行，本次已查范围没有数值；据实说明机构、指标和期间的缺口，不把缺数当服务失败重试，不更换用户指定的期间。其他尚未查询的必要部分仍可继续取数。");
+  if (evidence.row_count === 0 && numericAtoms.length === 0) {
+    const commonGaps = commonDateGapRefs(evidence);
+    if (commonGaps.size) {
+      queryExecution.requirement_dispositions = rows(evidence.requirement_dispositions).map(item => {
+        const ref = commonGaps.get(text(item.id));
+        return ref ? {...item, gap_ref: aliases.get(ref) ?? ref} : item;
+      });
+      recovery.push("本次查询已核实所查范围没有共同统计日。用 analysis_answer 引用对应 gap_ref 说明无法给出同日数值；其他独立问题仍可继续查。");
+    } else {
+      recovery.push("查询已执行，本次已查范围没有数值；据实说明机构、指标和期间的缺口，不把缺数当服务失败重试，不更换用户指定的期间。其他尚未查询的必要部分仍可继续取数。");
+    }
+  }
   return {...scope, query_execution: queryExecution, ...(boundary ? {finding_boundary: boundary} : {}),
     ...(recovery.length ? {recovery} : {}),
     ...(followupMetrics.length ? {followup_metrics: followupMetrics} : {}),

@@ -286,6 +286,23 @@ describe("普通问数目标变更", () => {
       code: "INQUIRY_TARGET_INVALID", validationStage: "target_time_selection",
     });
   });
+  it("最近共同日期可随目标继承，也能显式切回各自最新；明确区间不能退为全局共同日", async () => {
+    const {context, resolveTime} = fixture();
+    const latest = {date_selection: "latest_snapshot", anchor_date: "2026-12-03"};
+    resolveTime.mockResolvedValue(latest);
+    const target = await resolveInquiryTarget({
+      mode: "new", topic: "营业收入与利润总额", organizations: {mode: "replace", scope: "named", names: ["A"]},
+      time: {expression: "最近"}, selection: "latest_common",
+    }, context);
+    expect(readInquiryTargetSnapshot(target)?.time).toEqual({...latest, date_selection: "latest_common"});
+    const next = {...context, baseline: target};
+    expect((await resolveInquiryTarget({mode: "continue", base_ref: target.ref}, next)).time).toEqual(target.time);
+    expect((await resolveInquiryTarget({mode: "update", base_ref: target.ref, selection: "latest"}, next)).time).toEqual(latest);
+    resolveTime.mockResolvedValue({date_selection: "available_in_range", start: "2026-07-01", end: "2026-07-31"});
+    await expect(resolveInquiryTarget({
+      mode: "update", base_ref: target.ref, time: {expression: "七月"}, selection: "latest_common",
+    }, next)).rejects.toMatchObject({validationStage: "target_time_selection"});
+  });
   it("新契约拒绝旧日期入口，旧冻结请求仍兼容", async () => {
     const change = { mode: "update" as const, base_ref: baseline.ref, date: "2026-06-30" };
     await expect(resolveInquiryTarget(change, { ...fixture().context, timeContract: 2 }))

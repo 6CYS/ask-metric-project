@@ -7,6 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ask_metric.domain.query_execution import QueryExecutionPlan, QueryTemplateId
 
+MAX_COMMON_COMBINATIONS = 100
+
 
 class AvailabilityRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -33,7 +35,8 @@ class AvailabilityRequest(BaseModel):
             raise ValueError("指标发现仅支持范围内至少一条记录，不能使用共同日期模式")
         if self.match == "all" and not (self.metric_codes and self.org_codes):
             raise ValueError("共同日期需明确机构和指标")
-        if self.match == "all" and len(self.metric_codes) * len(self.org_codes) > 100:
+        if (self.match == "all"
+                and len(self.metric_codes) * len(self.org_codes) > MAX_COMMON_COMBINATIONS):
             raise ValueError("逐项覆盖最多支持100个机构指标组合，请缩小范围")
         return self
 

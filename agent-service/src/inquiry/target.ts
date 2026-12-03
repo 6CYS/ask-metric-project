@@ -79,13 +79,14 @@ export const inquiryTargetChangeSchema = Type.Object(
         [
           Type.Literal("exact"),
           Type.Literal("latest"),
+          Type.Literal("latest_common"),
           Type.Literal("latest_in_range"),
           Type.Literal("all_in_range"),
           Type.Literal("available_in_range"),
         ],
         {
           description:
-            "仅放在target_change.selection，不放在工具顶层。取数策略不改变time的原期间；latest仅用于无指定期间或原文最新，限定期间内取最新使用latest_in_range。未填时采用期间解析结果。",
+            "仅放在target_change.selection，不放在工具顶层。取数策略不改变time的原期间；各项分别取最新用latest；明确要求全部指标和机构同日有值的最近一期用latest_common，time只表示时间（如“最近”），一次metric_query提交全部指标。限定期间内取最新使用latest_in_range。未填时采用期间解析结果。",
         },
       ),
     ),
@@ -101,7 +102,7 @@ export const inquiryTargetChangeSchema = Type.Object(
   {
     additionalProperties: false,
     description:
-      "本轮首次取数明确声明业务目标：new仅用于新业务主题，须给topic、organizations(replace)、time；同一分析只换机构或期间用update，带base_ref且只填改动字段。先保留用户期间原表达与可选calendar，未指定期间才time:null并selection:latest。机构替换用replace、追加对比用add；授权集合剔除特定机构用all_banks和exclude_names，按扣除后的范围执行。continue带base_ref沿用全部条件。未改变的字段由宿主继承。后续同目标取数省略此项；独立补查不得填写。",
+      "本轮首次取数明确声明业务目标：new仅用于新业务主题，须给topic、organizations(replace)、time；同一分析只换机构或期间用update，带base_ref且只填改动字段。保留用户的时间表达及可选calendar；没有日历期间可用time:null并选择对应的最新策略。机构替换用replace、追加对比用add；授权集合剔除特定机构用all_banks和exclude_names，按扣除后的范围执行。continue带base_ref沿用全部条件。未改变的字段由宿主继承。后续同目标取数省略此项；独立补查不得填写。",
   },
 );
 export type InquiryTargetChange = Static<typeof inquiryTargetChangeSchema>;
@@ -175,11 +176,15 @@ const snapshotSchema = Type.Object(
   { additionalProperties: false },
 );
 
+function isLatestSelection(selection: string): boolean {
+  return selection === "latest_snapshot" || selection === "latest_common";
+}
+
 export function readInquiryTargetSnapshot(value: unknown): InquiryTargetSnapshot | undefined {
   if (!Check(snapshotSchema, value)) return;
   const { organizations, time } = value;
   if (organizations.codes.length !== organizations.names.length) return;
-  if (time.date_selection === "latest_snapshot") {
+  if (isLatestSelection(time.date_selection)) {
     if (!time.anchor_date || !isCalendarDate(time.anchor_date)) return;
   } else if (
     !time.start ||
@@ -251,6 +256,7 @@ export function currentInquiryTarget(messages: readonly AgentMessage[], operatio
 
 export interface InquiryTargetCoverage {
   target_ref: string;
+  common_run_ref?: string;
   requested_time: QueryDate;
   covered_org_codes: string[];
   missing_org_codes: string[];
@@ -287,21 +293,23 @@ export function inquiryTargetCoverage(
       : undefined;
   const coveredDates = new Map<string, Set<string>>();
   const latest = target.time.date_selection === "latest_snapshot";
+  const common = target.time.date_selection === "latest_common";
+  const commonRuns: Array<{ref: string; metrics: string[]}> = [];
   const availability: unknown[] = [];
   const requiredMetrics = new Set<string>();
   const factsByDay = new Map<string, Map<string, Set<string>>>();
-  const sameLatestTarget = (origin?: InquiryTargetSnapshot) => latest &&
+  const sameLatestTarget = (origin?: InquiryTargetSnapshot) => (latest || common) &&
     origin?.operationId === target.operationId && origin.ref === target.ref &&
-    origin.time.date_selection === "latest_snapshot" && origin.time.anchor_date === target.time.anchor_date;
+    origin.time.date_selection === target.time.date_selection && origin.time.anchor_date === target.time.anchor_date;
   for (const message of currentTurnMessages(messages)) {
     if (message.role !== "toolResult" || message.isError) continue;
-    if (message.toolName === "metric_availability" && latest) {
+    if (message.toolName === "metric_availability" && (latest || common)) {
       const details = message.details as { status?: string; execution_turn_id?: string; inquiry_target_snapshot?: unknown;
         request?: { metric_codes?: string[] }; inquiry_scope_role?: string } | undefined;
       const origin = readInquiryTargetSnapshot(details?.inquiry_target_snapshot);
       if (details?.status === "succeeded" && !details.inquiry_scope_role && details.execution_turn_id === target.operationId &&
           sameLatestTarget(origin)) {
-        availability.push(details);
+        if (latest) availability.push(details);
         for (const code of details.request?.metric_codes ?? []) requiredMetrics.add(code);
       }
       continue;
@@ -348,6 +356,18 @@ export function inquiryTargetCoverage(
         ...(receipt.checked_on ? { anchor_date: receipt.checked_on } : {}),
       };
       const codes = receipt.inquiry_scope?.codes ?? receipt.org_codes;
+      if (common) {
+        if (receipt.inquiry_scope_role === "reference") continue;
+        const metrics = (receipt.metric_descriptors ?? []).map(metric => metric.code);
+        for (const metric of metrics) requiredMetrics.add(metric);
+        // 共同日由后端针对整组求交。局部查询即使都成功，也可能分别落在不同统计日。
+        if (receipt.date_selection === "latest_common" && time.date_selection === "latest_common" &&
+            time.anchor_date === target.time.anchor_date && metrics.length &&
+            receipt.org_codes.length === target.organizations.codes.length &&
+            target.organizations.codes.every(code => receipt.org_codes.includes(code)))
+          commonRuns.push({ref: receipt.run_ref, metrics});
+        continue;
+      }
       if (targetDates) {
         // 只累计明确日期集合中的 exact 请求，不把区间端点或最新日期当成完整日期覆盖。
         if (time.date_selection !== "exact") continue;
@@ -378,7 +398,7 @@ export function inquiryTargetCoverage(
         time.date_selection !== target.time.date_selection ||
         time.start !== target.time.start ||
         time.end !== target.time.end ||
-        (target.time.date_selection === "latest_snapshot" &&
+        (isLatestSelection(target.time.date_selection) &&
           time.anchor_date !== target.time.anchor_date) ||
         JSON.stringify([...(time.dates ?? [])].sort()) !==
           JSON.stringify([...(target.time.dates ?? [])].sort())
@@ -390,6 +410,8 @@ export function inquiryTargetCoverage(
   }
   // 全轮已声明的指标均须有同日实值，后续缩小探查范围不能抹去较早声明的指标。
   const metrics = [...requiredMetrics], orgs = target.organizations.codes, anchor = target.time.anchor_date;
+  const commonRun = commonRuns.reverse().find(run => metrics.every(metric => run.metrics.includes(metric)));
+  if (commonRun) for (const code of orgs) covered.add(code);
   for (const [day, observed] of factsByDay) {
     if (anchor && orgs.every(org => metrics.every(metric => observed.get(org)?.has(metric))) &&
         availability.some(item => isLatestRecordedDate(item, day, anchor, orgs, metrics))) {
@@ -403,6 +425,7 @@ export function inquiryTargetCoverage(
   );
   return {
     target_ref: target.ref,
+    ...(commonRun ? {common_run_ref: commonRun.ref} : {}),
     requested_time: target.time,
     covered_org_codes: target.organizations.codes.filter((code) => covered.has(code)),
     missing_org_codes: missingIndexes.map((index) => target.organizations.codes[index]!),
@@ -455,9 +478,9 @@ export async function resolveInquiryTarget(
       "本轮期间须用time保留原表达及calendar换算；selection单独选择数据，不能以date跳过期间声明。",
       "target_time_contract",
     );
-  if (change.time === null && change.selection !== "latest")
+  if (change.time === null && change.selection !== "latest" && change.selection !== "latest_common")
     return invalid(
-      "仅用户未指定期间时声明time:null，并明确selection:latest。",
+      "没有日历期间时可用time:null，并明确选择各自最新或最近共同日。",
       "target_time_selection",
     );
   if (change.date_calendar && !change.date)
@@ -579,11 +602,8 @@ export async function resolveInquiryTarget(
       : structuredClone(base!.time);
   const strategy = change.selection;
   if (strategy) {
-    if (
-      strategy === "latest"
-        ? time.date_selection !== "latest_snapshot"
-        : time.date_selection === "latest_snapshot"
-    )
+    const selection = strategy === "latest" ? "latest_snapshot" : strategy;
+    if (isLatestSelection(selection) !== isLatestSelection(time.date_selection))
       return invalid(
         "取数策略与原期间冲突：限定期间不能改用全局latest，期间内取最新用latest_in_range。",
         "target_time_selection",
@@ -596,7 +616,7 @@ export async function resolveInquiryTarget(
         "取数策略不能缩小连续期间为单日，也不能将明确离散日期扩张成区间。",
         "target_time_selection",
       );
-    if (strategy !== "latest") time = { ...time, date_selection: strategy };
+    time = { ...time, date_selection: selection };
   }
   const timeRequest = hasTime
     ? change.time

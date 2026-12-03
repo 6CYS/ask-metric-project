@@ -1334,6 +1334,58 @@ describe("查询结果中的正式后续指标", () => {
 
 describe("普通追问的执行目标绑定", () => {
   const goalQuery = { purpose: "读取余额", metric_refs: ["k1"], method: "observe" };
+  it.each([
+    { selection: "latest_common", expected: "latest_common", subsetNeedsQuery: true },
+    { selection: "latest", expected: "latest_snapshot", subsetNeedsQuery: false },
+  ])("$selection 按所选时点策略执行，按指标子集复查时保留日期语义", async ({selection, expected, subsetNeedsQuery}) => {
+    const f = fixture();
+    f.request.inquiryTargetContext = {version: 1, time_contract: 2};
+    f.resolveDate.mockResolvedValue({status: "resolved", value: {preset: "latest"}});
+    const metrics = [descriptor, secondDescriptor];
+    f.backend.analysisCatalog.mockResolvedValue({items: metrics});
+    f.backend.analysisExecute.mockImplementation(async (payload, key) => {
+      const plan = payload.plan as AnalysisPlan;
+      const requested = metrics.filter(metric => plan.steps[0]?.metric_refs.includes(metric.binding_ref));
+      return evidence({
+        run_ref: `analysis:${key}`, complete: true, plan, metric_descriptors: requested,
+        evidence_items: requested.map(metric => ({
+          ref: `fact:${metric.code}`, type: "fact", metric_code: metric.code, org_code: "3200",
+          date: metric.code === "M2" || (payload.date_selection === "latest_common" && requested.length === 2)
+            ? "2026-07-31" : "2026-08-27",
+          unit: "元", value: "100", display: "100元",
+        })),
+      });
+    });
+    await f.call("metric_search", {keywords: ["余额", "收入"]});
+    const args = {
+      purpose: "读取余额和收入", metric_refs: ["k1", "k2"], method: "observe",
+      target_change: {
+        mode: "new", topic: "余额和收入", time: {expression: "最近一期"}, selection,
+        organizations: {mode: "replace", scope: "named", names: ["3200"]},
+      },
+    };
+    const tool = createInquiryQueryTools().find(item => item.name === "metric_query")!;
+    validateToolArguments(tool, {type: "toolCall", id: "latest-query", name: tool.name, arguments: args});
+    const result = await f.call("metric_query", args);
+    expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+    expect(f.backend.analysisExecute).toHaveBeenCalledOnce();
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({
+      date_selection: expected, org_codes: ["3200"],
+      plan: {steps: [{metric_refs: ["signed:M1", "signed:M2"]}]},
+    });
+    expect(readInquiryTargetSnapshot(result.details.inquiry_target_snapshot)?.time.date_selection).toBe(expected);
+
+    await f.call("metric_availability", {metric_refs: ["k1", "k2"]});
+    expect(f.backend.dataAvailability.mock.calls.at(-1)?.[0].match).toBe(selection === "latest_common" ? "all" : "any");
+
+    // 两项共同的最后一期可能早于其中一项的最后一期。
+    const subset = await f.call("metric_query", goalQuery);
+    expect(subset.isError, JSON.stringify(subset.content)).not.toBe(true);
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(subsetNeedsQuery ? 2 : 1);
+    if (subsetNeedsQuery)
+      expect(subset.details.evidence_items).toEqual([expect.objectContaining({metric_code: "M1", date: "2026-08-27"})]);
+  });
+
   it("按授权集合扣除已解析机构后排名，显式全体、下一轮和重试不能恢复被排除成员", async () => {
     const f = fixture();
     f.request.inquiryTargetContext = { version: 1 };

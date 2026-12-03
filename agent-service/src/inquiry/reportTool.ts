@@ -30,7 +30,8 @@ import { buildInquiryChart, inquiryCharts } from "./chartTool.js";
 import { currentTurnMessages } from "../tools/turnContract.js";
 import { isInquiryCalculation, type InquiryCalculation } from "./calculationTool.js";
 import type { TimeAlternative } from "../business-context/types.js";
-import { currentInquiryTarget, inquiryTargetCoverage } from "./target.js";
+import { currentInquiryTarget, inquirySourceContext, inquiryTargetCoverage } from "./target.js";
+import { commonDateGapRefs } from "./view.js";
 import { compileReportBody, selectedReportPlan, structuredReportSchema } from "./reportFormat.js";
 
 const parameters = Type.Object(
@@ -60,6 +61,26 @@ const parameters = Type.Object(
 type Source = EvidenceReference & {
   evidence: AnalysisEvidence & { time_variants?: TimeAlternative[] };
 };
+
+function commonGapForDraft(main: Source, sources: Source[], excludedRefs: string[], targetRef: string) {
+  const {evidence} = main;
+  const gapByRequirement = commonDateGapRefs({...evidence});
+  const gaps = new Set(gapByRequirement.values());
+  if (!gaps.size || gapByRequirement.size !== evidence.requirement_dispositions?.length ||
+      !evidence.plan?.requirements.length || !evidence.plan.requirements.every(item => gapByRequirement.has(item.id)) ||
+      !evidence.evidence_items?.every(atom => gaps.has(atom.ref))) return;
+  const localFacts = new Set<string>();
+  for (const source of sources) {
+    if (source === main) continue;
+    const receipt = inquirySourceContext(source.evidence);
+    if (receipt.inquiry_scope_role || receipt.inquiry_target_snapshot?.ref !== targetRef) return;
+    const atoms = source.evidence.evidence_items ?? [];
+    const facts = new Set(atoms.filter(atom => atom.type === "fact" && atom.value != null && atom.value !== "").map(atom => atom.ref));
+    for (const ref of facts) localFacts.add(ref);
+    for (const [alias, ref] of analysisEvidenceAliases(source.ref, atoms)) if (facts.has(ref)) localFacts.add(alias);
+  }
+  if (excludedRefs.every(ref => localFacts.has(ref))) return [...gaps];
+}
 
 function currentTimeAlternatives(
   sources: Source[],
@@ -185,21 +206,24 @@ async function prepareInquiryReport(
       "ANALYSIS_REPORT_FORMAT",
     );
   const turnEvidence = (await request.answerEvidence?.()) ?? [];
-  const available = turnEvidence.filter(
+  const needsTargetCoverage = Boolean(request.inquiryTargetContext && !request.inquiryAdmission);
+  const messages = !preview || needsTargetCoverage ? ((await request.turnMessages?.()) ?? []) : [];
+  const target = needsTargetCoverage ? currentInquiryTarget(messages, request.operationId) : undefined;
+  const targetCoverage = target ? inquiryTargetCoverage(messages, target) : undefined;
+  const commonRun = targetCoverage?.common_run_ref;
+  const queried = turnEvidence.filter(
     (item): item is Source =>
       item.evidence.kind === "analysis_evidence" &&
       item.evidence.status === "succeeded" &&
       typeof (item.evidence as AnalysisEvidence).run_ref === "string",
   );
+  const available = queried.filter(({evidence}) => !commonRun || evidence.run_ref === commonRun || evidence.inquiry_scope_role === "reference");
   if (!available.length)
     throw new BackendApiError(
       422,
       "本轮还没有成功查询或已鉴权读取的来源，请先取得所需数据。",
       "ANALYSIS_REPORT_EVIDENCE",
     );
-  const needsTargetCoverage = Boolean(request.inquiryTargetContext && !request.inquiryAdmission);
-  // 预览不选图或复查可用日期，仅目标覆盖检查需要消息；来源仍逐段交后端复核。
-  const messages = !preview || needsTargetCoverage ? ((await request.turnMessages?.()) ?? []) : [];
   if (input.body !== undefined && input.report !== undefined)
     throw new NarrativeReferenceError("body与report只提交一种，避免丢失或重复正文。");
   const reportPlan = selectedReportPlan(messages, input.report?.plan_id);
@@ -208,15 +232,13 @@ async function prepareInquiryReport(
     ? (input.body ?? "")
     : compileReportBody(input, reportPlan, available);
   const body = omitRequestedLiteral(draft, request, available);
-  const target = needsTargetCoverage
-    ? currentInquiryTarget(messages, request.operationId)
-    : undefined;
-  const targetCoverage = target ? inquiryTargetCoverage(messages, target) : undefined;
   // 未查询的已知机构仍可补查；无法解析的机构只说明缺口，不要求重复取数。
   if (targetCoverage?.missing_queries.length && !fallback)
     throw new BackendApiError(
       422,
-      "主目标尚有机构或期间未完成查询，请按target_coverage补足缺少部分；已完成的查询不必重复。",
+      target?.time.date_selection === "latest_common"
+        ? "请在同一次查询中提交本目标的全部机构与指标，核实共同统计日。"
+        : "主目标尚有机构或期间未完成查询，请按target_coverage补足缺少部分；已完成的查询不必重复。",
       "INQUIRY_TARGET_INCOMPLETE",
       targetCoverage,
     );
@@ -241,8 +263,8 @@ async function prepareInquiryReport(
   );
   const rawRef = (ref: string) => aliases.get(ref) ?? ref;
   const narrative = normalizeReportNarrative({ body });
-  const refs = [...new Set(narrativeEvidenceRefs(narrative.summary).map(rawRef))];
-  const unknownDraftRefs = refs.filter((ref) => !known.has(ref));
+  let refs = [...new Set(narrativeEvidenceRefs(narrative.summary).map(rawRef))];
+  let unknownDraftRefs = refs.filter((ref) => !known.has(ref));
   const explicitSelections = input.charts ?? (input.chart ? [input.chart] : undefined);
   const prepared = explicitSelections !== undefined || preview ? [] : inquiryCharts(messages);
   const chartChoices =
@@ -258,14 +280,29 @@ async function prepareInquiryReport(
       choice.run_refs.every((ref) => available.some((item) => item.evidence.run_ref === ref)) &&
       choice.selection.evidence_refs.every((ref) => known.has(ref)),
   }));
+  const emptyRun = available.length === 1 && !calculations.length
+    ? emptyCurrentRun(available[0]!.evidence, request.operationId) : undefined;
+  const batchGaps = inquiryBatchGaps(messages, request.operationId);
+  if (unknownDraftRefs.length && commonRun && commonRun === emptyRun && targetCoverage?.complete &&
+      !preview && !fallback && !reportPlan && !input.report && !chartChoices.length &&
+      !batchGaps.length && !inquirySourceGaps(available).length) {
+    const gaps = commonGapForDraft(available[0]!, queried, unknownDraftRefs, targetCoverage.target_ref);
+    if (gaps) {
+      // 局部补查的数值不能跨日作答；只把完整主目标的正式缺口交给原报告验证。
+      narrative.summary = gaps.map(ref => `{{${ref}}}`).join("\n");
+      refs = gaps;
+      unknownDraftRefs = [];
+    }
+  }
   if (unknownDraftRefs.length) {
-    const emptyRun = available.length === 1 && !calculations.length
-      ? emptyCurrentRun(available[0]!.evidence, request.operationId) : undefined;
     const allUnknown = unknownDraftRefs.length === refs.length;
     if (!fallback || (allUnknown && (!emptyRun || emptyRun !== options.emptyDraftRun))) {
+      const commonSource = commonRun && available.find(item => item.evidence.run_ref === commonRun);
       throw new BackendApiError(
         422,
-        "正文或图表包含不属于本轮成功来源的原子，请使用回执中的真实引用。",
+        commonSource
+          ? `正文引用超出了可用来源。最近共同统计日请引用整组查询 ${commonSource.ref} 中的同日事实或已核实的缺口；各自日期的数值不能用于同日回答。`
+          : "正文或图表包含不属于本轮成功来源的原子，请使用回执中的真实引用。",
         "ANALYSIS_REPORT_REFERENCE",
         {
           reason: !allUnknown || (!fallback && emptyRun) ? "unknown_draft_reference" : "no_verified_draft_reference",
@@ -433,7 +470,9 @@ async function prepareInquiryReport(
   const unresolved = target?.organizations.unresolved_names;
   const hasScopeNotice = usable.some(({evidence}) => Boolean((evidence as {unresolved_org_notice?: string}).unresolved_org_notice));
   const planningGaps = [
-    ...inquiryBatchGaps(messages, request.operationId), ...sourceGaps,
+    ...batchGaps, ...sourceGaps,
+    ...(fallback && target?.time.date_selection === "latest_common" && !commonRun
+      ? ["尚未在同一次查询中核实全部指标和机构的共同统计日，单项结果只能按各自的实际日期参考。"] : []),
     ...(!hasScopeNotice && unresolved?.length ? [`${unresolved.join("、")}的机构身份或权限尚无法确认，本轮仅查询已确认机构。`] : []),
     ...(request.businessSkillUnavailable ? [
       "业务 Skill 暂不可用，已按正式指标和查询证据作答，依赖该方法的结论待核对。",
@@ -755,6 +794,7 @@ export async function executeInquiryReport(
     if (targetCoverage?.missing_queries.length) {
       const missing = targetCoverage.missing_queries.map(({ org_name, time }) => {
         const period =
+          time.date_selection === "latest_common" ? `截至${time.anchor_date}的最近共同统计日` :
           time.date_selection === "latest_snapshot"
             ? `截至${time.anchor_date}的最新可用数据`
             : (time.dates?.join("、") ??

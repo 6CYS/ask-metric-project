@@ -183,3 +183,31 @@ def test_single_month_still_recovers_from_a_transient_timeout(monkeypatch):
     source, _, _ = empty_period("available_in_range", end="2026-07-31")
     assert len(calls) == 2
     assert source["empty_coverages"] and not source.get("inquiry_issues")
+
+
+def test_common_empty_coverage_does_not_claim_each_indicator_has_no_records():
+    source, service, request = empty_period()
+    proof = source["empty_coverages"][0]
+    source["date_selection"] = "latest_common"
+    source["requested_start"] = source["requested_end"] = None
+    proof["scope"] = "common"
+    proof["request"].update(match="all", start=None)
+    result = compose_analysis_report(service, object(), request)
+    assert "共同统计日" in result["report"]["summary"]
+    assert "没有查到记录" not in result["report"]["summary"]
+
+
+def test_empty_earlier_intersection_does_not_deny_a_later_common_record():
+    source, service, request = empty_period()
+    source["date_selection"] = "latest_common"
+    source["requested_start"] = source["requested_end"] = None
+    proof = source["empty_coverages"][0]
+    proof["scope"] = "common"
+    proof["request"].update(match="all", start=None, end="2026-08-26")
+    later = deepcopy(proof)
+    later.update(date_count=1, earliest="2026-08-27", latest="2026-08-27", dates=["2026-08-27"])
+    later["request"]["end"] = "2026-08-31"
+    source["coverage_checks"] = [later, proof]
+    result = compose_analysis_report(service, object(), request)
+    assert "有共同记录" in result["report"]["summary"]
+    assert "有效数值" in result["report"]["summary"]

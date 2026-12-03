@@ -179,6 +179,21 @@ describe("调查模型紧凑证据视图", () => {
     expect(inquiryEvidenceView({...evidence(), status: "failed", row_count: 0}, "e1"))
       .not.toHaveProperty("recovery");
   });
+  it("最近共同日的正式缺口可直接引用，未核实的部分仍保留原处置", () => {
+    const reason = "所查范围内没有共同统计日。";
+    const source = {...evidence(), date_selection: "latest_common", row_count: 0,
+      evidence_items: [{type: "gap", display: reason, ref: "run.g1"}]};
+    const gap = {id: "q1", status: "gap", reason, step_ids: ["s1"]};
+    const result = view({...source, requirement_dispositions: [gap]}, "e7");
+    expect(result).toMatchObject({query_execution: {requirement_dispositions: [{...gap, gap_ref: "e7.v1"}]}});
+    expect(result.recovery?.[0]).toContain("analysis_answer");
+    for (const unverified of [{...gap, status: "partial"}, {...gap, reason: "尚在核实"}, {...gap, step_ids: []}]) {
+      const other = view({...source, requirement_dispositions: [unverified]}, "e7");
+      expect(other).toMatchObject({query_execution: {requirement_dispositions: [unverified]}});
+      expect(JSON.stringify(other)).not.toContain("gap_ref");
+      expect(other.recovery?.[0]).not.toContain("analysis_answer");
+    }
+  });
   it("相同不可用原因跨日期只给一次恢复指引，不随表体重复膨胀", () => {
     const source = evidence();
     source.evidence_items = Array.from({length: 20}, (_, index) => ({

@@ -265,7 +265,7 @@ function error(
 function dateResolutionMessage(resolution: FieldResolution): string {
   switch (resolution.metadata?.reason) {
     case "unsupported_expression":
-      return "本次日期表达未能解析。只摘录原问题中的时间条件，保留全部日期、范围及先后关系；比较方式、机构和筛选门槛分别放入业务参数。原文只要求最近一期时，保留表示最新的时间表达，选择latest；有界期间须保留上下界，必要时附日历换算，不能改查全局最新。时点互相矛盾时请用户确认。";
+      return "本次日期表达未能解析。只摘录原问题中的时间条件，保留全部日期、范围及先后关系；比较方式、机构和筛选门槛分别放入业务参数。原文要求最近一期时，只摘录表示最近的时间表达。各自最新用latest，要求各项同日有值用latest_common；有界期间须保留上下界，必要时附日历换算，不能改查全局最新。时点互相矛盾时请用户确认。";
     case "invalid_calendar":
       return "日期的日历值不合法，请核对并修正原日期；日期换算不能替代非法日历，不能改查latest。";
     case "incomplete_range":
@@ -589,8 +589,8 @@ function reusableMetadataBlockers(
 ): {sources: EvidenceReference[]; refs: string[]; blockers: Map<string, InquiryMetadataBlocker[]>} {
   const reusedSources: EvidenceReference[] = [], reusedRefs = new Set<string>();
   const blockers = new Map<string, InquiryMetadataBlocker[]>();
-  // 阈值交集需要完整组内事实，不能复用某个指标单独的元数据阻塞回执。
-  if (input.method === "filter") return {sources: [], refs: [], blockers};
+  // 联合筛选与共同日期均依赖完整指标集合。
+  if (input.method === "filter" || date.date_selection === "latest_common") return {sources: [], refs: [], blockers};
   for (const source of sources) {
     const evidence = source.evidence as InquiryEvidence, steps = evidence.plan?.steps;
     const first = steps?.[0];
@@ -1307,7 +1307,7 @@ export function inquiryRepeatedInvestigation(
     if ((start !== undefined || end !== undefined) &&
       (!start || !end || !isCalendarDate(start) || !isCalendarDate(end) || start > end)) return false;
     const spec = {dimension: "dates" as const, org_codes: [...orgs.codes].sort(), metric_codes: metricCodes.sort(),
-      ...(start && end ? {start, end} : {}), match: "any" as const, page: availability.page ?? 1, page_size: availability.page_size ?? 12};
+      ...(start && end ? {start, end} : {}), match: target.time.date_selection === "latest_common" ? "all" as const : "any" as const, page: availability.page ?? 1, page_size: availability.page_size ?? 12};
     const scopeKey = availabilityScopeKey(request, refs, orgs);
     const previous = reusableAvailability(current, scopeKey, spec);
     if (!previous) return false;
@@ -1851,6 +1851,14 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           }
           if (!date)
             return error("ANALYSIS_DATE_AMBIGUOUS", "当前统计期间未确定，不能改为默认最新日期。");
+          // 共同日属于整个参与集合；少一项或分批取最新，都可能改变统计日。
+          const commonDate = date.date_selection === "latest_common";
+          if (commonDate) {
+            if (excluded.length || unresolved.length || missingTargetCodes.length)
+              return error("INQUIRY_TARGET_UNRESOLVED", "尚未确认全部机构或指标，无法确定共同统计日。");
+            if (refs.length > PLAN_METRIC_LIMIT)
+              return error("ANALYSIS_METHOD_BATCH_UNSUPPORTED", `最近共同日须一次核对全部指标，单批最多${PLAN_METRIC_LIMIT}项。`);
+          }
           let independentFilters: Pick<AnalysisPlan, "requirements" | "steps"> | undefined;
           if (input.method === "filter" && input.criteria) {
             const names = new Map(analysisCandidates(request).map(candidate =>
@@ -1897,10 +1905,11 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
             }
           }
           const matchingScope = current.filter(item => (item.evidence as InquiryEvidence).unresolved_org_notice === scopeGap);
-          const topicReuse = missingTargetCodes.length || scopeGap
+          const allowSubsetReuse = !commonDate && !missingTargetCodes.length && !scopeGap;
+          const topicReuse = !allowSubsetReuse
             ? undefined : reusableTopicObservations(current, request, refs, orgs, date, input);
           const metadataReuse = reusableMetadataBlockers(
-            missingTargetCodes.length || scopeGap ? [] : current,
+            allowSubsetReuse ? current : [],
             request, refs.filter(ref => !topicReuse?.refs.includes(ref)), orgs, date, input,
           );
           const initialSources = [...new Set([...(topicReuse?.sources ?? []), ...metadataReuse.sources])];
@@ -1929,7 +1938,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
             );
             const baseKey = queryIdentity(request, batch, orgs, date, input, independentFilters?.steps);
             // 独立指标沿用原查询身份，允许拆批恢复。交集和结构计算仍须整批核验。
-            const metricKeys = !missingTargetCodes.length && input.method !== "filter" && input.method !== "structure"
+            const metricKeys = !commonDate && !missingTargetCodes.length && input.method !== "filter" && input.method !== "structure"
               ? Object.fromEntries(selectedMetrics.flatMap(({code}, index) =>
                 code && batch.includes(refs[index]!)
                   ? [[code, queryIdentity(request, [refs[index]!], orgs, date, input)]] : []))
@@ -1946,7 +1955,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               continue;
             }
             const subset =
-              batches.length === 1 && !missingTargetCodes.length && !scopeGap
+              batches.length === 1 && allowSubsetReuse
                 ? reusableObserveSubset(current, request, batch, orgs, date, input)
                 : undefined;
             if (subset) {
@@ -2262,7 +2271,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
             org_codes: [...orgs.codes].sort(),
             metric_codes: metrics.map((item) => item.code!).sort(),
             ...(start && end ? { start, end } : {}),
-            match: "any" as const,
+            match: queryConditions?.time.date_selection === "latest_common" ? "all" as const : "any" as const,
             page: input.page ?? 1,
             page_size: input.page_size ?? 12,
           };

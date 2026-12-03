@@ -341,7 +341,10 @@ def _empty_inquiry_narrative(service, actor, sources, coverages):
                 or coverage.get("has_more")
                 or coverage.get("gaps")
                 or spec.dimension != "dates"
-                or spec.match != "any"
+                or (spec.match == "all" and (
+                    source.get("date_selection") != "latest_common"
+                    or coverage.get("scope") != "common" or set(spec.metric_codes) != metrics.keys()
+                ))
                 or not spec.end
                 or not spec.metric_codes
                 or set(spec.metric_codes) - metrics.keys()
@@ -355,7 +358,14 @@ def _empty_inquiry_narrative(service, actor, sources, coverages):
                 else f"所查{len(organizations)}家机构"
             )
             period = f"在{spec.start}至{spec.end}" if spec.start else f"截至{spec.end}"
-            paragraphs.append(f"{scope}的{names}{period}没有查到记录，暂时无法提供该期间的结果。")
+            if spec.match == "all":
+                if any(check.get("scope") == "common" and check.get("latest")
+                       for check in source.get("coverage_checks", [])):
+                    paragraphs.append(f"{scope}的{names}有共同记录，但未找到各项均有有效数值的共同统计日。")
+                else:
+                    paragraphs.append(f"{scope}的{names}{period}没有查到各项均有记录的共同统计日。")
+            else:
+                paragraphs.append(f"{scope}的{names}{period}没有查到记录，暂时无法提供该期间的结果。")
         for task in source["tasks"]:
             if task["status"] != "succeeded":
                 if has_issues:

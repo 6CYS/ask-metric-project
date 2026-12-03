@@ -359,6 +359,94 @@ describe("报告收尾复用主目标实际执行覆盖", () => {
     expect(test.analysisReport).toHaveBeenCalledOnce();
   });
 
+  it("最近共同日不拼两个单项的日期，补齐整组后只使用整组来源", async () => {
+    const common = {...target, time: {date_selection: "latest_common", anchor_date: "2026-12-03"}};
+    function run(id: string, codes: string[], day: string) {
+      const base = source(id);
+      return {...base, date_selection: "latest_common", checked_on: common.time.anchor_date,
+        inquiry_target_snapshot: common, org_codes: common.organizations.codes,
+        metric_descriptors: codes.map(code => ({...base.metric_descriptors[0]!, code})),
+        evidence_items: codes.flatMap(code => common.organizations.codes.map(org =>
+          ({...base.evidence_items[0]!, ref: `${id}.${org}.${code}`, metric_code: code, org_code: org, date: day}))),
+      };
+    }
+    const sources = [run("first", ["P"], "2026-08-27"), run("second", ["Q"], "2026-07-31")];
+    const test = harness();
+    test.request.answerEvidence = async () => sources.map((evidence, index) => ({ref: `e${index + 1}`, evidence}));
+    test.request.inquiryTargetContext = {version: 1};
+    test.request.turnMessages = async () => sources.map(details => ({role: "toolResult", toolName: "metric_query",
+      toolCallId: details.run_ref, details, content: [], isError: false, timestamp: 0}));
+    const partial = {body: "所查余额为{{e1.v1}}。"};
+    expect((await executeInquiryReport(partial, test.request)).details).toMatchObject({
+      error_code: "INQUIRY_TARGET_INCOMPLETE",
+    });
+    expect(test.analysisReport).not.toHaveBeenCalled();
+
+    const fallback = await executeInquiryReport(partial, test.request, undefined, true);
+    expect(fallback.terminate, JSON.stringify(fallback.details)).toBe(true);
+    expect(test.analysisReport.mock.calls.at(-1)?.[0].planning_gaps).toContain(
+      "尚未在同一次查询中核实全部指标和机构的共同统计日，单项结果只能按各自的实际日期参考。",
+    );
+    sources.push(run("joint", ["P", "Q"], "2026-07-31"));
+    const wrongSource = await executeInquiryReport(partial, test.request);
+    expect(wrongSource.details).toMatchObject({
+      error_code: "ANALYSIS_REPORT_REFERENCE",
+    });
+    expect(wrongSource.content[0]?.text).toContain("整组查询 e3");
+    expect((await executeInquiryReport({body: "本期分别为{{e3.v1}}与{{e3.v3}}。"}, test.request)).terminate).toBe(true);
+    expect(test.analysisReport.mock.calls.at(-1)?.[0].run_refs).toEqual(["joint"]);
+
+    sources.push(Object.assign(run("reference", ["R"], "2026-06-30"), {inquiry_scope_role: "reference"}));
+    await executeInquiryReport({body: "共同日利润为{{e3.v1}}，另查的参考值为{{e4.v1}}。"}, test.request);
+    expect(test.analysisReport.mock.calls.at(-1)?.[0]).toMatchObject({
+      run_refs: ["joint", "reference"], context_run_refs: ["reference"],
+    });
+  });
+
+  it("整组已核实没有共同日，草稿误引各自日期时只提交主组缺口", async () => {
+    const common = {...target, time: {date_selection: "latest_common", anchor_date: "2026-12-03"}};
+    const base = {...source(), org_codes: target.organizations.codes, inquiry_target_snapshot: common};
+    const gap = {ref: "joint.g1", type: "gap", display: "所查范围没有共同统计日。"};
+    const main = {...base, run_ref: "joint", checked_on: common.time.anchor_date, date_selection: "latest_common",
+      row_count: 0, evidence_items: [gap], gaps: [gap.display], inquiry_issues: [] as string[],
+      requirement_dispositions: [{id: "q1", question: "两行利润最近共同统计日？", step_ids: ["s1"], status: "gap", reason: gap.display}]};
+    const extra = (id: string, selection: string) => ({...base, run_ref: id, date_selection: selection,
+      evidence_items: base.evidence_items.map(atom => ({...atom, ref: id + atom.ref}))});
+    const local = [extra("separate", "latest_snapshot")];
+    const test = harness();
+    test.request.inquiryTargetContext = {version: 1};
+    const sources = () => [main, ...local];
+    test.request.answerEvidence = async () => sources().map((evidence, i) => ({ref: `e${i + 1}`, evidence}));
+    test.request.turnMessages = async () => sources().map(details => ({role: "toolResult", toolName: "metric_query",
+      toolCallId: details.run_ref, details, content: [], isError: false, timestamp: 0}));
+    const answerWith = (body: string) => executeInquiryReport({body}, test.request);
+    const wrong = "各自最新：{{e2.v1|format=money}}，{{e2.v2|format=money}}。";
+    expect((await answerWith(wrong)).terminate).toBe(true);
+    expect(test.analysisReport.mock.calls.at(-1)?.[0]).toMatchObject({run_refs: ["joint"], summary: "{{joint.g1}}", focus_refs: []});
+    expect(test.analysisReport.mock.calls.at(-1)?.[0]).not.toHaveProperty("fallback");
+    local.splice(0, 1, extra("first", "exact"), extra("second", "exact"));
+    expect((await answerWith("第一日{{e2.v1}}，第二日{{e3.v1}}。")).terminate).toBe(true);
+    expect(test.analysisReport.mock.calls.at(-1)?.[0].summary).toBe("{{joint.g1}}");
+
+    const rejected = async (body = wrong) => {
+      test.analysisReport.mockClear();
+      expect((await answerWith(body)).details).toMatchObject({error_code: "ANALYSIS_REPORT_REFERENCE"});
+      expect(test.analysisReport).not.toHaveBeenCalled();
+    };
+    await rejected("一项{{e2.v1}}，另一项{{e7.v9}}。");
+    main.inquiry_issues.push("查询尚未完成");
+    await rejected();
+    main.inquiry_issues.pop();
+    main.requirement_dispositions[0]!.status = "partial";
+    await rejected();
+    main.requirement_dispositions[0]!.status = "gap";
+    main.evidence_items.push({...gap, ref: "joint.g2", display: "另一项尚待核实"});
+    await rejected();
+    main.evidence_items.pop();
+    Object.assign(local[1]!, {inquiry_scope_role: "reference"});
+    await rejected();
+  });
+
   it("明确多日目标分日查询完成后允许预览和正式回答，缺口只指出未查日期", async () => {
     const multiDayTarget: InquiryTargetSnapshot = {
       ...target,
