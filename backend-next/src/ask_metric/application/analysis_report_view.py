@@ -5,11 +5,13 @@ from collections import defaultdict
 from collections.abc import Collection, Iterator
 from copy import deepcopy
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from typing import NoReturn, TypedDict
 
 from ask_metric.application.verified_findings import PERIODS, analysis_comparison
 from ask_metric.core.errors import ApplicationError
+from ask_metric.domain.metric_value_semantics import is_raw_amount_base, is_raw_amount_difference
+from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
 
 
 class NarrativeParagraph(TypedDict):
@@ -563,7 +565,19 @@ def _detail_ranks(
 
 def report_rows(sources: list[dict], presentations: dict[str, dict] | None = None,
                 rankings_by_fact: dict[str, list[dict]] | None = None) -> list[dict]:
-    """表格保留原展示文本，图表另取同一事实的原始值和单位，不解析带单位文案。"""
+    """从已核验事实生成明细，已确认的金额按来源单位截取整数。"""
+    metrics = {}
+    for source in sources:
+        for metric in source.get("metric_descriptors", []):
+            name = metric.get("name") or ""
+            # 兼容仅保存正式全名的旧目录。名称归一只用于明细展示。
+            if not metric.get("base_name") and name.endswith("当日数"):
+                metric = {**metric, "base_name": name.removesuffix("当日数")}
+            metrics[metric["code"]] = metric
+    raw_amount_codes = {
+        code for code, metric in metrics.items()
+        if is_raw_amount_base(metric) or is_raw_amount_difference(metric, metrics.values())
+    }
     rows = {}
     ranks = _detail_ranks(sources, rankings_by_fact) if rankings_by_fact else {}
     ranked_groups: dict[tuple, int] = {}
@@ -589,6 +603,16 @@ def report_rows(sources: list[dict], presentations: dict[str, dict] | None = Non
         if len(values) == 1:
             raw_value, unit, policy, code = next(iter(values))
             result.update(raw_value=raw_value, unit=unit)
+            is_amount = (
+                code in raw_amount_codes if policy == "source_raw_v1" else unit in MONEY_UNIT_SCALES
+            )
+            if is_amount:
+                amount = Decimal(raw_value)
+                whole = amount.to_integral_value(rounding=ROUND_DOWN)
+                if whole != amount:
+                    # 现有表格优先读取 raw_value；原值保留在事实中，明细使用 metric_value。
+                    result.pop("raw_value")
+                    result["metric_value"] = format(whole, "f") if whole else "0"
             if policy == "source_raw_v1":
                 result.update(value_policy=policy, metric_code=code)
             if formatted and all(item == formatted[0] for item in formatted):
