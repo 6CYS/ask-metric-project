@@ -10,6 +10,8 @@
 
 业务查询：用应用目录解析出的 `org_code` 和 `metric_code` 直接过滤事实表 `org_no` 和 `indcr_no`，返回后再用 GoldenDB 目录补齐显示名称。
 
+切换问数事实表时，在生效的数据源配置中更新 `sit_fact_table`。若新表没有独立增量列或批次排序列，在 Nacos 的 `sznsznws_backend_datasource.yaml` 中将对应的 `sit_fact_increment_field` 或 `sit_batch_order` 显式设为 `null`。使用环境文件的部署则设置 `SIT_FACT_TABLE`，并将对应项写为 `SIT_FACT_INCREMENT_FIELD=` 或 `SIT_BATCH_ORDER=`。两项可分别关闭，省略配置键会使用旧表默认值。切回时恢复原表名和原字段配置，切换后重启 Python 后端。
+
 ## 不执行 2.5
 
 不要执行原文档 2.5 或 `0003_sit_catalog_metadata`。本版不增加 `source_org_no`、`corporation_code`、`org_hier_code`、`source_metadata` 等字段，直接使用现有应用表。如果旧 0003 已执行，不要自行回滚，先让 DBA 核对。

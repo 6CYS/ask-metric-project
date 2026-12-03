@@ -90,7 +90,7 @@ class Settings(BaseSettings):
     sit_fact_org_code_field: str = "org_no"
     sit_fact_data_date_field: str = "data_dt"
     sit_fact_value_field: str = "indcvl"
-    sit_fact_increment_field: str = "indcvl_incrrng"
+    sit_fact_increment_field: str | None = "indcvl_incrrng"
     sit_fact_batch_sequence_field: str = "btch_seq_no"
     sit_metric_config_code_field: str = "indcr_no"
     sit_metric_config_name_field: str = "indcr_nm"
@@ -122,7 +122,7 @@ class Settings(BaseSettings):
     # metric queries always filter by sit_fact_data_date_field; load/snapshot dates
     # are never constrained to the requested business-date range.
     sit_partition_mode: str = "none"
-    sit_batch_order: str = "etl_date DESC, btch_seq_no DESC"
+    sit_batch_order: str | None = "etl_date DESC, btch_seq_no DESC"
     sit_metric_active_order: str = "eff_dt,indcr_ver_no,btch_seq_no"
     sit_latest_partition_lookback_days: int = Field(default=1095, gt=0, le=3650)
     query_session_init_statements: Annotated[list[str], NoDecode] = Field(default_factory=list)
@@ -304,6 +304,12 @@ class Settings(BaseSettings):
             raise ValueError("SIT table settings must be qualified SQL identifiers")
         return value
 
+    @field_validator("sit_fact_increment_field", "sit_batch_order", mode="before")
+    @classmethod
+    def parse_optional_fact_field(cls, value: object) -> object:
+        # dotenv 用显式空值表达 Nacos YAML 的 null；未配置时继续使用旧表默认值。
+        return None if value == "" else value
+
     @field_validator(
         "sit_metric_fact_snapshot_field",
         "sit_org_snapshot_field",
@@ -326,18 +332,20 @@ class Settings(BaseSettings):
         "sit_org_hierarchy_field",
     )
     @classmethod
-    def validate_source_field_name(cls, value: str) -> str:
+    def validate_source_field_name(cls, value: str | None) -> str | None:
         import re
 
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value):
+        if value is not None and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value):
             raise ValueError("SIT snapshot fields must be SQL identifiers")
         return value
 
     @field_validator("sit_batch_order")
     @classmethod
-    def normalize_batch_order(cls, value: str) -> str:
+    def normalize_batch_order(cls, value: str | None) -> str | None:
         import re
 
+        if value is None:
+            return None
         match = re.fullmatch(
             r"\s*([A-Za-z_][A-Za-z0-9_]*)\s+(ASC|DESC)\s*,\s*"
             r"([A-Za-z_][A-Za-z0-9_]*)\s+(ASC|DESC)\s*",
@@ -407,14 +415,15 @@ class Settings(BaseSettings):
         # 数据湖地址在实际取数/独立同步时校验，不作为应用库和历史会话的启动门槛。
         if self.sit_partition_mode not in {"data_date", "none"}:
             raise ValueError("SIT_PARTITION_MODE must be data_date or none")
-        ordered_fields = [part.split()[0] for part in self.sit_batch_order.split(",")]
-        if ordered_fields != [
-            self.sit_metric_fact_snapshot_field,
-            self.sit_fact_batch_sequence_field,
-        ]:
-            raise ValueError(
-                "SIT_BATCH_ORDER fields must match snapshot and batch-sequence field settings"
-            )
+        if self.sit_batch_order is not None:
+            ordered_fields = [part.split()[0] for part in self.sit_batch_order.split(",")]
+            if ordered_fields != [
+                self.sit_metric_fact_snapshot_field,
+                self.sit_fact_batch_sequence_field,
+            ]:
+                raise ValueError(
+                    "SIT_BATCH_ORDER fields must match snapshot and batch-sequence field settings"
+                )
         if (
             self.app_env.lower() not in {"development", "test"}
             and (

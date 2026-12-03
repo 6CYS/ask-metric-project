@@ -273,6 +273,11 @@ def catalog_mapping_check(args: argparse.Namespace) -> None:
             },
         },
     }
+    fact_columns = mappings["metric_fact"]["columns"]
+    if settings.sit_fact_increment_field is None:
+        del fact_columns["metric_increment"]
+    if settings.sit_batch_order is None:
+        del fact_columns["batch_order"]
     try:
         for name, engine, mapping in (
             ("metric_fact", get_metric_catalog_engine(), mappings["metric_fact"]),

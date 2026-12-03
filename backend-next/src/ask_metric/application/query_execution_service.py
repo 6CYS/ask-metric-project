@@ -1378,11 +1378,11 @@ def _data_conflict_notices(
         org_name = orgs.get(org, row.get("org_name") or org or "所选机构")
         notices.append(
             f"{org_name}的{metrics.get(metric, metric)}在{day}"
-            "有多条数值不同的记录，该项数值暂无法确认。"
+            "有多条记录，取值不一致，该项数值待核对。"
         )
     for metric, day in ranking_conflicts.items():
         notices.append(
-            f"{metrics.get(metric, metric)}在{day}的比较范围内存在多条数值不同的记录，"
+            f"{metrics.get(metric, metric)}在{day}的比较范围内有机构的同日记录取值不一致，"
             "暂无法确认该指标的排名。"
         )
     return notices

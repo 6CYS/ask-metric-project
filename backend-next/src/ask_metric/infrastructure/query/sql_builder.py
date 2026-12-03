@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import TYPE_CHECKING
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from ask_metric.core.config import Settings
 
 # 事实表标识符与批次排序仅允许来自白名单配置。
-_DEFAULT_VARIABLES = {
+_DEFAULT_VARIABLES: dict[str, str | None] = {
     "fact_table": "ads_lake.adm_rmt_pub_gnrl_drv_indcr_tab",
     "fact_metric_code_field": "indcr_no",
     "fact_org_code_field": "org_no",
@@ -196,7 +196,7 @@ class _DialectAdapter:
     name: str = ""
     read_dialect: str = ""
 
-    def __init__(self, variables: dict[str, str]) -> None:
+    def __init__(self, variables: dict[str, str | None]) -> None:
         self.variables = variables
 
     def required_params(self, template: QueryTemplateId, scenario: _Scenario) -> frozenset[str]:
@@ -621,8 +621,8 @@ class _InceptorAdapter(_DialectAdapter):
     """inceptor 方言：sqlglot 没有 inceptor 方言；其兼容 Hive 语法（RLIKE、
     反引号别名均可用 hive 解析）。
 
-    事实层组 normalized（字符串数值清洗 + 批次去重）/ facts（有效最新批次）两层
-    CTE；取值类输出列只含编码与数值，名称由 CatalogResultEnricher 在应用层补齐。
+    事实层由 normalized（数值清洗和可选批次排序）与 facts（按业务日归并）组成。
+    取值类输出的名称由 CatalogResultEnricher 在应用层补齐。
     """
 
     name = "inceptor"
@@ -641,9 +641,14 @@ class _InceptorAdapter(_DialectAdapter):
             "CASE WHEN :grain = 'month' THEN SUBSTR(CAST(stat_date AS STRING), 1, 7) "
             "ELSE SUBSTR(CAST(stat_date AS STRING), 1, 10) END"
         )
+        # 有值日期按可确认的数值汇总，原始记录覆盖由 _available_records 单独统计。
+        confirmed_values = (
+            "WHERE fact_conflict = 0 " if self.variables["batch_order"] is None else ""
+        )
         periods = self._parse(
             f"SELECT metric_code, org_code, {period} AS available_period, "
             "MIN(stat_date) AS first_date, MAX(stat_date) AS last_date FROM facts "
+            f"{confirmed_values}"
             f"GROUP BY metric_code, org_code, {period}"
         )
         predicate = (
@@ -682,28 +687,37 @@ class _InceptorAdapter(_DialectAdapter):
 
     def _normalized(self, predicate: str | None) -> Select:
         # 数据湖事实表清洗层：字符串数值白名单清洗（剔除 -999.999 缺失哨兵），
-        # 保留并列最新批次，随后同值去重、异值标记；标识符由配置白名单校验。
+        # 有批次配置时保留并列最新批次；标识符由配置白名单校验。
         v = self.variables
         metric = f"f.{v['fact_metric_code_field']}"
         org = f"f.{v['fact_org_code_field']}"
         data_date = f"f.{v['fact_data_date_field']}"
         value = f"f.{v['fact_value_field']}"
-        increment = f"f.{v['fact_increment_field']}"
         value_case = (
             f"CASE WHEN TRIM({value}) RLIKE '^[+-]?[0-9]+([.][0-9]+)?$' "
             f"AND CAST(TRIM({value}) AS DECIMAL(38, 10)) <> CAST(-999.999 AS DECIMAL(38, 10)) "
             f"THEN CAST(TRIM({value}) AS DECIMAL(38, 10)) ELSE NULL END"
         )
-        increment_case = (
-            f"CASE WHEN {increment} IS NOT NULL "
-            f"AND CAST({increment} AS DECIMAL(38, 10)) <> CAST(-999.999 AS DECIMAL(38, 10)) "
-            f"THEN CAST({increment} AS DECIMAL(38, 10)) ELSE NULL END"
-        )
+        increment_field = v["fact_increment_field"]
+        increment_case = "CAST(NULL AS DECIMAL(38, 10))"
+        if increment_field is not None:
+            increment = f"f.{increment_field}"
+            increment_case = (
+                f"CASE WHEN {increment} IS NOT NULL "
+                f"AND CAST({increment} AS DECIMAL(38, 10)) <> CAST(-999.999 AS DECIMAL(38, 10)) "
+                f"THEN CAST({increment} AS DECIMAL(38, 10)) ELSE NULL END"
+            )
+        batch_order = v["batch_order"]
+        version_rank_column = ""
+        if batch_order is not None:
+            version_rank_column = (
+                f", RANK() OVER (PARTITION BY {org}, {metric}, {data_date} "
+                f"ORDER BY {batch_order}) AS version_rank"
+            )
         sql = (
             f"SELECT {metric} AS metric_code, {org} AS org_code, {data_date} AS stat_date, "
-            f"{value_case} AS metric_value, {increment_case} AS metric_increment, "
-            f"RANK() OVER (PARTITION BY {org}, {metric}, {data_date} "
-            f"ORDER BY {v['batch_order']}) AS version_rank "
+            f"{value_case} AS metric_value, {increment_case} AS metric_increment"
+            f"{version_rank_column} "
             f"FROM {v['fact_table']} AS f "
             f"WHERE {metric} IN :metric_codes "
             f"AND (:filter_orgs = FALSE OR {org} IN :org_codes)"
@@ -713,14 +727,21 @@ class _InceptorAdapter(_DialectAdapter):
         return self._parse(sql)
 
     def _facts(self) -> Select:
-        # 清洗后的事实集：只保留最新批次且数值有效的行。
+        conflict_condition = "MIN(metric_value) <> MAX(metric_value)"
+        eligible_rows = "WHERE version_rank = 1 AND metric_value IS NOT NULL "
+        eligible_groups = ""
+        if self.variables["batch_order"] is None:
+            # 缺少权威版本时保留同日缺值行，防止补数撤回后误取旧值。
+            conflict_condition += " OR COUNT(metric_value) < COUNT(*)"
+            eligible_rows = ""
+            eligible_groups = " HAVING COUNT(metric_value) > 0"
         return self._parse(
             "SELECT metric_code, org_code, stat_date, MAX(metric_value) AS metric_value, "
             "CASE WHEN MIN(metric_increment) = MAX(metric_increment) THEN MAX(metric_increment) "
             "ELSE NULL END AS metric_increment, "
-            "CASE WHEN MIN(metric_value) <> MAX(metric_value) THEN 1 ELSE 0 END AS fact_conflict "
-            "FROM normalized WHERE version_rank = 1 AND metric_value IS NOT NULL "
-            "GROUP BY metric_code, org_code, stat_date"
+            f"CASE WHEN {conflict_condition} THEN 1 ELSE 0 END AS fact_conflict "
+            f"FROM normalized {eligible_rows}"
+            f"GROUP BY metric_code, org_code, stat_date{eligible_groups}"
         )
 
     def _query(self, predicate: str | None, final: Select) -> Select:
@@ -904,7 +925,7 @@ class SqlBuilder:
     def __init__(
         self,
         dialect: str,
-        identifiers: dict[str, str] | None = None,
+        identifiers: Mapping[str, str | None] | None = None,
         *,
         output_dialect: str | None = None,
     ) -> None:
@@ -1008,9 +1029,10 @@ class SqlBuilder:
             )
 
 
-def _validate_identifiers(values: dict[str, str]) -> None:
-    if not re.fullmatch(
-        r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){0,2}", values["fact_table"]
+def _validate_identifiers(values: dict[str, str | None]) -> None:
+    table = values["fact_table"]
+    if table is None or not re.fullmatch(
+        r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){0,2}", table
     ):
         raise ValueError("SIT_FACT_TABLE must be a qualified SQL identifier")
     for name in (
@@ -1020,12 +1042,16 @@ def _validate_identifiers(values: dict[str, str]) -> None:
         "fact_value_field",
         "fact_increment_field",
     ):
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", values[name]):
+        field = values[name]
+        if field is None and name == "fact_increment_field":
+            continue
+        if field is None or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", field):
             raise ValueError(f"{name} must be a SQL identifier")
-    if not re.fullmatch(
+    batch_order = values["batch_order"]
+    if batch_order is not None and not re.fullmatch(
         r"f\.[A-Za-z_][A-Za-z0-9_]*\s+(?:ASC|DESC),\s*"
         r"f\.[A-Za-z_][A-Za-z0-9_]*\s+(?:ASC|DESC)",
-        values["batch_order"],
+        batch_order,
         re.IGNORECASE,
     ):
         raise ValueError("SIT_BATCH_ORDER must order etl_date and btch_seq_no")
@@ -1033,6 +1059,7 @@ def _validate_identifiers(values: dict[str, str]) -> None:
 
 def sql_builder_from_settings(settings: Settings) -> SqlBuilder:
     """运行时与验证工具共用同一份经过白名单校验的事实表配置。"""
+    batch_order = settings.sit_batch_order
     return SqlBuilder(settings.query_database_dialect, {
         "fact_table": settings.sit_fact_table,
         "fact_metric_code_field": settings.sit_fact_metric_code_field,
@@ -1040,7 +1067,9 @@ def sql_builder_from_settings(settings: Settings) -> SqlBuilder:
         "fact_data_date_field": settings.sit_fact_data_date_field,
         "fact_value_field": settings.sit_fact_value_field,
         "fact_increment_field": settings.sit_fact_increment_field,
-        "batch_order": "f." + settings.sit_batch_order.replace(", ", ", f."),
+        "batch_order": (
+            "f." + batch_order.replace(", ", ", f.") if batch_order is not None else None
+        ),
     }, output_dialect=(
         settings.sit_sql_dialect if settings.query_database_dialect == "inceptor" else None
     ))

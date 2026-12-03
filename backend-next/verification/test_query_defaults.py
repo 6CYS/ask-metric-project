@@ -280,7 +280,7 @@ def test_period_conflict_keeps_verified_period_only(uncertain):
     row = result.rows[0]
     assert row["difference"] is None and row["change_rate"] is None
     assert row[uncertain + "_value"] is None and row["status"] == "unconfirmed"
-    assert "120" in result.message and "多条数值不同" in result.message
+    assert "120" in result.message and "取值不一致" in result.message
     assert "未查询到" not in result.message
 
 
