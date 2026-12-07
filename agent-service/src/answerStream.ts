@@ -61,6 +61,38 @@ export function completeAnswerPrefix(source: string, ended: boolean): string {
   return prefix.lastIndexOf("{{") > prefix.lastIndexOf("}}") ? "" : prefix;
 }
 
+// 短正文一次核验即可；长正文最多拆成两组，另行核验后面的整张表。
+const MIN_REPORT_PROSE_TO_SPLIT = 320;
+
+function reportPreviewStops(previous: string, body: string): number[] {
+  if (!previous || !body.startsWith(previous + "\n\n")) return [];
+  const start = previous.length + 2;
+  const tableAt = body.indexOf("\n\n|", start);
+  const proseEnd = tableAt < 0 ? body.length : tableAt;
+  const prose = body.slice(start, proseEnd);
+  const stops: number[] = [];
+  let offset = start;
+  let middle: number | undefined;
+  const halfway = start + prose.length / 2;
+  for (const paragraph of prose.split("\n\n")) {
+    const end = offset + paragraph.length;
+    if (paragraph.trim() && !paragraph.startsWith("#")) {
+      if (end === tableAt) stops.push(end);
+      if (
+        prose.length >= MIN_REPORT_PROSE_TO_SPLIT &&
+        end < proseEnd &&
+        (middle === undefined || Math.abs(end - halfway) < Math.abs(middle - halfway))
+      )
+        middle = end;
+    }
+    offset = end + 2;
+  }
+  if (middle !== undefined) stops.unshift(middle);
+  return stops.filter(
+    (end) => completeAnswerPrefix(body.slice(0, end + 2), false) === body.slice(0, end),
+  );
+}
+
 /** 只读观察投影：完整片段经正式报告的同源核验后才发布，最终快照覆盖临时正文。 */
 export class AnswerStreamProjector {
   private stream: AnswerStreamMode | undefined;
@@ -68,6 +100,7 @@ export class AnswerStreamProjector {
   private pending = "";
   private automaticCharts = false;
   private compiledReport = false;
+  private reportPreviewStops: number[] = [];
   private processed = "";
   private sent = "";
   private sentCharts: string | undefined;
@@ -144,7 +177,7 @@ export class AnswerStreamProjector {
     const body = typeof call.arguments.body === "string" ? call.arguments.body : "";
     const ended = event.type === "message_end";
     // 工具参数结束前，正文后面仍可能出现显式选图或空图集。
-    this.automaticCharts = ended && call.arguments.chart === undefined && call.arguments.charts === undefined;
+    const automaticCharts = ended && call.arguments.chart === undefined && call.arguments.charts === undefined;
     if (call.arguments.report !== undefined && this.compileDraft) {
       if (!ended) {
         const completed = completedReportDraft(call.arguments.report);
@@ -164,7 +197,7 @@ export class AnswerStreamProjector {
             compiled === undefined
           )
             return;
-          this.acceptBody(compiled, ended, true);
+          this.acceptBody(compiled, ended, automaticCharts, true);
         })
         .catch(() => {
           // 不完整结构等待下一片段；正式调用仍返回具体格式错误，不绕过校验。
@@ -173,10 +206,10 @@ export class AnswerStreamProjector {
     }
     this.draftRevision++;
     this.reportDraftKey = undefined;
-    this.acceptBody(body, ended);
+    this.acceptBody(body, ended, automaticCharts);
   }
 
-  private acceptBody(body: string, ended: boolean, compiledReport = false): void {
+  private acceptBody(body: string, ended: boolean, automaticCharts: boolean, compiledReport = false): void {
     const prefix = completeAnswerPrefix(body, ended || compiledReport);
     if (
       this.pending &&
@@ -184,6 +217,7 @@ export class AnswerStreamProjector {
       (!this.pending.startsWith(prefix) || !body.startsWith(this.source))
     )
       this.reset("superseded");
+    this.automaticCharts = automaticCharts;
     this.compiledReport = compiledReport;
     this.source = body;
     // 原文仅追加时，后续 Markdown 可能让候选边界退回；已核验前文仍有效。
@@ -193,6 +227,7 @@ export class AnswerStreamProjector {
       (prefix === this.rejectedPrefix || prefix.startsWith(this.rejectedPrefix + "\n\n"))
     )
       return;
+    this.reportPreviewStops = compiledReport ? reportPreviewStops(this.processed, prefix) : [];
     this.pending = prefix;
     this.scheduleFlush();
   }
@@ -211,6 +246,7 @@ export class AnswerStreamProjector {
   private invalidate(): void {
     this.generation += 1;
     this.reportDraftKey = undefined;
+    this.reportPreviewStops = [];
     this.controller?.abort();
     this.source = this.pending = this.processed = "";
   }
@@ -246,7 +282,8 @@ export class AnswerStreamProjector {
     )
       return;
     const mode = this.stream.mode;
-    const body = this.pending,
+    const stop = this.reportPreviewStops.shift();
+    const body = this.pending.slice(0, stop),
       generation = this.generation,
       stream = this.stream;
     const controller = new AbortController();
@@ -254,7 +291,12 @@ export class AnswerStreamProjector {
     this.inFlight = true;
     this.processed = body;
     try {
-      const preview = await this.render(body, controller.signal, this.automaticCharts, this.compiledReport);
+      const preview = await this.render(
+        body,
+        controller.signal,
+        this.automaticCharts && stop === undefined,
+        this.compiledReport,
+      );
       if (this.closed || generation !== this.generation || controller.signal.aborted) return;
       this.transientFailures = 0;
       // 历史回答的标题可能先于引用到达；等待依据，不把未完整的前缀永久判错。
@@ -263,6 +305,11 @@ export class AnswerStreamProjector {
       const charts = typeof preview === "object" ? preview.charts : undefined;
       const chartIdentity = charts === undefined ? this.sentCharts : JSON.stringify(charts);
       if (!text?.trim()) {
+        if (stop !== undefined) {
+          // 自选的分组可能缺少本节后面的依据；交给完整章节重新核验。
+          this.reportPreviewStops = [];
+          return;
+        }
         // 后续段落不能修复已拒绝的段落；同段补齐依据后仍需核验累计正文。
         this.rejectedPrefix = body;
         if (this.pending === body || this.pending.startsWith(body + "\n\n"))
@@ -287,7 +334,8 @@ export class AnswerStreamProjector {
         if (temporary) {
           // 只在下一个完整片段到达时再试一次，不增加定时重试或阻塞正式交付。
           this.transientFailures += 1;
-          this.processed = this.pending;
+          if (stop === undefined) this.processed = this.pending;
+          else this.reportPreviewStops = [];
           if (this.transientFailures >= 2) this.blocked = true;
         } else {
           this.reset("error");

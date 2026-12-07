@@ -51,6 +51,84 @@ const tick = async () => {
 };
 
 describe("结构化报告流式编译", () => {
+  it("长章节按段落核验并及时发出，整表在正文后一次交付", async () => {
+    const summary = "# 报告\n\n## 摘要\n\n摘要已核验。";
+    const paragraphs = Array.from({ length: 8 }, (_, i) => "事实" + i + "。" + "已核验的指标".repeat(12));
+    const table = "| 指标 | 值 |\n| --- | --- |\n| 净利润 | {{f1}} |";
+    const body = [summary, "## 盈利", ...paragraphs, table].join("\n\n");
+    const sent: string[] = [];
+    const verified: string[] = [];
+    const chartRequests: boolean[] = [];
+    let finishCompile!: (value: string) => void;
+    const pending: Array<() => void> = [];
+    const projector = new AnswerStreamProjector(
+      (_type, data) => { if ("text" in data) sent.push(data.text); },
+      (preview, _signal, automaticCharts) => new Promise<string>((resolve) => pending.push(() => {
+        chartRequests.push(automaticCharts);
+        verified.push(preview);
+        resolve(preview);
+      })),
+      ({ report }, ended) => ended
+        ? new Promise<string>((resolve) => { finishCompile = resolve; })
+        : Promise.resolve((report as { sections: unknown[] }).sections.length ? body : summary),
+    );
+    const event = (sections: object[], ended = false) => update("", ended, [{
+      type: "toolCall", id: "report", name: "analysis_answer",
+      arguments: { report: { plan_id: "plan", overview: "摘要", sections } },
+    }]);
+    projector.onWatchEvent(event([]), mode);
+    await tick();
+    pending.shift()!();
+    await tick();
+    expect(sent).toEqual([summary]);
+    projector.onWatchEvent(event([{ section_id: "profit", text: "利润" }, {}]), mode);
+    await tick();
+    projector.onWatchEvent(event([{ section_id: "profit", text: "利润" }], true), mode);
+    while (pending.length) {
+      expect(pending).toHaveLength(1);
+      pending.shift()!();
+      await tick();
+    }
+    expect(sent).toEqual(verified);
+    expect(sent).toHaveLength(4);
+    expect(sent.at(-2)).toBe(body.slice(0, -(table.length + 2)));
+    expect(sent.at(-1)).toBe(body);
+    expect(sent.every((part) => body.startsWith(part))).toBe(true);
+    expect(chartRequests).not.toContain(true);
+    finishCompile(body + "\n\n## 建议\n\n核查。");
+    await tick();
+    pending.shift()!();
+    await tick();
+    expect(chartRequests.at(-1)).toBe(true);
+    projector.close();
+  });
+  it.each(["empty", "missing", "temporary"])("中间分组 %s 时仍核验完整章节，图表只随最终预览发布", async (failure) => {
+    const summary = "# 报告\n\n摘要{{f1}}。";
+    const body = summary + "\n\n## 盈利\n\n判断需结合下表口径。\n\n| 指标 | 值 |\n|---|---|\n| 利润 | {{f1}} |";
+    const sent: string[] = [];
+    const render = vi.fn((text: string, _signal: AbortSignal, charts: boolean) => {
+      if (text === summary || text === body) return Promise.resolve(text);
+      expect(charts).toBe(false);
+      if (failure === "temporary") return Promise.reject(new Error("temporary backend failure"));
+      return Promise.resolve(failure === "empty" ? undefined : null);
+    });
+    const projector = new AnswerStreamProjector(
+      (_type, data) => { if ("text" in data) sent.push(data.text); },
+      render,
+      (_args, ended) => Promise.resolve(ended ? body : summary),
+    );
+    const call = { type: "toolCall" as const, id: "report", name: "analysis_answer",
+      arguments: { report: { plan_id: "plan", overview: "摘要", sections: [] } } };
+    projector.onWatchEvent(update("", false, [call]), mode);
+    await tick();
+    projector.onWatchEvent(update("", true, [call]), mode);
+    await tick();
+    expect(render.mock.calls.map(([text]) => text)).toEqual([summary, body.split("\n\n|")[0], body]);
+    expect(render.mock.calls.at(-1)?.[2]).toBe(true);
+    expect(sent).toEqual([summary, body]);
+    projector.close();
+  });
+
   it("使用可选编译器逐节交付完整表格，并保留旧body路径", async () => {
     const sent: AnswerStreamData[] = [];
     const compile = vi.fn((args: Record<string, unknown>) => {
