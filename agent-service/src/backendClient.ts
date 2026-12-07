@@ -449,7 +449,9 @@ export class BackendClient {
     return this.request("/api/v1/business-context/resolve-scope", {
       method: "POST", body: JSON.stringify({kind: scope.kind, source_text: scope.sourceText,
         ...(scope.kind === "authorized_cohort"
-          ? {cohort: scope.cohort, ...(scope.exclude_codes?.length ? {exclude_codes: scope.exclude_codes} : {})}
+          ? {cohort: scope.cohort, ...(scope.verifySourceQuestion
+               ? {verify_source: true, source_question: scope.verifySourceQuestion} : {}),
+             ...(scope.exclude_codes?.length ? {exclude_codes: scope.exclude_codes} : {})}
           : {parent_name: scope.parentName})}),
     }, options);
   }

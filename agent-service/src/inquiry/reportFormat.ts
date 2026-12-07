@@ -1,7 +1,8 @@
 import { Type, type Static } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { Check } from "typebox/value";
-import { NarrativeReferenceError } from "../analysis/narrative.js";
+import { analysisEvidenceAliases, findingDependencies, type FindingAtom } from "../analysis/verifiedFindings.js";
+import { NarrativeReferenceError, parseNarrativeReference } from "../analysis/narrative.js";
 import { currentTurnMessages } from "../tools/turnContract.js";
 
 export const reportLayoutSchema = Type.Object(
@@ -44,6 +45,13 @@ export const structuredReportSchema = Type.Object(
         {
           section_id: Type.String({ minLength: 1, maxLength: 64 }),
           text: Type.String({ maxLength: 1500 }),
+          recommendations: Type.Optional(
+            Type.String({
+              maxLength: 1500,
+              description:
+                "后续可采取的核查步骤。已发生的变化、原因和判断应由text中的事实引用给出。",
+            }),
+          ),
         },
         { additionalProperties: false },
       ),
@@ -101,16 +109,74 @@ export function selectedReportPlan(
   return;
 }
 
-type ReportSource = { evidence: object };
+type ReportSource = { ref?: string; evidence: object };
 type Budget = { cells: number; characters: number };
 const TABLE_LIMIT_NOTICE = "为便于阅读，本节仅展示部分数据，其余见数据明细。";
 
-function tableBuilder(plan: SelectedReportPlan, sources: ReportSource[]) {
+type Fact = { atom: Row; metric: Row };
+
+/** 正文和表格接受同一组可展示事实，同一机构、日期、指标的冲突不取任一方。 */
+function factCell(entries: Fact[]): { value: string; fact?: Fact } {
+  if (!entries.length) return { value: "未取得" };
+  const signatures = new Set(
+    entries.map(({ atom, metric }) =>
+      JSON.stringify([
+        atom.value,
+        atom.unit ?? metric.unit,
+        atom.value_encoding ?? metric.value_encoding,
+      ]),
+    ),
+  );
+  if (signatures.size > 1) return { value: "来源待核对" };
+  const fact = entries[0]!;
+  const { atom, metric } = fact;
+  const unit = text(atom.unit) || text(metric.unit);
+  const raw = atom.value_policy === "source_raw_v1" || metric.value_policy === "source_raw_v1";
+  if (
+    !raw &&
+    (!unit ||
+      (unit === "%" &&
+        !["ratio", "percent"].includes(text(atom.value_encoding ?? metric.value_encoding))))
+  )
+    return { value: "口径待确认" };
+  if (atom.value === null || atom.value === undefined || atom.value === "")
+    return { value: "未取得" };
+  return { value: `{{${text(atom.ref)}}}`, fact };
+}
+
+/** 名次的主体是被排名的机构，比较样本仍由同一运行的完整排名回执核验。 */
+function rankedSubjects(source: Row, atoms: Row[], subjects: string[]): Map<string, string> {
+  const result = new Map<string, string>();
+  const facts = new Map(atoms.filter(atom => atom.type === "fact").map(atom => [text(atom.ref), atom]));
+  const observations = new Map(rows(source.observations)
+    .filter(item => item.type === "ranking")
+    .map(item => [text(item.ref), item]));
+  const sourceOrgs = new Set(strings(source.org_codes));
+  for (const atom of atoms) {
+    if (atom.judgment_kind !== "ranking" || !subjects.includes(text(atom.org_code))) continue;
+    const ref = text(atom.ref), observation = observations.get(ref);
+    if (!observation || observation.org_code !== atom.org_code || observation.date !== atom.date ||
+        typeof atom.rank !== "number" || !Number.isInteger(atom.rank) || atom.rank < 1 ||
+        !["top", "bottom"].includes(text(atom.position)) || observation.rank !== atom.rank || observation.position !== atom.position) continue;
+    const [subjectId, ...others] = strings(observation.fact_refs);
+    const comparisonIds = new Set(strings(observation.comparison_fact_refs));
+    const inputs = strings(atom.input_refs).map(input => facts.get(input));
+    if (!subjectId || others.length || comparisonIds.size < atom.rank || comparisonIds.size !== inputs.length ||
+        new Set(inputs.map(fact => fact?.fact_id)).size !== comparisonIds.size ||
+        !inputs.every(fact => fact && comparisonIds.has(text(fact.fact_id)) &&
+          fact.date === atom.date && fact.metric_code === observation.metric && sourceOrgs.has(text(fact.org_code)))) continue;
+    const subject = inputs.find(fact => fact?.fact_id === subjectId && fact.org_code === atom.org_code);
+    if (subject) result.set(ref, text(subject.ref));
+  }
+  return result;
+}
+
+function reportEvidence(plan: SelectedReportPlan, sources: ReportSource[]) {
   const scoped = sources
-    .map((source) => record(source.evidence))
+    .map((source): Row => ({ ...record(source.evidence), owner: source.ref }))
     .filter(
       (source) =>
-        source.kind === "analysis_evidence" &&
+        (source.kind === "analysis_evidence" || source.kind === "metric_calculate") &&
         source.status === "succeeded" &&
         source.inquiry_scope_role !== "reference",
     );
@@ -119,7 +185,30 @@ function tableBuilder(plan: SelectedReportPlan, sources: ReportSource[]) {
   const metrics = new Map<string, Row>();
   const facts = new Map<string, Array<{ atom: Row; metric: Row }>>();
   const datesByMetric = new Map<string, Set<string>>();
+  const aliases = new Map<string, string>();
+  const judgments: Row[] = [];
+  const rankSubjects = new Map<string, string>();
+  const gapRefs = new Set<string>();
   for (const source of scoped) {
+    const atoms = rows(source.evidence_items).filter(
+      (atom): atom is Row & FindingAtom => typeof atom.ref === "string" && !!atom.ref,
+    );
+    if (text(source.owner)) {
+      for (const [alias, ref] of analysisEvidenceAliases(text(source.owner), atoms))
+        aliases.set(alias, ref);
+    }
+    const sourceOrgs = strings(source.org_codes);
+    if (orgs.length === sourceOrgs.length && sourceOrgs.every((org) => orgs.includes(org)))
+      for (const atom of atoms) if (atom.type === "gap") gapRefs.add(atom.ref);
+    for (const [ref, subject] of rankedSubjects(source, atoms, orgs)) rankSubjects.set(ref, subject);
+    // 正式期间差额以同次运行的 fact_id 记录父事实，沿用报告提交时的依赖转换。
+    const dependencies = findingDependencies(atoms);
+    for (const atom of atoms) {
+      if (atom.type === "calculation" || (atom.judgment_kind && orgs.includes(text(atom.org_code)) &&
+          (atom.judgment_kind !== "ranking" || rankSubjects.has(atom.ref)))) {
+        judgments.push({ ...atom, input_refs: dependencies.get(atom.ref)!.input_refs });
+      }
+    }
     const sourceNames = strings(source.org_names);
     strings(source.org_codes).forEach((code, index) => {
       const name = sourceNames[index];
@@ -129,7 +218,7 @@ function tableBuilder(plan: SelectedReportPlan, sources: ReportSource[]) {
       rows(source.metric_descriptors).map((metric) => [text(metric.code), metric]),
     );
     for (const [code, metric] of descriptors) metrics.set(code, metric);
-    for (const atom of rows(source.evidence_items)) {
+    for (const atom of atoms) {
       const code = text(atom.metric_code),
         org = text(atom.org_code),
         date = text(atom.date),
@@ -146,7 +235,7 @@ function tableBuilder(plan: SelectedReportPlan, sources: ReportSource[]) {
       facts.set(key, entries);
     }
   }
-  return (section: ReportLayout["sections"][number], budget: Budget): string => {
+  function table(section: ReportLayout["sections"][number], budget: Budget): string {
     if (!section.table || !section.metric_codes.length) return "";
     const header = `| 指标 | 统计日期 | ${orgs.map((org) => cell(names.get(org) ?? org)).join(" | ")} |\n| --- | --- | ${orgs.map(() => "---").join(" | ")} |`;
     const lines: string[] = [];
@@ -166,26 +255,9 @@ function tableBuilder(plan: SelectedReportPlan, sources: ReportSource[]) {
         let factCells = 0;
         const values = orgs.map((org) => {
           const entries = facts.get(JSON.stringify([code, date, org])) ?? [];
-          if (!entries.length) return "未取得";
-          const signatures = new Set(
-            entries.map(({ atom, metric: descriptor }) =>
-              JSON.stringify([
-                atom.value,
-                atom.unit ?? descriptor.unit,
-                atom.value_encoding ?? descriptor.value_encoding,
-              ]),
-            ),
-          );
-          if (signatures.size > 1) return "来源待核对";
-          const { atom, metric: descriptor } = entries[0]!;
-          const unit = text(atom.unit) || text(descriptor.unit),
-            encoding = atom.value_encoding ?? descriptor.value_encoding;
-          const raw = atom.value_policy === "source_raw_v1" || descriptor.value_policy === "source_raw_v1";
-          if (!raw && (!unit || (unit === "%" && !["ratio", "percent"].includes(text(encoding)))))
-            return "口径待确认";
-          if (atom.value === null || atom.value === undefined || atom.value === "") return "未取得";
-          factCells += 1;
-          return `{{${text(atom.ref)}}}`;
+          const cell = factCell(entries);
+          if (cell.fact) factCells += 1;
+          return cell.value;
         });
         const line = `| ${cell(text(metric.name) || code)} | ${cell(date)} | ${values.join(" | ")} |`;
         if (
@@ -212,6 +284,170 @@ function tableBuilder(plan: SelectedReportPlan, sources: ReportSource[]) {
     const result = parts.join("\n\n");
     budget.characters = Math.max(0, budget.characters - result.length - 2);
     return result;
+  }
+
+  const factByRef = new Map<string, Fact>();
+  for (const entries of facts.values()) {
+    const { fact } = factCell(entries);
+    if (fact) for (const entry of entries) factByRef.set(text(entry.atom.ref), entry);
+  }
+  const subjectInputs = (atom: Row) => {
+    const subject = rankSubjects.get(text(atom.ref));
+    return subject ? [subject] : strings(atom.input_refs);
+  };
+  const verified = judgments.filter((atom) => {
+    const inputs = subjectInputs(atom);
+    return (
+      inputs.length &&
+      inputs.every(
+        (ref) =>
+          factByRef.has(ref) &&
+          (atom.type === "calculation" ||
+            (factByRef.get(ref)?.atom.date === atom.date &&
+              (factByRef.get(ref)?.atom.org_code === atom.org_code))),
+      )
+    );
+  });
+
+  const allCodes = [...metrics.keys()];
+  function resolveReferences(draft: string, metricCodes: string[]) {
+    const codes = new Set(metricCodes.length ? metricCodes : allCodes);
+    const eligible = (ref: string) => codes.has(text(factByRef.get(ref)?.atom.metric_code));
+    const matching = verified.filter((atom) => subjectInputs(atom).every(eligible));
+    const selected = new Map<string, ReturnType<typeof parseNarrativeReference>>();
+    for (const match of draft.matchAll(/\{\{([^{}]+)\}\}/gu)) {
+      const selection = parseNarrativeReference(match[1]!);
+      const ref = aliases.get(selection.ref) ?? selection.ref;
+      const fact = factByRef.get(ref)?.atom;
+      if (
+        selection.binding &&
+        (!fact ||
+          selection.binding.org_code !== fact.org_code ||
+          selection.binding.metric_code !== fact.metric_code ||
+          selection.binding.date !== fact.date)
+      )
+        throw new NarrativeReferenceError("报告所选事实与引用的机构、指标或统计日不一致。");
+      if (!eligible(ref) && !matching.some((atom) => atom.ref === ref) && !gapRefs.has(ref))
+        throw new NarrativeReferenceError(
+          `报告引用 ${selection.ref} 未在该章的机构、期间和正式指标范围内核验，请按本轮结果调整或说明缺口。`,
+        );
+      selected.set(ref, selection);
+    }
+    return { codes, eligible, matching, selected };
+  }
+
+  // 摘要和各节由模型选择重点，机构、期间、正式取值和比较判断来自重新核验的原子。
+  function observations(draft: string, metricCodes: string[], maxLength: number): string {
+    const { codes, eligible, matching, selected } = resolveReferences(draft, metricCodes);
+    const candidates = [...factByRef.values()].filter(({ atom }) => codes.has(text(atom.metric_code)));
+    candidates.sort((a, b) => text(b.atom.date).localeCompare(text(a.atom.date)));
+    const selectedFacts = [
+      ...new Set([...selected.keys()].filter(eligible).map((ref) => factByRef.get(ref)!)),
+    ];
+    const selectedJudgments = matching.filter(
+      (atom) =>
+        selected.has(text(atom.ref)) ||
+        (atom.judgment_kind === "comparison_direction" &&
+          strings(atom.input_refs).every((ref) => selected.has(ref))),
+    );
+    const explicit = selected.size > 0;
+    const statements: string[] = [];
+    let length = 0,
+      abbreviated = false;
+    function append(statement: string): boolean {
+      if ((!explicit && statements.length >= 3) || length + statement.length + 2 > maxLength - 40) {
+        abbreviated = true;
+        return false;
+      }
+      statements.push(statement);
+      length += statement.length + 2;
+      return true;
+    }
+    for (const ref of selected.keys()) if (gapRefs.has(ref)) append(`来源覆盖说明：{{${ref}}}`);
+    const covered = new Set<string>();
+    for (const atom of explicit
+      ? selectedJudgments
+      : matching.filter((item) => item.judgment_kind && item.judgment_kind !== "ranking")) {
+      const inputs = subjectInputs(atom);
+      if (!selected.has(text(atom.ref)) && inputs.every((ref) => covered.has(ref))) continue;
+      const dependencies = inputs.map((ref) => factByRef.get(ref)!.atom);
+      const label =
+        atom.type === "calculation"
+          ? `${dependencies.map((fact) => `${text(fact.date)} ${names.get(text(fact.org_code)) ?? text(fact.org_code)}${text(fact.metric_name) || text(fact.metric_code)}`).join("、")}的${text(atom.label) || text(atom.name)}`
+          : atom.judgment_kind === "ranking"
+            ? `${text(atom.date)}，${names.get(text(atom.org_code)) ?? text(atom.org_code)}的${text(factByRef.get(inputs[0]!)?.metric.name)}在本次比较机构中的排名`
+            : (names.get(text(atom.org_code)) ?? text(atom.org_code));
+      if (!append(`${label}：{{${text(atom.ref)}}}`)) break;
+      inputs.forEach((ref) => covered.add(ref));
+    }
+    const seen = new Set<string>();
+    for (const { atom, metric } of explicit ? selectedFacts : candidates) {
+      const ref = text(atom.ref),
+        key = JSON.stringify([atom.org_code, atom.metric_code]);
+      if ((!selected.has(ref) && covered.has(ref)) || (!explicit && seen.has(key))) continue;
+      seen.add(key);
+      const format = selected.get(ref)?.format;
+      const field = format
+        ? `|format=${format.kind}${format.unit ? `|unit=${format.unit}` : ""}`
+        : "";
+      const name = names.get(text(atom.org_code)) ?? text(atom.org_code);
+      if (
+        !append(
+          `${text(atom.date)}，${name}的${text(metric.name) || text(atom.metric_code)}为{{${ref}|signed${field}}}。`,
+        )
+      )
+        break;
+    }
+    if (explicit && abbreviated) statements.push("其余已核验取值详见数据明细。");
+    return statements.join("\n\n");
+  }
+
+  return { table, observations, resolveReferences };
+}
+
+// 已发布的两个建议章节标识用于兼容原方案；新方案可在任意章节显式填写 recommendations。
+function recommendationsSection(id: string): boolean {
+  return id === "recommendations" || id === "advice";
+}
+
+function legacyReport(body: string, layout: ReportLayout, ended: boolean): Row {
+  const overview: string[] = [];
+  const sections: Array<{ section_id: string; text: string }> = [];
+  let current: (typeof sections)[number] | undefined;
+  for (const line of body.split("\n")) {
+    const heading = /^## ([^#].*)$/u.exec(line);
+    if (heading) {
+      const title = heading[1]!.trim();
+      if (title === "经营摘要") {
+        current = undefined;
+        continue;
+      }
+      const section = layout.sections.find((item) => item.title === title);
+      if (!section) {
+        if (!ended) break;
+        throw new NarrativeReferenceError(
+          "带报告方案的正文请沿用方案章节，或用 report 提交原分析的事实引用及后续建议。",
+        );
+      }
+      current = { section_id: section.id, text: "" };
+      sections.push(current);
+    } else if (current) current.text += line + "\n";
+    else overview.push(line);
+  }
+  return { overview: overview.join("\n"), sections };
+}
+
+/** 增量 JSON 会临时补齐结尾。只有下一字段或下一节到达，上一段才真正写完。 */
+export function completedReportDraft(value: unknown) {
+  const report = record(value);
+  const openField = Object.keys(report).at(-1);
+  if (typeof report.plan_id !== "string" || typeof report.overview !== "string" ||
+      openField === "overview" || openField === "plan_id") return;
+  const sections = rows(report.sections);
+  return {
+    plan_id: report.plan_id,
+    overview: report.overview,
+    sections: openField === "sections" ? sections.slice(0, -1) : sections,
   };
 }
 
@@ -225,28 +461,18 @@ export function compileReportBody(
   if (input.report === undefined && !plan) return input.body ?? "";
   if (!plan)
     throw new NarrativeReferenceError("本轮尚未执行该报告方案，请使用本轮已执行方案或body回答。");
-  const table = tableBuilder(plan, sources);
   const layout = plan.report_layout;
   const layoutOverhead =
     cell(layout.title).length +
     40 +
     layout.sections.reduce((size, section) => size + cell(section.title).length + 180, 0);
-  if (input.report === undefined) {
-    const original = input.body ?? "";
-    if (!ended) return original;
-    const budget = {
-      cells: 200,
-      characters: Math.max(0, 32000 - original.length - layoutOverhead),
-    };
-    const sections = plan.report_layout.sections.flatMap((section) => {
-      const content = table(section, budget);
-      return content ? [`## ${cell(section.title)}（数据对照）\n\n${content}`] : [];
-    });
-    return original + (sections.length ? "\n\n" + sections.join("\n\n") : "");
-  }
-  const report = record(input.report),
-    items = rows(report.sections);
-  if (report.plan_id !== plan.id || (ended && !Check(structuredReportSchema, report)))
+  const legacy = input.report === undefined;
+  const report = legacy ? legacyReport(input.body ?? "", layout, ended)
+    : ended ? record(input.report) : completedReportDraft(input.report);
+  if (!report) return "";
+  const { table, observations, resolveReferences } = reportEvidence(plan, sources);
+  const items = rows(report.sections);
+  if (!legacy && (report.plan_id !== plan.id || (ended && !Check(structuredReportSchema, report))))
     throw new NarrativeReferenceError(
       "报告须引用本轮已执行的plan_id，并使用overview与sections提交分析正文。",
     );
@@ -261,12 +487,33 @@ export function compileReportBody(
     cells: 200,
     characters: Math.max(0, 32000 - 2000 - layout.sections.length * 1500 - layoutOverhead),
   };
-  const parts = [`# ${cell(plan.report_layout.title)}`, "## 经营摘要", text(report.overview)];
+  const overview = observations(text(report.overview), [], 2000);
+  const parts = [
+    `# ${cell(layout.title)}`,
+    "## 经营摘要",
+    overview || "本轮尚未取得可用于经营摘要的指标值。",
+  ];
   for (const section of plan.report_layout.sections) {
     const index = items.findIndex((item) => item.section_id === section.id);
     if (!ended && index < 0) break;
-    const narrative = index < 0 ? "" : text(items[index]?.text);
-    const stable = ended || index < items.length - 1;
+    const item = items[index];
+    const draft = text(item?.text).trim();
+    const adviceOnly = recommendationsSection(section.id);
+    const advice = text(item?.recommendations).trim();
+    if (advice.includes("{{")) resolveReferences(advice, section.metric_codes);
+    if (adviceOnly && draft.includes("{{")) resolveReferences(draft, section.metric_codes);
+    if (advice && adviceOnly && draft.length + advice.length > 1500)
+      throw new NarrativeReferenceError(
+        "同一建议章节的正文和后续建议合计最多1500字，请保留优先核查事项。",
+      );
+    const analysis =
+      !adviceOnly && (section.metric_codes.length || draft)
+        ? observations(draft, section.metric_codes, 1500 - advice.length)
+        : "";
+    const narrative = [adviceOnly ? draft : analysis, advice ? `后续核查建议：${advice}` : ""]
+      .filter(Boolean)
+      .join("\n\n");
+    const stable = !legacy || ended || index < items.length - 1;
     const evidence = stable ? table(section, budget) : "";
     parts.push(`## ${cell(section.title)}`);
     if (narrative) parts.push(narrative);

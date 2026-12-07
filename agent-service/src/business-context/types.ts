@@ -157,7 +157,7 @@ export interface CapabilitySchema {
 /** 排名只表达前 N / 后 N；名次类指标的实际排序方向由后端按目录属性决定。 */
 export type QueryOperation = {kind: "value"} | {kind: "ranking"; position: "top" | "bottom"; top_n: number} | {kind: "rank_position"};
 export type OrganizationScope = {kind: "authorized_cohort"; cohort: "rural_commercial_banks"; exclude_codes?: string[]} | {kind: "children_of"; parent_code: string};
-export type OrganizationScopeInput = {kind: "authorized_cohort"; cohort: "rural_commercial_banks"; exclude_codes?: string[]; sourceText: string} | {kind: "children_of"; parentName: string; sourceText: string};
+export type OrganizationScopeInput = {kind: "authorized_cohort"; cohort: "rural_commercial_banks"; exclude_codes?: string[]; sourceText: string; verifySourceQuestion?: string} | {kind: "children_of"; parentName: string; sourceText: string};
 export interface ResolvedOrganizations {
   codes: string[];
   names: string[];

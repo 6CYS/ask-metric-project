@@ -35,6 +35,8 @@ from ask_metric.domain.organization_scope import (
     AuthorizedCohortScope,
     ChildrenOfScope,
     OrganizationScopeError,
+    cohort_source_candidate,
+    is_authorized_cohort_source,
 )
 from ask_metric.infrastructure.db.org_hierarchy import SqlAlchemyOrgHierarchyProvider
 from ask_metric.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
@@ -133,6 +135,8 @@ def inspect_business_goal(
 
 class ResolveCohortRequest(AuthorizedCohortScope):
     source_text: RawName
+    verify_source: bool = False
+    source_question: str | None = Field(default=None, min_length=1, max_length=8000)
 
 
 class ResolveChildrenRequest(BaseModel):
@@ -165,6 +169,18 @@ def resolve_scope(
     hierarchy: Annotated[SqlAlchemyOrgHierarchyProvider, Depends(get_scope_hierarchy)],
 ) -> dict:
     """模型声明范围类型；Agent 绑定原文，后端按正式层级和当前权限解析成员。"""
+    metadata = {}
+    if isinstance(payload, ResolveCohortRequest) and payload.verify_source:
+        if (
+            (payload.source_question and payload.source_text not in payload.source_question)
+            or not is_authorized_cohort_source(payload.cohort, payload.source_text)
+        ):
+            candidate = cohort_source_candidate(payload.source_question or "")
+            return {
+                "status": "needs_confirmation",
+                **({"metadata": {"cohort_source_candidate": candidate}} if candidate else {}),
+            }
+        metadata = {"cohort_source_verified": True}
     with uow:
         organizations = uow.organization_catalog.list_enabled()
         snapshot = hierarchy.snapshot()
@@ -184,10 +200,13 @@ def resolve_scope(
             if parent["status"] != "resolved":
                 return parent
             scope = ChildrenOfScope(kind=payload.kind, parent_code=parent["value"]["codes"][0])
-        return {"status": "resolved", "value": resolve_query_scope(
+        value = resolve_query_scope(
             scope=scope, actor=actor, organizations=organizations,
             permissions=permissions, hierarchy=hierarchy, snapshot=snapshot,
-        )}
+        )
+        return {
+            "status": "resolved", "value": value, **({"metadata": metadata} if metadata else {}),
+        }
     except PermissionDeniedError as error:
         raise OrganizationScopeError("PERMISSION_DENIED", "无法确认当前账号的机构权限") from error
 

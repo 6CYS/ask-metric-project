@@ -103,6 +103,24 @@ def test_resolve_cohort_subtracts_only_authorized_legal_members(organization_cat
     original = {"kind": "authorized_cohort", "cohort": "rural_commercial_banks"}
     request = {**original, "source_text": "对参与排名的法人行扣除指定成员"}
     whole = client.post(route, json=request).json()["value"]
+    verified = {**original, "source_text": "各行", "verify_source": True}
+    assert client.post(route, json=verified).json() == {
+        "status": "resolved", "value": whole, "metadata": {"cohort_source_verified": True},
+    }
+    for phrase in ["全辖各家农商行", "辖内各家银行"]:
+        assert client.post(route, json={**verified, "source_text": phrase}).json()["value"] == whole
+    for unrelated in ["报告", "帮我生产经营报告", "全省汇总", "全辖", "不要对比全辖各家农商行"]:
+        result = client.post(route, json={**verified, "source_text": unrelated}).json()
+        assert result["status"] == "needs_confirmation"
+    original_text = "请按最近一期数据对比全辖各家农商行的经营情况，生成一份经营对比报告。"
+    misplaced = {**verified, "source_question": original_text, "source_text": "全辖各家农商行对比"}
+    suggested = client.post(route, json=misplaced).json()
+    assert suggested == {
+        "status": "needs_confirmation", "metadata": {"cohort_source_candidate": "全辖各家农商行"},
+    }
+    for question in ["帮我生产经营报告", "比较全辖各家农商行和各家银行的报表口径"]:
+        result = client.post(route, json={**misplaced, "source_question": question}).json()
+        assert result == {"status": "needs_confirmation"}
     subset = client.post(route, json={**request, "exclude_codes": ["legal-b"]}).json()["value"]
     assert whole["scope"] == original
     assert whole["codes"] == ["legal-a", "legal-b"]

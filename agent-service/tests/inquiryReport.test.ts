@@ -175,9 +175,15 @@ describe("已执行查询方案的结构报告", () => {
       final?.replace("{{e1.v1}}", "{{run-1.f1}}"),
     );
     expect(test.analysisReport.mock.calls[0]?.[0].summary).not.toContain("丙行");
+    test.request.answerEvidence = () => Promise.resolve([{ref: "e1", evidence: {...source(), ...receipt.details as object}}]);
+    const unsupported = "全省汇总净利润同比改善{{e1.v1}}。";
+    test.analysisReport.mockResolvedValueOnce({kind: "analysis_report_preview", status: "succeeded", preview_text: "经核验的正文"});
+    await createInquiryReportPreview()(unsupported, test.request, undefined, false);
+    expect(test.analysisReport.mock.calls.at(-1)?.[0].summary).not.toContain("全省汇总");
+    expect(test.analysisReport.mock.calls.at(-1)?.[0].summary).toContain("run-1.f1|signed");
     test.request.turnMessages = () => Promise.resolve([user, receipt, user]);
     await executeInquiryReport({ body: "甲行{{e1.v1}}。", charts: [] }, test.request);
-    expect(test.analysisReport.mock.calls[1]?.[0].summary).toBe("甲行{{run-1.f1}}。");
+    expect(test.analysisReport.mock.calls.at(-1)?.[0].summary).toBe("甲行{{run-1.f1}}。");
   });
 });
 

@@ -19,7 +19,7 @@ from ask_metric.core.errors import ApplicationError
 # 集合原文必须完整表达量词或授权范围；不能只凭“农商行”后缀扩大具体机构。
 _COHORT_BANK = r"(?:农村商业银行|农商银行|农商行|银行|行)"
 _COHORT_QUANTIFIER = r"(?:各家|各个|各|所有|全部|每家|每个)"
-_COHORT_AREA = r"(?:全省|省内)"
+_COHORT_AREA = r"(?:全省|省内|全辖|辖内)"
 _COHORT_ACCESS = (
     r"(?:(?:我|当前|本)?(?:账号|账户|用户)?"
     r"(?:有权限查看|有权查看|权限范围内|权限内|可查看|能查看|可见)的?)"
@@ -37,6 +37,12 @@ def is_authorized_cohort_source(cohort: str, source_text: str) -> bool:
     """正式集合的受控原文语法；业务接口与验收桩共享同一判定。"""
     normalized = re.sub(r"\s+", "", unicodedata.normalize("NFKC", source_text))
     return cohort == "rural_commercial_banks" and _COHORT_SOURCE.fullmatch(normalized) is not None
+
+
+def cohort_source_candidate(question: str) -> str | None:
+    """仅定位原文中唯一的正式集合名称，供调用方纠正摘录；不据此选择查询范围。"""
+    names = {match.group() for match in _COHORT_SOURCE.finditer(question)}
+    return names.pop() if len(names) == 1 else None
 
 
 OrganizationCode = Annotated[

@@ -4,23 +4,37 @@ import type { AgentHarnessTool, AgentToolResult } from "@earendil-works/pi-agent
 import type { AskMetricRequestContext } from "../../requestContext.js";
 import { analysisCandidates, catalogBindingView } from "../../analysis/bindings.js";
 import { BackendApiError } from "../../backendClient.js";
-import type { DateModelValue, ResolvedOrganizations } from "../../business-context/types.js";
+import type {
+  DateModelValue,
+  FieldResolution,
+  ResolvedOrganizations,
+} from "../../business-context/types.js";
 import { businessDate } from "../../business-context/resolvers.js";
+import { hasInputEvidence } from "../../business-context/inputEvidence.js";
 import { currentTurnMessages } from "../../tools/turnContract.js";
 import type { SelectedReportPlan } from "../reportFormat.js";
-import { currentInquiryTarget, inquiryDateCalendarSchema } from "../target.js";
+import {
+  currentInquiryTarget,
+  inquiryDateCalendarSchema,
+  readInquiryTargetSnapshot,
+} from "../target.js";
 import { loadTopicRegistry, type TopicRegistry } from "./registry.js";
 import { knowledgeTopicRegistry, readKnowledgePlan } from "./knowledge.js";
 import { record, records, string, topicEvidenceView } from "./view.js";
 
-function declined(code: string, notice: string, pending: string[] = []): AgentToolResult<unknown> {
+function declined(
+  code: string,
+  notice: string,
+  pending: string[] = [],
+  fallbackTool = "metric_search/metric_query",
+): AgentToolResult<unknown> {
   const body = {
     kind: "topic_selection",
     status: "not_applicable",
     code,
     notice,
     fallback: {
-      tool: "metric_search/metric_query",
+      tool: fallbackTool,
       pending_metric_codes: pending,
       rule: "保留已完成目标和证据，仅处理未覆盖部分；不得重做已完成主题或在路径间循环。",
     },
@@ -91,12 +105,27 @@ export function createTopicQueryTool(
             description:
               "本轮业务知识中batch_query_enabled=true的条目ID；按标题和内容判断适用性，不编造ID。",
           }),
-      scope: Type.Union([Type.Literal("named"), Type.Literal("all_banks")]),
-      org_names: Type.Array(Type.String({ minLength: 1, maxLength: 200 }), {
-        maxItems: 100,
-        uniqueItems: true,
-        description: "named填写本轮全部目标机构；all_banks填空数组。",
-      }),
+      scope: Type.Optional(
+        Type.Union([Type.Literal("named"), Type.Literal("all_banks"), Type.Literal("inherit")], {
+          description:
+            "独立问题未指定机构时省略，查询账号所属机构。追问只改指标或期间用inherit；用户点名用named；明确要求整组机构比较才用all_banks。",
+        }),
+      ),
+      org_names: Type.Optional(
+        Type.Array(Type.String({ minLength: 1, maxLength: 200 }), {
+          maxItems: 100,
+          uniqueItems: true,
+          description: "仅named填写本轮全部目标机构；其他范围省略。",
+        }),
+      ),
+      scope_source: Type.Optional(
+        Type.String({
+          minLength: 1,
+          maxLength: 200,
+          description:
+            "报告首次用all_banks时，只摘录本轮问题中指代成员行集合的名称，如“各家银行”。保留范围限定，省略指标、查询动作和报告名称。只要求某行排名时，须保留该行为主体。",
+        }),
+      ),
       date: Type.String({
         minLength: 1,
         maxLength: 200,
@@ -122,8 +151,9 @@ export function createTopicQueryTool(
         return declined("TOPIC_QUERY_DISABLED", "本轮主题批量查询未启用，请使用正式指标查询。");
       const input = raw as {
         topic_id: string;
-        scope: "named" | "all_banks";
-        org_names: string[];
+        scope?: "named" | "all_banks" | "inherit";
+        org_names?: string[];
+        scope_source?: string;
         date: string;
         date_calendar?: DateModelValue;
       };
@@ -132,8 +162,44 @@ export function createTopicQueryTool(
           "TOPIC_CONFIRMED_TARGET",
           "用户已确认的目标使用原metric_query及target_ref；主题不能覆盖可信条件。",
         );
-      if (input.scope === "named" ? !input.org_names.length : input.org_names.length > 0)
-        return declined("TOPIC_SCOPE_REQUIRED", "named须给全部机构；all_banks不混入手写机构列表。");
+      const named = input.org_names ?? [];
+      if (input.scope === "named" ? !named.length : named.length > 0)
+        return declined(
+          "TOPIC_SCOPE_REQUIRED",
+          "点名查询请用named填写全部机构。其他范围不填写机构列表。",
+          [],
+          "topic_query",
+        );
+      const messages = (await request.turnMessages?.()) ?? [];
+      const current = currentInquiryTarget(messages, request.operationId);
+      const baseline = current ?? request.inquiryTargetContext?.baseline;
+      const inheritOrgs =
+        input.scope === "inherit" || (!input.scope && (!!current || input.date === "inherit"));
+      if (inheritOrgs && !baseline)
+        return declined(
+          "TOPIC_SCOPE_REQUIRED",
+          "没有可沿用的机构；请按本轮问题指定机构，未指定则省略scope。",
+          [],
+          "topic_query",
+        );
+      if (input.date === "inherit" && !baseline)
+        return declined("TOPIC_PERIOD_REQUIRED", "没有可继承期间，请按用户问题明确期间。");
+      const currentCohort = current?.organizations.scope?.kind === "authorized_cohort";
+      const inherited = inheritOrgs
+        ? baseline?.organizations
+        : input.scope === "all_banks" && currentCohort
+          ? current.organizations
+          : undefined;
+      const allBanks =
+        input.scope === "all_banks" || inherited?.scope?.kind === "authorized_cohort";
+      const orgNames = inherited
+        ? [...inherited.codes, ...(inherited.unresolved_names ?? [])]
+        : input.scope === "named"
+          ? named
+          : [request.actor.org_code];
+      const selection = allBanks
+        ? { scope: "all_banks" as const }
+        : { scope: "named" as const, names: orgNames };
       let registry = configuredRegistry;
       const templates = request.inquiryTopics ?? localTemplates;
       if (!templates)
@@ -178,10 +244,62 @@ export function createTopicQueryTool(
       }
       const topic = registry.topics.find((item) => item.id === input.topic_id);
       if (!topic) return declined("TOPIC_NOT_FOUND", "主题不存在，使用默认能力处理该目标。");
-      const reportPlan = (evidence: Record<string, unknown>) => {
-        const orgCodes = Array.isArray(evidence.org_codes)
-          ? evidence.org_codes.filter((code): code is string => typeof code === "string" && !!code)
-          : [];
+      let verifiedCohort: FieldResolution | undefined;
+      if (topic.report_layout && input.scope === "all_banks" && !currentCohort) {
+        const source = input.scope_source;
+        if (!source)
+          return declined(
+            "TOPIC_SCOPE_REQUIRED",
+            "请摘录本轮用户指定成员行集合的原话；用户未指定机构时省略scope。",
+            [],
+            "topic_query",
+          );
+        try {
+          verifiedCohort = await request.backend.resolveOrganizationScope(
+            {
+              kind: "authorized_cohort",
+              cohort: "rural_commercial_banks",
+              sourceText: source,
+              verifySourceQuestion: request.originalMessage,
+            },
+            { signal: context.abortSignal },
+          );
+        } catch (cause) {
+          // 未升级的后端会拒绝新参数，不能降级为仅按权限展开全部机构。
+          if (!(cause instanceof BackendApiError) || cause.status !== 422) throw cause;
+        }
+        if (
+          !hasInputEvidence(request.originalMessage, source) ||
+          verifiedCohort?.status !== "resolved" ||
+          verifiedCohort.metadata?.cohort_source_verified !== true
+        ) {
+          const candidate = verifiedCohort?.metadata?.cohort_source_candidate;
+          if (typeof candidate === "string" && request.originalMessage.includes(candidate))
+            return declined("TOPIC_SCOPE_REQUIRED",
+              `本轮原文中的集合名称为“${candidate}”。若用户确实要比较该集合，保留其他参数，将scope_source原样改为“${candidate}”；未指定机构则省略scope。`,
+              [], "topic_query");
+          return declined(
+            "TOPIC_SCOPE_REQUIRED",
+            "该片段未核实为成员行集合。未指定机构时省略scope；如本轮确实要求跨行排名或筛选，请先用普通问数声明实际目标和比较范围并完成所需查询，再沿用已确认范围生成报告。",
+            [],
+            "topic_query",
+          );
+        }
+      }
+      const reportPlan = (
+        evidence: Record<string, unknown>,
+        executedTarget = evidence.inquiry_target_snapshot,
+      ) => {
+        // 定位某行的全辖排名时，比较样本可覆盖全辖，但方案主体取自本次执行确认的目标。
+        const target = allBanks ? readInquiryTargetSnapshot(executedTarget) : undefined;
+        const orgCodes =
+          target?.operationId === request.operationId
+            ? target.organizations.codes
+            : Array.isArray(evidence.org_codes)
+              ? evidence.org_codes.filter(
+                  (code): code is string => typeof code === "string" && !!code,
+                )
+              : [];
         if (!topic.report_layout || !orgCodes.length) return {};
         // 固定本次执行所选布局与真实机构，后续配置或补查不能改写已产生的快照。
         const snapshot: SelectedReportPlan = structuredClone({
@@ -194,21 +312,30 @@ export function createTopicQueryTool(
         return {
           report_plan: snapshot,
           report_delivery:
-            "使用analysis_answer.report交付：plan_id填report_plan.id，overview写经营摘要，" +
-            "sections按report_layout.sections顺序提交section_id与分析text。系统生成标题和正式事实表；" +
+            "使用analysis_answer.report交付：plan_id填report_plan.id，overview与事实章节按本次报告主体选用已取得的事实或已核验的变化方向引用。" +
+            "sections按report_layout.sections顺序提交section_id与分析text；核查建议可写在相应sections[].recommendations，方案中的建议章节亦可用text。标题和正式事实表由系统生成；" +
             "补查沿用本方案，不替换章节或机构范围。",
         };
       };
       const key = createHash("sha256")
         .update(
           JSON.stringify({
-            ...input,
-            org_names: [...input.org_names].sort(),
+            topic_id: input.topic_id,
+            scope: selection.scope,
+            org_names: allBanks ? [] : [...orgNames].sort(),
+            ...(inherited?.scope?.kind === "children_of" ? { parent: inherited.scope.parent_code } : {}),
+            ...(inherited?.scope?.kind === "authorized_cohort" && inherited.scope.exclude_codes?.length
+              ? { exclude_codes: [...inherited.scope.exclude_codes].sort() } : {}),
+            ...(allBanks && current && !current.organizations.scope
+              ? { subject_codes: current.organizations.codes }
+              : {}),
+            date: input.date,
+            ...(input.date_calendar ? { date_calendar: input.date_calendar } : {}),
+            ...(input.date === "inherit" ? { inherited_time: baseline?.time } : {}),
             version: registry.version,
           }),
         )
         .digest("hex");
-      const messages = (await request.turnMessages?.()) ?? [];
       const sources = (await request.answerEvidence?.()) ?? [];
       const prior = [...currentTurnMessages(messages)]
         .reverse()
@@ -242,16 +369,15 @@ export function createTopicQueryTool(
           no_new_evidence: true,
           run_ref: receipt.run_ref,
           evidence_ref: source?.ref,
-          topic_execution: { ...priorExecution, ...reportPlan(scope) },
+          topic_execution: {
+            ...priorExecution,
+            ...reportPlan(scope, receipt.inquiry_target_snapshot),
+          },
           notice:
             "完整主题已执行，本次未取数或重复注入证据；使用原事实引用组织回答。缺数是已完成查询的结果，不是重试理由。",
         };
         return { content: [{ type: "text", text: JSON.stringify(body) }], details: body };
       }
-      const current = currentInquiryTarget(messages, request.operationId),
-        baseline = current ?? request.inquiryTargetContext?.baseline;
-      if (input.date === "inherit" && !baseline)
-        return declined("TOPIC_PERIOD_REQUIRED", "没有可继承期间，请按用户问题明确期间。");
       try {
         binding ??= await request.backend.analysisBindMetrics(
           topic.metric_keys.map((key) => registry.metrics[key]!.code),
@@ -297,18 +423,26 @@ export function createTopicQueryTool(
       let selectedDate: string | undefined;
       if (input.date === "latest" && topic.date_policy === "common_core_snapshot") {
         const resolved =
-          input.scope === "all_banks"
+          verifiedCohort ??
+          (allBanks
             ? await request.backend.resolveOrganizationScope(
                 {
                   kind: "authorized_cohort",
                   cohort: "rural_commercial_banks",
-                  sourceText: request.originalMessage,
+                  ...(inherited?.scope?.kind === "authorized_cohort" &&
+                  inherited.scope.exclude_codes
+                    ? { exclude_codes: inherited.scope.exclude_codes }
+                    : {}),
+                  sourceText:
+                    input.scope_source ??
+                    (inheritOrgs ? baseline?.sourceQuestion : undefined) ??
+                    request.originalMessage,
                 },
                 { signal: context.abortSignal },
               )
-            : await request.backend.resolveBusinessField("organization", input.org_names, {
+            : await request.backend.resolveBusinessField("organization", orgNames, {
                 signal: context.abortSignal,
-              });
+              }));
         const organizations = record(resolved.status === "resolved" ? resolved.value : undefined);
         if (
           !Array.isArray(organizations.codes) ||
@@ -378,35 +512,29 @@ export function createTopicQueryTool(
       const queryInput = {
         purpose: topic.name,
         metric_refs: metricRefs,
-        scope: input.scope,
-        ...(input.scope === "named" ? { org_names: input.org_names } : {}),
+        ...(inheritOrgs
+          ? {}
+          : { scope: selection.scope, ...(allBanks ? {} : { org_names: orgNames }) }),
         ...dateInput,
-        method: input.scope === "all_banks" ? "ranking" : "observe",
-        ...(input.scope === "all_banks" ? { position: "bottom", top_n: 100 } : {}),
+        method: allBanks ? "ranking" : "observe",
+        ...(allBanks ? { position: "bottom", top_n: 100 } : {}),
         ...(request.inquiryTargetContext && !current
           ? {
-              target_change: baseline
-                ? {
-                    mode: "update",
-                    base_ref: baseline.ref,
-                    topic: topic.name,
-                    organizations: {
-                      mode: "replace",
-                      scope: input.scope,
-                      ...(input.scope === "named" ? { names: input.org_names } : {}),
+              target_change:
+                baseline && (inheritOrgs || input.date === "inherit")
+                  ? {
+                      mode: "update",
+                      base_ref: baseline.ref,
+                      topic: topic.name,
+                      ...(inheritOrgs ? {} : { organizations: { mode: "replace", ...selection } }),
+                      ...targetTime,
+                    }
+                  : {
+                      mode: "new",
+                      topic: topic.name,
+                      organizations: { mode: "replace", ...selection },
+                      ...targetTime,
                     },
-                    ...targetTime,
-                  }
-                : {
-                    mode: "new",
-                    topic: topic.name,
-                    organizations: {
-                      mode: "replace",
-                      scope: input.scope,
-                      ...(input.scope === "named" ? { names: input.org_names } : {}),
-                    },
-                    ...targetTime,
-                  },
             }
           : {}),
       };
@@ -425,7 +553,7 @@ export function createTopicQueryTool(
             topic_name: topic.name,
             version: registry.version,
             completed: true,
-            ...reportPlan(record(source?.evidence)),
+            ...reportPlan(record(source?.evidence), details.inquiry_target_snapshot),
           },
           notice: "主题所需证据已在本轮取得；复用原引用，不重复注入结果或重新取数。",
         };

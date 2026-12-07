@@ -151,7 +151,7 @@ export function createInquiryReportTool(): AgentHarnessTool<
     label: "回答业务问题",
     parameters,
     description:
-      "完成必要调查后依据真实结果交付自然正文。本轮topic_execution.report_plan带report_layout时，使用report：plan_id填该方案id，overview写经营摘要，sections按配置顺序提交section_id与分析text；系统按配置生成标题、章节和正式事实对照表，无需模型抄表。数字仍使用{{ref}}。普通问数使用body；body与report只提交一种。可用charts同时选择多张有助理解的图，或省略以按章节自动配图。来源自动采用本轮成功查询或已鉴权读取的结果；历史结果须先analysis_read。校验错误按所指问题修正，已有数据不重复查询，确实缺少依据时可定向补查。图表只引用现有结果，不提交手写数值。",
+      "完成必要调查后依据真实结果交付自然正文。本轮topic_execution.report_plan带report_layout时，使用report：plan_id填该方案id；overview和各章text用{{ref}}选择经营事实或已核验判断，主体、日期、变动与数值由系统依所选依据表达。sections按方案顺序提交section_id和text；后续可采取的行动可放在该节recommendations。方案的经营建议章节可直接用text写核查方法。事实表由系统生成。普通问数使用body；body与report只提交一种。可用charts同时选择多张有助理解的图，或省略以按章节自动配图。来源自动采用本轮成功查询或已鉴权读取的结果；历史结果须先analysis_read。校验错误按所指问题修正，已有数据不重复查询，确实缺少依据时可定向补查。图表只引用现有结果，不提交手写数值。",
     prepareArguments: (args) => {
       if (!args || typeof args !== "object" || Array.isArray(args))
         throw new Error("回答参数必须是对象。");
@@ -194,7 +194,7 @@ function omitRequestedLiteral(body: string, request: AskMetricRequestContext, so
 async function prepareInquiryReport(
   input: Static<typeof parameters>,
   request: AskMetricRequestContext,
-  options: { fallback?: boolean; preview?: boolean; emptyDraftRun?: string | undefined } = {},
+  options: { fallback?: boolean; preview?: boolean; compiledReport?: boolean; emptyDraftRun?: string | undefined } = {},
 ) {
   const { fallback = false, preview = false } = options;
   if (!input.body?.trim() && !input.report)
@@ -207,7 +207,9 @@ async function prepareInquiryReport(
     );
   const turnEvidence = (await request.answerEvidence?.()) ?? [];
   const needsTargetCoverage = Boolean(request.inquiryTargetContext && !request.inquiryAdmission);
-  const messages = !preview || needsTargetCoverage ? ((await request.turnMessages?.()) ?? []) : [];
+  const previewNeedsPlan = preview && !options.compiledReport && turnEvidence.some(({evidence}) =>
+    evidence.kind === "analysis_evidence" && "topic_execution" in evidence);
+  const messages = !preview || previewNeedsPlan || needsTargetCoverage ? ((await request.turnMessages?.()) ?? []) : [];
   const target = needsTargetCoverage ? currentInquiryTarget(messages, request.operationId) : undefined;
   const targetCoverage = target ? inquiryTargetCoverage(messages, target) : undefined;
   const commonRun = targetCoverage?.common_run_ref;
@@ -226,11 +228,20 @@ async function prepareInquiryReport(
     );
   if (input.body !== undefined && input.report !== undefined)
     throw new NarrativeReferenceError("body与report只提交一种，避免丢失或重复正文。");
+  const calculations = turnEvidence.filter(
+    (item): item is EvidenceReference & { evidence: InquiryCalculation } =>
+      isInquiryCalculation(item.evidence) &&
+      item.evidence.execution_turn_id === request.operationId &&
+      item.evidence.run_refs.every((ref) =>
+        available.some((source) => source.evidence.run_ref === ref),
+      ),
+  );
+  const sourcesWithCalculations = [...available, ...calculations];
   const reportPlan = selectedReportPlan(messages, input.report?.plan_id);
   // 预览接收同一编译器已生成的累计正文，不再次附表。
-  const draft = preview
+  const draft = options.compiledReport
     ? (input.body ?? "")
-    : compileReportBody(input, reportPlan, available);
+    : compileReportBody(input, reportPlan, sourcesWithCalculations, !preview);
   const body = omitRequestedLiteral(draft, request, available);
   // 未查询的已知机构仍可补查；无法解析的机构只说明缺口，不要求重复取数。
   if (targetCoverage?.missing_queries.length && !fallback)
@@ -242,15 +253,6 @@ async function prepareInquiryReport(
       "INQUIRY_TARGET_INCOMPLETE",
       targetCoverage,
     );
-  const calculations = turnEvidence.filter(
-    (item): item is EvidenceReference & { evidence: InquiryCalculation } =>
-      isInquiryCalculation(item.evidence) &&
-      item.evidence.execution_turn_id === request.operationId &&
-      item.evidence.run_refs.every((ref) =>
-        available.some((source) => source.evidence.run_ref === ref),
-      ),
-  );
-  const sourcesWithCalculations = [...available, ...calculations];
   const aliases = new Map(
     sourcesWithCalculations.flatMap((item) => [
       ...analysisEvidenceAliases(item.ref, item.evidence.evidence_items ?? []),
@@ -588,12 +590,13 @@ export function createInquiryReportPreview() {
     request: AskMetricRequestContext,
     signal?: AbortSignal,
     automaticCharts = true,
+    compiledReport = false,
   ): Promise<AnswerStreamPreview | null | undefined> => {
     try {
       signal?.throwIfAborted();
       const { payload, refs, usable, calculationAtomRefs, reportPlan } =
         await prepareInquiryReport({ body }, request, {
-          preview: true,
+          preview: true, compiledReport,
         });
       const { summary, ...sources } = payload;
       const context = JSON.stringify(sources);

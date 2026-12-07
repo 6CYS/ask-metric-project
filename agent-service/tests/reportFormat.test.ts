@@ -82,7 +82,105 @@ const report = {
   ],
 };
 
+function rankingEvidence() {
+  const date = "2026-07-31";
+  const atom = { type: "observation", judgment_kind: "ranking", ref: "rank", date, org_code: "B",
+    input_refs: ["p-a", "p-b"], rank: 1, position: "top" };
+  const observed = { type: "ranking", ref: "rank", date, org_code: "B", rank: 1, position: "top",
+    metric: "P", fact_refs: ["fact-B"], comparison_fact_refs: ["fact-A", "fact-B"] };
+  return {
+    ...sources[0]!.evidence, org_codes: ["A", "B"], org_names: ["甲行", "乙行"],
+    observations: [observed],
+    evidence_items: [
+      {...sources[0]!.evidence.evidence_items[0]!, date, fact_id: "fact-A"},
+      {...sources[0]!.evidence.evidence_items[1]!, date, fact_id: "fact-B"},
+      {type: "gap", ref: "gap", display: "部分机构缺少同期数据。"}, atom,
+    ],
+  };
+}
+
 describe("查询方案报告格式", () => {
+  it("成员行数据不能变成全省汇总结论，带真实引用的错误方向也不能发布", () => {
+    const evidence = {
+      ...sources[0]!.evidence,
+      evidence_items: [
+        { ...sources[0]!.evidence.evidence_items[0]!, value: "-5", display: "-5元" },
+        { type: "observation", judgment_kind: "comparison_direction", ref: "down", date: "2026-07-31",
+          org_code: "A", input_refs: ["p-a"], display: "截至2026-07-31，净利润较同期减少。" },
+      ],
+    };
+    const wrong = "全省汇总净利润同比改善{{e1.v1}}。";
+    const negative = "甲行净利润同比增加{{e1.v1}}。";
+    const candidate = { ...report, overview: wrong, sections: [{ section_id: "profit", text: negative }] };
+    for (const source of [{ report: candidate }, { body: wrong + "\n\n" + negative }]) {
+      for (const ended of [false, true]) {
+        const rendered = compileReportBody(source, plan, [{ref: "e1", evidence}], ended);
+        expect(rendered).not.toContain("全省汇总");
+        expect(rendered).not.toContain("同比增加");
+        expect(rendered).toContain("甲行");
+        expect(rendered).toContain("{{down}}");
+      }
+    }
+  });
+  it("合法引用保留日期、带符号差额、明确建议与缺口，越范围的引用单独纠正", () => {
+    const input = {report: {...report, sections: [
+      {section_id: "profit", text: "甲行变化{{e1.v1}}。", recommendations: "先核实收入与费用的会计口径，再判断哪项差异值得跟进。"},
+      {section_id: "advice", text: "可以先核查可取得的分项明细。"},
+    ]}};
+    const body = compileReportBody(input, plan, sources);
+    expect(body).toContain("2026-07-31，甲行的净利润为{{p-a|signed}}");
+    expect(body).toContain(input.report.sections[0]!.recommendations);
+    expect(body).toContain(input.report.sections[1]!.text);
+    expect(body).toContain("未取得");
+    for (const ref of ["p-c", "missing", "r-a", "p-a|org=B|date=2026-07-31|metric=P"]) {
+      expect(() => compileReportBody({report: {...report, overview: `仅查{{${ref}}}`}}, plan, sources)).toThrow();
+    }
+  });
+  it("方案内允许同范围的缺口、排名和计算引用，在章节中保留各自的含义", () => {
+    const source = rankingEvidence();
+    const calculation = {kind: "metric_calculate", status: "succeeded", evidence_items: [
+      {ref: "diff", type: "calculation", label: "差额", input_refs: ["p-a", "p-b"], value: "-100", display: "-100元"},
+    ]};
+    const compiled = compileReportBody({report: {...report, overview: "只分析{{e1.j1}}、{{e2.v1}}及{{gap}}。"}}, plan,
+      [{ref: "e1", evidence: source}, {ref: "e2", evidence: calculation}]);
+    expect(compiled).toContain("{{rank}}");
+    expect(compiled).toContain("{{diff}}");
+    expect(compiled).toContain("{{gap}}");
+    expect(compiled).toContain("差额");
+  });
+  it("正式期间差额的父事实按 fact_id 核验，仅限报告主体", () => {
+    const source = sources[0]!.evidence;
+    const current = { ...source.evidence_items[0]!, fact_id: "current" };
+    const baseline = { ...current, ref: "p-base", fact_id: "baseline", date: "2026-06-30", value: "80" };
+    const peer = { ...source.evidence_items[1]!, fact_id: "peer" };
+    const render = (baseId: string) => compileReportBody(
+      { report: { ...report, sections: [{ section_id: "profit", text: "{{change}}" }] } },
+      { ...plan, org_codes: ["A"] },
+      [{ evidence: { ...source, evidence_items: [current, baseline, peer, {
+        type: "calculation", ref: "change", name: "difference", date: current.date,
+        org_code: "A", metric_code: "P", value: "20", unit: "元", input_fact_refs: ["current", baseId],
+      }] } }],
+    );
+    expect(render("baseline")).toContain("{{change}}");
+    expect(() => render("peer")).toThrow();
+    expect(() => render("missing")).toThrow();
+  });
+  it("单家报告可引用该行在真实比较集合内的名次，成员原值、别行名次和伪排名不能进入主体正文", () => {
+    const ranked = rankingEvidence();
+    const rankedPlan = {...plan, org_codes: ["B"]};
+    const compile = (overview: string, evidence = ranked) =>
+      compileReportBody({report: {...report, overview}}, rankedPlan, [{ref: "e1", evidence}]);
+    const body = compile("乙行在全辖排名{{e1.j1}}");
+    expect(body).toContain("乙行");
+    expect(body).toContain("{{rank}}");
+    expect(body).not.toContain("{{p-a");
+    expect(body).not.toContain("| 甲行");
+    expect(() => compile("甲行余额{{p-a}}")).toThrow();
+    expect(() => compileReportBody({report: {...report, overview: "{{rank}}"}}, {...plan, org_codes: ["A"]}, [{ref: "e1", evidence: ranked}])).toThrow();
+    expect(() => compile("{{rank}}", {...ranked, observations: []})).toThrow();
+    expect(() => compile("{{rank}}", {...ranked, observations: [{...ranked.observations[0]!, fact_refs: ["fact-A"]}]})).toThrow();
+    expect(() => compile("{{rank}}", {...ranked, observations: [{...ranked.observations[0]!, comparison_fact_refs: ["fact-B"]}]})).toThrow();
+  });
   it("无布局时旧正文保持原样；结构化报告不能借未执行方案生效", () => {
     expect(compileReportBody({ body: "原文\n\n表格保持" }, undefined, sources)).toBe(
       "原文\n\n表格保持",
@@ -101,10 +199,12 @@ describe("查询方案报告格式", () => {
     expect(body).not.toContain("{{p-c}}");
     expect(body.indexOf("## 盈利表现")).toBeLessThan(body.indexOf("## 经营建议"));
   });
-  it("旧正文完整保留并补事实表，不猜测标题或丢弃段落", () => {
+  it("已执行方案的旧正文按配置还原，保留可执行的核查建议；未知栏目给出可改正的错误", () => {
     const original = "# 原报告\n\n用户原段落。\n\n## 自有栏目\n\n继续说明。";
-    const body = compileReportBody({ body: original }, plan, sources);
-    expect(body).toContain(original);
+    expect(() => compileReportBody({body: original}, plan, sources)).toThrow("方案章节");
+    const advice = "核对管理费用和服务收入的构成，再分别向计财、业务部门调取明细。";
+    const body = compileReportBody({body: `## 盈利表现\n甲行利润{{p-a}}。\n\n## 经营建议\n${advice}`}, plan, sources);
+    expect(body).toContain(advice);
     expect(body).toContain("{{p-a}}");
   });
   it("当前用户回合才接受实际执行的布局快照", () => {
@@ -128,11 +228,46 @@ describe("查询方案报告格式", () => {
       sources,
       false,
     );
-    expect(first).not.toContain("{{p-a}}");
+    expect(first).not.toContain("| 指标 |");
     const next = compileReportBody({ report }, plan, sources, false);
     const final = compileReportBody({ report }, plan, sources, true);
     expect(next).toContain("{{p-a}}");
     expect(final.startsWith(next)).toBe(true);
+  });
+  it("摘要和章节的引用补齐后才发布，后续分片只追加已定稿的内容", () => {
+    const overview = "重点关注乙行 {{p-b}}";
+    const profit = { section_id: "profit", text: "关注甲行 {{p-a}}", recommendations: "核实明细。" };
+    const advice = { section_id: "advice", text: "核查口径。" };
+    const partial = (fields: object) => compileReportBody({ report: { plan_id: plan.id, ...fields } }, plan, sources, false);
+    expect(partial({ overview: "重点关注乙行 {{p-" })).toBe("");
+    // JSON 字段可以换序，sections 先到不能说明 overview 已写完。
+    expect(partial({ sections: [profit, advice], overview: "重点关注乙行" })).toBe("");
+    const summary = partial({ overview, sections: [] });
+    expect(summary).toContain("乙行的净利润为{{p-b|signed}}");
+    expect(summary).not.toContain("甲行");
+    for (const text of ["", "关注", "关注甲行 {{p-", profit.text]) {
+      expect(partial({ overview, sections: [{ ...profit, text }] })).toBe(summary);
+    }
+    const firstSection = partial({ overview, sections: [profit, { section_id: "advice" }] });
+    expect(firstSection.startsWith(summary)).toBe(true);
+    expect(firstSection).toContain("核实明细。");
+    expect(firstSection).toContain("| 净利润 |");
+    expect(firstSection).not.toContain("## 经营建议");
+    expect(partial({ overview, sections: [profit, advice] })).toBe(firstSection);
+    const final = compileReportBody({ report: { plan_id: plan.id, overview, sections: [profit, advice] } }, plan, sources);
+    expect(final.startsWith(firstSection)).toBe(true);
+    expect(final).toContain("核查口径。");
+  });
+  it("建议可保留业务文字与主体事实引用，不能引入排名样本中另一家银行的原值", () => {
+    const bank = { ...plan, org_codes: ["B"] };
+    const data = [{ ref: "e1", evidence: rankingEvidence() }];
+    const write = (section: object) =>
+      compileReportBody({ report: { ...report, sections: [section] } }, bank, data);
+    for (const ref of ["{{p-a}}", "{{p-b|org=A|date=2026-07-31|metric=P}}"]) {
+      expect(() => write({ section_id: "profit", text: "", recommendations: "核查利润" + ref })).toThrow();
+      expect(() => write({ section_id: "advice", text: "核查利润" + ref })).toThrow();
+    }
+    expect(write({ section_id: "advice", text: "优先核查利润 {{p-b}}。" })).toContain("优先核查利润 {{p-b}}。");
   });
   it("表格展示预算只省略完整行，保留模型最后的建议且不将省略说成缺数", () => {
     const manyFacts = Array.from({ length: 240 }, (_, index) => ({

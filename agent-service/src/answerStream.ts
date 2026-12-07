@@ -3,6 +3,7 @@ import { BackendApiError } from "./backendClient.js";
 import type { AskMetricRequestContext } from "./requestContext.js";
 import { normalizeReportParagraphs } from "./analysis/narrative.js";
 import { completeSentenceBoundary } from "./answerSentenceBoundary.js";
+import { completedReportDraft } from "./inquiry/reportFormat.js";
 import type { BusinessReportChart } from "./analysis/reportCharts.js";
 
 export type AnswerStreamMode = NonNullable<AskMetricRequestContext["answerStream"]>;
@@ -66,6 +67,7 @@ export class AnswerStreamProjector {
   private source = "";
   private pending = "";
   private automaticCharts = false;
+  private compiledReport = false;
   private processed = "";
   private sent = "";
   private sentCharts: string | undefined;
@@ -73,6 +75,7 @@ export class AnswerStreamProjector {
   private transientFailures = 0;
   private generation = 0;
   private draftRevision = 0;
+  private reportDraftKey: string | undefined;
   private controller: AbortController | undefined;
   private inFlight = false;
   private blocked = false;
@@ -84,6 +87,7 @@ export class AnswerStreamProjector {
       body: string,
       signal: AbortSignal,
       automaticCharts: boolean,
+      compiledReport: boolean,
     ) => Promise<AnswerStreamPreview | null | undefined>,
     private readonly compileDraft?: (
       arguments_: Record<string, unknown>,
@@ -141,9 +145,15 @@ export class AnswerStreamProjector {
     const ended = event.type === "message_end";
     // 工具参数结束前，正文后面仍可能出现显式选图或空图集。
     this.automaticCharts = ended && call.arguments.chart === undefined && call.arguments.charts === undefined;
-    const revision = ++this.draftRevision,
-      generation = this.generation;
     if (call.arguments.report !== undefined && this.compileDraft) {
+      if (!ended) {
+        const completed = completedReportDraft(call.arguments.report);
+        if (!completed) return;
+        const key = JSON.stringify(completed);
+        if (key === this.reportDraftKey) return;
+        this.reportDraftKey = key;
+      }
+      const revision = ++this.draftRevision, generation = this.generation;
       void this.compileDraft(structuredClone(call.arguments), ended)
         .then((compiled) => {
           if (
@@ -154,24 +164,27 @@ export class AnswerStreamProjector {
             compiled === undefined
           )
             return;
-          this.acceptBody(compiled, ended);
+          this.acceptBody(compiled, ended, true);
         })
         .catch(() => {
           // 不完整结构等待下一片段；正式调用仍返回具体格式错误，不绕过校验。
         });
       return;
     }
+    this.draftRevision++;
+    this.reportDraftKey = undefined;
     this.acceptBody(body, ended);
   }
 
-  private acceptBody(body: string, ended: boolean): void {
-    const prefix = completeAnswerPrefix(body, ended);
+  private acceptBody(body: string, ended: boolean, compiledReport = false): void {
+    const prefix = completeAnswerPrefix(body, ended || compiledReport);
     if (
       this.pending &&
       !prefix.startsWith(this.pending) &&
       (!this.pending.startsWith(prefix) || !body.startsWith(this.source))
     )
       this.reset("superseded");
+    this.compiledReport = compiledReport;
     this.source = body;
     // 原文仅追加时，后续 Markdown 可能让候选边界退回；已核验前文仍有效。
     if (!prefix.trim() || this.pending.startsWith(prefix)) return;
@@ -197,6 +210,7 @@ export class AnswerStreamProjector {
 
   private invalidate(): void {
     this.generation += 1;
+    this.reportDraftKey = undefined;
     this.controller?.abort();
     this.source = this.pending = this.processed = "";
   }
@@ -240,7 +254,7 @@ export class AnswerStreamProjector {
     this.inFlight = true;
     this.processed = body;
     try {
-      const preview = await this.render(body, controller.signal, this.automaticCharts);
+      const preview = await this.render(body, controller.signal, this.automaticCharts, this.compiledReport);
       if (this.closed || generation !== this.generation || controller.signal.aborted) return;
       this.transientFailures = 0;
       // 历史回答的标题可能先于引用到达；等待依据，不把未完整的前缀永久判错。

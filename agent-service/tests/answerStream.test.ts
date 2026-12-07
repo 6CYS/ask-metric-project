@@ -54,10 +54,10 @@ describe("结构化报告流式编译", () => {
   it("使用可选编译器逐节交付完整表格，并保留旧body路径", async () => {
     const sent: AnswerStreamData[] = [];
     const compile = vi.fn((args: Record<string, unknown>) => {
-      const report = args.report as { ready: boolean };
+      const report = args.report as { sections: unknown[] };
       return Promise.resolve(
-        report.ready
-          ? "# 报告\n\n摘要。\n\n## 盈利\n\n| 指标 | 值 |\n| --- | --- |\n| 利润 | {{f1}} |\n\n## 建议\n\n继续核实。"
+        report.sections.length > 1
+          ? "# 报告\n\n摘要。\n\n## 盈利\n\n| 指标 | 值 |\n| --- | --- |\n| 利润 | {{f1}} |"
           : "# 报告\n\n摘要。",
       );
     });
@@ -66,18 +66,24 @@ describe("结构化报告流式编译", () => {
       (body) => Promise.resolve(body),
       compile,
     );
-    const event = (ready: boolean) =>
+    const event = (sections: object[]) =>
       update("", false, [
         {
           type: "toolCall",
           id: "answer",
           name: "analysis_answer",
-          arguments: { report: { ready } },
+          arguments: { report: { plan_id: "finance", overview: "摘要。", sections } },
         },
       ]);
-    projector.onWatchEvent(event(false), mode);
+    const profit = { section_id: "profit", text: "利润 {{f1}}。" };
+    projector.onWatchEvent(event([]), mode);
     await tick();
-    projector.onWatchEvent(event(true), mode);
+    projector.onWatchEvent(event([{ ...profit, text: "利润 {{" }]), mode);
+    await tick();
+    projector.onWatchEvent(event([profit]), mode);
+    await tick();
+    expect(compile).toHaveBeenCalledTimes(1);
+    projector.onWatchEvent(event([profit, { section_id: "advice" }]), mode);
     await tick();
     const latest = sent.at(-1);
     expect(latest && "text" in latest ? latest.text : "").toContain("| 利润 | {{f1}} |");
@@ -345,7 +351,7 @@ describe("核验后回答投影", () => {
     const projector = new AnswerStreamProjector(send, render);
     projector.onWatchEvent(draft("余额10亿元。依据尚在生成"), mode);
     await tick();
-    expect(render).toHaveBeenCalledWith("余额10亿元。", expect.any(AbortSignal), false);
+    expect(render).toHaveBeenCalledWith("余额10亿元。", expect.any(AbortSignal), false, false);
     expect(send).not.toHaveBeenCalled();
     projector.onWatchEvent(draft("余额10亿元。依据{{e1.v1|cite}}已确认。更多说明"), mode);
     await tick();
@@ -459,7 +465,7 @@ describe("核验后回答投影", () => {
     const projector = new AnswerStreamProjector(send, render);
     projector.onWatchEvent(draft("余额{{e1.v1}}。\n\n结构"), mode);
     await tick();
-    expect(render).toHaveBeenCalledWith("余额{{e1.v1}}。", expect.any(AbortSignal), false);
+    expect(render).toHaveBeenCalledWith("余额{{e1.v1}}。", expect.any(AbortSignal), false, false);
     expect(send).toHaveBeenCalledWith("answer_delta", {
       call_seq: 1,
       mode: "text",
