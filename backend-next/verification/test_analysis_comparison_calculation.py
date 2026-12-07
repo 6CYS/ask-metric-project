@@ -213,6 +213,23 @@ def test_compare_step_and_report_atoms_use_the_same_percentage_difference():
     assert atom["display"] == "2.50个百分点"
 
 
+def test_missing_base_only_limits_calculation_between_the_two_observation_dates():
+    service, context, _, facts, _ = comparison_fixture("120", "100", unit="元", encoding=None)
+    context["deadline"] = float("inf")
+    context["payload"].date_selection = "exact"
+    context["payload"].start = context["payload"].end = date(2026, 8, 31)
+    service.execution.planner = SimpleNamespace(max_limit=100)
+    service._query = Mock(return_value={"facts": facts[:1], "tasks": [], "gaps": []})
+    plan_step = context["payload"].plan.steps[0]
+    plan_step.comparisons = ["yoy"]
+
+    step = service._execute_step(context, plan_step)
+    assert not step["calculations"]
+    assert step["gaps"] == [
+        "隔离测试指标缺少2025-08-31的观测值，无法用两期取值计算2026-08-31与该日的差额。"
+    ]
+
+
 def test_structure_share_does_not_apply_difference_conversion():
     service, context, metric, facts, _ = comparison_fixture("25", "100", unit="元", encoding=None)
     facts[1]["date"] = facts[0]["date"]

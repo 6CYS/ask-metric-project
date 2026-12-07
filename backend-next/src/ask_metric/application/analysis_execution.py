@@ -1099,7 +1099,8 @@ class GeneralAnalysisService:
                         if not base:
                             if (current["org_code"], str(base_day)) not in conflict_coordinates:
                                 result["gaps"].append(
-                                    f"{metric['name']}缺少{base_day}比较基期，不能完成该项比较。"
+                                    f"{metric['name']}缺少{base_day}的观测值，"
+                                    f"无法用两期取值计算{current['date']}与该日的差额。"
                                 )
                             continue
                         gap_count = len(result["gaps"])

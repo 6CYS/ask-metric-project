@@ -85,7 +85,7 @@ def evidence(comparison="3", personal_comparison=None):
 
 def report(
     body, *, source=None, sections=None, fallback=False, organizations=(), bindings=None,
-    explicit_comparison_values=False, value_formats=(), value_refs=(), focus_refs=(),
+    explicit_comparison_values=False, value_formats=(), value_refs=(), focus_refs=(), presentation=None, preview=False,
 ):
     source = source or evidence()
     semantics = SimpleNamespace(
@@ -97,7 +97,7 @@ def report(
     )
     service = SimpleNamespace(
         authorized_evidence=lambda _actor, _ref: deepcopy(source),
-        semantics=lambda _actor: semantics,
+        semantics=lambda _actor, **_: semantics,
         tasks=SimpleNamespace(uow_factory=lambda: nullcontext(SimpleNamespace(
             organization_catalog=SimpleNamespace(list_enabled=lambda: organizations),
         ))),
@@ -113,7 +113,7 @@ def report(
             fallback=fallback,
             explicit_comparison_values=explicit_comparison_values,
             value_formats=list(value_formats),
-            value_refs=list(value_refs), focus_refs=list(focus_refs),
+            value_refs=list(value_refs), focus_refs=list(focus_refs), presentation=presentation, preview=preview,
         ),
     )
 

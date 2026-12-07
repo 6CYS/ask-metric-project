@@ -312,7 +312,7 @@ export function createTopicQueryTool(
         return {
           report_plan: snapshot,
           report_delivery:
-            "使用analysis_answer.report交付：plan_id填report_plan.id，overview与事实章节按本次报告主体选用已取得的事实或已核验的变化方向引用。" +
+            "使用analysis_answer.report交付：plan_id填report_plan.id，overview选取不同经营方面的关键变化，每项附本轮主体的事实或判断引用；各节引用相应指标。" +
             "sections按report_layout.sections顺序提交section_id与分析text；核查建议可写在相应sections[].recommendations，方案中的建议章节亦可用text。标题和正式事实表由系统生成；" +
             "补查沿用本方案，不替换章节或机构范围。",
         };

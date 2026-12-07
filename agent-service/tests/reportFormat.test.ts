@@ -100,6 +100,66 @@ function rankingEvidence() {
 }
 
 describe("查询方案报告格式", () => {
+  it("摘要涵盖方案不同主题，把同机构同日的正式变化合写，保留不同统计日", () => {
+    const metrics = [
+      ["profit", "净利润", "2026-07-31", "-3"],
+      ["income", "营业收入", "2026-07-31", "-7"],
+      ["fees", "费用", "2026-07-31", "2"],
+      ["deposit", "各项存款余额", "2026-08-27", "11"],
+      ["loan", "各项贷款余额", "2026-08-27", "9"],
+    ] as const;
+    const reportPlan = { ...plan, org_codes: ["A"], report_layout: {
+      title: "经营报告", sections: [
+        { id: "scale", title: "规模", metric_codes: ["deposit", "loan"], table: true },
+        { id: "profit", title: "盈利", metric_codes: ["profit", "income", "fees"], table: true },
+      ],
+    }};
+    const evidence = { ...sources[0]!.evidence,
+      metric_descriptors: metrics.map(([code, label]) => ({code, name: label + "较同期",
+        base_name: label, value_basis: "较同期", unit: "元", source_amount_base_code: code})),
+      evidence_items: metrics.flatMap(([code, , date, value]) => [
+        {ref: code, type: "fact", metric_code: code, org_code: "A", date, value, unit: "元"},
+        {ref: "judgment." + code, type: "observation", judgment_kind: "comparison_direction",
+          org_code: "A", date, input_refs: [code]},
+      ]),
+    };
+    const sections = [{section_id: "scale", text: "资产转移导致增长{{deposit}}和{{loan}}。"}];
+    const render = (overview: string, ended = true) => compileReportBody(
+      {report: {plan_id: plan.id, overview, sections}}, reportPlan, [{evidence}], ended);
+    const summary = (body: string) => body.split("## 规模")[0]!;
+    const automatic = summary(render("总量增长，盈利表现需要核实。"));
+    expect(automatic).toContain("甲行的各项存款余额与净利润一升一降");
+    expect(automatic).toContain("各项存款余额较同期{{deposit|change}}");
+    expect(automatic).toContain("净利润较同期{{profit|change}}");
+    expect(automatic).toContain("2026-08-27");
+    expect(automatic).toContain("2026-07-31");
+    expect(automatic).not.toContain("{{loan|signed");
+    const explicit = summary(render("乙行损失导致全省存贷下降{{loan}}、{{deposit}}。"));
+    expect(explicit).toContain("各项贷款余额较同期{{loan|change}}");
+    expect(explicit).toContain("各项存款余额较同期{{deposit|change}}");
+    expect(explicit.match(/2026-08-27/g)).toHaveLength(1);
+    expect(explicit).not.toMatch(/导致|乙行|全省|下降|净利润|一升一降/);
+    const changedBasis = { ...evidence, metric_descriptors: evidence.metric_descriptors.map(metric =>
+      metric.code === "deposit" ? {...metric, value_basis: "较年初"} : metric) };
+    const onlySummary = {report: {plan_id: plan.id, overview: "{{deposit}}、{{profit}}", sections: []}};
+    expect(summary(compileReportBody(onlySummary, reportPlan, [{evidence: changedBasis}]))).not.toContain("一升一降");
+    for (const semantics of [{quantity_kind: "ratio"}, {source_value_encoding: "percent"}, {analysis_hint: {comparison_role: "rate"}}, {analysis_hint: {comparison: "mom"}}]) {
+      const ratio = {...evidence, metric_descriptors: evidence.metric_descriptors.map(metric =>
+        metric.code === "deposit" ? {...metric, ...semantics, value_policy: "source_raw_v1"} : metric)};
+      const body = summary(compileReportBody(onlySummary, reportPlan, [{evidence: ratio}]));
+      expect(body).not.toContain("{{deposit|change|format=money}}");
+      expect(body).not.toContain("一升一降");
+    }
+    const wrongPeriod = {...evidence, evidence_items: evidence.evidence_items.map(atom =>
+      atom.ref === "deposit" ? {...atom, comparison_role: "rate"} : atom)};
+    expect(summary(compileReportBody(onlySummary, reportPlan, [{evidence: wrongPeriod}]))).not.toContain("一升一降");
+    const anotherBank = { ...evidence, evidence_items: evidence.evidence_items.map(item =>
+      item.ref.endsWith("profit") ? {...item, org_code: "B"} : item) };
+    expect(summary(compileReportBody(onlySummary, {...reportPlan, org_codes: ["A", "B"]}, [{evidence: anotherBank}]))).not.toContain("一升一降");
+    expect(render("{{loan}}、{{deposit}}")).not.toContain("资产转移");
+    expect(render("{{loan}}、{{deposit}}").startsWith(render("{{loan}}、{{deposit}}", false))).toBe(true);
+  });
+
   it("成员行数据不能变成全省汇总结论，带真实引用的错误方向也不能发布", () => {
     const evidence = {
       ...sources[0]!.evidence,

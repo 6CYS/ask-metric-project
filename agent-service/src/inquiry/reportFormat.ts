@@ -3,6 +3,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { Check } from "typebox/value";
 import { analysisEvidenceAliases, findingDependencies, type FindingAtom } from "../analysis/verifiedFindings.js";
 import { NarrativeReferenceError, parseNarrativeReference } from "../analysis/narrative.js";
+import { changeDirection } from "./topics/decimal.js";
 import { currentTurnMessages } from "../tools/turnContract.js";
 
 export const reportLayoutSchema = Type.Object(
@@ -114,6 +115,33 @@ type Budget = { cells: number; characters: number };
 const TABLE_LIMIT_NOTICE = "为便于阅读，本节仅展示部分数据，其余见数据明细。";
 
 type Fact = { atom: Row; metric: Row };
+
+const comparisonPeriods = new Map([["较同期", "yoy"], ["较上月", "mom"], ["较年初", "ytd"]]);
+
+/** 只量化已签发判断对应的正式金额差额，其余情况沿用原判断的表达。 */
+function amountChange({ atom, metric }: Fact, format: string | undefined) {
+  const base = text(metric.base_name), basis = text(metric.value_basis);
+  const period = comparisonPeriods.get(basis), hint = record(metric.analysis_hint);
+  const declaredPeriod = atom.comparison || hint.comparison;
+  const role = atom.comparison_role || hint.comparison_role;
+  const raw = (atom.value_policy ?? metric.value_policy) === "source_raw_v1";
+  const amount = raw ? !!text(metric.source_amount_base_code)
+    : ["元", "万元", "亿元"].includes(text(atom.unit ?? metric.unit));
+  if (!base || !period || !amount || (declaredPeriod && declaredPeriod !== period) ||
+      (role && role !== "difference") || metric.source_value_encoding ||
+      ["ratio", "ranking"].includes(text(metric.quantity_kind)) || (format && format !== "money")) return;
+  let direction: ReturnType<typeof changeDirection>;
+  try {
+    direction = changeDirection(String(atom.value));
+  } catch {
+    return;
+  }
+  const field = raw || format === "money" ? "|format=money" : "";
+  return {
+    org: text(atom.org_code), date: text(atom.date), base, basis, direction,
+    clause: `${base}${basis}{{${text(atom.ref)}|change${field}}}`,
+  };
+}
 
 /** 正文和表格接受同一组可展示事实，同一机构、日期、指标的冲突不取任一方。 */
 function factCell(entries: Fact[]): { value: string; fact?: Fact } {
@@ -337,7 +365,7 @@ function reportEvidence(plan: SelectedReportPlan, sources: ReportSource[]) {
   }
 
   // 摘要和各节由模型选择重点，机构、期间、正式取值和比较判断来自重新核验的原子。
-  function observations(draft: string, metricCodes: string[], maxLength: number): string {
+  function observations(draft: string, metricCodes: string[], maxLength: number, overview = false): string {
     const { codes, eligible, matching, selected } = resolveReferences(draft, metricCodes);
     const candidates = [...factByRef.values()].filter(({ atom }) => codes.has(text(atom.metric_code)));
     candidates.sort((a, b) => text(b.atom.date).localeCompare(text(a.atom.date)));
@@ -365,10 +393,56 @@ function reportEvidence(plan: SelectedReportPlan, sources: ReportSource[]) {
     }
     for (const ref of selected.keys()) if (gapRefs.has(ref)) append(`来源覆盖说明：{{${ref}}}`);
     const covered = new Set<string>();
-    for (const atom of explicit
-      ? selectedJudgments
-      : matching.filter((item) => item.judgment_kind && item.judgment_kind !== "ranking")) {
+    const availableJudgments = matching.filter((item) => item.judgment_kind && item.judgment_kind !== "ranking");
+    // 无显式引用的摘要按本次方案栏目选重点，避免原子登记顺序把摘要全部留给同一个栏目。
+    const representatives = overview && !explicit ? plan.report_layout.sections.flatMap(section => {
+      const match = availableJudgments.find(atom => subjectInputs(atom).every(ref =>
+        section.metric_codes.includes(text(factByRef.get(ref)?.atom.metric_code))));
+      return match ? [match] : [];
+    }) : [];
+    const judgmentsToShow = explicit ? selectedJudgments
+      : [...new Set([...representatives, ...availableJudgments])].slice(0, 3);
+
+    // 已签发的单口径差额可同时表达对象、方向和幅度；方向和金额仍由后端用同一引用渲染。
+    const comparisons = new Map<string, NonNullable<ReturnType<typeof amountChange>>>();
+    for (const judgment of judgmentsToShow) {
+      const inputs = subjectInputs(judgment);
+      if (judgment.judgment_kind !== "comparison_direction" || inputs.length !== 1) continue;
+      const ref = inputs[0]!;
+      const change = amountChange(factByRef.get(ref)!, selected.get(ref)?.format?.kind);
+      if (change) comparisons.set(ref, change);
+    }
+    const quantified = new Set<string>();
+    const changes = [...comparisons];
+    if (overview) {
+      // 两个独立指标可描述升降分化，不据此推导因果或经营优劣。
+      for (const [upRef, up] of changes) {
+        if (up.direction !== "increase") continue;
+        const other = changes.find(([, down]) => down.direction === "decrease" && down.org === up.org &&
+          down.basis === up.basis && down.base !== up.base);
+        if (!other) continue;
+        const [downRef, down] = other;
+        const secondDate = down.date === up.date ? "" : `截至${down.date}，`;
+        const subject = names.get(up.org) ?? up.org;
+        const periods = up.date === down.date ? "" : "按各指标的统计日，";
+        if (append(`${periods}${subject}的${up.base}与${down.base}一升一降。截至${up.date}，${up.clause}，而${secondDate}${down.clause}。`)) {
+          quantified.add(upRef);
+          quantified.add(downRef);
+        }
+        break;
+      }
+    }
+    // 同一主体、同日的其余变化共用日期；分段避免长章节耗尽一次追加的预算。
+    for (const [ref, change] of changes) {
+      if (quantified.has(ref)) continue;
+      const group = changes.filter(([id, item]) => !quantified.has(id) && item.org === change.org &&
+        item.date === change.date).slice(0, 3);
+      if (!append(`${names.get(change.org) ?? change.org}截至${change.date}，${group.map(([, item]) => item.clause).join("，")}。`)) break;
+      for (const [id] of group) quantified.add(id);
+    }
+    for (const atom of judgmentsToShow) {
       const inputs = subjectInputs(atom);
+      if (atom.judgment_kind === "comparison_direction" && inputs.length === 1 && quantified.has(inputs[0]!)) continue;
       if (!selected.has(text(atom.ref)) && inputs.every((ref) => covered.has(ref))) continue;
       const dependencies = inputs.map((ref) => factByRef.get(ref)!.atom);
       const label =
@@ -380,11 +454,12 @@ function reportEvidence(plan: SelectedReportPlan, sources: ReportSource[]) {
       if (!append(`${label}：{{${text(atom.ref)}}}`)) break;
       inputs.forEach((ref) => covered.add(ref));
     }
+    if (!explicit && quantified.size + covered.size >= 3) return statements.join("\n\n");
     const seen = new Set<string>();
     for (const { atom, metric } of explicit ? selectedFacts : candidates) {
       const ref = text(atom.ref),
         key = JSON.stringify([atom.org_code, atom.metric_code]);
-      if ((!selected.has(ref) && covered.has(ref)) || (!explicit && seen.has(key))) continue;
+      if (quantified.has(ref) || (!selected.has(ref) && covered.has(ref)) || (!explicit && seen.has(key))) continue;
       seen.add(key);
       const format = selected.get(ref)?.format;
       const field = format
@@ -487,7 +562,7 @@ export function compileReportBody(
     cells: 200,
     characters: Math.max(0, 32000 - 2000 - layout.sections.length * 1500 - layoutOverhead),
   };
-  const overview = observations(text(report.overview), [], 2000);
+  const overview = observations(text(report.overview), [], 2000, true);
   const parts = [
     `# ${cell(layout.title)}`,
     "## 经营摘要",

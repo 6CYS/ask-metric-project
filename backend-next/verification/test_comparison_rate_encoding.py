@@ -139,4 +139,5 @@ def test_source_raw_comparison_retains_raw_value_policy():
     descriptor = semantics(items, topics).descriptor(code)
     assert descriptor["value_encoding"] is None
     assert descriptor["source_value_encoding"] == "ratio"
-    assert display_number("0.05", descriptor) == "0.05（原始值，单位未提供）"
+    assert display_number("0.05", descriptor) == "0.05"
+    assert display_number("-0.0050123400", descriptor) == "-0.0050123400"

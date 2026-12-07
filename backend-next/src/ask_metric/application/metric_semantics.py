@@ -21,7 +21,9 @@ from ask_metric.domain.metric_value_semantics import (
     AMOUNT_DIFFERENCE_PERIODS,
     COMPARISON_PERIODS,
     is_raw_amount_base,
+    raw_amount_difference_base,
 )
+from ask_metric.domain.semantics import MetricCatalogItem
 
 CONFIG_DIR = runtime_config_dir()
 METHOD_VERSION = "general-analysis-v1"
@@ -313,14 +315,23 @@ class MetricSemantics:
         ).hexdigest()
 
     def bind_comparisons(self, codes: list[str]) -> list[dict]:
-        """只提示同源、同基础名称、同单位且口径唯一的正式差额指标。"""
+        """按目录口径绑定正式差额；原值金额沿用已核实的差额与基础指标关系。"""
+        def family(item: MetricCatalogItem):
+            if not (item.source_metric_code or "").strip() or not (item.base_name or "").strip():
+                return None
+            if item.value_policy == "source_raw_v1":
+                return item.source_metric_code, item.base_name, item.value_policy, None
+            if item.unit and item.unit.strip():
+                return item.source_metric_code, item.base_name, item.value_policy, item.unit
+            return None
+
         base_keys = {}
         for code in codes:
             item = self.items.get(code)
             if item is None or item.value_basis != "当日数":
                 continue
-            identity = (item.source_metric_code, item.base_name, item.unit)
-            if all(part and part.strip() for part in identity):
+            identity = family(item)
+            if identity:
                 base_keys[code] = identity
         if not base_keys:
             return []
@@ -328,8 +339,7 @@ class MetricSemantics:
         identities = set(base_keys.values())
         comparison_codes = defaultdict(list)
         for item in self.items.values():
-            identity = (item.source_metric_code, item.base_name, item.unit)
-            if identity in identities and item.value_basis in COMPARISON_PERIODS:
+            if item.value_basis in COMPARISON_PERIODS and (identity := family(item)) in identities:
                 comparison_codes[identity, item.value_basis].append(item.code)
 
         hints = []
@@ -340,6 +350,9 @@ class MetricSemantics:
                     continue
                 code = candidates[0]
                 descriptor = self.descriptor(code)
+                if (descriptor.get("value_policy") == "source_raw_v1"
+                        and raw_amount_difference_base(descriptor, ()) != base_code):
+                    continue
                 hints.append({
                     **descriptor, "binding_ref": self.binding(descriptor, code),
                     "base_metric_code": base_code, "comparison_period": period,
@@ -541,6 +554,12 @@ class MetricSemantics:
                     result.append(
                         {**descriptor, "binding_ref": self.binding(descriptor, "比较补查")}
                     )
+        # 未纳入领域主题的原值金额同样可从正式目录找到差额；发现候选不等于查到该期数值。
+        catalog_bases = [item["code"] for item in descriptors
+                         if not item.get("analysis_hint") and is_raw_amount_base(item)]
+        if catalog_bases and len(result) < 24:
+            result.extend(item for item in self.bind_comparisons(catalog_bases)
+                          if item["code"] not in selected)
         return result[:24]
 
     def relations(self, descriptors: list[dict]) -> list[dict]:

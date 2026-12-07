@@ -164,8 +164,9 @@ def value_presentations(
     sources: list[dict], formats: list[ValueFormat], *,
     formats_by_ref: dict[str, ValueFormat | None] | None = None,
     fallback: bool = False,
+    default_amount_refs: set[str] | None = None,
 ) -> dict[str, dict]:
-    if not formats and not fallback:
+    if not formats and not fallback and not default_amount_refs:
         return {}  # 历史请求沿用原协议，不重新解释已保存正文。
     atoms, metrics, identities = {}, {}, {}
     amount_facts: set[str] = set()
@@ -245,7 +246,7 @@ def value_presentations(
                     f"「{name}」是金额，请按金额或原数值展示。{guidance}",
                     status_code=422,
                 )
-            if fallback and spec is None:
+            if spec is None and (fallback or default_amount_refs and ref in default_amount_refs):
                 spec = ValueFormat(ref=ref, kind="money")
         resolved[ref] = spec
     if formats_by_ref is not None:

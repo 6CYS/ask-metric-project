@@ -51,6 +51,18 @@ const tick = async () => {
 };
 
 describe("结构化报告流式编译", () => {
+  it("归因正文的首个完整句直接走同一归因预览，不发布普通草稿", async () => {
+    const send = vi.fn();
+    const render = vi.fn((_body, _signal, _charts, form) => Promise.resolve(form === "diagnosis" ? "已核实的观察。" : "未经证实的原因。"));
+    const projector = new AnswerStreamProjector(send, render);
+    projector.onWatchEvent(update("", false, [
+      {type: "toolCall", id: "answer", name: "analysis_answer", arguments: {diagnosis: "原因来自这项变化。后续"}},
+    ]), mode);
+    await tick();
+    expect(send).toHaveBeenCalledWith("answer_delta", expect.objectContaining({text: "已核实的观察。"}));
+    projector.close();
+  });
+
   it("长章节按段落核验并及时发出，整表在正文后一次交付", async () => {
     const summary = "# 报告\n\n## 摘要\n\n摘要已核验。";
     const paragraphs = Array.from({ length: 8 }, (_, i) => "事实" + i + "。" + "已核验的指标".repeat(12));
@@ -429,7 +441,7 @@ describe("核验后回答投影", () => {
     const projector = new AnswerStreamProjector(send, render);
     projector.onWatchEvent(draft("余额10亿元。依据尚在生成"), mode);
     await tick();
-    expect(render).toHaveBeenCalledWith("余额10亿元。", expect.any(AbortSignal), false, false);
+    expect(render).toHaveBeenCalledWith("余额10亿元。", expect.any(AbortSignal), false, "body");
     expect(send).not.toHaveBeenCalled();
     projector.onWatchEvent(draft("余额10亿元。依据{{e1.v1|cite}}已确认。更多说明"), mode);
     await tick();
@@ -543,7 +555,7 @@ describe("核验后回答投影", () => {
     const projector = new AnswerStreamProjector(send, render);
     projector.onWatchEvent(draft("余额{{e1.v1}}。\n\n结构"), mode);
     await tick();
-    expect(render).toHaveBeenCalledWith("余额{{e1.v1}}。", expect.any(AbortSignal), false, false);
+    expect(render).toHaveBeenCalledWith("余额{{e1.v1}}。", expect.any(AbortSignal), false, "body");
     expect(send).toHaveBeenCalledWith("answer_delta", {
       call_seq: 1,
       mode: "text",

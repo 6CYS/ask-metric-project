@@ -1,4 +1,4 @@
-import type { AnswerStreamPreview } from "../answerStream.js";
+import type { AnswerPreviewForm, AnswerStreamPreview } from "../answerStream.js";
 import { selectReportSources } from "../analysis/reportSources.js";
 import { emptyCurrentRun, inquiryBatchGaps, inquirySourceGaps, markPartialAnalysisReport } from "../tools/partialAnalysis.js";
 import { Type, type Static } from "@earendil-works/pi-ai";
@@ -36,6 +36,10 @@ import { compileReportBody, selectedReportPlan, structuredReportSchema } from ".
 
 const parameters = Type.Object(
   {
+    diagnosis: Type.Optional(Type.String({
+      minLength: 1, maxLength: 24000,
+      description: "用户要求说明变化的原因或贡献时，在此填写归因分析正文。引用格式同 body，指出已证实的同期间线索与仍缺少的依据。普通取值和比较用 body，按方案编制报告用 report。",
+    })),
     body: Type.Optional(
       Type.String({
         minLength: 1,
@@ -151,13 +155,21 @@ export function createInquiryReportTool(): AgentHarnessTool<
     label: "回答业务问题",
     parameters,
     description:
-      "完成必要调查后依据真实结果交付自然正文。本轮topic_execution.report_plan带report_layout时，使用report：plan_id填该方案id；overview和各章text用{{ref}}选择经营事实或已核验判断，主体、日期、变动与数值由系统依所选依据表达。sections按方案顺序提交section_id和text；后续可采取的行动可放在该节recommendations。方案的经营建议章节可直接用text写核查方法。事实表由系统生成。普通问数使用body；body与report只提交一种。可用charts同时选择多张有助理解的图，或省略以按章节自动配图。来源自动采用本轮成功查询或已鉴权读取的结果；历史结果须先analysis_read。校验错误按所指问题修正，已有数据不重复查询，确实缺少依据时可定向补查。图表只引用现有结果，不提交手写数值。",
+      "完成必要调查后依据真实结果交付自然正文。本轮topic_execution.report_plan带report_layout时，使用report：plan_id填该方案id；overview挑选能共同说明经营状况的关键变化，每项附对应{{ref}}；各章text用{{ref}}选择经营事实或已核验判断。sections按方案顺序提交section_id和text；后续可采取的行动可放在该节recommendations。方案的经营建议章节可直接用text写核查方法。事实表由系统生成。普通取值或比较用body，要求解释原因或贡献用diagnosis，按方案出报告用report；只提交其中一种正文。可用charts同时选择多张有助理解的图，或省略以按章节自动配图。来源自动采用本轮成功查询或已鉴权读取的结果；历史结果须先analysis_read。校验错误按所指问题修正，已有数据不重复查询，确实缺少依据时可定向补查。图表只引用现有结果，不提交手写数值。",
     prepareArguments: (args) => {
       if (!args || typeof args !== "object" || Array.isArray(args))
         throw new Error("回答参数必须是对象。");
       // 兼容升级前尚未执行的调用；来源不再由模型重复筛选，其余参数仍交给原 schema 校验。
       const input = { ...(args as Record<string, unknown>) };
       delete input.evidence_refs;
+      const presentation = input.presentation;
+      if (presentation && typeof presentation === "object" && "profile" in presentation
+          && presentation.profile === "diagnostic" && typeof input.body === "string"
+          && input.diagnosis === undefined && input.report === undefined) {
+        input.diagnosis = input.body;
+        delete input.body;
+        delete input.presentation;
+      }
       return input;
     },
     execute: (_id, input, _update, request, _invocation, context) =>
@@ -197,7 +209,10 @@ async function prepareInquiryReport(
   options: { fallback?: boolean; preview?: boolean; compiledReport?: boolean; emptyDraftRun?: string | undefined } = {},
 ) {
   const { fallback = false, preview = false } = options;
-  if (!input.body?.trim() && !input.report)
+  if (input.diagnosis !== undefined && (input.body !== undefined || input.report !== undefined))
+    throw new NarrativeReferenceError("普通正文、归因分析和方案报告只提交一种。");
+  const ordinaryBody = input.diagnosis ?? input.body;
+  if (!ordinaryBody?.trim() && !input.report)
     throw new BackendApiError(422, "请提交完整回答正文。", "ANALYSIS_REPORT_SUMMARY");
   if (input.chart && input.charts !== undefined)
     throw new BackendApiError(
@@ -240,8 +255,8 @@ async function prepareInquiryReport(
   const reportPlan = selectedReportPlan(messages, input.report?.plan_id);
   // 预览接收同一编译器已生成的累计正文，不再次附表。
   const draft = options.compiledReport
-    ? (input.body ?? "")
-    : compileReportBody(input, reportPlan, sourcesWithCalculations, !preview);
+    ? (ordinaryBody ?? "")
+    : compileReportBody(ordinaryBody === undefined ? input : {...input, body: ordinaryBody}, reportPlan, sourcesWithCalculations, !preview);
   const body = omitRequestedLiteral(draft, request, available);
   // 未查询的已知机构仍可补查；无法解析的机构只说明缺口，不要求重复取数。
   if (targetCoverage?.missing_queries.length && !fallback)
@@ -366,7 +381,8 @@ async function prepareInquiryReport(
   let usesAnalysisModifier = false;
   const summary = narrative.summary.replace(/\{\{([^{}]+)\}\}/gu, (_full, value: string) => {
     const { ref, citation, binding, format, comparison } = parseNarrativeReference(value);
-    if (comparison && comparison !== "signed") usesAnalysisModifier = true;
+    // change 只展示正式差额的方向和幅度，原子、取数方法和格式仍按来源核验。
+    if (comparison && comparison !== "signed" && comparison !== "change") usesAnalysisModifier = true;
     if (binding) factBindings.push({ ...binding, ref: rawRef(ref) });
     if (format && !valueFormats.some(item => item.ref === rawRef(ref)
       && item.kind === format.kind && item.unit === format.unit)) valueFormats.push({ref: rawRef(ref), ...format});
@@ -381,29 +397,41 @@ async function prepareInquiryReport(
     && usable.every(({evidence}) => !("topic_execution" in evidence) && !evidence.plan?.inquiry
       && evidence.plan?.steps?.length && evidence.plan.steps.every(step => step.method === "observe"));
 
-  const rawFacts = new Map<string, AnalysisEvidence["metric_descriptors"][number]>();
+  type Metric = AnalysisEvidence["metric_descriptors"][number];
+  const unconfirmedRatio = (metric: Metric) => !metric.source_value_encoding && (
+    metric.quantity_kind === "ratio" || metric.analysis_hint?.comparison_role === "rate" || metric.value_basis?.endsWith("增幅")
+  );
+  const rawFacts = new Map<string, Metric>();
+  // 无引用时 selectReportSources 仅保留本轮主查询。若能回答的取值全是待核实比例，
+  // 正文将由来源原值生成，先等待引用可以避免标题或方向先显示再被替换。
+  const unboundPreview = preview && !options.compiledReport && directObservation && !focusRefs.length && !calculations.length;
+  const pendingRatioFacts: boolean[] = [];
   for (const {evidence} of usable) {
     const metrics = new Map((evidence.metric_descriptors ?? []).map(metric => [metric.code, metric]));
     for (const atom of evidence.evidence_items ?? []) {
-      if (atom.type !== "fact" || !referenced.has(atom.ref)) continue;
+      if (atom.type !== "fact" || (!unboundPreview && !referenced.has(atom.ref))) continue;
       const metric = metrics.get(atom.metric_code ?? "");
-      if (metric && (atom.value_policy ?? metric.value_policy) === "source_raw_v1")
-        rawFacts.set(atom.ref, metric);
+      const raw = metric && (atom.value_policy ?? metric.value_policy) === "source_raw_v1";
+      if (unboundPreview && atom.value != null) pendingRatioFacts.push(Boolean(raw && unconfirmedRatio(metric)));
+      if (raw && referenced.has(atom.ref)) rawFacts.set(atom.ref, metric);
     }
   }
   if (directObservation) {
     const formatted = new Set(valueFormats.map(format => format.ref));
     for (const ref of refs) {
       const metric = rawFacts.get(ref);
-      if (!metric || formatted.has(ref) || metric.source_value_encoding) continue;
       // 取值口径来自签发目录。未知编码的比例在普通引用与显式比例引用中使用同一展示。
-      if (metric.quantity_kind === "ratio" || metric.analysis_hint?.comparison_role === "rate"
-          || metric.value_basis?.endsWith("增幅")) valueFormats.push({ref, kind: "ratio"});
+      if (metric && !formatted.has(ref) && unconfirmedRatio(metric)) valueFormats.push({ref, kind: "ratio"});
     }
   }
   const formats = fallback ? valueFormats.filter(({kind, ref}) => rawFacts.has(ref)
     && (kind === "raw" || (kind === "ratio" && !rawFacts.get(ref)?.source_value_encoding))) : valueFormats;
-  const valueOnly = directObservation && formats.some(format => format.kind === "raw" || format.kind === "ratio");
+  const diagnostic = input.diagnosis !== undefined && !reportPlan;
+  if ((diagnostic && directObservation && !refs.length && !gapRefs.length) ||
+      (pendingRatioFacts.length && pendingRatioFacts.every(Boolean)))
+    throw new BackendApiError(422, "请引用本轮已核验的观察值说明变化。", "ANALYSIS_REPORT_REFERENCE",
+      {reason: "missing_body_reference"});
+  const valueOnly = directObservation && (diagnostic || formats.some(format => format.kind === "raw" || format.kind === "ratio"));
   const availability = preview
     ? []
     : availabilityRequests(
@@ -492,6 +520,7 @@ async function prepareInquiryReport(
     fact_bindings: factBindings,
     explicit_comparison_values: true,
     ...(valueOnly ? {value_refs: refs} : {}),
+    ...(diagnostic ? {presentation: {profile: "diagnostic" as const}} : {}),
     ...(formats.length ? {value_formats: formats} : {}),
     sections: narrative.sections,
     ...(selectedCalculations.length
@@ -583,6 +612,7 @@ export function createInquiryReportPreview() {
         summary: string;
         text: string;
         bodyEvidence: PreviewBodyEvidence[] | undefined;
+        requiresFullSummary: boolean;
       }
     | undefined;
   return async (
@@ -590,13 +620,13 @@ export function createInquiryReportPreview() {
     request: AskMetricRequestContext,
     signal?: AbortSignal,
     automaticCharts = true,
-    compiledReport = false,
+    form: AnswerPreviewForm = "body",
   ): Promise<AnswerStreamPreview | null | undefined> => {
     try {
       signal?.throwIfAborted();
       const { payload, refs, usable, calculationAtomRefs, reportPlan } =
-        await prepareInquiryReport({ body }, request, {
-          preview: true, compiledReport,
+        await prepareInquiryReport(form === "diagnosis" ? {diagnosis: body} : {body}, request, {
+          preview: true, compiledReport: form === "report",
         });
       const { summary, ...sources } = payload;
       const context = JSON.stringify(sources);
@@ -606,6 +636,7 @@ export function createInquiryReportPreview() {
         previous.operationId === request.operationId &&
         previous.callSeq === request.answerStream?.callSeq &&
         previous.backend === request.backend &&
+        !previous.requiresFullSummary &&
         !payload.value_refs?.length &&
         previous.context === context &&
         summary.startsWith(previous.summary + "\n\n")
@@ -665,6 +696,7 @@ export function createInquiryReportPreview() {
           summary,
           text,
           bodyEvidence,
+          requiresFullSummary: details.requires_full_summary === true,
         };
         return result;
       }

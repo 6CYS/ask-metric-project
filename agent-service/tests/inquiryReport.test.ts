@@ -2184,6 +2184,62 @@ describe("增量正文预览", () => {
 });
 
 describe("普通取值按逐项格式交付", () => {
+  it("本轮取值只有未知编码的比例时，流式从首个可核验的引用开始", async () => {
+    const receipt = source();
+    Object.assign(receipt.metric_descriptors[0]!, {value_policy: "source_raw_v1", value_basis: "较同期增幅"});
+    const test = harness([{ref: "e1", evidence: receipt}]);
+    const preview = createInquiryReportPreview();
+    test.analysisReport.mockResolvedValue({kind: "analysis_report_preview", status: "succeeded", preview_text: "已核验的原值。"});
+    const heading = "统计日的变化如下。\n\n**同比增幅：下降**。";
+    expect(await preview(heading, test.request, undefined, false)).toBeNull();
+    expect(test.analysisReport).not.toHaveBeenCalled();
+    expect(await preview(heading + "同比原值为{{e1.v1}}。", test.request, undefined, false)).toBe("已核验的原值。");
+    expect(test.analysisReport.mock.calls[0]![0]).toMatchObject({value_refs: ["run-1.f1"]});
+
+    // 混合普通取值在首个引用到达前仍可展示正常前言。
+    receipt.metric_descriptors.push({...receipt.metric_descriptors[0]!, code: "A", value_basis: "当日数"});
+    receipt.evidence_items[1]!.metric_code = "A";
+    expect(await preview(heading, test.request, undefined, false)).toBe("已核验的原值。");
+  });
+
+  it("服务端要求重读完整正文时，后续普通问数前缀不单独核验追加段落", async () => {
+    const test = harness();
+    const preview = createInquiryReportPreview();
+    test.analysisReport.mockResolvedValue({kind: "analysis_report_preview", status: "succeeded", preview_text: "已核验。", requires_full_summary: true});
+    const body = "净收入{{e1.v1}}。";
+    await preview(body, test.request, undefined, false);
+    await preview(body + "\n\n同期成本也有变化。", test.request, undefined, false);
+    expect(test.analysisReport.mock.calls[1]![0].summary).toContain("净收入");
+  });
+
+  it("全金额观察取值的归因正文、预览和失败恢复同样限制归因", async () => {
+    const test = harness();
+    const body = "甲行{{e1.v1|format=money}}。";
+    await executeInquiryReport({diagnosis: body}, test.request);
+    await executeInquiryReport({diagnosis: body}, test.request, undefined, true);
+    test.analysisReport.mockResolvedValue({kind: "analysis_report_preview", status: "succeeded", preview_text: "已核实。"});
+    await createInquiryReportPreview()(body, test.request, undefined, false, "diagnosis");
+    for (const [payload] of test.analysisReport.mock.calls) {
+      expect(payload).toMatchObject({value_refs: ["run-1.f1"], presentation: {profile: "diagnostic"}});
+    }
+    expect(await createInquiryReportPreview()("下降主要受其他科目带动。", test.request, undefined, false, "diagnosis")).toBeNull();
+    expect(test.analysisReport).toHaveBeenCalledTimes(3);
+  });
+
+  it("普通问数只在明确声明归因时传递现有 diagnostic 报告风格", async () => {
+    const receipt = source();
+    Object.assign(receipt.metric_descriptors[0]!, {
+      value_basis: "较同期增幅", value_policy: "source_raw_v1", source_value_encoding: null,
+    });
+    const test = harness([{ref: "e1", evidence: receipt}]);
+    const body = "净收入增幅为{{e1.v1}}。";
+    await executeInquiryReport({body}, test.request);
+    await executeInquiryReport({diagnosis: body}, test.request);
+    const [normal, diagnostic] = test.analysisReport.mock.calls;
+    expect(normal![0]).not.toHaveProperty("presentation");
+    expect(diagnostic![0]).toMatchObject({value_refs: ["run-1.f1"], presentation: {profile: "diagnostic"}});
+  });
+
   it.each(["raw", "ratio"])("%s 原值草稿携带未经核实的换算时，正式、预览与恢复都交由来源事实生成", async (kind) => {
     const receipt = source();
     Object.assign(receipt.evidence_items[0]!, { value_policy: "source_raw_v1" });
@@ -2196,6 +2252,22 @@ describe("普通取值按逐项格式交付", () => {
     for (const [payload] of test.analysisReport.mock.calls) {
       expect(payload).toMatchObject({value_refs: ["run-1.f1"], value_formats: [{ref: "run-1.f1", kind}]});
     }
+  });
+
+  it("同轮使用正式金额的 change 引用时，仍核对另一项编码未知的比例", async () => {
+    const receipt = source();
+    Object.assign(receipt.metric_descriptors[0]!, {
+      value_basis: "较同期增幅", value_policy: "source_raw_v1", source_value_encoding: null,
+    });
+    receipt.metric_descriptors.push({...receipt.metric_descriptors[0]!, code: "D",
+      binding_ref: "m2", name: "净收入金额较同期", value_basis: "较同期"});
+    Object.assign(receipt.evidence_items[1]!, {metric_code: "D", metric_name: "净收入金额较同期"});
+    const test = harness([{ref: "e1", evidence: receipt}]);
+    const body = "净收入{{e1.v2|format=money|change}}，增幅{{e1.v1}}。";
+    await executeInquiryReport({diagnosis: body}, test.request);
+    expect(test.analysisReport.mock.calls[0]![0]).toMatchObject({
+      value_refs: ["run-1.f2", "run-1.f1"], presentation: {profile: "diagnostic"},
+    });
   });
 
   it.each(["", "|signed"])("未知编码的正式增幅使用普通引用 %s 时仍交付精确原值", async (modifier) => {

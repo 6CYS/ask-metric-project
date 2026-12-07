@@ -54,3 +54,29 @@ def test_ambiguous_or_incompatible_catalog_entries_do_not_produce_hints():
     _, result = bind(items, ["base", "missing-source", "yoy-one"], include_comparisons=True)
 
     assert result["comparison_items"] == []
+
+
+def test_source_raw_amount_exposes_its_registered_difference_to_planning_and_followup():
+    raw = {"value_policy": "source_raw_v1", "unit": None}
+    items = [
+        metric("base", "当日数", **raw), metric("reported-difference", "较上月", **raw),
+        metric("reported-rate", "较上月增幅", **raw),
+        metric("other-source", "较同期", source_metric_code="another", **raw),
+        metric("legacy-period", "较年初"),
+    ]
+    semantics, result = bind(items, ["base"], include_comparisons=True)
+
+    for candidates in (result["comparison_items"], semantics.comparison_candidates(result["items"])):
+        assert [(item["code"], item["base_metric_code"], item["comparison_period"])
+                for item in candidates] == [("reported-difference", "base", "mom")]
+        assert semantics.resolve(candidates[0]["binding_ref"])["code"] == "reported-difference"
+
+
+def test_source_raw_ambiguous_base_or_period_is_not_a_comparison_binding():
+    raw = {"value_policy": "source_raw_v1", "unit": None}
+    base = metric("base", "当日数", **raw)
+    diff = metric("difference", "较上月", **raw)
+    for duplicate in [metric("same-base", "当日数", **raw), metric("second-diff", "较上月", **raw)]:
+        semantics, result = bind([base, diff, duplicate], ["base"], include_comparisons=True)
+        assert not result["comparison_items"]
+        assert not semantics.comparison_candidates(result["items"])

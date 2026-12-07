@@ -8,6 +8,7 @@ import type { BusinessReportChart } from "./analysis/reportCharts.js";
 
 export type AnswerStreamMode = NonNullable<AskMetricRequestContext["answerStream"]>;
 export type AnswerResetReason = "tool_call" | "retry" | "error" | "superseded";
+export type AnswerPreviewForm = "body" | "diagnosis" | "report";
 export type AnswerStreamPreview = string | { text: string; charts?: BusinessReportChart[] };
 export type AnswerStreamData =
   | { call_seq: number; mode: "text" | "reply"; text: string; charts?: BusinessReportChart[] }
@@ -99,7 +100,7 @@ export class AnswerStreamProjector {
   private source = "";
   private pending = "";
   private automaticCharts = false;
-  private compiledReport = false;
+  private form: AnswerPreviewForm = "body";
   private reportPreviewStops: number[] = [];
   private processed = "";
   private sent = "";
@@ -120,7 +121,7 @@ export class AnswerStreamProjector {
       body: string,
       signal: AbortSignal,
       automaticCharts: boolean,
-      compiledReport: boolean,
+      form: AnswerPreviewForm,
     ) => Promise<AnswerStreamPreview | null | undefined>,
     private readonly compileDraft?: (
       arguments_: Record<string, unknown>,
@@ -174,7 +175,13 @@ export class AnswerStreamProjector {
       this.blocked = true;
       return;
     }
-    const body = typeof call.arguments.body === "string" ? call.arguments.body : "";
+    const diagnosis = call.arguments.diagnosis;
+    if (diagnosis !== undefined && (call.arguments.body !== undefined || call.arguments.report !== undefined)) {
+      this.reset("error");
+      this.blocked = true;
+      return;
+    }
+    const body = typeof diagnosis === "string" ? diagnosis : typeof call.arguments.body === "string" ? call.arguments.body : "";
     const ended = event.type === "message_end";
     // 工具参数结束前，正文后面仍可能出现显式选图或空图集。
     const automaticCharts = ended && call.arguments.chart === undefined && call.arguments.charts === undefined;
@@ -197,7 +204,7 @@ export class AnswerStreamProjector {
             compiled === undefined
           )
             return;
-          this.acceptBody(compiled, ended, automaticCharts, true);
+          this.acceptBody(compiled, ended, automaticCharts, "report");
         })
         .catch(() => {
           // 不完整结构等待下一片段；正式调用仍返回具体格式错误，不绕过校验。
@@ -206,10 +213,11 @@ export class AnswerStreamProjector {
     }
     this.draftRevision++;
     this.reportDraftKey = undefined;
-    this.acceptBody(body, ended, automaticCharts);
+    this.acceptBody(body, ended, automaticCharts, diagnosis === undefined ? "body" : "diagnosis");
   }
 
-  private acceptBody(body: string, ended: boolean, automaticCharts: boolean, compiledReport = false): void {
+  private acceptBody(body: string, ended: boolean, automaticCharts: boolean, form: AnswerPreviewForm): void {
+    const compiledReport = form === "report";
     const prefix = completeAnswerPrefix(body, ended || compiledReport);
     if (
       this.pending &&
@@ -218,7 +226,8 @@ export class AnswerStreamProjector {
     )
       this.reset("superseded");
     this.automaticCharts = automaticCharts;
-    this.compiledReport = compiledReport;
+    if (this.pending && this.form !== form) this.reset("superseded");
+    this.form = form;
     this.source = body;
     // 原文仅追加时，后续 Markdown 可能让候选边界退回；已核验前文仍有效。
     if (!prefix.trim() || this.pending.startsWith(prefix)) return;
@@ -295,7 +304,7 @@ export class AnswerStreamProjector {
         body,
         controller.signal,
         this.automaticCharts && stop === undefined,
-        this.compiledReport,
+        this.form,
       );
       if (this.closed || generation !== this.generation || controller.signal.aborted) return;
       this.transientFailures = 0;
