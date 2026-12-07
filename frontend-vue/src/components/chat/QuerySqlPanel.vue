@@ -27,6 +27,7 @@ import {
   getResultCellValue,
   getResultColumnAlignClass,
   getResultColumnLabel,
+  getResultValueTooltip,
 } from "@/lib/resultColumns"
 import type { QuerySqlReference } from "@/types/querySql"
 
@@ -436,7 +437,9 @@ async function changePage(page: number) {
                             :key="column"
                             :class="getResultColumnAlignClass(column)"
                           >
-                            {{ resultCellValue(row, column) }}
+                            <BaseTooltip :content="getResultValueTooltip(getResultCellValue(row, column), column)">
+                              <span tabindex="0">{{ resultCellValue(row, column) }}</span>
+                            </BaseTooltip>
                           </td>
                         </tr>
                       </tbody>
@@ -450,7 +453,7 @@ async function changePage(page: number) {
                     }}
                   </p>
                   <p class="my-3 text-xs leading-5 text-slate-500">
-                    展示已保存的原始数值，不进行单位换算。
+                    明细按展示精度截断，不进行单位换算；截断值可悬停或聚焦查看完整原值。
                   </p>
                   <ListPagination
                     v-if="!result.truncated && result.row_count > result.limit"

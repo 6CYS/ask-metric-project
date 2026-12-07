@@ -93,17 +93,60 @@ const monetaryValueColumns = new Set([
   "right_value",
 ])
 
-const numericResultColumns = new Set([...monetaryValueColumns, "rank", "change_rate"])
+const numericResultColumns = new Set([...monetaryValueColumns, "rank", "change_rate", "share"])
 
 export function isResultValueColumn(column: string) {
   return monetaryValueColumns.has(normalizeResultColumn(column))
 }
 
-/** 原值展示仅省略全零小数部分，不经 Number 换算，保留大数和非零小数精度。 */
+/** 只截取展示字符串：绝对值 >= 1 保留三位小数，非零小值保留三位有效数字。 */
+function formatDetailNumber(value: unknown) {
+  if (typeof value !== "string" && typeof value !== "number") return null
+  const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:e([+-]?\d+))?$/i.exec(String(value).trim())
+  if (!match) return null
+  const [, sign = "", whole = "", fraction = "", fractionalOnly = "", power = "0"] = match
+  const digits = whole + (fraction || fractionalOnly)
+  if (!/[1-9]/.test(digits)) return { text: "0", truncated: false }
+  // 指数只用于定位小数点，不将整个数值转为 Number；极端指数保留原文，避免无界展开。
+  const exponent = Number(power)
+  if (!Number.isInteger(exponent) || Math.abs(exponent) > 10_000) return null
+  const point = whole.length + exponent
+  const integer = (point > 0 ? digits.slice(0, point).padEnd(point, "0") : "0").replace(
+    /^0+(?=\d)/,
+    "",
+  )
+  const decimals = point < 0 ? "0".repeat(-point) + digits : digits.slice(point)
+  const places = integer === "0" ? decimals.search(/[1-9]/) + 3 : 3
+  const kept = decimals.slice(0, places).replace(/0+$/, "")
+  return {
+    text: `${sign}${integer}${kept ? `.${kept}` : ""}`,
+    truncated: /[1-9]/.test(decimals.slice(places)),
+  }
+}
+
+/** SQL 明细不添加千分位；精度与问数明细共用，不修改调用方的原始值。 */
 export function formatRawResultValue(value: unknown, column: string) {
   if (!numericResultColumns.has(normalizeResultColumn(column))) return null
   if (typeof value !== "string" && typeof value !== "number") return null
-  return String(value).replace(/^([+-]?\d+)\.0+$/, "$1")
+  return formatDetailNumber(value)?.text ?? String(value)
+}
+
+function resultSourceValue(value: unknown, column: string, row: Record<string, unknown>) {
+  return normalizeResultColumn(column) === "metric_value" &&
+    (typeof row.raw_value === "string" || typeof row.raw_value === "number")
+    ? row.raw_value
+    : value
+}
+
+/** 提示与显示值必须取自同一来源；只在丢弃非零小数时提供完整原值。 */
+export function getResultValueTooltip(
+  value: unknown,
+  column: string,
+  row: Record<string, unknown> = {},
+) {
+  if (!numericResultColumns.has(normalizeResultColumn(column))) return undefined
+  const source = resultSourceValue(value, column, row)
+  return formatDetailNumber(source)?.truncated ? `完整原值：${String(source)}` : undefined
 }
 
 /** 按字符串给整数部分加千分位，不经过 Number，避免大数或长小数丢精度；非普通十进制文本原样返回。 */
@@ -125,15 +168,14 @@ export function resultValuePresentation(row: Record<string, unknown>) {
 
 export function formatResultTableValue(value: unknown, column: string, row: Record<string, unknown>) {
   const normalized = normalizeResultColumn(column)
-  if (!isResultValueColumn(normalized) && normalized !== "rank") return null
-  if (normalized === "metric_value" && (typeof row.raw_value === "string" || typeof row.raw_value === "number")) {
-    return formatRawResultValue(row.raw_value, normalized)
-  }
-  if (typeof value !== "string" && typeof value !== "number") return null
-  const text = String(value)
+  const source = resultSourceValue(value, normalized, row)
+  const text = formatRawResultValue(source, normalized)
+  if (text === null) return null
   if (normalized === "rank" && row.rank_position === "bottom") return `后序第${text}位`
-  if (!/^[+-]?\d+\.\d+$/.test(text)) return groupThousands(text)
-  return groupThousands(text.replace(/0+$/, "").replace(/\.$/, ""))
+  return normalized === "metric_value" &&
+    (typeof row.raw_value === "string" || typeof row.raw_value === "number")
+    ? text
+    : groupThousands(text)
 }
 
 /** 数值列右对齐并使用等宽数字，便于纵向比较大小；表头与单元格共用同一对齐。 */
