@@ -4,7 +4,6 @@ import { stripInternalDisplayHints } from "@/lib/replyPresentation"
 import { Bug, ChartColumn, Check, Copy, Download, LoaderCircle, Search, Table2 } from "@lucide/vue"
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, useId, watch } from "vue"
 
-import BaseBadge from "@/components/ui/BaseBadge.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
 import BaseSelect from "@/components/ui/BaseSelect.vue"
@@ -18,15 +17,14 @@ import { flattenAssistantBlocks } from "@/lib/assistantText"
 import { blocksToMarkdown } from "@/lib/assistantMarkdown"
 import { layoutReportCharts, reportChartKey } from "@/lib/reportChartLayout"
 import { paginateResultRows, RESULT_PAGE_SIZE_OPTIONS, resultTotalPages } from "@/lib/resultPagination"
+import { getResultDetailRows, getResultDetailTooltip, type ResultDetailRow } from "@/lib/resultDetails"
 import {
+  RESULT_DETAIL_COLUMNS,
   formatResultTableValue,
   getResultCellValue,
   getResultColumnAlignClass,
   getResultColumnClass,
   getResultColumnLabel,
-  getResultValueTooltip,
-  getSharedResultValue,
-  getVisibleResultColumns,
   shouldTruncateResultColumn,
 } from "@/lib/resultColumns"
 import { resolveResultVisualization, type ResultView, type VisualizationDecision } from "@/lib/resultVisualization"
@@ -95,6 +93,8 @@ const statusDefinitions = computed(() => {
       : [...new Set(rows.map((row) => String(row.status)).filter((value) => value in statusLabels))]
   return values.map((value) => ({ value, label: statusLabels[value] }))
 })
+const statusNotices = computed(() => [...new Set((response.value.result?.table?.rows ?? [])
+  .flatMap(row => typeof row.status === "string" && row.status !== "ok" && statusLabels[row.status] ? [statusLabels[row.status]] : []))])
 const showAnswer = computed(() => props.clarificationResolved || !response.value.clarification?.fields?.length)
 const rawDisplayAnswer = computed(() => {
   if (response.value.clarification) return clarificationTranscript(response.value.clarification, response.value.answer ?? "")
@@ -149,7 +149,8 @@ onBeforeUnmount(stopAnswerStream)
 const answerMarkdown = computed(() => answerStreamComplete.value && responseBlocks.value
   ? blocksToMarkdown(responseBlocks.value)
   : renderedAnswer.value.trim())
-const resultRowCount = computed(() => response.value.result?.table?.rows.length ?? 0)
+const resultRows = computed(() => getResultDetailRows(response.value.result?.table?.rows ?? []))
+const resultRowCount = computed(() => resultRows.value.length)
 const hasResultRows = computed(() => resultRowCount.value > 0)
 const hasDataToolbar = computed(() => props.showDataDetails && answerStreamComplete.value
   && Boolean(response.value.result?.table) && hasResultRows.value)
@@ -190,7 +191,6 @@ function reportBlockStyle(block: ReportBlock) {
 function reportLabel(key: "summary" | "data" | "analysis", fallback: string) {
   return analysisReport.value?.labels?.[key] ?? fallback
 }
-const resultRows = computed(() => response.value.result?.table?.rows ?? [])
 const ambiguousOrgNames = computed(() => {
   const firstCode = new Map<string, string>()
   const names = new Set<string>()
@@ -203,17 +203,7 @@ const ambiguousOrgNames = computed(() => {
   }
   return names
 })
-const visibleResultColumns = computed(() => getVisibleResultColumns(
-  response.value.result?.table?.columns ?? [],
-  resultRows.value,
-))
-// 单指标结果把指标名称提到表头说明，表格只保留有区分度的列
-const sharedMetricName = computed(() => visibleResultColumns.value.includes("metric_name")
-  ? getSharedResultValue(resultRows.value, "metric_name")
-  : null)
-const resultColumns = computed(() => sharedMetricName.value
-  ? visibleResultColumns.value.filter((column) => column !== "metric_name")
-  : visibleResultColumns.value)
+const resultColumns = RESULT_DETAIL_COLUMNS
 const resultPageCount = computed(() => resultTotalPages(resultRowCount.value, resultPageSize.value))
 const paginatedResultRows = computed(() => paginateResultRows(resultRows.value, resultPage.value, resultPageSize.value))
 const chartViews = computed(() => hasReportChart.value ? [] : visualization.value.allowedViews.filter((view): view is Exclude<ResultView, "table"> => view !== "table"))
@@ -250,23 +240,23 @@ function shouldTruncateCell(column: string, row: Record<string, unknown>) {
     && (column !== "org_name" || !ambiguousOrgNames.value.has(String(getResultCellValue(row, column))))
 }
 
-function formatCell(value: unknown, column: string, row: Record<string, unknown>) {
+function formatCell(value: unknown, column: string, row: ResultDetailRow) {
   if (value === null || value === undefined || value === "") return "-"
   if (column === "org_name" && typeof value === "string" && ambiguousOrgNames.value.has(value)) {
     const code = getResultCellValue(row, "org_code")
     if (typeof code === "string" && code) return `${value}（${code}）`
   }
-  if (column === "status" && typeof value === "string" && statusLabels[value]) {
-    return statusLabels[value]
-  }
-  return formatResultTableValue(value, column, row)
+  return (column === "metric_value" ? formatResultTableValue(value, row.valueColumn, row.source) : null)
     ?? (typeof value === "object" ? JSON.stringify(value) : String(value))
 }
 
-function cellTooltip(column: string, row: Record<string, unknown>) {
+function cellTooltip(column: string, row: ResultDetailRow) {
   const value = getResultCellValue(row, column)
-  return getResultValueTooltip(value, column, row)
-    ?? (shouldTruncateCell(column, row) ? String(formatCell(value, column, row)) : undefined)
+  const content = getResultDetailTooltip(row, column)
+  const status = getResultCellValue(row.source, "status")
+  const notice = column === "metric_value" && typeof status === "string" && status !== "ok" ? statusLabels[status] : undefined
+  return [content, notice, shouldTruncateCell(column, row) ? String(formatCell(value, column, row)) : undefined]
+    .filter(Boolean).join("\n") || undefined
 }
 
 async function downloadResult() {
@@ -340,12 +330,9 @@ async function copyAnswer() {
         <span><strong class="font-medium text-[#52638F]">当前条件下暂未查询到数据。</strong>{{ response.time_variants?.length ? "可以切换下方备选口径重新查询。" : "可以确认统计日期或机构名称，也可以扩大时间范围重新查询。" }}</span>
       </div>
       <div v-if="isDataDetailsOpen" :id="dataDetailsId" class="w-full min-w-0 max-w-full overflow-hidden border-y border-border/70">
-        <div v-if="sharedMetricName" class="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border/70 px-2 py-1.5">
-          <BaseTooltip v-if="sharedMetricName" :content="sharedMetricName"><span tabindex="0" class="min-w-0 truncate px-1 text-xs text-muted-foreground">指标：{{ sharedMetricName }}</span></BaseTooltip>
-        </div>
         <div class="min-w-0 max-w-full">
           <div class="max-h-[30rem] w-full min-w-0 max-w-full overflow-auto overscroll-x-contain">
-            <table class="w-full min-w-max text-sm"><thead><tr class="border-b bg-muted/50"><th v-for="column in resultColumns" :key="column" class="sticky top-0 z-10 h-9 bg-muted/95 px-3 font-medium whitespace-nowrap backdrop-blur-sm" :class="[getResultColumnClass(column), getResultColumnAlignClass(column)]">{{ getResultColumnLabel(column) }}</th></tr></thead><tbody><tr v-for="(row, rowIndex) in paginatedResultRows" :key="(resultPage - 1) * resultPageSize + rowIndex" class="border-b last:border-b-0 hover:bg-muted/40"><td v-for="column in resultColumns" :key="column" class="px-3 py-2.5 align-top whitespace-nowrap" :class="[getResultColumnClass(column), getResultColumnAlignClass(column)]"><BaseBadge v-if="column === 'status' && getResultCellValue(row, column)" variant="outline" class="max-w-full"><BaseTooltip :content="String(formatCell(getResultCellValue(row, column), column, row))"><span tabindex="0" class="block truncate">{{ formatCell(getResultCellValue(row, column), column, row) }}</span></BaseTooltip></BaseBadge><!-- 显示值可能附带口径说明；允许完整换行，避免固定列宽下溢出到相邻列。 --><BaseTooltip v-else :content="cellTooltip(column, row)"><span tabindex="0" class="block" :class="shouldTruncateCell(column, row) ? 'truncate' : 'whitespace-normal break-words [overflow-wrap:anywhere]'">{{ formatCell(getResultCellValue(row, column), column, row) }}</span></BaseTooltip></td></tr></tbody></table>
+            <table class="w-full min-w-max text-sm"><thead><tr class="border-b bg-muted/50"><th v-for="column in resultColumns" :key="column" class="sticky top-0 z-10 h-9 bg-muted/95 px-3 font-medium whitespace-nowrap backdrop-blur-sm" :class="[getResultColumnClass(column), getResultColumnAlignClass(column)]">{{ getResultColumnLabel(column) }}</th></tr></thead><tbody><tr v-for="(row, rowIndex) in paginatedResultRows" :key="(resultPage - 1) * resultPageSize + rowIndex" class="border-b last:border-b-0 hover:bg-muted/40"><td v-for="column in resultColumns" :key="column" class="px-3 py-2.5 align-top whitespace-nowrap" :class="[getResultColumnClass(column), getResultColumnAlignClass(column)]"><BaseTooltip :content="cellTooltip(column, row)"><span tabindex="0" class="block" :class="shouldTruncateCell(column, row) ? 'truncate' : 'whitespace-normal break-words [overflow-wrap:anywhere]'">{{ formatCell(getResultCellValue(row, column), column, row) }}</span></BaseTooltip></td></tr></tbody></table>
           </div>
           <div v-if="resultRowCount > RESULT_PAGE_SIZE_OPTIONS[0]" class="border-t border-border/70">
             <div class="flex justify-end px-3 pt-2">
@@ -358,6 +345,7 @@ async function copyAnswer() {
           <p v-if="chartWasLimited" class="border-t border-border/70 px-3 py-2 text-xs text-muted-foreground">数据量超出图表核实范围，本次仅展示分页表格。</p>
         </div>
       </div>
+      <p v-if="statusNotices.length" role="status" class="text-xs text-muted-foreground">{{ statusNotices.join('；') }}</p>
       <BaseDisclosure v-if="statusDefinitions.length" class="border-t border-border/70 pt-2 text-xs text-muted-foreground" trigger-class="select-none hover:text-foreground">
         <template #trigger>查看状态说明</template>
         <ul class="mt-1.5 space-y-1"><li v-for="item in statusDefinitions" :key="item.value"><code class="rounded bg-muted px-1 py-0.5 text-foreground">{{ item.value }}</code>：{{ item.label }}</li></ul>

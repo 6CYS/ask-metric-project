@@ -25,35 +25,10 @@ const resultColumnLabels: Record<string, string> = {
   value_role: "数据用途",
 }
 
-/**
- * 查询结果表只展示稳定的业务字段，不把数据源新增的物理字段直接暴露给用户。
- * 顺序也是 UI 契约：指标名称始终在最前，技术编码、单位和原始增量字段不进入表格。
- * 整表只有一个指标时，由展示层借助 getSharedResultValue 把指标名称提到表头说明。
- */
-const visibleResultColumnOrder = [
-  "metric_name",
-  "org_name",
-  "available_period",
-  "first_date",
-  "last_date",
-  "stat_date",
-  "metric_value",
-  "value_role",
-  "rank",
-  "current_date",
-  "current_value",
-  "mom_change",
-  "yoy_change",
-  "ytd_change",
-  "share",
-  "base_date",
-  "base_value",
-  "difference",
-  "change_rate",
-  "status",
-] as const
+/** 单值、多指标、排名和比较明细统一使用四列表头，单指标也不折叠指标名称。 */
+export const RESULT_DETAIL_COLUMNS = ["org_name", "metric_name", "stat_date", "metric_value"] as const
 
-const visibleResultColumns = new Set<string>(visibleResultColumnOrder)
+const visibleResultColumns = new Set<string>(RESULT_DETAIL_COLUMNS)
 
 export function normalizeResultColumn(column: string) {
   return column.trim().replace(/`/g, "").toLowerCase()
@@ -64,18 +39,6 @@ export function getResultCellValue(row: Record<string, unknown>, column: string)
   const normalized = normalizeResultColumn(column)
   const sourceKey = Object.keys(row).find((key) => normalizeResultColumn(key) === normalized)
   return sourceKey === undefined ? undefined : row[sourceKey]
-}
-
-/** 从响应列和实际行中取交集，最终严格按业务顺序输出。 */
-export function getVisibleResultColumns(
-  columns: string[],
-  rows: Record<string, unknown>[] = [],
-) {
-  const available = new Set([
-    ...columns.map(normalizeResultColumn),
-    ...rows.flatMap((row) => Object.keys(row).map(normalizeResultColumn)),
-  ])
-  return visibleResultColumnOrder.filter((column) => available.has(column))
 }
 
 /** 保留后端稳定字段名，仅将查询结果中的表头转换为用户可读中文。 */
@@ -93,7 +56,7 @@ const monetaryValueColumns = new Set([
   "right_value",
 ])
 
-const numericResultColumns = new Set([...monetaryValueColumns, "rank", "change_rate", "share"])
+const numericResultColumns = new Set([...monetaryValueColumns, "rank", "change_rate", "share", "ratio"])
 
 export function isResultValueColumn(column: string) {
   return monetaryValueColumns.has(normalizeResultColumn(column))
@@ -183,17 +146,6 @@ export function getResultColumnAlignClass(column: string) {
   return numericResultColumns.has(normalizeResultColumn(column)) ? "text-right tabular-nums" : "text-left"
 }
 
-/**
- * 所有行的某列取值完全相同且非空时返回该值，否则返回 null。
- * 用于把整表一致的指标名称提到表头说明，避免每行重复；多指标结果仍保留该列。
- */
-export function getSharedResultValue(rows: Record<string, unknown>[], column: string) {
-  if (!rows.length) return null
-  const first = getResultCellValue(rows[0]!, column)
-  if (typeof first !== "string" || !first.trim()) return null
-  return rows.every((row) => getResultCellValue(row, column) === first) ? first : null
-}
-
 export function getResultColumnClass(column: string) {
   const normalized = normalizeResultColumn(column)
   if (normalized === "metric_name") return "w-64 min-w-64 max-w-64"
@@ -201,7 +153,9 @@ export function getResultColumnClass(column: string) {
   if (["left_org", "right_org", "higher_org"].includes(normalized)) {
     return "w-44 min-w-44 max-w-44"
   }
-  if (["stat_date", "current_date", "base_date"].includes(normalized)) {
+  // 四列布局为比较区间留出宽度，避免把一个日期从连字符处拆开。
+  if (normalized === "stat_date") return "w-52 min-w-52 max-w-52"
+  if (["current_date", "base_date"].includes(normalized)) {
     return "w-32 min-w-32 max-w-32"
   }
   if (normalized === "status") return "w-52 min-w-52 max-w-52"
