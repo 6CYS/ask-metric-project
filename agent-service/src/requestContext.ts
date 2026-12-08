@@ -168,6 +168,8 @@ export interface AskMetricRequestContext {
   };
   /** 只用于本次观察，不写入业务状态或模型上下文；每次模型尝试（含重试）使用新的 callSeq。 */
   answerStream?: { callSeq: number; mode: "none" | "text" | "reply" };
+  modelWait?: import("./models.js").ModelWaitPhase | null;
+  reportModelWait?: (phase: import("./models.js").ModelWaitPhase | null) => void;
   /**
    * 仅向本次浏览器观察播报“理解问题”阶段的进度；由路由在驱动前绑定，未绑定（恢复执行等）时不播报。
    * 播报内容只用于页面展示，不写入会话、不进入模型上下文。

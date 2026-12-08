@@ -21,6 +21,8 @@ export interface AgentServiceConfig {
   modelStreamIdleTimeoutMs?: number;
   /** 从发出请求到收到第一段有效模型输出的时限；超出后按重试策略自动重试。 */
   modelFirstResponseTimeoutMs?: number;
+  /** 模型持续无有效输出时的界面提示阈值，不修改超时或重试策略。 */
+  modelSlowNoticeMs?: number;
   /** 模型重试策略：默认只重试一次，避免超时按指数退避静默拖满两分钟 */
   modelRetry: { enabled: boolean; maxRetries: number; baseDelayMs: number };
   /** 临时回答流式展示；最终内容仍由原生快照投影。 */
@@ -152,6 +154,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentServiceCo
     modelStreamIdleTimeoutMs: parsePositiveInt(env[modelStreamIdleTimeoutName], 30_000, modelStreamIdleTimeoutName),
     modelFirstResponseTimeoutMs: parsePositiveInt(env.AGENT_MODEL_FIRST_RESPONSE_TIMEOUT_MS, 30_000,
       "AGENT_MODEL_FIRST_RESPONSE_TIMEOUT_MS"),
+    modelSlowNoticeMs: parsePositiveInt(env.AGENT_MODEL_SLOW_NOTICE_MS, 12_000, "AGENT_MODEL_SLOW_NOTICE_MS"),
     modelRetry,
     answerStreaming: parseBoolean(env.AGENT_ANSWER_STREAMING, false, "AGENT_ANSWER_STREAMING"),
     topicQueryEnabled: parseBoolean(env.AGENT_TOPIC_QUERY_ENABLED, false, "AGENT_TOPIC_QUERY_ENABLED"),

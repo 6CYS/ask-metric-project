@@ -202,6 +202,7 @@ export function createApp(
       running: !hosted.readOnlyReason && Boolean(info.current),
       operation_id: hosted.readOnlyReason ? null : info.current?.id ?? null,
       answer_stream: answerStreamIdentity(hosted, info.current?.id, config.answerStreaming),
+      model_wait: activeModelWait(hosted, info.current?.id),
       ...(hosted.readOnlyReason ? {legacy: true, read_only_reason: hosted.readOnlyReason} : {}),
       messages,
       question_states: await projectQuestionStates(messages, new NativeSemanticTaskStore(hosted.session)),
@@ -407,7 +408,8 @@ export function createApp(
         observedOperationId = active?.id;
         const snapshot = projectSnapshot(watch.snapshot, await storedOperationResults(hosted));
         await send("snapshot", { ...snapshot,
-          answer_stream: answerStreamIdentity(hosted, active?.id, answerStreaming) });
+          answer_stream: answerStreamIdentity(hosted, active?.id, answerStreaming),
+          model_wait: activeModelWait(hosted, active?.id) });
         if (!active) {
           // 无活动操作：直接给出终态，前端据此停止等待
           await send("run_terminal", { run_status: "idle", answer_status: "idle", business_tasks: projectBusinessTasks(snapshot.messages) });
@@ -432,7 +434,8 @@ export function createApp(
           if (stream.aborted) { resolve(); return; }
           // 重连观察复用提问流的心跳协议，覆盖模型重试与工具执行的静默期间。
           heartbeat = setInterval(() => {
-            void send("progress", { elapsed_ms: Math.round(performance.now() - c.get("startedAt")) }).catch(() => {});
+            void send("progress", { elapsed_ms: Math.round(performance.now() - c.get("startedAt")),
+              model_wait: activeModelWait(hosted, observedOperationId) }).catch(() => {});
           }, 15_000);
           watch.start((event) => {
             if (stream.aborted) return;
@@ -588,6 +591,9 @@ export function createApp(
         if (store.cluster || !stream.aborted) void send("activity", activity as unknown as Record<string, unknown>).catch(() => {});
       };
       admitted.request.reportActivity = reportActivity;
+      admitted.request.reportModelWait = phase => {
+        if (store.cluster || !stream.aborted) void send("model_wait", { phase }).catch(() => {});
+      };
       try {
         const driven = await host.drivePrompt(hosted, admitted)
           .catch(() => ({ok: false as const, code: "SESSION_CLOSED", message: "会话服务暂时不可用，请稍后查看最终状态。"}))
@@ -615,6 +621,7 @@ export function createApp(
       } finally {
         closeObservation();
         if (admitted.request.reportActivity === reportActivity) delete admitted.request.reportActivity;
+        delete admitted.request.reportModelWait;
       }
       } finally { release(); await host.releaseIdle(sessionId); }
     });
@@ -632,6 +639,11 @@ function activeAnswerStream(hosted: HostedSession, operationId: string | undefin
 function answerStreamIdentity(hosted: HostedSession, operationId: string | undefined, enabled: boolean | undefined) {
   const stream = enabled ? activeAnswerStream(hosted, operationId) : undefined;
   return stream && stream.mode !== "none" ? {call_seq: stream.callSeq, mode: stream.mode} : null;
+}
+
+function activeModelWait(hosted: HostedSession, operationId: string | undefined) {
+  const active = hosted.activeRequest;
+  return active && active.operationId === operationId ? active.modelWait ?? null : null;
 }
 
 function hasCurrentAnswer(messages: ProjectedMessage[]): boolean {

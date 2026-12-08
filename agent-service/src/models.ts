@@ -15,6 +15,7 @@ import {
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import type { AgentServiceConfig } from "./config.js";
 import {createModelTransportDiagnostics} from "./modelTransport.js";
+import {AsyncLocalStorage} from "node:async_hooks";
 import {activeDiagnostic, errorCode} from "./inquiryDiagnostics.js";
 import {modelFailure} from "./modelFailure.js";
 
@@ -25,6 +26,13 @@ export const MODEL_FIRST_RESPONSE_TIMEOUT = "MODEL_FIRST_RESPONSE_TIMEOUT";
 export const MODEL_DEADLINE_EXCEEDED = "MODEL_DEADLINE_EXCEEDED";
 /** 已开始输出后长时间没有有效进展；只重试未完成的模型生成，已执行工具不会重放。 */
 export const MODEL_STREAM_IDLE_EXCEEDED = "MODEL_STREAM_IDLE_EXCEEDED";
+
+export type ModelWaitPhase = "first_response" | "stream_idle";
+const modelWaitObserver = new AsyncLocalStorage<(phase: ModelWaitPhase | null) => void>();
+
+export function observeModelWait<T>(report: (phase: ModelWaitPhase | null) => void, drive: () => T): T {
+  return modelWaitObserver.run(report, drive);
+}
 
 interface ResponseProgressWatch {
   signal: AbortSignal;
@@ -53,16 +61,29 @@ function hasOutputProgress(event: AssistantMessageEvent): boolean {
 }
 
 /** 首次有效输出前计时，之后每次进展续期；持续正常输出没有固定总时限。 */
-function watchResponseProgress(firstResponseMs?: number, idleMs?: number): ResponseProgressWatch {
+function watchResponseProgress(firstResponseMs?: number, idleMs?: number, noticeMs?: number): ResponseProgressWatch {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+  const reportWait = modelWaitObserver.getStore();
+  let notified = false;
   let errorMessage: string | undefined;
   const started = performance.now();
   let firstOutput: number | null = null, lastOutput: number | null = null, effectiveEvents = 0;
-  const dispose = () => {clearTimeout(timer); timer = undefined;};
+  const dispose = () => {
+    clearTimeout(timer);
+    clearTimeout(noticeTimer);
+    if (notified) { notified = false; reportWait?.(null); }
+  };
   const arm = (ms: number | undefined, first: boolean) => {
     dispose();
     if (!ms || controller.signal.aborted) return;
+    if (reportWait && noticeMs && noticeMs < ms) {
+      noticeTimer = setTimeout(() => {
+        notified = true;
+        reportWait(first ? "first_response" : "stream_idle");
+      }, noticeMs);
+    }
     timer = setTimeout(() => {
       errorMessage = first
         ? `${MODEL_FIRST_RESPONSE_TIMEOUT}: 模型服务未在时限内开始返回内容（first response timeout）。`
@@ -98,6 +119,7 @@ export function wrapStreamsWithAuthorization(
   idleTimeoutMs?: number,
   firstResponseTimeoutMs?: number,
   configurationError: () => string | undefined = () => undefined,
+  slowNoticeMs?: number,
 ): ProviderStreams {
   const timed = <T extends {signal?: AbortSignal; timeoutMs?: number; fetch?: typeof fetch; sessionId?: string}>(
     options: T | undefined, watch: ResponseProgressWatch, model: Model<"openai-completions">,
@@ -148,7 +170,7 @@ export function wrapStreamsWithAuthorization(
       if (!authorize()) return denied(model as Model<"openai-completions">);
       const invalid = configurationError();
       if (invalid) return denied(model as Model<"openai-completions">, invalid);
-      const watch = watchResponseProgress(firstResponseTimeoutMs, idleTimeoutMs);
+      const watch = watchResponseProgress(firstResponseTimeoutMs, idleTimeoutMs, slowNoticeMs);
       const requestOptions = timed(options, watch, model as Model<"openai-completions">);
       try {
         return normalizeProviderResponse(inner.stream(model, context, requestOptions),
@@ -159,7 +181,7 @@ export function wrapStreamsWithAuthorization(
       if (!authorize()) return denied(model as Model<"openai-completions">);
       const invalid = configurationError();
       if (invalid) return denied(model as Model<"openai-completions">, invalid);
-      const watch = watchResponseProgress(firstResponseTimeoutMs, idleTimeoutMs);
+      const watch = watchResponseProgress(firstResponseTimeoutMs, idleTimeoutMs, slowNoticeMs);
       const requestOptions = timed(options, watch, model as Model<"openai-completions">);
       try {
         return normalizeProviderResponse(inner.streamSimple(model, context, requestOptions),
@@ -302,7 +324,7 @@ export function createAskMetricModels(
     },
     models: [model],
     api: wrapStreamsWithAuthorization(openAICompletionsApi(), authorize, config.modelStreamIdleTimeoutMs,
-      config.modelFirstResponseTimeoutMs, configurationError),
+      config.modelFirstResponseTimeoutMs, configurationError, config.modelSlowNoticeMs ?? 12_000),
   });
 
   const models = createModels();

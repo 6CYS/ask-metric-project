@@ -64,7 +64,7 @@ import {
 } from "./inquiry/runtime.js";
 import { projectInquiryMessages } from "./inquiry/view.js";
 import { modelPayloadDiagnostics } from "./modelPayloadDiagnostics.js";
-import type { ModelBundle } from "./models.js";
+import { observeModelWait, type ModelBundle } from "./models.js";
 import { materializeAgentRuntime, type AgentRuntimeSnapshot } from "./databaseAgentRuntime.js";
 import type { ConfigurationVersions } from "./configurationVersions.js";
 import { modelUsage } from "./modelUsage.js";
@@ -1505,6 +1505,16 @@ export class HarnessHost {
     } catch { diagnosticWarning(request.sessionId,request.requestId,"INITIALIZATION_FAILED"); }
   }
 
+  private observeDrive<T>(hosted: HostedSession, request: AskMetricRequestContext, drive: () => T): T {
+    return withDiagnostic(request.diagnostics, () => observeModelWait(phase => {
+      if (hosted.activeRequest !== request) return;
+      request.modelWait = phase;
+      if (request.reportModelWait) request.reportModelWait(phase);
+      else void this.store.cluster?.publish(hosted.ownerUserId, hosted.sessionId, request.operationId,
+        "model_wait", { phase }).catch(() => {});
+    }, drive));
+  }
+
   async drivePrompt(
     hosted: HostedSession,
     admitted: Extract<AdmitOutcome, { ok: true }>,
@@ -1523,7 +1533,7 @@ export class HarnessHost {
       await this.startDiagnostics(hosted, admitted.request);
     }
     // 将模型传输绑定到原生驱动的诊断上下文。
-    const driven = await withDiagnostic(admitted.request.diagnostics, () => hosted.lane.drive({operationId:admitted.operationId,waitForRetry:true,pollDeferred:false},admitted.context))
+    const driven = await this.observeDrive(hosted, admitted.request, () => hosted.lane.drive({operationId:admitted.operationId,waitForRetry:true,pollDeferred:false},admitted.context))
       .then(async result => {
         if (ownsActiveRequest) await admitted.request.diagnostics?.finish(result.ok ? result.value.kind === "settled" ? result.value.outcome.status : "waiting" : "unknown",result.ok && result.value.kind === "settled" ? result.value.outcome.error?.code : null);
         return result;
@@ -1777,7 +1787,7 @@ export class HarnessHost {
         );
         const ownsActiveRequest = !hosted.activeRequest;
         if (ownsActiveRequest) { hosted.activeRequest = requestContext; await this.startDiagnostics(hosted,requestContext,true); }
-        const result = await withDiagnostic(requestContext.diagnostics, () => hosted.lane.drive(
+        const result = await this.observeDrive(hosted, requestContext, () => hosted.lane.drive(
             { operationId: operation.operationId, waitForRetry: true, pollDeferred: false },
             withRequestContext(requestContext, BACKGROUND_CONTEXT),
           ))

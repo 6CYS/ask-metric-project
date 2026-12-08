@@ -133,6 +133,7 @@ export interface AgentSessionDetail {
   operation_id?: string | null
   /** 当前可继续展示的正文尝试；null 表示旧预览已失效。 */
   answer_stream?: { call_seq: number; mode: "text" | "reply" | "none" } | null
+  model_wait?: ModelWaitPhase | null
   legacy?: boolean
   messages: AgentSessionMessage[]
   question_states?: QuestionState[]
@@ -213,7 +214,8 @@ export interface ClarificationChoiceSet {
   confirmation_unclear?: boolean
 }
 
-export type AgentSnapshot = Pick<AgentSessionDetail, "messages" | "running" | "operation_id" | "answer_stream" | "question_states">
+export type ModelWaitPhase = "first_response" | "stream_idle"
+export type AgentSnapshot = Pick<AgentSessionDetail, "messages" | "running" | "operation_id" | "answer_stream" | "model_wait" | "question_states">
 
 export interface CalculationDetails {
   sources?: Array<{ task_id: string; result_id: string; source_scope_id: string | null; historical: boolean }>
@@ -237,7 +239,8 @@ export type AgentStreamEvent =
   | { type: "answer_delta"; call_seq: number; mode: "text" | "reply"; text: string; charts?: BusinessReportChart[] }
   | { type: "answer_reset"; call_seq: number; reason: "tool_call" | "retry" | "error" | "superseded" }
   /** 执行期心跳：模型重试与工具执行期间没有可投影事件，用于区分“仍在执行”与“卡死”。 */
-  | { type: "progress"; elapsed_ms?: number }
+  | { type: "progress"; elapsed_ms?: number; model_wait?: ModelWaitPhase | null }
+  | { type: "model_wait"; phase: ModelWaitPhase | null }
   /** “理解问题”阶段的非工具步骤（读取上下文、识别指标、模型分析）；同一 activity_id 覆盖更新，只在实时流中出现。 */
   | { type: "activity"; activity_id: string; label: string; status: "running" | "done" | "error" | "interrupted"; note?: string; conditions?: { label: string; value: string }[] }
   | {
@@ -471,13 +474,14 @@ function parseSseBlock(block: string): AgentStreamEvent | null {
   }
   if (!eventName || !dataLines.length) return null
   if (!["accepted", "snapshot", "text_delta", "tool_start", "tool_end", "message_done", "answer_delta", "answer_reset",
-    "progress", "activity", "run_terminal", "error"].includes(eventName)) return null
+    "progress", "model_wait", "activity", "run_terminal", "error"].includes(eventName)) return null
   let data: Record<string, unknown>
   try {
     data = JSON.parse(dataLines.join("\n")) as Record<string, unknown>
   } catch {
     return null
   }
+  if (eventName === "model_wait" && data.phase !== null && data.phase !== "first_response" && data.phase !== "stream_idle") return null
   return { ...data, type: eventName } as AgentStreamEvent
 }
 

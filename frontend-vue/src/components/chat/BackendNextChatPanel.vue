@@ -6,7 +6,7 @@ import { availabilityReply, type AvailabilityDetails } from "@/lib/dataAvailabil
 import { governedReply, catalogOverviewReply, type CatalogOverviewDetails } from "@/lib/replyPresentation"
 import { businessReportPresentation } from "@/lib/businessReportPresentation"
 import { applyChatToolResult } from "@/lib/chatToolResults"
-import { AlertTriangle, Bot, Check, Copy, Ellipsis, LoaderCircle, MessageCircleQuestion, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Trash2 } from "@lucide/vue"
+import { AlertTriangle, Bot, Check, Clock3, Copy, Ellipsis, LoaderCircle, MessageCircleQuestion, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Trash2 } from "@lucide/vue"
 import { computed, nextTick, onActivated, onMounted, onBeforeUnmount, ref, watch } from "vue"
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from "reka-ui"
 
@@ -42,6 +42,7 @@ import {
   type AgentPromptInput,
   type AgentSessionDetail,
   type AgentStreamEvent,
+  type ModelWaitPhase,
   type AnswerReceipt,
   type MetricAskDetails,
   type CalculationDetails,
@@ -105,6 +106,7 @@ type DisplayMessage = {
   taskIds?: string[]
   querySqlReferences?: QuerySqlReference[]
   elapsedMs?: number
+  modelWait?: ModelWaitPhase | null
   /** run_terminal 携带的 agent-service 侧耗时：鉴权、各次模型调用与工具处理（重连流无此数据） */
   runTimings?: { auth_ms?: number; total_ms?: number; model_ms?: number[]; tool_ms?: number[];
     first_visible_ms?: number | null; model_first_token_ms?: number[] }
@@ -243,6 +245,14 @@ function formatMessageTime(value?: string) {
 const activeConversation = computed(() => conversations.value.find((item) => item.id === activeConversationId.value) ?? conversations.value[0])
 const activeConversationIsSending = computed(() => Boolean(activeConversation.value && sendingConversationIds.value.has(activeConversation.value.id)))
 const activeConversationIsStopping = computed(() => Boolean(activeConversation.value && stoppingConversationIds.value.has(activeConversation.value.id)))
+const activeModelWait = computed(() => {
+  const messages = activeConversation.value?.messages
+  const latest = messages?.[messages.length - 1]
+  return !activeConversationIsStopping.value && latest?.role === "assistant" && latest.status === "pending"
+    ? latest.modelWait ?? null : null
+})
+// 底部状态条改变消息区高度，只有原本在跟随最新消息时才跟随新的底部。
+watch(() => Boolean(activeModelWait.value), () => scrollToBottom(false), { flush: "post" })
 /** 只有会话中最新、已完成的答案消息可以切换口径。 */
 function isActiveTimeVariant(chatMessage: DisplayMessage): boolean {
   const conversation = activeConversation.value
@@ -1121,6 +1131,11 @@ function handleStreamEvent(conversationId: string, assistantId: string, event: A
     answerFrames.enqueue(conversationId, assistantId, event)
     return
   }
+  if (event.type === "model_wait") {
+    updateAssistantMessage(conversationId, assistantId, item => item.status === "pending"
+      ? { ...item, modelWait: event.phase } : item)
+    return
+  }
   // 撤回、快照与正式交付必须越过帧队列，不能被迟到的预览覆盖。
   if (event.type !== "activity" && event.type !== "progress") answerFrames.flush(conversationId, assistantId)
   if (event.type === "tool_end") {
@@ -1153,9 +1168,11 @@ function handleStreamEvent(conversationId: string, assistantId: string, event: A
   }
   if (event.type === "progress") {
     // 心跳只表示服务端仍在执行，不改状态；用于刷新已等待时长。
-    if (typeof event.elapsed_ms === "number") {
-      updateAssistantMessage(conversationId, assistantId, (item) => ({ ...item, elapsedMs: event.elapsed_ms }))
-    }
+    updateAssistantMessage(conversationId, assistantId, item => item.status === "pending" ? {
+      ...item,
+      ...(typeof event.elapsed_ms === "number" ? { elapsedMs: event.elapsed_ms } : {}),
+      ...(event.model_wait !== undefined ? { modelWait: event.model_wait } : {}),
+    } : item)
     return
   }
   if (event.type === "activity") {
@@ -1187,6 +1204,7 @@ function handleStreamEvent(conversationId: string, assistantId: string, event: A
       }
       return {
         ...finalized,
+        modelWait: null,
         retryable: event.retryable ?? item.retryable,
         runTimings: event.timings_ms ?? item.runTimings,
         toolCalls: item.toolCalls?.map((call) => finishRunningStep(call, unfinishedStatus)),
@@ -1269,6 +1287,8 @@ function applyAgentSnapshot(conversationId: string, snapshot: AgentSnapshot, ass
         stream: snapshot.answer_stream,
       })
     }
+    const current = restored[restored.length - 1]
+    if (snapshot.running && current?.role === "assistant") current.modelWait = snapshot.model_wait ?? null
     for (const message of restored) {
       const taskId = message.response?.debug?.task_id
       const cached = item.messages.find(old => taskId && old.response?.debug?.task_id === taskId && old.response?.result)
@@ -1344,6 +1364,7 @@ function failMessage(conversationId: string, messageId: string, error: unknown) 
       // 已有结果表时仍显示末轮模型失败提示，不能被结构化 response 遮住。
       response: finalized.response ? { ...finalized.response, answer } : undefined,
       status: aborted ? "done" : "error",
+      modelWait: null,
       activities: finalized.activities?.map((activity) => finishRunningStep(activity, "interrupted")),
       toolCalls: finalized.toolCalls?.map((call) => finishRunningStep(call, "interrupted")),
     }
@@ -1564,7 +1585,7 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
           </div>
         </div>
       </div>
-      <div class="border-t bg-background p-4">
+      <div class="shrink-0 border-t bg-background p-4">
         <div v-if="!queryReady" role="status" aria-live="polite" class="mb-3 flex items-center gap-2 text-sm text-muted-foreground">
           <LoaderCircle v-if="queryReadiness.status === 'initializing'" class="size-4 shrink-0 animate-spin" />
           <AlertTriangle v-else class="size-4 shrink-0" />
@@ -1572,6 +1593,12 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
         <p v-else-if="activeConversation?.legacy" class="mb-3 text-sm text-muted-foreground">旧格式会话仅支持查看，请新建对话继续提问。</p>
         <p v-else-if="activeConversation?.running && !activeConversationIsSending" class="mb-3 text-sm text-muted-foreground">该会话正在其他窗口运行，请稍候或新建对话。</p>
         <p v-if="activeConversationIsStopping" role="status" class="mb-3 text-sm text-muted-foreground">正在停止，请稍候。</p>
+        <div role="status" aria-live="polite" aria-atomic="true">
+          <p v-if="activeModelWait" class="mb-2 flex items-start gap-2 rounded-lg border border-border/70 bg-muted/60 px-3 py-2 text-[13px] leading-5 text-muted-foreground">
+            <Clock3 class="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <span><strong class="mr-1.5 font-medium text-foreground">{{ activeModelWait === 'stream_idle' ? '模型输出暂时停顿' : '模型响应较慢' }}</strong>{{ activeModelWait === 'stream_idle' ? '正在等待后续响应' : '仍在处理本轮问题' }}</span>
+          </p>
+        </div>
         <CatalogQuestionComposer ref="questionComposer" :key="auth.user.value?.id" v-model="message" :context-key="`${activeConversationId}:${activeClarificationMessage?.clarification?.id ?? activeConversation?.messages.length ?? 0}`" :clarification="activeClarificationMessage?.clarification" :auto-open-clarification-id="autoOpenClarificationId" :is-submitting="activeConversationIsSending" :disabled="isDeletingConversation || !queryReady || Boolean(activeConversation?.legacy) || Boolean(activeConversation?.running && !activeConversationIsSending)" :placeholder="composerPlaceholder" @submit="handleSubmit" @stop="stopActiveConversation" />
       </div>
     </div>
