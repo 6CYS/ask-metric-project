@@ -54,7 +54,7 @@ import { useAuth } from "@/composables/useAuth"
 import { useQueryReadiness } from "@/composables/useQueryReadiness"
 import { copyText } from "@/lib/clipboard"
 import { archiveClarificationResponse, archiveTimeVariantsResponse } from "@/lib/conversationMessages"
-import { formatConversationDate } from "@/lib/conversationHistory"
+import { formatConversationDate, mergeConversationHistory, sameConversation } from "@/lib/conversationHistory"
 import { composeQuestion, selectedClarificationAnswer, type ComposerEntity } from "@/lib/composerEntities"
 import { friendlyQueryError, withFailureNotice } from "@/lib/queryErrors"
 import { toolCallLabel, toolCallSummary, type ToolCallSummary } from "@/lib/toolCallSummary"
@@ -207,6 +207,7 @@ const sendingConversationIds = ref(new Set<string>())
 const stoppingConversationIds = ref(new Set<string>())
 const abortControllers = new Map<string, AbortController>()
 const pendingPrompts = new Map<string, {requestId: string; cancelFailure?: Error}>()
+const pendingSessionCreations = new Map<string, Promise<string>>()
 const isHistoryLoading = ref(true)
 const isConversationLoading = ref(false)
 const isHistoryLoadingMore = ref(false)
@@ -394,6 +395,7 @@ function resetChatSessionState() {
   stoppingConversationIds.value.clear()
   for (const controller of abortControllers.values()) controller.abort()
   abortControllers.clear()
+  pendingSessionCreations.clear()
   isHistoryLoading.value = false
   isConversationLoading.value = false
   isHistoryLoadingMore.value = false
@@ -763,7 +765,10 @@ async function loadHistory(expectedUserId = auth.user.value?.id ?? null) {
   try {
     const listed = await listAgentSessions()
     if (requestVersion !== historyLoadVersion || auth.user.value?.id !== expectedUserId) return
-    const currentActive = activeConversation.value
+    // 避免历史列表先看见刚创建的服务端会话，而草稿尚未来得及绑定正式 ID。
+    await Promise.allSettled(pendingSessionCreations.values())
+    if (requestVersion !== historyLoadVersion || auth.user.value?.id !== expectedUserId) return
+    const previousActive = activeConversation.value
     const loadedHistory: DisplayConversation[] = listed.items
       .map((item) => ({
         id: item.session_id,
@@ -778,13 +783,13 @@ async function loadHistory(expectedUserId = auth.user.value?.id ?? null) {
         createdAt: item.created_at,
         questionStates: [],
       }))
-    // 列表没有正文；保留本地当前会话，避免再次激活把已加载消息或未发送草稿覆盖为空。
-    conversations.value = currentActive
-      ? [currentActive, ...loadedHistory.filter(item => item.id !== currentActive.id)]
-      : loadedHistory
+    // 草稿 id 用于实时流更新，服务端 id 用于历史去重；保留后台仍在执行的会话。
+    const merged = mergeConversationHistory(conversations.value, loadedHistory, previousActive?.id, sendingConversationIds.value)
+    conversations.value = merged
+    const currentActive = previousActive ? merged.find(item => sameConversation(item, previousActive)) : undefined
     // 刷新后优先恢复上次打开的会话。
     const savedServerId = localStorage.getItem(activeConversationStorageKey.value)
-    const saved = savedServerId ? loadedHistory.find((item) => item.serverId === savedServerId) : undefined
+    const saved = savedServerId ? merged.find((item) => item.serverId === savedServerId) : undefined
     if (saved && !currentActive?.messages.length) {
       await selectConversation(saved.id)
     } else if (currentActive) {
@@ -1061,9 +1066,24 @@ async function ensureServerSession(conversationId: string) {
   const conversation = conversations.value.find((item) => item.id === conversationId)
   let serverId = conversation?.serverId
   if (!serverId) {
-    const created = await createAgentSession()
-    serverId = created.session_id
-    updateConversation(conversationId, (item) => ({ ...item, serverId: created.session_id, persisted: true, createdAt: created.created_at }))
+    let pending = pendingSessionCreations.get(conversationId)
+    if (!pending) {
+      pending = createAgentSession().then(created => {
+        const duplicateSelected = activeConversation.value?.id !== conversationId &&
+          activeConversation.value?.serverId === created.session_id
+        if (updateConversation(conversationId, (item) => ({ ...item, serverId: created.session_id, persisted: true, createdAt: created.created_at }))) {
+          conversations.value = conversations.value.filter(item => item.id === conversationId || item.serverId !== created.session_id)
+          if (duplicateSelected) activeConversationId.value = conversationId
+        }
+        return created.session_id
+      })
+      pendingSessionCreations.set(conversationId, pending)
+    }
+    try {
+      serverId = await pending
+    } finally {
+      if (pendingSessionCreations.get(conversationId) === pending) pendingSessionCreations.delete(conversationId)
+    }
   }
   // 草稿和旧版本浏览器覆盖标题，在取得正式会话身份后迁移到同一原生名称。
   const customTitle = titleOverrides.value[conversationId] ?? titleOverrides.value[serverId]
