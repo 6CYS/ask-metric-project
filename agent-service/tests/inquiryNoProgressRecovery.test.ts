@@ -28,7 +28,9 @@ import { HarnessHost } from "../src/harnessHost.js";
 import { NativeSessionStore } from "../src/nativeSessions.js";
 import { projectEntries } from "../src/sessionProjection.js";
 import { createPartialAnalysisTool, PARTIAL_ANALYSIS } from "../src/tools/partialAnalysis.js";
-import { createConversationReplyTool } from "../src/tools/turnContract.js";
+import {
+  CONVERSATION_REPLY, conversationRouteCorrectionId, createConversationReplyTool,
+} from "../src/tools/turnContract.js";
 import {
   MemoryCommandBridge,
   runTool,
@@ -224,13 +226,18 @@ async function fixture() {
 }
 
 describe("已确认重复调查的部分交付", () => {
-  it("已有真实口径复用回执后，第三次同来源试探转内部部分交付并重新授权", async () => {
+  it("已确证重复后给一次正文机会，再次试探才部分交付并重新授权", async () => {
     const f = await fixture();
     const reused = await f.call("metric_query", query);
     expect(reused.details).toMatchObject({
       no_new_evidence: true,
       metadata_blockers: [{ metric_code: "M1" }],
     });
+    const correction = f.response().content[0];
+    if (correction?.type !== "toolCall") throw new Error("缺少路线纠正");
+    expect(correction).toMatchObject({name: CONVERSATION_REPLY, id: conversationRouteCorrectionId(f.request.operationId)});
+    f.messages.push({role: "toolResult", toolName: correction.name, toolCallId: correction.id,
+      content: [], details: {kind: "inquiry_route_correction", status: "retry"}, isError: false, timestamp: 0});
     const next = f.response();
     expect(next.content).toEqual([
       {
@@ -281,7 +288,7 @@ describe("已确认重复调查的部分交付", () => {
     expect(f.backend.analysisReport).not.toHaveBeenCalled();
   });
 
-  it("完整覆盖已经复用后，改变描述或继续缩放已覆盖区间仍交付已有部分", async () => {
+  it("完整日期覆盖已复用时给模型交付已查范围缺口的机会，已拒的正文仍沿用原恢复路径", async () => {
     const f = await fixture();
     const args = { metric_refs: ["k1", "k2"] };
     await f.call("metric_availability", args);
@@ -296,10 +303,14 @@ describe("已确认重复调查的部分交付", () => {
       first.content[0]?.type === "toolCall" ? first.content[0].arguments : {},
     );
     expect(reused.details).toMatchObject({ no_new_evidence: true });
-    const next = f.response(
-      nextAction("metric_availability", { ...args, start: "1900-01-01", end: "2026-11-04" }),
-    );
-    expect(next.content).toMatchObject([
+    const next = nextAction("metric_availability", { ...args, start: "1900-01-01", end: "2026-11-04" });
+    expect(f.response(next).content).toMatchObject([{name: CONVERSATION_REPLY, id: conversationRouteCorrectionId(f.request.operationId)}]);
+    const answer = nextAction("analysis_answer", {body: "所问期间没有可核验的期末数据。"});
+    expect(f.response(answer)).toBe(answer);
+    f.messages.push({role: "toolResult", toolName: "analysis_answer", toolCallId: "invalid-draft",
+      content: [], details: {kind: "analysis_answer", status: "ARGUMENT_ERROR", error_code: "ANALYSIS_REPORT_NUMBER"},
+      isError: true, timestamp: 0});
+    expect(f.response(next).content).toMatchObject([
       { name: PARTIAL_ANALYSIS, arguments: { reason: "action_incomplete" } },
     ]);
     expect(f.backend.dataAvailability).toHaveBeenCalledOnce();
@@ -503,7 +514,7 @@ async function runNativeScenario(
   const exposedTools: string[][] = [];
   const stream: ProviderStreams["streamSimple"] = (_model, context, options) => {
     modelCalls++;
-    if (modelCalls > 5) throw new Error("UNEXPECTED_RECOVERY_LOOP");
+    if (modelCalls > 6) throw new Error("UNEXPECTED_RECOVERY_LOOP");
     const message =
       modelCalls === 1
         ? nextAction("metric_search", { keywords: metrics.map((metric) => metric.name) })
@@ -614,7 +625,7 @@ describe("原生宿主重复调查恢复", () => {
     async (scenario) => {
       const result = await runNativeScenario(scenario);
       expect(result.modelCalls).toBe(
-        scenario === "mixed" ? 5 : scenario === "model_failure" ? 3 : 4,
+        scenario === "mixed" ? 6 : scenario === "model_failure" ? 3 : 5,
       );
       expect(result.backend.analysisExecute).toHaveBeenCalledTimes(scenario === "mixed" ? 2 : 1);
       if (scenario === "mixed")
@@ -642,7 +653,7 @@ describe("原生宿主重复调查恢复", () => {
 
   it("部分交付重新授权403后停止，无事实外泄或模型续跑", async () => {
     const result = await runNativeScenario("denied");
-    expect(result.modelCalls).toBe(4);
+    expect(result.modelCalls).toBe(5);
     expect(result.backend.analysisReport).toHaveBeenCalledOnce();
     expect(result.receipts.filter((receipt) => receipt.toolName === PARTIAL_ANALYSIS)).toHaveLength(
       1,

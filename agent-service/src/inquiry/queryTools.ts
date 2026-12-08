@@ -40,6 +40,7 @@ import {
   inquirySourceContext,
   inquiryTargetHasAncestor,
   readInquiryTargetSnapshot,
+  isLatestSelection,
   resolveInquiryTarget,
   InquiryTargetError,
   type InquiryTargetSnapshot,
@@ -1127,14 +1128,22 @@ async function executeWithInquiryTarget(
     timeAlternative = resolvedTimeAlternative(resolution, date);
     return date;
   };
+  const change = input.target_change ?? (current ? { mode: "continue" as const, base_ref: current.ref } : undefined);
+  const base = change?.base_ref === current?.ref ? current : request.inquiryTargetContext.baseline;
+  const crossTurnLatest = !current && !request.timeOverride && request.inquiryTargetContext.time_contract === 3 &&
+    change && change.mode !== "new" && base && change.base_ref === base.ref && isLatestSelection(base.time.date_selection);
   try {
-    if (!input.target_change && !current)
+    if (!change)
       throw new InquiryTargetError(
         "INQUIRY_TARGET_REQUIRED",
         "本轮首次查询请通过target_change声明新目标、仅改变的字段或沿用目标；不要把历史来源清单当作当前目标。",
       );
-    const change = input.target_change ?? { mode: "continue" as const, base_ref: current!.ref };
-    const base = change.base_ref === current?.ref ? current : request.inquiryTargetContext.baseline;
+    // 跨轮的“最新”是取数策略，不包含上次观测日。由本轮语义选择固定日或重新取最新。
+    if (crossTurnLatest && change.time === undefined && !change.date && !change.selection) {
+      throw new InquiryTargetError("INQUIRY_TARGET_INVALID",
+        "上轮按最新策略查询，本轮请用target_change.mode=update声明期间：指上次那一期时，time.expression填历史来源中与所问对象对应的实际统计日；有多个候选且指向不明时先澄清。沿用取最新的规则则在target_change.selection中填latest或latest_common。",
+        "target_followup_time");
+    }
     target = await resolveInquiryTarget(change, {
       ...(base ? { baseline: base } : {}),
       operationId: request.operationId,
@@ -1192,7 +1201,7 @@ async function executeWithInquiryTarget(
           ? "期间已经解析，请保留原时间表达，只修正target_change.selection或省略它以使用解析结果。" + cause.message
           : cause.message,
         cause.resolution ?? resolved,
-        cause.code === "ANALYSIS_DATE_UNRESOLVED" || selectionConflict
+        cause.code === "ANALYSIS_DATE_UNRESOLVED" || selectionConflict || cause.validationStage === "target_followup_time"
           ? ["target_change"]
           : cause.validationStage ? [] : undefined,
         cause.code === "ANALYSIS_DATE_UNRESOLVED"
@@ -1228,10 +1237,17 @@ async function executeWithInquiryTarget(
           "INQUIRY_TARGET_SCOPE_CHANGED",
           "本次机构超出主目标范围。用户改变对象时通过target_change替换或追加；仅作目标之外参考的取数使用independent。",
         );
-      const time =
-        input.date !== undefined && !request.timeOverride
-          ? await resolveTime(input.date, input.date_calendar)
-          : target.time;
+      const queryTime = input.date !== undefined && !request.timeOverride
+        ? await resolveTime(input.date, input.date_calendar)
+        : target.time;
+      // 首次执行不能把不同的统计期写成同一主目标；先纠正声明，后续可按其他日期补查。
+      if (crossTurnLatest && isLatestSelection(target.time.date_selection) !== isLatestSelection(queryTime.date_selection))
+        return error("INQUIRY_TARGET_INVALID",
+          "本轮声明的主目标期间与首次查询期间不一致。请在target_change.time中填写用户要求的主统计期，并省略顶层date先查主目标；确需比较的其他期间可随后单独查询。",
+          {target_time: target.time, query_time: queryTime}, ["target_change", "date"], {validation_stage: "target_followup_time"});
+      // 目标声明决定全局最新的取数策略，重复填写“最新”不应把共同日改成各自最新。
+      const time = target.time.date_selection === "latest_common" && queryTime.date_selection === "latest_snapshot"
+        ? target.time : queryTime;
       result = await execute(
         { organizations, time, topic: target.topic, ...(target.parentRef ? {parentRef: target.parentRef} : {}),
           targetOrganizations: target.organizations },
@@ -1260,7 +1276,13 @@ async function executeWithInquiryTarget(
       });
     }
   }
-  return { ...result, details: { ...record(result.details), inquiry_target_snapshot: target } };
+  const attribution = input.target_change?.attribution_request?.trim();
+  return {
+    ...result, details: {
+      ...record(result.details), inquiry_target_snapshot: target,
+      ...(attribution && hasInputEvidence(request.originalMessage, attribution) ? { inquiry_attribution_request: attribution } : {}),
+    },
+  };
 }
 
 /** 只预览已有证据能证明的重复调查；未知条件继续交给正式工具解析和校验。 */
@@ -1332,6 +1354,26 @@ export function inquiryRepeatedInvestigation(
   } else return false;
   const sources = currentTurnEvidence(current.filter(message => message.role !== "toolResult" || !message.isError))
     .filter(source => successful(source.evidence));
+  if (query.method === "observe" && query.date && target.time.date_selection !== "latest_common" && Object.keys(query).every(key =>
+    ["purpose", "method", "metric_refs", "date", "scope", "org_names", "target_change"].includes(key))) {
+    const coverage = reusableAvailability(current, availabilityScopeKey(request, refs, orgs), {
+      dimension: "dates", match: "any", start: query.date, end: query.date,
+      org_codes: orgs.codes, metric_codes: metricCodes,
+    })?.result;
+    // 完整日期并集可排除无记录的单日。已记录的日期仍要查值，交集缺日也不能排除单项记录。
+    if (coverage?.mode === "overview" && coverage.org_count === orgs.codes.length &&
+        coverage.metric_count === metricCodes.length && coverage.groups.length === 1 &&
+        record(coverage.groups[0]).scope === "any" && coverage.groups[0]?.date_count === 0) {
+      const currentSources = sources.map(source => source.evidence).filter(successful)
+        .filter(source => source.execution_turn_id === request.operationId);
+      const reportable = currentSources.some(source => !source.inquiry_scope_role &&
+        orgs.codes.every(code => source.org_codes?.includes(code)) &&
+        refs.every(ref => source.metric_descriptors?.some(metric => metric.binding_ref === ref)));
+      const conflictingFact = currentSources.some(source => source.evidence_items?.some(atom => atom.type === "fact" &&
+        atom.date === query.date && orgs.codes.includes(atom.org_code ?? "") && metricCodes.includes(atom.metric_code ?? "")));
+      if (reportable && !conflictingFact && inquiryTargetCoverage(current, target).complete) return true;
+    }
+  }
   const reusable = reusableMetadataBlockers(sources, request, refs, orgs, date, query);
   if (reusable.refs.length !== refs.length) return false;
   return reusable.sources.every(source => {

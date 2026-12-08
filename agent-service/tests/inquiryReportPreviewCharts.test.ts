@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { BackendApiError, type BackendClient } from "../src/backendClient.js";
-import { createInquiryReportPreview } from "../src/inquiry/reportTool.js";
+import { createInquiryReportPreview, executeInquiryReport } from "../src/inquiry/reportTool.js";
 import { MemoryCommandBridge, testRequestContext } from "../src/tools/testUtils.js";
 
-function fixture() {
+function fixture(comparison = false) {
   const evidence = {
     kind: "analysis_evidence",
     status: "succeeded",
@@ -13,22 +13,27 @@ function fixture() {
       code,
       name: code,
       unit: "元",
-      value_basis: "current",
+      value_basis: comparison ? "较同期" : "current",
     })),
-    evidence_items: ["M1", "M2"].flatMap((metric) =>
-      ["A", "B"].map((org) => ({
-        ref: `${metric}.${org}`,
-        type: "fact",
-        metric_code: metric,
-        metric_name: metric,
-        org_code: org,
-        org_name: org,
-        date: "2026-08-31",
-        unit: "元",
-        value: "1.2500",
-        display: "1.2500元",
-      })),
-    ),
+    evidence_items: [
+      ...["M1", "M2"].flatMap((metric) =>
+        ["A", "B"].map((org) => ({
+          ref: `${metric}.${org}`,
+          type: "fact",
+          metric_code: metric,
+          metric_name: metric,
+          org_code: org,
+          org_name: org,
+          date: "2026-08-31",
+          unit: "元",
+          value: "1.2500",
+          display: "1.2500元",
+        })),
+      ),
+      ...(comparison ? ["A", "B"].map(org => ({
+        ref: `judgment.${org}`, type: "observation", judgment_kind: "comparison_direction", input_refs: [`M1.${org}`],
+      })) : []),
+    ],
   };
   const analysisReport = vi.fn<BackendClient["analysisReport"]>();
   const request = testRequestContext(
@@ -54,6 +59,102 @@ const response = (metric: string, title: string) => ({
 });
 
 describe("已核验预览图表", () => {
+  it("当前查询的自然前言要等同段来源到达后再发布", async () => {
+    const test = fixture(true);
+    test.analysisReport.mockResolvedValue({
+      kind: "analysis_report_preview", status: "succeeded", preview_text: "净收入较同期减少。",
+    });
+    const claim = "净收入同比增长。";
+    expect(await test.preview(claim, test.request)).toBeNull();
+    expect(test.analysisReport).not.toHaveBeenCalled();
+    expect(await test.preview(claim + "{{e1.v1|cite}}", test.request)).toBe("净收入较同期减少。");
+  });
+
+  it("已核实的缺口可直接说明，缺口本身不能为尚无引用的方向草稿作证", async () => {
+    const test = fixture();
+    test.request.answerEvidence = () => Promise.resolve([{ref: "e1", evidence: {
+      kind: "analysis_evidence", status: "succeeded", run_ref: "run", execution_turn_id: "op-1",
+      metric_descriptors: [], evidence_items: [{ref: "run.gap", type: "gap", display: "未查到同期值。"}],
+    }}]);
+    test.analysisReport.mockResolvedValue({
+      kind: "analysis_report_preview", status: "succeeded", preview_text: "未查到同期值。",
+    });
+    expect(await test.preview("净收入增长。", test.request)).toBeNull();
+    expect(await test.preview("{{run.gap}}", test.request)).toBe("未查到同期值。");
+    expect(test.analysisReport).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["甲较同期{{e1.v1|direction}}、乙较同期{{e1.v2|direction}}。", "甲较同期{{M1.A|direction}}、乙较同期{{M1.B|direction}}。"],
+    ["甲和乙的变动已核对。{{e1.v1|cite}}{{e1.v2|cite}}", "甲和乙的变动已核对。{{M1.A|cite}}{{M1.B|cite}}"],
+    ["甲{{e1.j1}}、乙{{e1.j2}}。", "甲{{judgment.A}}、乙{{judgment.B}}。"],
+  ])("只展示方向或出处的事实保留核验，预览与终稿均不自动展示其金额：%s", async (body, summary) => {
+    const test = fixture(true);
+    const body_evidence = [{
+      paragraph: 1, evidence_refs: ["M1.A", "M1.B", ...(body.includes(".j") ? ["judgment.A", "judgment.B"] : [])], chart_refs: [],
+    }];
+    test.analysisReport.mockResolvedValueOnce({
+      kind: "analysis_report_preview", status: "succeeded", preview_text: "已核验变化。", body_evidence,
+    }).mockResolvedValueOnce({
+      kind: "business_report", status: "succeeded", public_answer: "已核验变化。",
+      report: {summary: "已核验变化。", body_evidence},
+    });
+    expect(await test.preview(body, test.request)).toMatchObject({charts: []});
+    const result = await executeInquiryReport({body}, test.request);
+    expect(result).toHaveProperty("details.report.charts", []);
+    expect(test.analysisReport.mock.calls.map(([input]) => input.summary)).toEqual([summary, summary]);
+  });
+
+  it("方向恢复只传来源占位符，去掉不可信草稿", async () => {
+    const test = fixture(true);
+    test.analysisReport.mockResolvedValue({
+      kind: "business_report", status: "succeeded", public_answer: "已核验变化。",
+      report: {summary: "已核验变化。", body_evidence: [{paragraph: 1, evidence_refs: ["M1.A", "M1.B"]}]},
+    });
+    await executeInquiryReport({body: "未经核验的阈值999元。甲较同期{{e1.v1|direction}}，乙{{e1.j2}}。"}, test.request, undefined, true);
+    const payload = test.analysisReport.mock.calls[0]?.[0];
+    expect(payload?.summary).toMatch(/\{\{M1\.A\|direction\}\}/u);
+    expect(payload?.summary).toContain("{{judgment.B}}");
+    expect(payload?.summary).not.toMatch(/999|未经核验/u);
+    expect(payload).toHaveProperty("fallback", true);
+  });
+
+  it("旧出处格式恢复时由后端辨别有数值的引用，未知来源单独剔除", async () => {
+    const test = fixture(true);
+    test.analysisReport.mockResolvedValue({
+      kind: "business_report", status: "succeeded", public_answer: "重新核验后取得的事实。",
+      report: {summary: "重新核验后取得的事实。", body_evidence: []},
+    });
+    const result = await executeInquiryReport({
+      body: "未经核验的归因。甲变动为1.2500元{{e1.v1|cite}}，乙的方向见{{e1.v2|cite}}，未知{{e9.v1}}。",
+    }, test.request, undefined, true);
+    const payload = test.analysisReport.mock.calls[0]?.[0];
+    expect(payload?.summary).toContain("1.2500元{{M1.A|cite}}");
+    expect(payload?.summary).toContain("{{M1.B|cite}}");
+    expect(payload?.summary).not.toContain("e9.v1");
+    expect(result).toHaveProperty("details.public_answer", expect.not.stringContaining("未经核验的归因"));
+  });
+
+  it("金额再次显式展示或已选图时保留数值图", async () => {
+    const test = fixture(true);
+    test.analysisReport.mockImplementation((input) => Promise.resolve({
+      kind: "business_report", status: "succeeded", public_answer: "已核验变化。",
+      report: {summary: "已核验变化。", body_evidence: [{
+        paragraph: 1, evidence_refs: ["M1.A", "M1.B"],
+        chart_refs: typeof input.summary === "string" && input.summary.includes("|signed") ? ["M1.A", "M1.B"] : [],
+      }]},
+    }));
+    const body = "甲较同期{{e1.v1|direction}}、乙较同期{{e1.v2|direction}}。";
+    for (const args of [
+      {body: body + "两项具体变化分别为{{e1.v1|signed}}、{{e1.v2|signed}}。"},
+      {body, chart: {type: "bar" as const, evidence_refs: ["e1.v1", "e1.v2"]}},
+    ]) {
+      expect(await executeInquiryReport(args, test.request)).toMatchObject({
+        details: {report: {charts: [{source_refs: ["M1.A", "M1.B"]}]}},
+      });
+    }
+  });
+
   it.each(["money", "raw"])("预览保留比较展示语义并解析同一事实的别名 %s", async (format) => {
     const test = fixture();
     test.analysisReport.mockResolvedValue(response("M1", "变动"));

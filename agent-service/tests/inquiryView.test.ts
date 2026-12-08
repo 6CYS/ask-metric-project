@@ -227,6 +227,26 @@ describe("调查模型紧凑证据视图", () => {
     expect(result).not.toHaveProperty("requirement_dispositions");
     expect(source).toEqual(before);
   });
+  it("完成报表日取数仅证实观测值，不签发整道期间问题已完成", () => {
+    const question = "报表属于哪个季度，从季初到报表日实现了多少利润？";
+    const requirement = {id: "q1", question, status: "completed", step_ids: ["s1"]};
+    const source = {...evidence(), execution_mode: "inquiry", complete: true,
+      metric_descriptors: [{code: "M1", value_basis: "当日数", semantic_status: "catalog_only",
+        description: "", explanation: "", quantity_kind: null, frequency: null}],
+      plan: {objective: question, steps: [{id: "s1", method: "observe", rationale: "查询报表日利润"}]},
+      requirement_dispositions: [requirement]};
+    const result = view(source);
+    expect(result).toMatchObject({query_execution: {complete: true,
+      requirement_dispositions: [{id: "q1", status: "steps_completed", step_ids: ["s1"]}]}});
+    expect(result.query_execution).not.toHaveProperty("requirement_dispositions.0.question");
+    expect(result.tables[0]).toMatchObject({date: "2026-07-31", measurement_period: "unconfirmed"});
+    expect(result.tables[0]?.rows[0]).toEqual(["e1.v1", "A", "1.23亿元"]);
+    expect(source.requirement_dispositions[0]).toEqual(requirement);
+    for (const defined of [{quantity_kind: "flow"}, {description: "本季度初至报表日累计发生额"}]) {
+      const described = {...source, metric_descriptors: [{...source.metric_descriptors[0], ...defined}]};
+      expect(view(described).tables[0]).not.toHaveProperty("measurement_period");
+    }
+  });
   it("明确percent或ratio编码仍使用服务端展示值，不自行换算", () => {
     const source = evidence(); source.metric_descriptors = [{code: "M1", unit: "元"}, {code: "M2", unit: "%", value_encoding: "ratio"}];
     expect(view(source).tables.flatMap(table => table.rows)).toContainEqual(["e1.v2", "A", "原始值0.987654321"]);

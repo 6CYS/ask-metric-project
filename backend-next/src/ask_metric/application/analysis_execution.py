@@ -81,9 +81,9 @@ class AnalysisRequest(BaseModel):
     def validate_range(self):
         latest = self.date_selection in {"latest_snapshot", "latest_common"}
         if self.date_selection == "latest_common" and any(
-            step.method != "observe" for step in self.plan.steps
+            step.method not in {"observe", "ranking", "filter"} for step in self.plan.steps
         ):
-            raise ValueError("最近共同统计日仅用于查询各指标同日取值")
+            raise ValueError("最近共同统计日支持同日取值、排名和筛选")
         if not latest and (not self.start or not self.end):
             raise ValueError("明确日期或期间必须提供起止日")
         if self.start and self.end and self.start > self.end:
@@ -880,7 +880,9 @@ class GeneralAnalysisService:
             ),
         }
         payload, today = context["payload"], context["today"]
-        if step.ranking_scope_step:
+        missing_common_day = (payload.date_selection == "latest_common"
+                              and context["common_day"] is None)
+        if step.ranking_scope_step and not missing_common_day:
             parent = next(p for p in payload.plan.steps if p.id == step.ranking_scope_step)
             return self._filter_rank_members(context, step, parent, result)
         result["gaps"].extend(context["state"].get("step_gaps", {}).get(step.id, []))
@@ -890,7 +892,7 @@ class GeneralAnalysisService:
             result["gaps"].append(
                 "指标扩展语义配置暂不可用，取值依据正式指标目录，涉及扩展口径的结论须另行核对。"
             )
-        if payload.date_selection == "latest_common" and context["common_day"] is None:
+        if missing_common_day:
             result["gaps"].extend(context["state"]["common_selection"]["gaps"])
             result["inquiry_issues"].extend(context["state"]["common_selection"]["inquiry_issues"])
             return result

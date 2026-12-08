@@ -15,7 +15,7 @@ export type AnswerStreamData =
   | { call_seq: number; reason: AnswerResetReason };
 
 /** 普通正文可按完整句子交付；Markdown 块仍等待空行或同级列表下一项。 */
-export function completeAnswerPrefix(source: string, ended: boolean): string {
+export function completeAnswerPrefix(source: string, ended: boolean, waitForCitation = false): string {
   const text = normalizeReportParagraphs(source);
   let fence: { character: string; length: number } | undefined;
   let listIndent: number | undefined;
@@ -55,7 +55,7 @@ export function completeAnswerPrefix(source: string, ended: boolean): string {
     // 块类型检测忽略引用内的协议分隔符；句界扫描仍读取原文中的完整引用。
     const structure = tail.replace(/\{\{[^{}]+\}\}/gu, "").replace(/\{\{[^{}]*$/u, "");
     if (!/^(?: {4}|\t| {0,3}(?:#{1,6}(?:[ \t]|$)|>|(?:=+|-+)[ \t]*$))|\|/mu.test(structure)) {
-      boundary = start + completeSentenceBoundary(tail);
+      boundary = start + completeSentenceBoundary(tail, waitForCitation);
     }
   }
   const prefix = text.slice(0, ended && !fence ? text.length : boundary).trimEnd();
@@ -218,7 +218,7 @@ export class AnswerStreamProjector {
 
   private acceptBody(body: string, ended: boolean, automaticCharts: boolean, form: AnswerPreviewForm): void {
     const compiledReport = form === "report";
-    const prefix = completeAnswerPrefix(body, ended || compiledReport);
+    const prefix = completeAnswerPrefix(body, ended || compiledReport, true);
     if (
       this.pending &&
       !prefix.startsWith(this.pending) &&

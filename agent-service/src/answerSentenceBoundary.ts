@@ -73,9 +73,9 @@ function balancedEnd(text: string, start: number, open: string, close: string): 
 }
 
 /** 只选择格式已闭合的句界；不解释业务语义，也不代替报告核验。 */
-export function completeSentenceBoundary(text: string): number {
+export function completeSentenceBoundary(text: string, waitForCitation = false): number {
   const stack: InlineFrame[] = [];
-  let boundary = 0,
+  let boundary = 0, lastReferenceEnd = 0,
     sentenceEnded = false;
   for (let index = 0; index < text.length;) {
     const character = text[index]!;
@@ -88,7 +88,15 @@ export function completeSentenceBoundary(text: string): number {
     if (text.startsWith("{{", index)) {
       const end = text.indexOf("}}", index + 2);
       if (end < 0) break;
+      // 句号后的出处归前句；只有完整闭合的出处才能连同前文送去核验。
+      const trailingCitation = sentenceEnded && !stack.length &&
+        text.slice(index + 2, end).replaceAll("\\|", "|").split("|").includes("cite");
       index = end + 2;
+      lastReferenceEnd = index;
+      if (trailingCitation) {
+        boundary = index;
+        continue;
+      }
       sentenceEnded = false;
       continue;
     }
@@ -157,7 +165,11 @@ export function completeSentenceBoundary(text: string): number {
       if (!/\s/u.test(character)) sentenceEnded = /[。！？]/u.test(character);
       index += 1;
     }
-    if (sentenceEnded && !stack.length) boundary = index;
+    if (sentenceEnded && !stack.length) {
+      // 无引用的句号可能先于本句的出处到达。见到下一句、完整出处或段落边界即可释放。
+      if (!waitForCitation || lastReferenceEnd > boundary || !/^\s*(?:\{|\{\{[^{}]*\}?)?$/u.test(text.slice(index)))
+        boundary = index;
+    }
   }
   return boundary;
 }

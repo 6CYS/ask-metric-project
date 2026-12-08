@@ -120,7 +120,7 @@ def report(
 
 @pytest.mark.parametrize("body", [
     "存款余额保持增长，较上月多{{total_mom}}。",
-    "从总量看存款在增长{{total_mom|cite}}，个人存款占有较大份额，余额为{{personal}}。",
+    "从总量看存款变化为{{total_mom}}，个人存款余额为{{personal}}。",
     "存款增长的原因需要继续核实，现有比较结果为{{total_mom}}。",
 ])
 def test_natural_business_narrative_does_not_require_fixed_direction_grammar(body):
@@ -454,10 +454,11 @@ def test_natural_narrative_still_rejects_unknown_references(body):
     assert caught.value.code == "ANALYSIS_REPORT_REFERENCE"
 
 
-def test_interpretation_cites_finding_without_reproducing_fixed_sentence():
+def test_cited_comparison_judgment_and_displayed_balance_retain_their_evidence():
     finding = evidence()["verified_findings"]["items"][0]["ref"]
     result = report("存款较上月有所增长{{" + finding + "|cite}}，当前余额为{{total}}。")
-    assert result["report"]["summary"] == "存款较上月有所增长，当前余额为100元。"
+    assert "各项存款余额较上月增加" in result["report"]["summary"]
+    assert "100元" in result["report"]["summary"] and "3元" not in result["report"]["summary"]
     assert set(result["report"]["body_evidence"][0]["evidence_refs"]) >= {
         finding, "total_mom", "total",
     }

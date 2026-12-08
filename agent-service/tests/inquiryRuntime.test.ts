@@ -22,18 +22,23 @@ describe("正文交付通道提示", () => {
   it("默认及关闭流式时保留自然 assistant 正文契约", () => {
     const prompt = inquirySystemPrompt("2026-10-28");
     expect(prompt).toBe(inquirySystemPrompt("2026-10-28", false, false));
-    expect(prompt).toContain("直接写正常assistant正文，不把全文封装成工具参数");
+    expect(prompt).toContain("普通取值和比较直接写正常assistant正文");
+    expect(prompt).toContain("要求解释原因或贡献时用diagnosis");
   });
 
   it.each([false, true])(
-    "流式开启后正文明确进入工具 body，目标协议开关仍独立：%s",
+    "流式开启后按任务选择正文字段，目标协议开关仍独立：%s",
     (targetContext) => {
       const prompt = inquirySystemPrompt("2026-10-28", targetContext, true);
-      expect(prompt).toContain("直接调用analysis_answer，将最终业务正文放入body");
+      expect(prompt).toContain("普通取值和比较用body");
+      expect(prompt).toContain("要求解释原因或贡献时用diagnosis");
+      expect(prompt).toContain("report_layout");
       expect(prompt).toContain("charts");
       expect(prompt).not.toContain("不把全文封装成工具参数");
       expect(prompt.includes("普通问数参考资料中的current_target")).toBe(targetContext);
-      expect(prompt).toContain("问候、口径澄清和通用解释可用respond_without_business_action");
+      expect(prompt).toContain("才用respond_without_business_action的greeting");
+      expect(prompt).toContain("respond_without_business_action的clarification");
+      expect(prompt).toContain("用business_explanation和answer");
     },
   );
 });

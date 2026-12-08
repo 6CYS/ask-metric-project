@@ -186,6 +186,29 @@ describe("结构化报告流式编译", () => {
 });
 
 describe("回答完整片段", () => {
+  it("前句已有依据时也等待下一句的尾随出处，避免提前发出相反方向", async () => {
+    const send = vi.fn();
+    const render = vi.fn((body: string) => Promise.resolve(body));
+    const projector = new AnswerStreamProjector(send, render);
+    const verified = "余额为{{e1.v1}}。";
+    const next = "净收入同比增长。";
+    for (const body of [verified, verified + next, verified + next + "{{e1.v2|cit"]) {
+      projector.onWatchEvent(draft(body), mode);
+      await tick();
+    }
+    expect(render.mock.calls.map(([body]) => body)).toEqual([verified]);
+    projector.onWatchEvent(draft(verified + next + "{{e1.v2|cite}}"), mode);
+    await tick();
+    expect(render.mock.calls.at(-1)?.[0]).toBe(verified + next + "{{e1.v2|cite}}");
+    projector.close();
+  });
+
+  it("句末出处一闭合即交给核验，无须等下一句或工具调用结束", () => {
+    const sentence = "净收入较同期增长。";
+    expect(completeAnswerPrefix(sentence + "{{e1.v1|cit", false)).toBe(sentence);
+    expect(completeAnswerPrefix(sentence + "{{e1.v1|cite}}后续", false)).toBe(sentence + "{{e1.v1|cite}}");
+  });
+
   it("普通句子不等空行，末尾分片引用仍等待，最终正文不用补空行", () => {
     expect(completeAnswerPrefix("余额{{e1.v1}}。\n\n结构{{e1.", false)).toBe("余额{{e1.v1}}。");
     expect(completeAnswerPrefix("余额{{e1.v1}}。", false)).toBe("余额{{e1.v1}}。");
@@ -791,7 +814,7 @@ describe("图文原子预览事件", () => {
       text: "余额已确认。",
       charts,
     });
-    projector.onWatchEvent(draft("余额{{a}}和{{b}}。\n\n说明。"), mode);
+    projector.onWatchEvent(draft("余额{{a}}和{{b}}。\n\n说明。", true), mode);
     await tick();
     expect(send).toHaveBeenLastCalledWith("answer_delta", {
       call_seq: 1,
@@ -809,7 +832,7 @@ describe("图文原子预览事件", () => {
     const projector = new AnswerStreamProjector(send, render);
     projector.onWatchEvent(draft("余额{{a}}和{{b}}。"), mode);
     await tick();
-    projector.onWatchEvent(draft("余额{{a}}和{{b}}。\n\n说明。"), mode);
+    projector.onWatchEvent(draft("余额{{a}}和{{b}}。\n\n说明。", true), mode);
     await tick();
     expect(send).toHaveBeenCalledTimes(1);
     projector.retry(1);
@@ -835,7 +858,7 @@ describe("图文原子预览事件", () => {
     projector.onWatchEvent(draft("余额{{a}}和{{b}}。"), mode);
     await tick();
     expect(send).toHaveBeenCalledOnce();
-    projector.onWatchEvent(draft("余额{{a}}和{{b}}。\n\n说明。"), mode);
+    projector.onWatchEvent(draft("余额{{a}}和{{b}}。\n\n说明。", true), mode);
     await tick();
     expect(send).toHaveBeenLastCalledWith("answer_reset", { call_seq: 1, reason: "error" });
     projector.close();

@@ -126,7 +126,11 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
     const date = text(atom.date), hint = record(metric.analysis_hint) ? metric.analysis_hint : {};
     const basis = atom.comparison ?? hint.comparison ?? metric.value_basis;
     const role = atom.comparison_role ?? hint.comparison_role;
+    const undocumentedPeriod = atom.type === "fact" && metric.value_basis === "当日数"
+      && metric.semantic_status === "catalog_only" && !metric.quantity_kind
+      && !text(metric.description).trim() && !text(metric.explanation).trim();
     const header = {metric_code: metricCode, metric_name: text(atom.metric_name) || text(metric.name), date, unit,
+      ...(undocumentedPeriod ? {measurement_period: "unconfirmed"} : {}),
       ...pick(metric, ["source_metric_code", "base_name", "description", "explanation", "quantity_kind", "frequency",
         "semantic_source", "semantic_status", "limitations", "value_policy", "source_value_encoding"]),
       ...(basis !== undefined ? {basis} : {}), ...(role !== undefined ? {comparison_role: role} : {}),
@@ -170,6 +174,10 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
     (rankingOrder.get(left[0] ?? "") ?? Number.MAX_SAFE_INTEGER) - (rankingOrder.get(right[0] ?? "") ?? Number.MAX_SAFE_INTEGER));
   // 执行完成只属于这次查询，不能将局部取数成功表述为整道业务问题已得到证明。
   const queryExecution = pick(evidence, ["complete", "requirement_dispositions"]);
+  if (evidence.execution_mode === "inquiry" && Array.isArray(evidence.requirement_dispositions)) {
+    queryExecution.requirement_dispositions = rows(evidence.requirement_dispositions).map(item =>
+      item.status === "completed" ? {...pick(item, ["id", "step_ids"]), status: "steps_completed"} : item);
+  }
   if (Array.isArray(evidence.coverage_checks)) queryExecution.coverage_checks = executionTables(rows(evidence.coverage_checks).map(check => ({
     ...pick(check, ["scope", "date_count", "earliest", "latest", "dates", "has_more", "gaps", "request"]),
     ...(record(check.request) ? {request: pick(check.request, ["dimension", "metric_codes", "org_codes", "start", "end", "match", "page", "page_size"])} : {}),
@@ -183,6 +191,8 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
   // 后续指标是目录入口而非已查询数值；仅发送本回执注册过的短引用描述。
   const followupMetrics = rows(evidence.candidate_map).filter(metric => followupCodes.has(text(metric.code)));
   const recovery = [...new Set([...missing.values()].map(metric => unavailableRecovery(metric.reason, metric.data_status)))];
+  if ([...tables.values()].some(table => table.measurement_period === "unconfirmed"))
+    recovery.push("measurement_period=unconfirmed 表示只核实了报表日和指标值，是否为期间累计尚未确认。普通查值可直接回答；报表所属季度可按日期确定。回答期间发生额须有覆盖该期间的正式指标，或用起算口径一致的累计值减去该期间开始前的期末基数。缺少依据时说明所问期间的金额无法确定。");
   if (evidence.row_count === 0 && numericAtoms.length === 0) {
     const commonGaps = commonDateGapRefs(evidence);
     if (commonGaps.size) {
@@ -249,8 +259,21 @@ function projectEvidence(value: unknown, full: unknown): unknown {
   return inquiryEvidenceView(source, ref);
 }
 
+type ToolSchemas = readonly {name: string; parameters: unknown}[];
+
+/** SDK 的顶层多余属性错误不带字段名，只用已声明的字段路径说明错位，不回显参数值。 */
+function misplacedPaths(args: Row, schema: unknown): string[] {
+  if (!record(schema) || schema.additionalProperties !== false || !record(schema.properties)) return [];
+  const properties = schema.properties;
+  return Object.entries(properties).flatMap(([name, child]) => {
+    if (!record(child) || !record(child.properties)) return [];
+    return Object.keys(child.properties).filter(key => Object.hasOwn(args, key) && !Object.hasOwn(properties, key))
+      .map(key => `${name}.${key}`);
+  });
+}
+
 /** 仅压缩 SDK 明确未执行的参数错误，保留字段约束；原会话仍保存完整参数用于诊断。 */
-function validationFailures(messages: readonly AgentMessage[]) {
+function validationFailures(messages: readonly AgentMessage[], tools: ToolSchemas) {
   const calls = new Map<string, {name: string; arguments: Record<string, unknown>}>();
   const failures = new Map<string, string>();
   for (const message of messages) {
@@ -264,15 +287,19 @@ function validationFailures(messages: readonly AgentMessage[]) {
     if (!call || call.name !== message.toolName || !body.startsWith(`Validation failed for tool "${call.name}":\n`)) continue;
     // 与当前锁定的 SDK 回显格式及参数严格对应，不把业务错误或任意文本当作 schema 失败。
     const echo = `\n\nReceived arguments:\n${JSON.stringify(call.arguments, null, 2)}`;
-    if (body.endsWith(echo)) failures.set(message.toolCallId,
-      `${body.slice(0, -echo.length)}\n该调用未执行，失败参数已从发送副本移除。请按原问题及工具定义修正参数。`);
+    if (!body.endsWith(echo)) continue;
+    const error = body.slice(0, -echo.length);
+    const paths = error.includes("\n  - root: must not have additional properties")
+      ? misplacedPaths(call.arguments, tools.find(tool => tool.name === call.name)?.parameters) : [];
+    const hint = paths.length ? ` 错放在顶层的字段请核对路径：${paths.join("、")}。` : "";
+    failures.set(message.toolCallId, `${error}\n该调用未执行，失败参数已从发送副本移除。请按原问题及工具定义修正参数。${hint}`);
   }
   return failures;
 }
 
 /** 历史只沿用每条回执签发时的别名，不以本轮证据顺序重新编号。宿主先筛选可访问历史。 */
-export function projectInquiryMessages(messages: readonly AgentMessage[]): AgentMessage[] {
-  const failures = validationFailures(messages);
+export function projectInquiryMessages(messages: readonly AgentMessage[], tools: ToolSchemas = []): AgentMessage[] {
+  const failures = validationFailures(messages, tools);
   return messages.map(message => {
     if (message.role === "assistant" && message.content.some(block => block.type === "toolCall" && failures.has(block.id)))
       return {...message, content: message.content.map(block => block.type === "toolCall" && failures.has(block.id)

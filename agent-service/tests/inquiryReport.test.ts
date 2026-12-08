@@ -293,6 +293,29 @@ describe("报告收尾复用主目标实际执行覆盖", () => {
     return test;
   }
 
+  it("本轮已明确追问原因时，普通正文在预览和交付时都使用已有归因处理", async () => {
+    const query = queryReceipt(["A", "B"]);
+    query.message.details = {
+      ...query.evidence,
+      inquiry_target_snapshot: {
+        ...target, sourceQuestion: "两家利润同比如何，为什么下降？",
+      },
+      inquiry_attribution_request: "为什么下降",
+    };
+    const test = withQueries([query]);
+    const body = "甲行净利润较同期{{e1.v1|change}}。";
+    test.analysisReport.mockResolvedValueOnce({
+      kind: "analysis_report_preview", status: "succeeded", preview_text: answer,
+    });
+    await createInquiryReportPreview()(body, test.request, undefined, false);
+    await executeInquiryReport({body}, test.request);
+    expect(test.analysisReport).toHaveBeenCalledTimes(2);
+    for (const [payload] of test.analysisReport.mock.calls) {
+      expect(payload).toMatchObject({presentation: {profile: "diagnostic"}, value_refs: [query.evidence.run_ref + ".f1"]});
+    }
+    expect(test.analysisExecute).not.toHaveBeenCalled();
+  });
+
   it.each([
     { label: "只查甲行", queries: [queryReceipt(["A"])], missing: ["B"] },
     { label: "查错期间", queries: [queryReceipt(["A", "B"], "2026-07-31")], missing: ["A", "B"] },
@@ -2196,10 +2219,11 @@ describe("普通取值按逐项格式交付", () => {
     expect(await preview(heading + "同比原值为{{e1.v1}}。", test.request, undefined, false)).toBe("已核验的原值。");
     expect(test.analysisReport.mock.calls[0]![0]).toMatchObject({value_refs: ["run-1.f1"]});
 
-    // 混合普通取值在首个引用到达前仍可展示正常前言。
+    // 增加有效金额也不能为草稿中的比例方向提供依据。
     receipt.metric_descriptors.push({...receipt.metric_descriptors[0]!, code: "A", value_basis: "当日数"});
     receipt.evidence_items[1]!.metric_code = "A";
-    expect(await preview(heading, test.request, undefined, false)).toBe("已核验的原值。");
+    expect(await preview(heading, test.request, undefined, false)).toBeNull();
+    expect(test.analysisReport).toHaveBeenCalledOnce();
   });
 
   it("服务端要求重读完整正文时，后续普通问数前缀不单独核验追加段落", async () => {

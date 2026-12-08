@@ -14,6 +14,7 @@ import { hasInputEvidence } from "../../business-context/inputEvidence.js";
 import { currentTurnMessages } from "../../tools/turnContract.js";
 import type { SelectedReportPlan } from "../reportFormat.js";
 import {
+  attributionRequestSchema,
   currentInquiryTarget,
   inquiryDateCalendarSchema,
   readInquiryTargetSnapshot,
@@ -130,9 +131,10 @@ export function createTopicQueryTool(
         minLength: 1,
         maxLength: 200,
         description:
-          "近期=latest；明确年月日、月份或季度原样填写时间短语（如‘今年三季度’），由服务端解析，不把季度改成季末某一天；追问未改期间=inherit。不得将明确日期替换为latest。",
+          "近期=latest；明确年月日、月份或季度原样填写时间短语（如‘今年三季度’），由服务端解析，不把季度改成季末某一天；固定期间未变用inherit；追问同一统计日填上轮已核验的实际日，继续取最新用latest。不得将明确日期替换为latest。",
       }),
       date_calendar: Type.Optional(inquiryDateCalendarSchema),
+      attribution_request: attributionRequestSchema,
     },
     { additionalProperties: false },
   );
@@ -156,6 +158,7 @@ export function createTopicQueryTool(
         scope_source?: string;
         date: string;
         date_calendar?: DateModelValue;
+        attribution_request?: string;
       };
       if (request.inquiryAdmission)
         return declined(
@@ -497,7 +500,7 @@ export function createTopicQueryTool(
           }
         : {};
       const targetTime =
-        request.inquiryTargetContext?.time_contract === 2
+        request.inquiryTargetContext?.time_contract !== undefined
           ? date
             ? {
                 time: {
@@ -520,21 +523,21 @@ export function createTopicQueryTool(
         ...(allBanks ? { position: "bottom", top_n: 100 } : {}),
         ...(request.inquiryTargetContext && !current
           ? {
-              target_change:
-                baseline && (inheritOrgs || input.date === "inherit")
+              target_change: {
+                ...(baseline && (inheritOrgs || input.date === "inherit")
                   ? {
                       mode: "update",
                       base_ref: baseline.ref,
-                      topic: topic.name,
                       ...(inheritOrgs ? {} : { organizations: { mode: "replace", ...selection } }),
-                      ...targetTime,
                     }
                   : {
                       mode: "new",
-                      topic: topic.name,
                       organizations: { mode: "replace", ...selection },
-                      ...targetTime,
-                    },
+                    }),
+                topic: topic.name,
+                ...targetTime,
+                ...(input.attribution_request ? { attribution_request: input.attribution_request } : {}),
+              },
             }
           : {}),
       };

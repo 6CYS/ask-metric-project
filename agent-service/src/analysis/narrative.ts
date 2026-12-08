@@ -66,7 +66,7 @@ export function parseNarrativeReference(value: string) {
   if (!ref) throw new NarrativeReferenceError("引用缺少事实编号。");
   const coordinates: Record<string, string> = {};
   let citation = false;
-  let comparison: "change" | "signed" | "higher_count" | "lower_count" | "equal_count" | undefined;
+  let comparison: "change" | "direction" | "signed" | "higher_count" | "lower_count" | "equal_count" | undefined;
   let format: "money" | "count" | "ranking" | "ratio" | "number" | "raw" | undefined;
   let unit: "个" | "户" | "人" | "笔" | "家" | "张" | "台" | "次" | "天" | undefined;
   for (const field of fields) {
@@ -75,7 +75,7 @@ export function parseNarrativeReference(value: string) {
       comparison = field;
       continue;
     }
-    if ((field === "change" || field === "signed") && !comparison && !citation) {
+    if ((field === "change" || field === "direction" || field === "signed") && !comparison && !citation) {
       comparison = field;
       continue;
     }
@@ -101,7 +101,7 @@ export function parseNarrativeReference(value: string) {
       coordinates[key] !== undefined
     )
       throw new NarrativeReferenceError(
-        "数字引用使用{{ref}}或{{ref|format=money/count/ranking/ratio/number/raw}}；比较可用change展示方向与幅度、signed展示带符号值，已写数值用cite关联依据。",
+        "数字引用使用{{ref}}或{{ref|format=money/count/ranking/ratio/number/raw}}；比较可用direction只展示方向、change展示方向与幅度、signed展示带符号值，已写数值用cite关联依据。",
       );
     coordinates[key] = content;
   }
@@ -148,6 +148,7 @@ export function narrativeParagraphEvidence(text: string) {
 export function verifiedNarrativeRefs(
   report: unknown,
   originalRefs: readonly string[] = [],
+  useChartRefs = false,
 ): string[] | undefined {
   if (!report || typeof report !== "object" || !("body_evidence" in report)) return;
   if (!Array.isArray(report.body_evidence)) return [];
@@ -159,9 +160,12 @@ export function verifiedNarrativeRefs(
       !Array.isArray(paragraph.evidence_refs)
     )
       return [];
-    return paragraph.evidence_refs.filter(
+    const verified = paragraph.evidence_refs.filter(
       (ref: unknown): ref is string => typeof ref === "string" && !!ref,
     );
+    if (!useChartRefs || !("chart_refs" in paragraph)) return verified;
+    const selected = paragraph.chart_refs;
+    return Array.isArray(selected) ? verified.filter(ref => selected.includes(ref)) : [];
   });
   const verified = new Set(refs);
   return [...new Set([...originalRefs.filter((ref) => verified.has(ref)), ...refs])];

@@ -11,7 +11,7 @@ PERIODS = {"mom": "较上月", "yoy": "较同期", "ytd": "较年初"}
 BOUNDARY = "判断仅覆盖所引机构、观测日与比较基期；不证明连续趋势、业务因果、监管达标或经营好坏。"
 
 
-def _sign(value):
+def comparison_direction(value):
     return "增加" if value > 0 else "减少" if value < 0 else "持平"
 
 
@@ -53,9 +53,9 @@ def _compile(evidence, measures, peer_groups=()):
     # 不同比较基期出现反向，是判断需要限定的证据，不能描述为时间上的转折或加速。
     for periods in groups.values():
         ordered = [periods[p] for p in PERIODS if p in periods]
-        if len({_sign(Decimal(item["value"])) for item in ordered}) > 1:
+        if len({comparison_direction(Decimal(item["value"])) for item in ordered}) > 1:
             text = "、".join(
-                f"{PERIODS[item['period']]}{_sign(Decimal(item['value']))}" for item in ordered
+                f"{PERIODS[item['period']]}{comparison_direction(Decimal(item['value']))}" for item in ordered
             )
             add(
                 "baseline_divergence",
@@ -103,7 +103,7 @@ def _compile(evidence, measures, peer_groups=()):
     for periods in groups.values():
         items = [periods[p] for p in PERIODS if p in periods]
         text = "；".join(
-            f"{PERIODS[item['period']]}{_sign(Decimal(item['value']))}" for item in items
+            f"{PERIODS[item['period']]}{comparison_direction(Decimal(item['value']))}" for item in items
         )
         add("comparison_direction", f"{items[0]['label']}{text}。", items)
 
@@ -200,6 +200,11 @@ def analysis_comparison(atom, metric):
     return (period, role) if period in PERIODS and role in {"difference", "rate"} else None
 
 
+def comparison_label(metric):
+    """从正式指标名移除已定义的比较后缀，使判断与单项比较采用同一名称。"""
+    return re.sub(r"(?:较上月|较同期|较年初)(?:增幅)?$", "", metric.get("name", ""))
+
+
 def attach_analysis_findings(evidence):
     descriptors = {item["code"]: item for item in evidence["metric_descriptors"]}
     measures = []
@@ -208,12 +213,11 @@ def attach_analysis_findings(evidence):
             continue
         metric = descriptors.get(atom.get("metric_code"), {})
         hint = metric.get("analysis_hint") or {}
-        label = metric.get("name", "")
         comparison = analysis_comparison(atom, metric)
         if comparison is None:
             continue
         period, role = comparison
-        label = re.sub(r"(?:较上月|较同期|较年初)(?:增幅)?$", "", label)
+        label = comparison_label(metric)
         measures.append(
             {
                 **atom,

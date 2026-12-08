@@ -30,7 +30,7 @@ import { buildInquiryChart, inquiryCharts } from "./chartTool.js";
 import { currentTurnMessages } from "../tools/turnContract.js";
 import { isInquiryCalculation, type InquiryCalculation } from "./calculationTool.js";
 import type { TimeAlternative } from "../business-context/types.js";
-import { currentInquiryTarget, inquirySourceContext, inquiryTargetCoverage } from "./target.js";
+import { currentInquiryAttributionRequest, currentInquiryTarget, inquirySourceContext, inquiryTargetCoverage } from "./target.js";
 import { commonDateGapRefs } from "./view.js";
 import { compileReportBody, selectedReportPlan, structuredReportSchema } from "./reportFormat.js";
 
@@ -46,7 +46,7 @@ const parameters = Type.Object(
         // 旧正文传输边界保持兼容；模板附表另有独立预算。
         maxLength: 24000,
         description:
-          "自然回答原问题。数值用受控引用：{{e1.v1|format=money}}金额（新查询原值默认元，正文统一转换为万元，最多2位），{{e1.v1|format=count|unit=户}}计数（支持个户人笔家张台次天），{{e1.v1|format=ranking}}名次，{{e1.v1|format=ratio}}比例，{{e1.v1|format=number}}其他或平均值。明确要来源原值时用{{e1.v1|format=raw}}保留全部精度。同指标格式一致；引用已含完整单位和口径说明，不再加元/%/第/名；不添加“约”，正文及补充说明都沿用万元，不另写亿元、万亿元等换算数值。比例由来源编码确定：percent最多2位，ratio原值不乘100最多4位，未知编码注明待确认且不加%；工具增幅按已确认百分数最多2位。旧数据库单位不使用，不能从大小猜源单位。格式化保留源精度，不代替业务计算。正文比较用{{e1.v1|change}}生成完整方向和幅度，或用{{e1.v1|signed}}展示有符号值；可与format组合。{{e1.v1|format=money|cite}}关联已写明且与确定展示一致的数值；优先占位符。机构、指标、日期按引用归属表述。先给结论，用关键数据说明；缺数如实说明，口径未确认的比例暂不用于分析。",
+          "自然回答原问题。数值用受控引用：{{e1.v1|format=money}}金额（新查询原值默认元，正文统一转换为万元，最多2位），{{e1.v1|format=count|unit=户}}计数（支持个户人笔家张台次天），{{e1.v1|format=ranking}}名次，{{e1.v1|format=ratio}}比例，{{e1.v1|format=number}}其他或平均值。用户要求原值或指标定义明确原始金额单位待确认时，用{{e1.v1|format=raw}}保留全部精度。单位待确认时说明限制，不追加元或万元。同指标格式一致；引用已含完整单位和口径说明，不再加元/%/第/名；不添加“约”，正文及补充说明都沿用万元，不另写亿元、万亿元等换算数值。比例由来源编码确定：percent最多2位，ratio原值不乘100最多4位，未知编码注明待确认且不加%；工具增幅按已确认百分数最多2位。旧数据库单位不使用，不能从大小猜源单位。格式化保留源精度，不代替业务计算。只问升降时用正式比较事实{{e1.v1|direction}}说明方向；要幅度时用{{e1.v1|change}}生成完整方向和幅度，或用{{e1.v1|signed}}展示有符号值；可与format组合。{{e1.v1|format=money|cite}}关联已写明且与确定展示一致的数值；优先占位符。机构、指标、日期按引用归属表述。先给结论，用关键数据说明；缺数如实说明，口径未确认的比例暂不用于分析。",
       }),
     ),
     report: Type.Optional(structuredReportSchema),
@@ -364,10 +364,10 @@ async function prepareInquiryReport(
   } = selectReportSources(available, request.operationId, referenced);
   const historical = usable.filter((item) => contextRefs.includes(item.evidence.run_ref));
   const reuseOnly = historical.length === usable.length;
-  if (reuseOnly && !refs.length && !gapRefs.length)
+  if (!refs.length && ((reuseOnly && !gapRefs.length) || (preview && !options.compiledReport)))
     throw new BackendApiError(
       422,
-      "请用正文中的真实引用明确本次追问关注的指标；数字使用{{e1.v1}}，已写数值紧随{{e1.v1|cite}}关联依据。",
+      "请用正文中的真实引用明确本次关注的指标；数字使用{{e1.v1}}，已写数值紧随{{e1.v1|cite}}关联依据。",
       "ANALYSIS_REPORT_REFERENCE",
       { reason: "missing_body_reference" },
     );
@@ -378,16 +378,30 @@ async function prepareInquiryReport(
     date: string;
   }> = [];
   const valueFormats: Array<{ref: string; kind: string; unit?: string}> = [];
+  const fallbackTokens = new Set<string>();
+  let hasDirection = false;
+  let hasCitation = false;
   let usesAnalysisModifier = false;
   const summary = narrative.summary.replace(/\{\{([^{}]+)\}\}/gu, (_full, value: string) => {
     const { ref, citation, binding, format, comparison } = parseNarrativeReference(value);
     // change 只展示正式差额的方向和幅度，原子、取数方法和格式仍按来源核验。
     if (comparison && comparison !== "signed" && comparison !== "change") usesAnalysisModifier = true;
-    if (binding) factBindings.push({ ...binding, ref: rawRef(ref) });
-    if (format && !valueFormats.some(item => item.ref === rawRef(ref)
-      && item.kind === format.kind && item.unit === format.unit)) valueFormats.push({ref: rawRef(ref), ...format});
+    const canonicalRef = rawRef(ref);
+    if (binding) factBindings.push({ ...binding, ref: canonicalRef });
+    if (format && !valueFormats.some(item => item.ref === canonicalRef
+      && item.kind === format.kind && item.unit === format.unit)) valueFormats.push({ref: canonicalRef, ...format});
     const modifier = citation ? "cite" : comparison;
-    return `{{${rawRef(ref)}${modifier ? "|" + modifier : ""}}}`;
+    const token = `{{${canonicalRef}${modifier ? "|" + modifier : ""}}}`;
+    if (fallback) {
+      const atom = known.get(canonicalRef);
+      if (!atom) return "〔引用不可核验〕";
+      fallbackTokens.add(token);
+      if (citation) hasCitation = true;
+      if (comparison === "direction" || (!modifier && "judgment_kind" in atom &&
+          (atom.judgment_kind === "comparison_direction" || atom.judgment_kind === "baseline_divergence")))
+        hasDirection = true;
+    }
+    return token;
   });
   const directObservation = !input.report && !reportPlan && !usesAnalysisModifier
     && !unknownDraftRefs.length && !selectedCalculations.length && refs.every(ref => {
@@ -402,18 +416,13 @@ async function prepareInquiryReport(
     metric.quantity_kind === "ratio" || metric.analysis_hint?.comparison_role === "rate" || metric.value_basis?.endsWith("增幅")
   );
   const rawFacts = new Map<string, Metric>();
-  // 无引用时 selectReportSources 仅保留本轮主查询。若能回答的取值全是待核实比例，
-  // 正文将由来源原值生成，先等待引用可以避免标题或方向先显示再被替换。
-  const unboundPreview = preview && !options.compiledReport && directObservation && !focusRefs.length && !calculations.length;
-  const pendingRatioFacts: boolean[] = [];
   for (const {evidence} of usable) {
     const metrics = new Map((evidence.metric_descriptors ?? []).map(metric => [metric.code, metric]));
     for (const atom of evidence.evidence_items ?? []) {
-      if (atom.type !== "fact" || (!unboundPreview && !referenced.has(atom.ref))) continue;
+      if (atom.type !== "fact" || !referenced.has(atom.ref)) continue;
       const metric = metrics.get(atom.metric_code ?? "");
       const raw = metric && (atom.value_policy ?? metric.value_policy) === "source_raw_v1";
-      if (unboundPreview && atom.value != null) pendingRatioFacts.push(Boolean(raw && unconfirmedRatio(metric)));
-      if (raw && referenced.has(atom.ref)) rawFacts.set(atom.ref, metric);
+      if (raw) rawFacts.set(atom.ref, metric);
     }
   }
   if (directObservation) {
@@ -426,9 +435,10 @@ async function prepareInquiryReport(
   }
   const formats = fallback ? valueFormats.filter(({kind, ref}) => rawFacts.has(ref)
     && (kind === "raw" || (kind === "ratio" && !rawFacts.get(ref)?.source_value_encoding))) : valueFormats;
-  const diagnostic = input.diagnosis !== undefined && !reportPlan;
-  if ((diagnostic && directObservation && !refs.length && !gapRefs.length) ||
-      (pendingRatioFacts.length && pendingRatioFacts.every(Boolean)))
+  const diagnostic = !reportPlan && !options.compiledReport && (
+    input.diagnosis !== undefined || Boolean(currentInquiryAttributionRequest(messages, request.operationId))
+  );
+  if (diagnostic && directObservation && !refs.length && !gapRefs.length)
     throw new BackendApiError(422, "请引用本轮已核验的观察值说明变化。", "ANALYSIS_REPORT_REFERENCE",
       {reason: "missing_body_reference"});
   const valueOnly = directObservation && (diagnostic || formats.some(format => format.kind === "raw" || format.kind === "ratio"));
@@ -516,7 +526,8 @@ async function prepareInquiryReport(
     run_refs: runRefs,
     context_run_refs: contextRefs,
     focus_refs: reuseOnly ? focusRefs : fallbackFocus,
-    summary,
+    // 旧 cite 可紧随手写金额。保留邻接关系供后端复核，恢复正文只从签发事实重建。
+    summary: !fallback || hasCitation ? summary : hasDirection ? [...fallbackTokens].join("\n") : "",
     fact_bindings: factBindings,
     explicit_comparison_values: true,
     ...(valueOnly ? {value_refs: refs} : {}),
@@ -556,7 +567,7 @@ async function prepareInquiryReport(
   };
 }
 
-type PreviewBodyEvidence = { paragraph: number; evidence_refs: string[] };
+type PreviewBodyEvidence = { paragraph: number; evidence_refs: string[]; chart_refs?: unknown };
 
 /** 流式参数未闭合时只编译已形成的字段，仍由原预览接口核验引用与权限。 */
 export async function compileInquiryReportDraft(
@@ -596,7 +607,8 @@ function previewBodyEvidence(value: unknown, text: string): PreviewBodyEvidence[
       !item.evidence_refs.every((ref: unknown): ref is string => typeof ref === "string" && !!ref)
     )
       return;
-    entries.push({ paragraph: index + 1, evidence_refs: item.evidence_refs });
+    entries.push({ paragraph: index + 1, evidence_refs: item.evidence_refs,
+      ...("chart_refs" in item ? {chart_refs: item.chart_refs} : {}) });
   }
   return entries;
 }
@@ -676,7 +688,7 @@ export function createInquiryReportPreview() {
             usable,
             undefined,
             request,
-            (verifiedNarrativeRefs(report, refs) ?? []).filter(
+            (verifiedNarrativeRefs(report, refs, true) ?? []).filter(
               (ref) => !calculationAtomRefs.has(ref),
             ),
             signal,
@@ -758,7 +770,7 @@ export async function executeInquiryReport(
     } = await prepareInquiryReport(input, request, { fallback, emptyDraftRun });
     let details = await request.backend.analysisReport(
       fallback
-        ? { ...payload, summary: "", sections: [], fact_bindings: [], fallback: true }
+        ? { ...payload, sections: [], fact_bindings: [], fallback: true }
         : payload,
       { signal },
     );
@@ -772,7 +784,7 @@ export async function executeInquiryReport(
       Array.isArray(details.report)
     )
       throw new Error("INVALID_ANALYSIS_REPORT");
-    const verifiedRefs = verifiedNarrativeRefs(details.report, refs) ?? [];
+    const verifiedRefs = verifiedNarrativeRefs(details.report, refs, automaticCharts) ?? [];
     const charts: BusinessReportChart[] = [];
     const chartNotices = new Set<string>();
     if (automaticCharts) {

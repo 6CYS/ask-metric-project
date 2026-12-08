@@ -286,13 +286,197 @@ def test_diagnostic_cannot_claim_a_cause_from_only_observed_amounts(with_formats
     assert "较同期减少14,703.5万元" in answer and "2026-07-31" in answer
     assert "无法确认具体原因" in answer
     if not fallback and with_formats:
+        diagnosis = {"profile": "diagnostic"}
         with pytest.raises(ApplicationError) as missing:
-            report("主因是投资收益减少。", source=source, preview=True)
+            report("主因是投资收益减少。", source=source, preview=True, presentation=diagnosis)
         assert missing.value.details["reason"] == "missing_body_reference"
-        preview = report(body, **options, preview=True)
+        preview = report(body, **options, preview=True, presentation=diagnosis)
         assert preview["requires_full_summary"] and "主因是" not in preview["preview_text"]
-        ordinary = report(body, **options)["public_answer"]
-        assert "主因是" not in ordinary and "减少-" not in ordinary and "无法确认具体原因" in ordinary
-        single = report("先看本行净收入金额{{total}}。", source=source,
-                        value_formats=[{"ref": "total", "kind": "money"}])["public_answer"]
-        assert "先看本行净收入金额" in single and "具体原因" not in single
+        money = [{"ref": "total", "kind": "money"}]
+        balance = "先看本行净收入金额{{total}}。"
+        single = report(balance, source=source, value_formats=money)["report"]["summary"]
+        assert single.startswith("先看本行净收入金额") and "投资收益" not in single
+        assert report(balance, source=source, value_formats=money, preview=True)["preview_text"] == single
+        unsupported = "投资收益下跌直接导致净收入为{{total}}。"
+        protected = report(unsupported, source=source, value_formats=money, presentation=diagnosis)
+        assert "直接导致" not in protected["report"]["summary"] and "无法确认具体原因" in protected["report"]["summary"]
+        # 草稿逐句到达。后到的比较事实可以补充当期值，不能改写或移动已播出的句子。
+        preview_text = ""
+        for sequence in (["total"], ["total", "personal_mom"], ["total", "personal_mom", "total_mom"]):
+            draft = "。".join("{{" + ref + "|signed}}" for ref in sequence) + "。"
+            selected = [{"ref": ref, "kind": "money"} for ref in sequence]
+            arguments = dict(source=source, value_refs=sequence, value_formats=selected, presentation=diagnosis)
+            text = report(draft, **arguments, preview=True)["preview_text"]
+            assert text.startswith(preview_text) and text
+            preview_text = text
+        assert report(draft, **arguments)["report"]["summary"].startswith(preview_text)
+        delta = "同比变化{{total_mom|change}}。"
+        delta_format = [{"ref": "total_mom", "kind": "money"}]
+        final_delta = report(delta, source=source, value_formats=delta_format)["report"]["summary"]
+        assert final_delta == "同比变化减少14,703.5万元。"
+        assert report(delta, source=source, value_formats=delta_format, preview=True)["preview_text"] == final_delta
+
+
+def test_single_observation_date_is_displayed_consistently_in_preview_and_final():
+    text = "截至2026-08-27，余额为{{total}}。"
+    final = report(text)["report"]["summary"]
+    assert final == "余额为100元。"
+    assert report(text, preview=True)["preview_text"] == final
+
+
+@pytest.mark.parametrize(("value", "encoding", "role", "expected"), [
+    ("-0.0043763095", "ratio", "difference", "较同期下降（比值-0.0044）"),
+    ("0.0043763095", "ratio", "difference", "较同期上升（比值0.0044）"),
+    ("0", "ratio", "difference", "较同期持平（比值0）"),
+    ("-0.0043763095", None, "difference", "较同期为原值-0.0043763095，比例口径待确认"),
+    ("-0.0043763095", "ratio", None, "较同期为比值-0.0044"),
+])
+def test_observed_ratio_difference_preserves_source_scale_and_verified_direction(value, encoding, role, expected):
+    source = evidence(value)
+    metric = next(item for item in source["metric_descriptors"] if item["code"] == "total_mom")
+    metric.update(name="不良贷款比率较同期", value_policy="source_raw_v1", source_value_encoding=encoding,
+                  base_name="不良贷款比率", value_basis="较同期", analysis_hint={"comparison": "yoy", "comparison_role": role})
+    atom = next(item for item in source["evidence_items"] if item["ref"] == "total_mom")
+    atom.update(value_policy="source_raw_v1", display=value, metric_name=metric["name"])
+    result = report("{{total_mom|signed}}。", source=source, value_refs=["total_mom"],
+                    value_formats=[{"ref": "total_mom", "kind": "ratio"}], presentation={"profile": "diagnostic"})
+    assert "不良贷款比率" + expected in result["report"]["summary"]
+    assert result["report"]["body_evidence"][0]["evidence_refs"] == ["total_mom"]
+
+
+@pytest.mark.parametrize(("value", "direction"), [("-31", "减少"), ("0", "持平"), ("0.0000003", "增加")])
+def test_direction_only_uses_the_signed_fact_and_selected_baseline(value, direction):
+    source = evidence(value, "91")
+    body = "各项存款余额较上月{{total_mom|direction}}。"
+    final = report(body, source=source)["report"]
+    assert direction in final["summary"] and "元" not in final["summary"]
+    assert final["body_evidence"][0]["evidence_refs"] == ["total_mom"]
+    assert report(body, source=source, preview=True)["preview_text"] == final["summary"]
+    recovered = report("{{total_mom|direction}}", source=source, fallback=True, focus_refs=["total_mom"])
+    assert "各项存款余额较上月" + direction in recovered["report"]["summary"]
+    assert "元" not in recovered["report"]["summary"]
+
+
+def test_a_balance_cannot_supply_a_comparison_direction():
+    with pytest.raises(ApplicationError) as error:
+        report("各项存款{{total|direction}}。")
+    assert error.value.code == "ANALYSIS_REPORT_NUMBER"
+
+
+@pytest.mark.parametrize("punctuation", ["", "。"])
+@pytest.mark.parametrize("use_judgment", [True, False])
+def test_a_citation_to_a_comparison_cannot_certify_a_contradiction_or_cause(use_judgment, punctuation):
+    source = evidence("-31", "91")
+    source["execution_mode"] = "inquiry"
+    ref = source["verified_findings"]["items"][0]["ref"] if use_judgment else "total_mom"
+    summary = "先看已核实的期末余额{{total}}。\n\n清收直接导致各项存款较上月增加" + punctuation + "{{" + ref + "|cite}}。"
+    answer = report(summary, source=source)["report"]
+    assert answer["summary"].startswith("先看已核实的期末余额100元。")
+    assert "各项存款余额较上月减少" in answer["summary"]
+    assert all(word not in answer["summary"] for word in ["直接导致", "增加", "31元", "个人存款"])
+    assert "total_mom" in answer["body_evidence"][1]["evidence_refs"]
+
+
+def test_diagnostic_direction_only_does_not_reinsert_the_amount():
+    source = evidence("-31", "91")
+    source["execution_mode"] = "inquiry"
+    options = dict(source=source, presentation={"profile": "diagnostic"}, value_refs=["total_mom"])
+    draft = "清收直接导致存款{{total_mom|direction}}。"
+    answer = report(draft, **options)["report"]["summary"]
+    assert "较上月减少" in answer and "无法确认具体原因" in answer
+    assert "直接导致" not in answer and "31元" not in answer
+
+
+def test_chart_values_require_displayed_numbers_bound_to_their_facts():
+    summary = "范围见来源{{total|cite}}，当前个人存款60元{{personal|cite}}。"
+    result = report(summary)
+    assert result["report"]["body_evidence"][0]["chart_refs"] == ["personal"]
+
+
+def test_diagnostic_with_verified_direction_and_no_value_refs_only_delivers_observations():
+    source = evidence("-31")
+    finding = source["verified_findings"]["items"][0]["ref"]
+    body = "结论是清收直接导致变化。{{" + finding + "}}"
+    answer = report(body, source=source, presentation={"profile": "diagnostic"})["report"]
+    assert "直接导致" not in answer["summary"] and "较上月减少" in answer["summary"]
+    assert "无法确认具体原因" in answer["summary"] and "31元" not in answer["summary"]
+
+
+def test_recovery_can_deliver_a_balance_with_one_comparison_direction():
+    options = dict(source=evidence("-31"), fallback=True, focus_refs=["total_mom", "personal"])
+    answer = report("{{total_mom|direction}}{{personal}}", **options)["report"]["summary"]
+    assert "较上月减少" in answer and "60元" in answer and "31元" not in answer
+
+
+def test_formatted_formal_comparison_with_legacy_unsigned_placeholder_recovers_the_fact():
+    source = evidence("-31")
+    source["execution_mode"] = "inquiry"
+    atom = next(a for a in source["evidence_items"] if a["ref"] == "total_mom")
+    metric = next(m for m in source["metric_descriptors"] if m["code"] == "total_mom")
+    metric.update(value_policy="source_raw_v1", source_amount_base_code="total", base_name="各项存款余额")
+    atom.update(value_policy="source_raw_v1")
+    result = report("各项存款变动完全源自清收，同比增加{{total_mom}}。", source=source,
+                    explicit_comparison_values=True, value_formats=[{"ref": "total_mom", "kind": "money"}])
+    summary = result["report"]["summary"]
+    assert "各项存款余额较上月减少" in summary and "完全源自" not in summary and "同比" not in summary
+
+
+def test_withdrawing_one_fact_keeps_direction_selection_for_the_remaining_fact():
+    source = evidence("-31", "91")
+    source["withdrawn_refs"] = ["personal_mom"]
+    source["evidence_items"] = [a for a in source["evidence_items"] if "personal_mom" not in
+                                [a["ref"], *a.get("input_refs", [])]]
+    answer = report("{{total_mom|direction}}{{personal_mom|direction}}", source=source,
+                    fallback=True, focus_refs=["total_mom", "personal_mom"])["report"]["summary"]
+    assert "较上月减少" in answer and "31元" not in answer and "91元" not in answer
+
+
+def test_unknown_ratio_encoding_does_not_authorize_a_direction():
+    source = evidence("-0.031")
+    atom = next(a for a in source["evidence_items"] if a["ref"] == "total_mom")
+    metric = next(m for m in source["metric_descriptors"] if m["code"] == "total_mom")
+    metric.update(quantity_kind="ratio", value_policy="source_raw_v1", source_value_encoding=None,
+                  analysis_hint={"comparison_role": "rate", "comparison": "yoy"})
+    atom.update(value_policy="source_raw_v1")
+    with pytest.raises(ApplicationError) as error:
+        report("同比{{total_mom|direction}}。", source=source)
+    assert error.value.code == "ANALYSIS_REPORT_NUMBER"
+
+
+def test_recovery_of_cited_extent_shows_only_the_bound_magnitude_and_verified_direction():
+    source = evidence("-31", "91")
+    draft = "清收造成增长31元{{total_mom|cite}}。另参考个人余额{{personal|cite}}。"
+    result = report(draft, source=source, fallback=True, focus_refs=["total_mom", "personal"])["report"]
+    assert "各项存款余额较上月减少31元" in result["summary"] and "清收" not in result["summary"]
+    assert "60元" not in result["summary"]
+    assert result["body_evidence"][0].get("chart_refs", result["body_evidence"][0]["evidence_refs"]) == ["total_mom"]
+
+
+def test_late_comparison_citation_does_not_replace_an_earlier_sourced_sentence():
+    source = evidence("-31")
+    prefix = "先看本行已经核实的期末余额{{total}}。"
+    first = report(prefix, source=source, preview=True)["preview_text"]
+    draft = prefix + "总额增加归功于清收。{{total_mom|cite}}"
+    answer = report(draft, source=source)["report"]["summary"]
+    assert answer.startswith(first) and "较上月减少" in answer and "清收" not in answer
+    assert report(draft, source=source, preview=True)["preview_text"] == answer
+
+
+def test_recovery_keeps_bound_value_before_cite_when_another_fact_is_withdrawn():
+    source = evidence("-31", "91")
+    source["withdrawn_refs"] = ["personal_mom"]
+    source["evidence_items"] = [a for a in source["evidence_items"] if "personal_mom" not in
+                                [a["ref"], *a.get("input_refs", [])]]
+    draft = "个人存款为60元{{personal|cite}}，另项变化{{personal_mom|direction}}。"
+    result = report(draft, source=source, fallback=True, focus_refs=["personal", "personal_mom"])
+    assert "60元" in result["report"]["summary"] and "91元" not in result["report"]["summary"]
+
+
+def test_diagnostic_gap_is_a_limit_and_does_not_license_a_cause():
+    source = evidence()
+    source["execution_mode"] = "inquiry"
+    source["evidence_items"].append({"ref": "missing", "type": "gap", "display": "同期明细未取得。"})
+    result = report("清收导致余额达到{{total}}。{{missing}}", source=source,
+                    presentation={"profile": "diagnostic"})["report"]["summary"]
+    assert "清收导致" not in result
+    assert "100元" in result and "同期明细未取得" in result and "无法确认具体原因" in result

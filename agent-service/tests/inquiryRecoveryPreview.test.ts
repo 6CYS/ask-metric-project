@@ -44,7 +44,7 @@ async function fixture(options: {latest?: boolean; ordinary?: boolean; calendar?
       mode: "overview", metric_count: spec.metric_codes?.length ?? 0, org_count: spec.org_codes.length,
       org_names: names, metric_names: selectedMetrics.map(metric => metric.name), page: spec.page ?? 1,
       page_size: spec.page_size ?? 12, notice: "日期记录不证明数值有效。",
-      groups: [{date_count: 1, earliest: "2026-07-31", latest: "2026-07-31", dates: ["2026-07-31"], has_more: false}]})),
+      groups: [{scope: "any", date_count: 1, earliest: "2026-07-31", latest: "2026-07-31", dates: ["2026-07-31"], has_more: false}]})),
   };
   const request = testRequestContext(backend as unknown as BackendClient, new MemoryCommandBridge(), {
     originalMessage: "比较两行贷款市场份额与存款余额", inquiryTargetContext: {version: 1, time_contract: 2},
@@ -213,5 +213,51 @@ describe("下一步重复调查只依据真实完整回执", () => {
       details.groups[0]!.has_more = true;
     }
     expect(f.preview({...input, page: 2}, "metric_availability")).toBe(false);
+  });
+
+  it("主目标已有来源，日期并集中明确缺少的同范围单日观测可直接收尾", async () => {
+    const f = await fixture({latest: true, ordinary: true});
+    const metric_refs = ["k1", "k2"];
+    const ask = {...query, metric_refs, scope: "named", org_names: names, date: "2026-06-30"};
+    expect(f.preview(ask)).toBe(false);
+    const coverage = await f.call("metric_availability", {metric_refs, start: "2026-04-01", end: "2026-07-31"});
+    expect(f.preview(ask)).toBe(true);
+    for (const change of [
+      {date: "2026-07-31"}, {date: "2026-03-31"}, {date: "上个月底"}, {method: "trend"},
+      {method: "compare", comparisons: ["mom"]}, {criteria: [{metric_ref: "k1", operator: "gt", value: "1", unit: "元"}]},
+      {org_names: [names[0]]}, {metric_refs: ["k1"]},
+    ]) expect(f.preview({...ask, ...change})).toBe(false);
+    const details = coverage.details;
+    for (const change of [
+      {page: 2}, {has_more: true}, {org_count: 1}, {metric_count: 1}, {mode: "common"},
+      {request: {...details.request as AvailabilityRequest, match: "all"}},
+      {groups: [{date_count: 2, earliest: "2026-06-30", latest: "2026-07-31", dates: ["2026-07-31"], has_more: true}]},
+      {groups: [{scope: "common", date_count: 1, earliest: "2026-07-31", latest: "2026-07-31", dates: ["2026-07-31"], has_more: false}]},
+    ]) {
+      const original = {...details};
+      Object.assign(details, change);
+      expect(f.preview(ask)).toBe(false);
+      for (const key of Object.keys(change)) if (!(key in original)) delete details[key];
+      Object.assign(details, original);
+    }
+    f.request.actor = {...f.request.actor, id: "different"};
+    expect(f.preview(ask)).toBe(false);
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(1);
+  });
+
+  it("缺少同指标可交付来源，或日期目录与已有事实冲突时，继续执行单日观测", async () => {
+    const f = await fixture({latest: true, ordinary: true});
+    const metric_refs = ["k1", "k2"];
+    await f.call("metric_availability", {metric_refs});
+    const ask = {...query, metric_refs, date: "2026-06-30"};
+    const source = f.messages.find(m => m.role === "toolResult" && m.toolName === "metric_query");
+    if (source?.role !== "toolResult") throw new Error("缺少主查询回执");
+    const details = source.details as {metric_descriptors: typeof metrics; evidence_items: Array<{date: string}>};
+    const descriptors = details.metric_descriptors;
+    details.metric_descriptors = descriptors.slice(0, 1);
+    expect(f.preview(ask)).toBe(false);
+    details.metric_descriptors = descriptors;
+    details.evidence_items[0]!.date = ask.date;
+    expect(f.preview(ask)).toBe(false);
   });
 });

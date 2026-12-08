@@ -938,7 +938,7 @@ export class HarnessHost {
           typeof request.backend.orgCatalog === "function" ? orgCatalog(request, context.abortSignal) : undefined,
         ]);
         const messages = projectBusinessSkillContext(
-          projectInquiryMessages(history.messages),
+          projectInquiryMessages(history.messages, sessionTools),
           currentSkills,
           "tool",
         ).messages;

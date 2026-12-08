@@ -48,10 +48,15 @@ const names = Type.Array(Type.String({ minLength: 1, maxLength: 200 }), {
   maxItems: 100,
   uniqueItems: true,
 });
+export const attributionRequestSchema = Type.Optional(Type.String({
+  minLength: 1, maxLength: 500,
+  description: "仅在本轮用户明确要求解释某项业务变化的原因或贡献时，摘录该子问的完整原文（含主体和限定）；单纯查值、评价、比较或明确不问原因时省略。仅对本轮回答有效。",
+}));
 export const inquiryTargetChangeSchema = Type.Object(
   {
     mode: Type.Union([Type.Literal("new"), Type.Literal("update"), Type.Literal("continue")]),
     base_ref: Type.Optional(Type.String({ minLength: 1 })),
+    attribution_request: attributionRequestSchema,
     topic: Type.Optional(Type.String({
       minLength: 1, maxLength: 500,
       description: "所问指标和分析目标。机构和统计期由各自字段保存，只换机构或日期时不改写topic。",
@@ -86,7 +91,7 @@ export const inquiryTargetChangeSchema = Type.Object(
         ],
         {
           description:
-            "仅放在target_change.selection，不放在工具顶层。取数策略不改变time的原期间；各项分别取最新用latest；明确要求全部指标和机构同日有值的最近一期用latest_common，time只表示时间（如“最近”），一次metric_query提交全部指标。限定期间内取最新使用latest_in_range。未填时采用期间解析结果。",
+            "仅放在target_change.selection，不放在工具顶层。取数策略不改变time的原期间；各项分别取最新用latest；单指标在最近有数日按有效机构排名、筛选也用latest，说明未参评机构。只有要求全部机构和指标同日均有值才用latest_common，time只表示时间（如“最近”），一次metric_query提交全部指标。限定期间内取最新使用latest_in_range。未填时采用期间解析结果。",
         },
       ),
     ),
@@ -102,7 +107,7 @@ export const inquiryTargetChangeSchema = Type.Object(
   {
     additionalProperties: false,
     description:
-      "本轮首次取数明确声明业务目标：new仅用于新业务主题，须给topic、organizations(replace)、time；同一分析只换机构或期间用update，带base_ref且只填改动字段。保留用户的时间表达及可选calendar；没有日历期间可用time:null并选择对应的最新策略。机构替换用replace、追加对比用add；授权集合剔除特定机构用all_banks和exclude_names，按扣除后的范围执行。continue带base_ref沿用全部条件。未改变的字段由宿主继承。后续同目标取数省略此项；独立补查不得填写。",
+      "本轮首次取数明确声明业务目标：new仅用于新业务主题，须给topic、organizations(replace)、time；同一分析只换机构或期间用update，带base_ref且只填改动字段。保留用户的时间表达及可选calendar；没有日历期间可用time:null并选择对应的最新策略。机构替换用replace、追加对比用add；授权集合剔除特定机构用all_banks和exclude_names，按扣除后的范围执行。continue带base_ref沿用全部条件。跨轮遇到上轮各自最新或最近共同日时，用update选择实际统计日或重新取最新。未改变的字段由宿主继承。后续同目标取数省略此项；独立补查不得填写。",
   },
 );
 export type InquiryTargetChange = Static<typeof inquiryTargetChangeSchema>;
@@ -123,7 +128,7 @@ export interface InquiryTargetSnapshot {
 export interface InquiryTargetContext {
   version: 1;
   baseline?: InquiryTargetSnapshot;
-  time_contract?: 2;
+  time_contract?: 2 | 3;
 }
 export class InquiryTargetError extends Error {
   constructor(
@@ -176,7 +181,7 @@ const snapshotSchema = Type.Object(
   { additionalProperties: false },
 );
 
-function isLatestSelection(selection: string): boolean {
+export function isLatestSelection(selection: string): boolean {
   return selection === "latest_snapshot" || selection === "latest_common";
 }
 
@@ -250,6 +255,19 @@ export function currentInquiryTarget(messages: readonly AgentMessage[], operatio
     const details = message.details as { inquiry_target_snapshot?: unknown } | undefined;
     const target = readInquiryTargetSnapshot(details?.inquiry_target_snapshot);
     if (target?.operationId === operationId) return target;
+  }
+  return undefined;
+}
+
+/** 归因子问属于本轮交付。只读取带该次目标的工具回执，不从可跨轮继承的目标快照恢复。 */
+export function currentInquiryAttributionRequest(messages: readonly AgentMessage[], operationId: string): string | undefined {
+  for (const message of currentTurnMessages(messages)) {
+    if (message.role !== "toolResult" ||
+        !["metric_query", "metric_availability", "topic_query"].includes(message.toolName)) continue;
+    const receipt = message.details as { inquiry_attribution_request?: unknown; inquiry_target_snapshot?: unknown } | undefined;
+    if (typeof receipt?.inquiry_attribution_request !== "string") continue;
+    if (readInquiryTargetSnapshot(receipt.inquiry_target_snapshot)?.operationId === operationId)
+      return receipt.inquiry_attribution_request;
   }
   return undefined;
 }
@@ -449,7 +467,7 @@ interface TargetResolution {
   baseline?: InquiryTargetSnapshot | undefined;
   operationId: string;
   sourceQuestion: string;
-  timeContract?: 2;
+  timeContract?: 2 | 3;
   resolveOrganizations(
     scope: "named" | "all_banks",
     names?: string[],
@@ -473,7 +491,7 @@ export async function resolveInquiryTarget(
       "time/selection与旧date/date_calendar不能混填，请保留一个期间声明。",
       "target_time_contract",
     );
-  if (context.timeContract === 2 && hasLegacyTime)
+  if (context.timeContract !== undefined && hasLegacyTime)
     return invalid(
       "本轮期间须用time保留原表达及calendar换算；selection单独选择数据，不能以date跳过期间声明。",
       "target_time_contract",
@@ -495,7 +513,7 @@ export async function resolveInquiryTarget(
   const invalidNewFields = [
     ...(change.base_ref ? ["base_ref"] : []),
     ...(!change.topic ? ["topic"] : []),
-    ...(!hasTime && !change.date ? [context.timeContract === 2 ? "time" : "date"] : []),
+    ...(!hasTime && !change.date ? [context.timeContract !== undefined ? "time" : "date"] : []),
     ...(change.organizations?.mode !== "replace" ? ["organizations"] : []),
   ];
   if (change.mode === "new" && invalidNewFields.length)
@@ -603,6 +621,11 @@ export async function resolveInquiryTarget(
   const strategy = change.selection;
   if (strategy) {
     const selection = strategy === "latest" ? "latest_snapshot" : strategy;
+    // 跨轮重新取最新应使用本轮业务日，之前的锚点仅属于原查询。
+    if (context.timeContract === 3 && base && base.operationId !== context.operationId &&
+        !hasTime && !change.date && isLatestSelection(time.date_selection) && isLatestSelection(selection)) {
+      time = await context.resolveTime("latest");
+    }
     if (isLatestSelection(selection) !== isLatestSelection(time.date_selection))
       return invalid(
         "取数策略与原期间冲突：限定期间不能改用全局latest，期间内取最新用latest_in_range。",

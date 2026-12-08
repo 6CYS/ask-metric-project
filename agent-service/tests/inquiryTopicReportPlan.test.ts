@@ -177,6 +177,16 @@ describe("主题报告方案执行快照", () => {
     });
   });
 
+  it("按方案查询同样传递本轮明确提出的归因子问", async () => {
+    const f = fixture({layout: false});
+    f.request.originalMessage = "规模有什么变化，增长从哪里来？";
+    f.request.inquiryTargetContext = { version: 1 };
+    await run(f, { ...args, attribution_request: "增长从哪里来" });
+    expect(f.execute.mock.calls[0]?.[1]).toMatchObject({
+      target_change: { mode: "new", attribution_request: "增长从哪里来" },
+    });
+  });
+
   it("请求成员行集合须提供来自本次问题的范围依据；原错参不能触发取数", async () => {
     const f = fixture();
     f.request.originalMessage = "帮我生产经营报告";

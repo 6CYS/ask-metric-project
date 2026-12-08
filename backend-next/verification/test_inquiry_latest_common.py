@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from pydantic import ValidationError
 from test_inquiry_analysis import request, setup_service
 
 from ask_metric.application import analysis_execution
@@ -14,7 +15,7 @@ from ask_metric.domain.query_execution import QueryExecutionResult
 
 def run_query(monkeypatch, records, *, selection="latest_common", codes=("m1", "m2"),
               cutoff="2026-08-31", failure=None, orgs=("A",), conflict=None, authorized_count=None,
-              expire_after=None, extensions_unavailable=False):
+              expire_after=None, extensions_unavailable=False, method="observe", rank_first=False):
     service, semantics, actor = setup_service()
     service.extensions_unavailable = extensions_unavailable
     permissions = service.execution.permission_service
@@ -68,9 +69,20 @@ def run_query(monkeypatch, records, *, selection="latest_common", codes=("m1", "
     monkeypatch.setattr(analysis_execution, "execute_availability", availability)
     service.tasks.submit_question = submit
     service.execution.execute = execute
-    steps = [dict(id=f"s{i}", method="observe", answers=["q1"], rationale="读取正式指标",
+    if method == "filter":
+        semantics.items["m1"].unit = "元"
+    steps = [dict(id=f"s{i}", method=method, answers=["q1"], rationale="读取正式指标",
                   metric_refs=[semantics.search(code)["items"][0]["binding_ref"]])
              for i, code in enumerate(codes, 1)]
+    if method == "ranking":
+        steps[0].update(position="top", top_n=1)
+    elif method == "filter":
+        steps[0]["criteria"] = [{"metric_ref": steps[0]["metric_refs"][0],
+                                 "operator": "gt", "value": "10", "unit": "元"}]
+    if rank_first:
+        steps[0].update(depends_on=["rank"], ranking_scope_step="rank")
+        steps.insert(0, dict(id="rank", method="ranking", answers=["q1"], rationale="先排名",
+                             metric_refs=steps[0]["metric_refs"], top_n=1))
     payload = request(semantics, date_selection=selection, anchor_date=cutoff, org_codes=list(orgs),
                       plan={"objective": "读取指标", "scope_notice": "指定机构", "steps": steps,
                             "requirements": [{"id": "q1", "question": "所问指标是多少"}]})
@@ -167,3 +179,47 @@ def test_deadline_limits_new_work_but_preserves_cached_common_values(
     if not days:
         assert result["inquiry_issues"] and not result["empty_coverages"]
         assert any("预算" in gap for gap in result["gaps"])
+
+
+@pytest.mark.parametrize("method", ["ranking", "filter"])
+@pytest.mark.parametrize(("selection", "expected_day", "qualified"), [
+    ("latest_common", "2026-07-31", "B"),
+    ("latest_snapshot", "2026-08-31", "A"),
+])
+def test_cohort_result_uses_declared_date_strategy(
+    monkeypatch, method, selection, expected_day, qualified,
+):
+    records = {"2026-07-31": {("A", "m1"): "10", ("B", "m1"): "20"},
+               "2026-08-31": {("A", "m1"): "90"}}
+    evidence, specs = run_query(monkeypatch, records, codes=("m1",), orgs=("A", "B"),
+                                selection=selection, method=method)
+    assert evidence["actual_dates"] == [expected_day]
+    assert evidence["date_selection"] == selection
+    assert specs[0].match == ("all" if selection == "latest_common" else "any")
+    [result] = [item for item in evidence["observations"] if item["type"] == method]
+    assert result["date"] == expected_day
+    if method == "ranking":
+        assert result["org_code"] == qualified
+        assert len(result["comparison_fact_refs"]) == (2 if selection == "latest_common" else 1)
+    else:
+        assert result["matched_org_codes"] == [qualified]
+        assert result["missing_org_codes"] == ([] if selection == "latest_common" else ["B"])
+
+
+@pytest.mark.parametrize(("method", "rank_first"), [
+    ("ranking", False), ("filter", False), ("filter", True),
+])
+def test_common_cohort_without_a_common_day_has_no_ranking_or_filter_count(
+    monkeypatch, method, rank_first,
+):
+    records = {"2026-07-31": {("A", "m1"): "10"}, "2026-08-31": {("B", "m1"): "20"}}
+    result, _ = run_query(monkeypatch, records, codes=("m1",), orgs=("A", "B"),
+                          method=method, rank_first=rank_first)
+    assert not result["rows"] and not result["observations"]
+    assert result["requirement_dispositions"][0]["status"] == "gap"
+    assert result["empty_coverages"][0]["request"]["match"] == "all"
+
+
+def test_common_day_still_rejects_a_trend(monkeypatch):
+    with pytest.raises(ValidationError, match="最近共同统计日"):
+        run_query(monkeypatch, RECORDS, method="trend")

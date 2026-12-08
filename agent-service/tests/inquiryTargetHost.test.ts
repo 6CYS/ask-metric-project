@@ -618,7 +618,7 @@ describe("普通问数目标的原生分支与恢复", () => {
   it("没有声明快照时不从历史查询或报告对象反推目标", async () => {
     await appendTurn();
     const result = await admit();
-    expect(result.request.inquiryTargetContext).toEqual({ version: 1, time_contract: 2 });
+    expect(result.request.inquiryTargetContext).toEqual({ version: 1, time_contract: 3 });
     expect(result.request.inquiryTargetContext?.baseline).toBeUndefined();
   });
 
@@ -627,7 +627,7 @@ describe("普通问数目标的原生分支与恢复", () => {
     const result = await admit();
     expect(result.request.inquiryTargetContext).toEqual({
       version: 1,
-      time_contract: 2,
+      time_contract: 3,
       baseline: target("comparison", ["O1", "O2"]),
     });
     const saved = await session.session.getValue(
@@ -647,7 +647,7 @@ describe("普通问数目标的原生分支与恢复", () => {
         inquiryAdmission: { targets: [], answerReceipts: [] },
       });
       const result = await admit();
-      expect(result.request.inquiryTargetContext).toEqual({ version: 1, time_contract: 2 });
+      expect(result.request.inquiryTargetContext).toEqual({ version: 1, time_contract: 3 });
       expect(result.request.inquiryTargetContext?.baseline).toBeUndefined();
     },
   );
@@ -668,7 +668,7 @@ describe("普通问数目标的原生分支与恢复", () => {
         BACKGROUND_CONTEXT,
       );
     const result = await admit();
-    expect(result.request.inquiryTargetContext).toEqual({ version: 1, time_contract: 2 });
+    expect(result.request.inquiryTargetContext).toEqual({ version: 1, time_contract: 3 });
   });
 
   it("独立来源与读取工具不能覆盖已声明目标，较早声明不受三轮窗口截断", async () => {
@@ -700,7 +700,7 @@ describe("普通问数目标的原生分支与恢复", () => {
       }),
     );
     const result = await admit();
-    expect(result.request.inquiryTargetContext).toEqual({ version: 1, time_contract: 2 });
+    expect(result.request.inquiryTargetContext).toEqual({ version: 1, time_contract: 3 });
     expect(result.request.inquiryTargetContext?.baseline).toBeUndefined();
     expect(resolveScope.mock.calls.some(([, codes]) => codes.includes("O1"))).toBe(false);
   });
@@ -715,7 +715,7 @@ describe("普通问数目标的原生分支与恢复", () => {
     await host.closeSession(session.sessionId);
     session = (await host.openSession(TEST_ACTOR, session.sessionId))!;
     const result = await admit();
-    expect(result.request.inquiryTargetContext).toEqual({ version: 1, time_contract: 2 });
+    expect(result.request.inquiryTargetContext).toEqual({ version: 1, time_contract: 3 });
     expect(resolveScope.mock.calls.some(([, codes]) => codes.includes("O1"))).toBe(false);
   });
 
@@ -779,7 +779,7 @@ describe("普通问数目标的原生分支与恢复", () => {
   it("旧冻结目标上下文重试不升级期间契约", async () => {
     await appendTurn(target("prior"));
     const first = await admit();
-    expect(first.request.inquiryTargetContext?.time_contract).toBe(2);
+    expect(first.request.inquiryTargetContext?.time_contract).toBe(3);
     const address = value<RequestAssociation>("askmetric", "request/next");
     const saved = { ...(await session.session.getValue(address, BACKGROUND_CONTEXT))!.value };
     saved.inquiryTargetContext = { version: 1, baseline: target("prior") };
@@ -823,7 +823,7 @@ describe("普通问数目标的原生分支与恢复", () => {
     );
     await host.runPrompt(session, input(), deps);
     expect(prompts[0]).toMatchObject({ current_target: { ref: "prior" } });
-    expect(prompts[1]).toEqual({ current_target: null, time_contract: 2 });
+    expect(prompts[1]).toEqual({ current_target: null, time_contract: 3 });
   });
 
   it("重开后恢复冻结上下文而不重选基线", async () => {
@@ -849,7 +849,7 @@ describe("普通问数目标的原生分支与恢复", () => {
     expect(toolRequests).toHaveLength(1);
     expect(toolRequests[0]).toBe(admitted.request);
     expect(requests[0]).toBe(admitted.request);
-    expect(systemPrompts[0]).toContain("直接写正常assistant正文，不把全文封装成工具参数");
+    expect(systemPrompts[0]).toContain("普通取值和比较直接写正常assistant正文");
     expect(session.activeRequest).toBeUndefined();
   });
 
@@ -907,7 +907,7 @@ describe("普通问数目标的原生分支与恢复", () => {
     await host.drivePrompt(session, admitted);
     expect(answerStreamSnapshots[0]).toEqual({ callSeq: 1, mode: "text" });
     expect(requests[0]?.answerStream?.mode).toBe("none");
-    expect(systemPrompts[0]).toContain("直接调用analysis_answer，将最终业务正文放入body");
+    expect(systemPrompts[0]).toContain("普通取值和比较用body");
     expect(calls).toBe(1);
   });
 
@@ -955,7 +955,7 @@ describe("普通问数目标的原生分支与恢复", () => {
     );
     await host.resumeOpenOperations(session, deps);
     expect(requests.at(-1)?.inquiryTargetContext?.baseline?.ref).toBe("prior");
-    expect(prompts.at(-1)).toEqual({ current_target: null, time_contract: 2 });
+    expect(prompts.at(-1)).toEqual({ current_target: null, time_contract: 3 });
     const stored = await session.session.getValue(
       value<RequestAssociation>("askmetric", "request/next"),
       BACKGROUND_CONTEXT,

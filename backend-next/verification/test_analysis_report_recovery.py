@@ -60,6 +60,53 @@ def amount_source(value, basis):
     return source, ref
 
 
+@pytest.mark.parametrize(("mode", "expected"), [("signed", "-23,177.87万元"), ("change", "减少23,177.87万元")])
+def test_explicit_magnitude_uses_the_verified_amount_unit_without_a_format_hint(mode, expected):
+    source, ref = amount_source("-231778681.0300000000", "较同期")
+    response = report("较同期{{" + ref + "|" + mode + "}}。", source=source,
+                      explicit_comparison_values=True)
+    assert response["report"]["summary"] == f"较同期{expected}。"
+    raw = report("来源原值为{{" + ref + "|signed}}。", source=source, explicit_comparison_values=True,
+                 value_formats=[{"ref": ref, "kind": "raw"}])
+    assert raw["report"]["summary"] == "来源原值为-231778681.0300000000。"
+
+
+@pytest.mark.parametrize("literal", ["14,703.50万元", "14703.5万元", "147035010.392102元"])
+def test_adjacent_cited_amount_matches_the_verified_display_or_exact_source_yuan(literal):
+    source, ref = amount_source("-147035010.3921020000", "较同期")
+    draft = "同比减少" + literal + "{{" + ref + "|cite}}。"
+    options = dict(source=source, explicit_comparison_values=True)
+    summary = report(draft, **options)["report"]["summary"]
+    assert "减少14,703.5万元" in summary
+    assert report(draft, preview=True, **options)["preview_text"] == summary
+
+
+@pytest.mark.parametrize("literal", ["14,703.51万元", "14703.50元", "147035010.392102万元", "14,703.5%"])
+def test_citation_does_not_authorize_a_different_amount_or_unit(literal):
+    source, ref = amount_source("-147035010.3921020000", "较同期")
+    summary = report("同比减少" + literal + "{{" + ref + "|cite}}。",
+                     source=source, explicit_comparison_values=True)["report"]["summary"]
+    assert summary.endswith("较同期减少。") and literal not in summary
+
+
+def test_comparison_citation_without_a_quantity_or_confirmed_base_remains_direction_only():
+    source, ref = amount_source("-147035010.3921020000", "较同期")
+    token = "{{" + ref + "|cite}}"
+    options = dict(source=source, explicit_comparison_values=True)
+    result = report("同比减少" + token + "。", **options)
+    assert result["report"]["summary"].endswith("较同期减少。")
+    assert ref not in result.get("value_presentations", {})
+    source["metric_descriptors"][1].pop("source_amount_base_code")
+    unknown = report("同比减少14,703.50万元" + token + "。", **options)
+    assert unknown["report"]["summary"].endswith("较同期减少。")
+
+
+def test_signed_noncomparative_fact_retains_its_source_display_without_a_format():
+    source, ref = amount_source("12340000.0010", "当日数")
+    response = report("余额{{" + ref + "|signed}}。", source=source, explicit_comparison_values=True)
+    assert response["report"]["summary"] == "余额12340000.0010。"
+
+
 @pytest.mark.parametrize("basis", ["当日数", "较上月", "较上季"])
 def test_ratio_format_requires_a_ratio_fact_not_a_verified_amount(basis):
     source, ref = amount_source("53374170.1300001140", basis)
