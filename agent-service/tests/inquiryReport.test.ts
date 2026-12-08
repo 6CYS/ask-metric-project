@@ -143,6 +143,8 @@ describe("已执行查询方案的结构报告", () => {
     test.analysisReport.mockResolvedValue(reply);
     expect((await executeInquiryReport(input, test.request)).details).toHaveProperty(
       "report.presentation", {scope: "甲行", document_kind: "report", document_title: "经营简报"});
+    await executeInquiryReport({...input, charts: [{type: "lineage", evidence_refs: ["e1.v1"]}]}, test.request);
+    expect(test.analysisReport.mock.lastCall?.[0]).not.toHaveProperty("lineage_ref");
     for (const changed of [{partial_analysis: true}, {narrative_repaired: true},
       {report: {...reply.report, summary: "筛选结果。"}}]) {
       test.analysisReport.mockResolvedValueOnce({...reply, ...changed});
@@ -381,6 +383,85 @@ describe("报告收尾复用主目标实际执行覆盖", () => {
     test.request.turnMessages = () => Promise.resolve(queries.map(({ message }) => message));
     return test;
   }
+
+  const diagnosis = "甲行净利润较同期{{e1.v1|change}}。";
+  function lineageInquiry(question: string, attributionRequest?: string) {
+    const query = queryReceipt(["A", "B"]);
+    query.message.details = {...query.evidence, inquiry_target_snapshot: {...target, sourceQuestion: question},
+      ...(attributionRequest ? {inquiry_attribution_request: attributionRequest} : {})};
+    const test = withQueries([query]);
+    test.request.originalMessage = question;
+    return test;
+  }
+
+  const lineage = {type: "lineage" as const, evidence_refs: ["e1.v1"]};
+  const bar = {type: "bar" as const, evidence_refs: ["e1.v1", "e1.v2"]};
+
+  it.each([
+    {question: "两家利润为什么下降？", charts: [lineage]},
+    {question: "请沿指标关系下钻两家利润同比变化。", charts: [lineage, bar]},
+  ])("本轮明确归因或下钻时可选直接关系图 $question", async ({question, charts}) => {
+    const test = lineageInquiry(question, question);
+    await executeInquiryReport({diagnosis, charts}, test.request);
+    expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({
+      lineage_ref: "run-A-B-2026-08-27.f1", presentation: {profile: "diagnostic"},
+    });
+  });
+
+  it.each(["两家利润是多少？", "两家利润较上月增幅和变动额是多少？"])(
+    "普通比较即使误选下钻图也保留普通回答 %s", async question => {
+      const test = lineageInquiry(question);
+      await executeInquiryReport({diagnosis, charts: [lineage]}, test.request);
+      const payload = test.analysisReport.mock.calls[0]?.[0];
+      expect(payload).not.toHaveProperty("lineage_ref");
+      expect(payload).not.toHaveProperty("presentation");
+    },
+  );
+
+  it.each([["e1.v2"], ["e9.v1"]])("主项不是正文中的事实时不出图 %s", async ref => {
+    const question = "两家利润为什么下降？";
+    const test = lineageInquiry(question, question);
+    await executeInquiryReport({diagnosis, charts: [{...lineage, evidence_refs: [ref]}]}, test.request);
+    expect(test.analysisReport.mock.calls[0]?.[0]).not.toHaveProperty("lineage_ref");
+  });
+
+  it.each([false, true])("只要文字时，单一或重复正文均无图并保留归因回答 %s", async duplicate => {
+    const reason = "为什么下降？";
+    const test = lineageInquiry("两家利润为什么下降？只要文字。", reason);
+    const previous = {diagnosis, ...(duplicate ? {body: "甲行{{e1.v1}}。"} : {}), charts: [], lineage_ref: "e1.v1"};
+    const tool = createInquiryReportTool();
+    const result = await runTool(tool, tool.prepareArguments?.(previous), test.request);
+    const payload = test.analysisReport.mock.calls[0]?.[0];
+    expect(payload).toMatchObject({presentation: {profile: "diagnostic"},
+      summary: "甲行净利润较同期{{run-A-B-2026-08-27.f1|change}}。"});
+    expect(payload).not.toHaveProperty("lineage_ref");
+    expect(result.details.report.charts).toEqual([]);
+    expect(test.analysisExecute).not.toHaveBeenCalled();
+  });
+
+  it("仅兼容待执行的旧选图参数，当前 charts 优先于旧引用", () => {
+    const tool = createInquiryReportTool();
+    expect(tool.parameters.properties).not.toHaveProperty("lineage_ref");
+    expect(tool.prepareArguments?.({diagnosis, lineage_ref: "e1.v1"})).toEqual({diagnosis, charts: [lineage]});
+    expect(tool.prepareArguments?.({diagnosis, chart: bar, lineage_ref: "e1.v1"})).toEqual({diagnosis, charts: [bar, lineage]});
+    expect(tool.prepareArguments?.({diagnosis, chart: bar})).toEqual({diagnosis, chart: bar});
+    expect(tool.prepareArguments?.({diagnosis, charts: [bar], lineage_ref: "e1.v1"})).toEqual({diagnosis, charts: [bar]});
+  });
+
+  it("双正文按本轮目标选定后，图仍须引用选中那份正文", async () => {
+    const reason = "为什么下降？";
+    const test = lineageInquiry("两家利润为什么下降？", reason);
+    const body = "乙行{{e1.v2}}。";
+    await executeInquiryReport({body, diagnosis, charts: [lineage]}, test.request);
+    expect(test.analysisReport.mock.calls[0]?.[0]).toHaveProperty("lineage_ref", "run-A-B-2026-08-27.f1");
+    await executeInquiryReport({body, diagnosis, charts: [{...lineage, evidence_refs: ["e1.v2"]}]}, test.request);
+    expect(test.analysisReport.mock.calls[1]?.[0]).not.toHaveProperty("lineage_ref");
+
+    const ordinary = lineageInquiry("两家利润变动额是多少？");
+    await executeInquiryReport({body, diagnosis, charts: [lineage]}, ordinary.request);
+    expect(ordinary.analysisReport.mock.calls[0]?.[0]).toHaveProperty("summary", "乙行{{run-A-B-2026-08-27.f2}}。");
+    expect(ordinary.analysisReport.mock.calls[0]?.[0]).not.toHaveProperty("lineage_ref");
+  });
 
   it("本轮已明确追问原因时，普通正文在预览和交付时都使用已有归因处理", async () => {
     const query = queryReceipt(["A", "B"]);

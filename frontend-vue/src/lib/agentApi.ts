@@ -163,6 +163,7 @@ export interface MetricAskDetails {
   narrative_repaired?: boolean
   gaps?: string[]
   report?: {
+    lineage?: AnalysisReportView["lineage"]
     summary?: string
     sections?: Array<{ title: string; text: string }>
     charts?: BusinessReportChart[]

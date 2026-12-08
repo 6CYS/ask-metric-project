@@ -113,7 +113,7 @@ export function getResultValueTooltip(
 }
 
 /** 按字符串给整数部分加千分位，不经过 Number，避免大数或长小数丢精度；非普通十进制文本原样返回。 */
-function groupThousands(text: string) {
+export function groupThousands(text: string) {
   const match = /^([+-]?)(\d+)(\.\d+)?$/.exec(text)
   if (!match) return text
   const [, sign = "", integer = "", fraction = ""] = match

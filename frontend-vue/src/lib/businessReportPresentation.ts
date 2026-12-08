@@ -1,6 +1,26 @@
 import type { MetricAskDetails } from "./agentApi"
-import type { AnalysisReportView } from "@/types/api"
+import type { AnalysisReportView, InquiryLineage, InquiryLineageNode } from "@/types/api"
 import { isBusinessReportChart } from "./businessReportChart"
+
+function isLineageNode(value: unknown): value is InquiryLineageNode {
+  if (!value || typeof value !== "object") return false
+  const node = value as Record<string, unknown>
+  return [node.metric_code, node.metric_name, node.change_display, node.change_raw].every(
+    field => typeof field === "string" && field.trim().length > 0,
+  ) && (node.balance_display === undefined || typeof node.balance_display === "string")
+    && (node.contribution_pct === undefined || typeof node.contribution_pct === "string"
+      && /^[+-]?\d+(?:\.\d+)?$/.test(node.contribution_pct))
+}
+
+function isInquiryLineage(value: unknown): value is InquiryLineage {
+  if (!value || typeof value !== "object") return false
+  const graph = value as Record<string, unknown>
+  if (![graph.org_name, graph.date, graph.comparison].every(field => typeof field === "string" && field.trim())
+    || !isLineageNode(graph.parent) || !Array.isArray(graph.children)
+    || !graph.children.length || !graph.children.every(isLineageNode)) return false
+  const codes = [graph.parent.metric_code, ...graph.children.map(node => node.metric_code)]
+  return new Set(codes).size === codes.length
+}
 
 /** 只接受完整的版本化展示契约；旧快照和异常响应保留原正文，避免静默丢失内容。 */
 export function businessReportPresentation(details: MetricAskDetails): AnalysisReportView | undefined {
@@ -29,6 +49,7 @@ export function businessReportPresentation(details: MetricAskDetails): AnalysisR
     /^# [^\r\n]+\r?\n(?:[ \t]*\r?\n)*## 经营摘要[ \t]*(?:\r?\n|$)/.test(report.summary.trimStart())
   const documentKind = legacyReport ? "operating_report" : view.document_kind
   return { summary: report.summary, sections: report.sections, scope: view.scope,
+    ...(view.profile === "diagnostic" && isInquiryLineage(report.lineage) ? { lineage: report.lineage } : {}),
     source_notices: [...new Set(view.source_notices.filter(Boolean))], limitations: [...new Set(view.limitations.filter(Boolean))],
     gaps: [...new Set(details.gaps ?? [])], partial: details.partial_analysis === true,
     ...(charts.length ? { charts } : {}),

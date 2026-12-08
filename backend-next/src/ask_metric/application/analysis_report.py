@@ -18,6 +18,7 @@ from ask_metric.application.analysis_filter_report import (
     filter_report_sources,
     ranking_filter_steps,
 )
+from ask_metric.application.analysis_lineage import build_report_lineage
 from ask_metric.application.analysis_report_view import (
     NarrativeCoverage,
     NarrativeParagraph,
@@ -103,6 +104,7 @@ class AnalysisReportRequest(BaseModel):
     run_refs: list[str] = Field(min_length=1, max_length=REPORT_SOURCE_LIMIT)
     context_run_refs: list[str] = Field(default_factory=list, max_length=REPORT_SOURCE_LIMIT)
     focus_refs: list[str] = Field(default_factory=list)
+    lineage_ref: str | None = Field(default=None, min_length=1, max_length=200)
     calculation_refs: list[CalculationReference] = Field(default_factory=list, max_length=16)
     summary: str = Field(default="", max_length=32000)
     fact_bindings: list[ReportFactBinding] = Field(default_factory=list, max_length=300)
@@ -1304,7 +1306,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         and all(atoms[ref]["type"] == "gap" or atoms[ref].get("judgment_kind") in direction_kinds
                 or atoms[ref]["type"] == "fact" and atoms[ref].get("value") is not None for ref in chosen)
     )
-    diagnosis_limit = "仅凭这些观测数据，无法确认具体原因或各项贡献，还需结合同期业务明细核实。"
+    diagnosis_limit = "仅凭这些指标变化，无法确认具体原因，还需结合同期业务明细核实。"
 
     if value_refs:
         selected = set(value_refs)
@@ -1858,6 +1860,17 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 ],
             )
         )
+    lineage = None
+    if (diagnostic and request.lineage_ref and not request.fallback and not request.sections
+            and any(request.lineage_ref in item["evidence_refs"] for item in body_evidence)):
+        inquiries = [source for source in sources if source.get("execution_mode") == "inquiry"]
+        lineage = build_report_lineage(
+            semantics, [source for source in inquiries if reuse_view or
+                        source["run_ref"] not in context_refs],
+            request.lineage_ref, service.filter_registry,
+            reference_sources=[source for source in inquiries if source["run_ref"] in context_refs
+                               and not reuse_view], presentations=presentations,
+        )
     answer = "\n\n".join(
         [
             scope,
@@ -1912,6 +1925,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         "report": {
             "summary": summary,
             "body_evidence": body_evidence,
+            **({"lineage": lineage} if lineage else {}),
             "sections": sections,
             # 页面按结构展示，完整 public_answer 继续供旧客户端、复制和导出使用。
             "presentation": {

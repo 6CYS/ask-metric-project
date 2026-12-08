@@ -259,8 +259,26 @@ export type BusinessGroupedChart = {
 }
 export type BusinessReportChart = BusinessPieChart | BusinessSeriesChart | BusinessGroupedChart
 
+export type InquiryLineageNode = {
+  metric_code: string
+  metric_name: string
+  change_display: string
+  change_raw: string
+  balance_display?: string
+  contribution_pct?: string
+}
+
+export type InquiryLineage = {
+  org_name: string
+  date: string
+  comparison: string
+  parent: InquiryLineageNode
+  children: InquiryLineageNode[]
+}
+
 /** 已由服务端校验的报告内容；只负责展示，不在前端重新生成业务结论。 */
 export type AnalysisReportView = {
+  lineage?: InquiryLineage
   document_kind?: "report" | "operating_report" | "answer"
   document_title?: string
   summary: string

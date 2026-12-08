@@ -223,7 +223,9 @@ describe("报告图表从已核验原子取数", () => {
   });
   it("模型只选择引用，不能通过未知引用或重复引用构造数据", () => {
     for (const refs of [["e1.v1", "e9.v2"], ["e1.v1", "e1.v1"]]) {
-      expect(buildReportChart([source()], {type: "bar", evidence_refs: refs})).toMatchObject({charts: [], notice: expect.any(String)});
+      expect(buildReportChart([source()], {type: "bar", evidence_refs: refs})).toMatchObject({
+        charts: [], notice: expect.stringContaining("柱状图"),
+      });
     }
   });
   it("同指标同机构跨真实日期排序生成折线，不把不同基期拼成趋势", () => {

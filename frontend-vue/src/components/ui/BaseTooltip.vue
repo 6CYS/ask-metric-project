@@ -13,6 +13,7 @@ const props = withDefaults(
   defineProps<{
     content: string | undefined
     side?: "top" | "right" | "bottom" | "left"
+    openOnClick?: boolean
   }>(),
   { side: "top" },
 )
@@ -38,11 +39,17 @@ function handleFocusIn(event: FocusEvent) {
 
 <template>
   <TooltipProvider :delay-duration="350" :skip-delay-duration="150">
-    <TooltipRoot v-model:open="open" :disabled="!content" ignore-non-keyboard-focus>
+    <TooltipRoot
+      v-model:open="open"
+      :disabled="!content"
+      :disable-closing-trigger="openOnClick"
+      ignore-non-keyboard-focus
+    >
       <TooltipTrigger
         :ref="forwardRef"
         as-child
         v-bind="$attrs"
+        @click="openOnClick && content && (open = true)"
         @focusin="handleFocusIn"
         @focusout="open = false"
         ><slot

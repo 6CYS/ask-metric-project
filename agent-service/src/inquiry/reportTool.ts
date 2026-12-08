@@ -34,6 +34,14 @@ import { currentInquiryAttributionRequest, currentInquiryTarget, inquirySourceCo
 import { commonDateGapRefs } from "./view.js";
 import { compileReportBody, selectedReportPlan, structuredReportSchema } from "./reportFormat.js";
 
+const lineageChartSchema = Type.Object({
+  type: Type.Literal("lineage"),
+  evidence_refs: Type.Array(Type.String({minLength: 1, maxLength: 200}), {
+    minItems: 1, maxItems: 1,
+    description: "归因下钻图，只选择正文中主指标的一个正式增减金额事实，如 e1.v2。",
+  }),
+}, {additionalProperties: false});
+
 const parameters = Type.Object(
   {
     document_kind: Type.Optional(Type.Literal("report", {
@@ -55,10 +63,10 @@ const parameters = Type.Object(
     report: Type.Optional(structuredReportSchema),
     chart: Type.Optional(reportChartSchema),
     charts: Type.Optional(
-      Type.Array(reportChartSchema, {
+      Type.Array(Type.Union([...reportChartSchema.anyOf, lineageChartSchema]), {
         maxItems: 12,
         description:
-          "按分析内容选择多张图，每张只引用真实数据。图表自动放在对应证据段落后；多个机构的多个指标会拆成独立小图。按本轮意图选择：仅文字或表格时传空数组；局部需图时只选对应证据；省略时按正文自动配图。与旧chart参数二选一。",
+          "选择本次回答的图。归因或明确下钻时可选一张 lineage，常规比较按需选柱图等。只要文字或表格时传 []，所有图均关闭。省略时按正文自动配常规图。与旧 chart 参数二选一。",
       }),
     ),
   },
@@ -165,6 +173,15 @@ export function createInquiryReportTool(): AgentHarnessTool<
       // 兼容升级前尚未执行的调用；来源不再由模型重复筛选，其余参数仍交给原 schema 校验。
       const input = { ...(args as Record<string, unknown>) };
       delete input.evidence_refs;
+      if ("lineage_ref" in input) {
+        // 旧请求的空数组也表示只要文字。新版显式选图优先于旧的独立引用。
+        if (typeof input.lineage_ref === "string" && input.charts === undefined) {
+          const lineage = {type: "lineage", evidence_refs: [input.lineage_ref]};
+          input.charts = input.chart === undefined ? [lineage] : [input.chart, lineage];
+          delete input.chart;
+        }
+        delete input.lineage_ref;
+      }
       const presentation = input.presentation;
       if (presentation && typeof presentation === "object" && "profile" in presentation
           && presentation.profile === "diagnostic" && typeof input.body === "string"
@@ -216,11 +233,10 @@ async function prepareInquiryReport(
   options: { fallback?: boolean; preview?: boolean; compiledReport?: boolean; emptyDraftRun?: string | undefined } = {},
 ) {
   const { fallback = false, preview = false } = options;
-  if (input.diagnosis !== undefined && (input.body !== undefined || input.report !== undefined))
+  if (input.diagnosis !== undefined && input.report !== undefined)
     throw new NarrativeReferenceError("普通正文、归因分析和方案报告只提交一种。");
-  const ordinaryBody = input.diagnosis ?? input.body;
   const topicalReport = input.document_kind === "report" && !input.report;
-  if (!ordinaryBody?.trim() && !input.report)
+  if (!input.diagnosis?.trim() && !input.body?.trim() && !input.report)
     throw new BackendApiError(422, "请提交完整回答正文。", "ANALYSIS_REPORT_SUMMARY");
   if (input.chart && input.charts !== undefined)
     throw new BackendApiError(
@@ -235,6 +251,12 @@ async function prepareInquiryReport(
   const messages = !preview || previewNeedsPlan || needsTargetCoverage || topicalReport
     ? ((await request.turnMessages?.()) ?? []) : [];
   const target = needsTargetCoverage ? currentInquiryTarget(messages, request.operationId) : undefined;
+  const attributionRequest = currentInquiryAttributionRequest(messages, request.operationId);
+  const overlappingBodies = input.diagnosis !== undefined && input.body !== undefined;
+  if (overlappingBodies && (!target && !attributionRequest || topicalReport))
+    throw new NarrativeReferenceError("普通正文、归因分析和方案报告只提交一种。");
+  // 模型偶尔用两种正文重复回答。按本轮已接纳目标保留一份，仍由原证据链核验。
+  const ordinaryBody = overlappingBodies && !attributionRequest ? input.body : input.diagnosis ?? input.body;
   const targetCoverage = target ? inquiryTargetCoverage(messages, target) : undefined;
   const commonRun = targetCoverage?.common_run_ref;
   const commonRefs = targetCoverage?.common_run_refs ?? (commonRun ? [commonRun] : undefined);
@@ -295,10 +317,12 @@ async function prepareInquiryReport(
   let refs = [...new Set(narrativeEvidenceRefs(narrative.summary).map(rawRef))];
   let unknownDraftRefs = refs.filter((ref) => !known.has(ref));
   const explicitSelections = input.charts ?? (input.chart ? [input.chart] : undefined);
+  const lineageRefs = new Set(explicitSelections?.filter(selection => selection.type === "lineage")
+    .flatMap(selection => selection.evidence_refs).map(rawRef));
   const prepared = explicitSelections !== undefined || preview ? [] : inquiryCharts(messages);
   const chartChoices =
     explicitSelections !== undefined
-      ? explicitSelections.map((selection) => ({
+      ? explicitSelections.filter(selection => selection.type !== "lineage").map((selection) => ({
           selection: { ...selection, evidence_refs: selection.evidence_refs.map(rawRef) },
           run_refs: [] as string[],
         }))
@@ -456,8 +480,14 @@ async function prepareInquiryReport(
   const formats = fallback ? valueFormats.filter(({kind, ref}) => rawFacts.has(ref)
     && (kind === "raw" || (kind === "ratio" && !rawFacts.get(ref)?.source_value_encoding))) : valueFormats;
   const diagnostic = !reportPlan && !options.compiledReport && (
-    input.diagnosis !== undefined || Boolean(currentInquiryAttributionRequest(messages, request.operationId))
+    Boolean(attributionRequest) || input.diagnosis !== undefined && (!target || topicalReport)
   );
+  const anchor = lineageRefs.size === 1 ? [...lineageRefs][0] : undefined;
+  const lineageRef = attributionRequest && diagnostic && !preview && !fallback && !topicalReport &&
+    anchor && refs.includes(anchor) &&
+    usable.some(({evidence}) => evidence.inquiry_scope_role !== "reference" &&
+      evidence.evidence_items?.some(atom => atom.ref === anchor && atom.type === "fact"))
+    ? anchor : undefined;
   if (diagnostic && directObservation && !refs.length && !gapRefs.length)
     throw new BackendApiError(422, "请引用本轮已核验的观察值说明变化。", "ANALYSIS_REPORT_REFERENCE",
       {reason: "missing_body_reference"});
@@ -549,6 +579,7 @@ async function prepareInquiryReport(
     run_refs: runRefs,
     context_run_refs: contextRefs,
     focus_refs: reuseOnly ? focusRefs : fallbackFocus,
+    ...(lineageRef ? {lineage_ref: lineageRef} : {}),
     // 旧 cite 可紧随手写金额。保留邻接关系供后端复核，恢复正文只从签发事实重建。
     summary: !fallback || hasCitation ? summary : hasDirection ? [...fallbackTokens].join("\n") : "",
     fact_bindings: factBindings,

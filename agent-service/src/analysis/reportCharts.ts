@@ -19,6 +19,7 @@ export const reportChartSchema = Type.Union([reportSeriesChartSchema, Type.Objec
 }, {additionalProperties: false})]);
 
 export interface ReportChartSelection {type: "bar" | "line" | "pie" | "grouped_bar"; evidence_refs: string[]}
+const chartNames = {bar: "柱状图", line: "折线图", pie: "饼图", grouped_bar: "分组柱状图"};
 export interface BusinessSeriesChart {
   type: "bar" | "line";
   category_kind?: "organization" | "metric" | "time";
@@ -433,7 +434,9 @@ function automaticCompositionCharts(values: Point[], topic: Row): BusinessPieCha
 /** 调用方先核验回执归属、权限与事实；此处只从这些回执选点，不接收模型数值。 */
 export function buildReportChart(sources: Source[], selection?: ReportChartSelection, narrativeRefs?: readonly string[], topic?: Row):
   {charts: BusinessReportChart[]; notice?: string} {
-  const fail = () => ({charts: [], ...(selection ? {notice: "所选数据的机构、日期、单位或比较口径不一致，暂未绘制图表。"} : {})});
+  const fail = () => ({charts: [], ...(selection ? {
+    notice: `所选数据的机构、日期、单位或比较口径不一致，暂未绘制${chartNames[selection.type]}。`,
+  } : {})});
   const available = candidates(sources);
   if (!available) return fail();
   const {byRef} = available;

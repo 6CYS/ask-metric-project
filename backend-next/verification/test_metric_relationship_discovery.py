@@ -357,3 +357,33 @@ def test_managed_and_topic_navigation_share_existing_limits(semantics_factory, t
     assert [item["id"] for item in result["relations"]] == [f"r-{i}" for i in range(8)]
     assert len(result["related_metrics"]) == 8
     assert result["has_more_relations"] is True
+
+
+def test_imported_business_drilldown_is_discoverable_only_for_navigation(semantics_factory):
+    imported = relationship(kind="classification", status="draft", source="经营指标业务下钻关系")
+    semantics = semantics_factory([
+        imported,
+        relationship(id="unconfirmed", kind="composition", status="draft",
+                     source=imported["source"]),
+    ])
+    result = semantics.search("total", page_size=1)
+    assert [(r["id"], r["usage"]) for r in result["relations"]] == [
+        ("customers", "navigation_only"),
+    ]
+    assert [m["code"] for m in result["related_metrics"]] == ["personal", "company"]
+    assert semantics.relations([semantics.descriptor("total")]) == []
+    retired = {**imported, "id": "withdrawn", "status": "retired"}
+    assert semantics_factory([imported, retired]).search("total", page_size=1)["relations"] == []
+
+
+def test_searching_comparison_can_discover_its_formal_parent_neighbors(semantics_factory):
+    original = semantics_factory([relationship()])
+    difference = MetricCatalogItem(
+        code="delta", name="delta", unit="元", source_metric_code="total",
+    )
+    semantics = MetricSemantics(
+        [*original.items.values(), difference], secret="test", actor_id="user", topics={},
+    )
+    result = semantics.search("delta", page_size=1)
+    assert [m["code"] for m in result["items"]] == ["delta"]
+    assert [m["code"] for m in result["related_metrics"]] == ["total", "personal", "company"]

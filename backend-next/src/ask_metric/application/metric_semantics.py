@@ -473,14 +473,19 @@ class MetricSemantics:
         # 分类/组成无成员顺序含义；比例依赖必须保留分子、分母顺序。
         return kind, relation["parent"], tuple(children if kind == "ratio" else sorted(children))
 
-    def _discovery_relations(self) -> list[dict]:
+    def discovery_relations(self) -> list[dict]:
         managed = self.extensions["relations"]
         reviewed = {
             self._relation_identity(relation)
             for relation in managed
             if relation["status"] in {"approved", "retired"}
         }
-        # 已审核或停用的同一定义覆盖预置导航，避免停用后从预置关系重新出现。
+        imported = [
+            relation for relation in managed
+            if relation["status"] == "draft" and relation.get("kind") == "classification"
+            and relation.get("source") == "经营指标业务下钻关系"
+        ]
+        # 同一定义以维护状态为准；业务导入的下钻映射仅供查找正式指标。
         return [
             *(relation for relation in managed if relation["status"] == "approved"),
             *(
@@ -489,7 +494,7 @@ class MetricSemantics:
                     "usage": "navigation_only",
                     "notice": "仅供发现相关正式指标；尚未审核，不授权结构计算或完整增减贡献。",
                 }
-                for relation in self.topic_relations
+                for relation in [*self.topic_relations, *imported]
                 if self._relation_identity(relation) not in reviewed
             ),
         ]
@@ -497,16 +502,18 @@ class MetricSemantics:
     def _related_discovery(self, selected: list[str], keyword: str) -> dict:
         """只展开当前候选的一跳关系；预置映射用于导航，计算仍要求已审核关系。"""
         selected_codes = set(selected)
+        anchors = selected_codes.union(self.items[code].source_metric_code for code in selected)
         related_codes: list[str] = []
         relations: list[dict] = []
         has_more = False
         seen: set[tuple[str, str, tuple[str, ...]]] = set()
-        for relation in self._discovery_relations():
+        candidates = sorted(self.discovery_relations(), key=lambda r: r["parent"] not in anchors)
+        for relation in candidates:
             members = [relation["parent"], *relation["children"]]
             identity = self._relation_identity(relation)
             if (
                 identity in seen
-                or not selected_codes.intersection(members)
+                or not anchors.intersection(members)
                 or any(code not in self.items for code in members)
             ):
                 continue

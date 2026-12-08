@@ -50,7 +50,7 @@ const names = Type.Array(Type.String({ minLength: 1, maxLength: 200 }), {
 });
 export const attributionRequestSchema = Type.Optional(Type.String({
   minLength: 1, maxLength: 500,
-  description: "仅在本轮用户明确要求解释某项业务变化的原因或贡献时，摘录该子问的完整原文（含主体和限定）；单纯查值、评价、比较或明确不问原因时省略。仅对本轮回答有效。",
+  description: "本轮用户明确要求解释业务变化的原因、分项拉动或下钻分析这项变化时，摘录该子问原文，保留主体和限定。只问取值、变动额、增幅或比较时省略。仅对本轮有效。",
 }));
 export const inquiryTargetChangeSchema = Type.Object(
   {

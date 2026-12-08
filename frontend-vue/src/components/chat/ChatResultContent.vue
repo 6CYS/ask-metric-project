@@ -9,6 +9,7 @@ import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
 import BaseSelect from "@/components/ui/BaseSelect.vue"
 import ListPagination from "@/components/ListPagination.vue"
 import ChatMarkdown from "@/components/chat/ChatMarkdown.vue"
+import InquiryLineageGraph from "@/components/chat/InquiryLineageGraph.vue"
 import ReportDownloadButton from "@/components/chat/ReportDownloadButton.vue"
 import type { BusinessReportChart, ChatResponse } from "@/types/api"
 import { exportBackendNextTaskResult } from "@/lib/api"
@@ -310,6 +311,7 @@ async function copyAnswer() {
         </template>
       </template>
       <ChatMarkdown v-else :source="bodyMarkdown" :class="!pending && !props.response && 'leading-6'" />
+      <InquiryLineageGraph v-if="analysisReport?.lineage" :key="response.message_id" :lineage="analysisReport.lineage" />
       <span v-if="pending && provisionalText || !answerStreamComplete" class="inline-block h-4 w-0.5 animate-pulse rounded-full bg-[#52789C] align-middle" aria-hidden="true" />
       <BaseTooltip v-if="!pending && props.response && !analysisReport && answerStreamComplete && answerMarkdown" :content="isAnswerCopied ? '已复制' : '复制回答'"><button type="button" class="absolute -top-1 right-0 flex size-7 items-center justify-center rounded-md text-muted-foreground opacity-40 transition-all hover:bg-muted hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30" :aria-label="isAnswerCopied ? '回答已复制' : '复制回答'" @click="copyAnswer"><Check v-if="isAnswerCopied" class="size-3.5 text-emerald-600" /><Copy v-else class="size-3.5" /></button></BaseTooltip>
     </section>

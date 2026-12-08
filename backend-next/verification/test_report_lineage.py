@@ -1,0 +1,275 @@
+"""归因图采用正式差额，只在金额及完整组成均对账后给出净变动贡献。"""
+
+import pytest
+
+from ask_metric.application.analysis_lineage import build_report_lineage
+from ask_metric.application.metric_semantics import MetricSemantics
+from ask_metric.domain.semantics import MetricCatalogItem
+
+
+def evidence(kind="composition", *, raw=False, status="approved"):
+    codes = ("total", "retail", "company")
+    catalog = [
+        MetricCatalogItem(
+            code=code if basis == "当日数" else code + "-mom",
+            name=name + basis, base_name=name, source_metric_code=code, value_basis=basis,
+            unit=None if raw else "元",
+            value_policy="source_raw_v1" if raw else "catalog_units_v1",
+        )
+        for code, name in zip(codes, ("各项存款余额", "个人存款余额", "对公存款余额"), strict=True)
+        for basis in ("当日数", "较上月")
+    ]
+    relations = [{"id": "split", "kind": kind, "status": status, "parent": "total",
+                  "children": ["retail", "company"], "source": "测试组成"}]
+    semantics = MetricSemantics(
+        catalog, actor_id="user", secret="unit-test-secret", topics={},
+        extensions_document={"relations": relations},
+    )
+    def fact(code, day, value):
+        return {"ref": f"{code}:{day}", "type": "fact", "metric_code": code,
+                "org_name": "测试机构", "org_code": "O1", "date": day, "value": value,
+                "unit": None if raw else "元"}
+    end, prior = "2026-08-31", "2026-07-31"
+    facts = [fact(code, day, value) for code, values in zip(codes, [
+        ("1100", "1000", "-100"), ("300", "350", "50"), ("800", "650", "-150"),
+    ], strict=True) for code, day, value in (
+        (code, prior, values[0]), (code, end, values[1]), (code + "-mom", end, values[2]),
+    )]
+    source = {"metric_descriptors": [semantics.descriptor(metric.code) for metric in catalog],
+              "evidence_items": facts}
+    return semantics, source, f"total-mom:{end}"
+
+
+def render(semantics, source, parent_ref):
+    return build_report_lineage(semantics, [source], parent_ref, lambda: {})
+
+
+def test_approved_reconciled_decline_has_signed_offsetting_contributions():
+    graph = render(*evidence())
+    assert graph["comparison"] == "较上月"
+    assert graph["parent"]["metric_code"] == "total"
+    assert graph["parent"]["change_raw"] == "-100"
+    assert [node["metric_code"] for node in graph["children"]] == ["retail", "company"]
+    assert [node["contribution_pct"] for node in graph["children"]] == ["-50.00", "150.00"]
+
+
+@pytest.mark.parametrize("change", [
+    "classification", "unknown_unit", "missing_prior", "wrong_period", "other_org",
+    "missing_component", "period_residual", "change_residual", "zero_total", "rate",
+])
+def test_percent_requires_complete_approved_monetary_proof(change):
+    semantics, source, ref = evidence("classification" if change == "classification"
+                                      else "composition", raw=change == "unknown_unit")
+    facts = source["evidence_items"]
+    if change in {"missing_prior", "wrong_period", "other_org", "period_residual"}:
+        retail_prior = next(atom for atom in facts if atom["ref"] == "retail:2026-07-31")
+        if change == "missing_prior":
+            facts.remove(retail_prior)
+        elif change == "wrong_period":
+            retail_prior["date"] = "2026-07-30"
+        elif change == "other_org":
+            retail_prior["org_code"] = "O2"
+        else:
+            retail_prior["value"] = "301"
+    elif change in {"change_residual", "zero_total"}:
+        next(atom for atom in facts if atom["ref"] == ref)["value"] = (
+            "0" if change == "zero_total" else "-99"
+        )
+    elif change == "missing_component":
+        facts[:] = [atom for atom in facts if atom["metric_code"] != "company-mom"]
+    elif change == "rate":
+        ref = "total:2026-08-31"
+    graph = render(semantics, source, ref)
+    if change == "rate":
+        assert graph is None
+    else:
+        assert graph and all("contribution_pct" not in node for node in graph["children"])
+        if change == "unknown_unit":
+            assert "元" not in graph["parent"]["change_display"]
+        if change == "missing_component":
+            assert [node["metric_code"] for node in graph["children"]] == ["retail"]
+
+
+def test_no_graph_with_other_institution_or_other_date_child_changes():
+    semantics, source, ref = evidence()
+    for atom in source["evidence_items"]:
+        if atom["metric_code"] == "retail-mom":
+            atom["org_code"] = "other-org"
+        if atom["metric_code"] == "company-mom":
+            atom["date"] = "2025-08-31"
+    assert render(semantics, source, ref) is None
+
+
+def report_source(kind="composition"):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from test_analysis_report_claims import evidence as report_envelope
+
+    from ask_metric.application.analysis_report import AnalysisReportRequest, PresentationRequest
+
+    semantics, data, ref = evidence(kind)
+    descriptors = [{**item, "binding_ref": semantics.binding(item, item["code"])}
+                   for item in data["metric_descriptors"]]
+    by_code = {metric["code"]: metric for metric in descriptors}
+    facts = [{**item, "metric_name": by_code[item["metric_code"]]["name"],
+              "display": item["value"] + "元"} for item in data["evidence_items"]]
+    source = {**report_envelope(), "metric_descriptors": descriptors, "evidence_items": facts,
+              "actual_dates": ["2026-07-31", "2026-08-31"], "analysis_date": "2026-08-31",
+              "requested_start": "2026-07-31", "requested_end": "2026-08-31",
+              "execution_mode": "inquiry"}
+    source.pop("verified_findings", None)
+    source["plan"]["steps"][0]["metric_refs"] = [m["binding_ref"] for m in descriptors]
+    service = SimpleNamespace(
+        authorized_evidence=lambda actor, source_ref: source,
+        semantics=lambda actor: semantics, filter_registry=lambda: {},
+        tasks=SimpleNamespace(uow_factory=lambda: nullcontext(SimpleNamespace(
+            organization_catalog=SimpleNamespace(list_enabled=lambda: []),
+        ))),
+    )
+    request = AnalysisReportRequest(
+        run_refs=[source["run_ref"]], lineage_ref=ref,
+        summary="各项存款余额较上月变化为{{" + ref + "|signed}}。",
+        presentation=PresentationRequest(profile="diagnostic"),
+    )
+    return source, service, request
+
+
+@pytest.mark.parametrize("case", ["valid", "uncited", "absent", "snapshot"])
+def test_report_delivers_only_cited_diagnostic_lineage(case):
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    _, service, request = report_source()
+    if case == "uncited":
+        request.lineage_ref = "company-mom:2026-08-31"
+    elif case == "absent":
+        request.lineage_ref = None
+    elif case == "snapshot":
+        request.presentation.profile = "snapshot"
+    result = compose_analysis_report(service, object(), request)
+    assert ("lineage" in result["report"]) == (case == "valid")
+    if case == "valid":
+        assert result["report"]["lineage"]["children"][1]["contribution_pct"] == "150.00"
+
+
+def test_conflicting_parent_facts_rejected_before_graph_assembly():
+    from ask_metric.application.analysis_report import compose_analysis_report
+    from ask_metric.core.errors import ApplicationError
+
+    source, service, request = report_source()
+    duplicate = {**next(atom for atom in source["evidence_items"]
+                        if atom["ref"] == request.lineage_ref),
+                 "value": "-120", "ref": "duplicate-parent-fact"}
+    source["evidence_items"].append(duplicate)
+    with pytest.raises(ApplicationError) as caught:
+        compose_analysis_report(service, object(), request)
+    assert caught.value.code == "ANALYSIS_REPORT_REFERENCE"
+
+
+def test_graph_reuses_report_amount_format_without_promoting_unit_for_calculation():
+    from ask_metric.domain.value_formatting import value_presentations
+
+    semantics, data, ref = evidence(raw=True)
+    presentations = value_presentations([data], [], user_display=True)
+    graph = build_report_lineage(semantics, [data], ref, lambda: {}, presentations=presentations)
+    assert graph["parent"]["change_display"] == presentations[ref]["display"] == "-0.01万元"
+    assert graph["parent"]["change_raw"] == "-100"
+    assert all("contribution_pct" not in child for child in graph["children"])
+
+
+@pytest.mark.parametrize("case", ["correct", "wrong_day", "wrong_org", "history_anchor"])
+def test_reference_run_supplies_only_target_baseline_balances(case):
+    from copy import deepcopy
+
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    current, service, request = report_source()
+    history = deepcopy(current)
+    history.update(run_ref="baseline-run", scope_id="reference-scope")
+    history["evidence_items"] = [a for a in history["evidence_items"] if a["date"] == "2026-07-31"]
+    current["evidence_items"] = [a for a in current["evidence_items"] if a["date"] == "2026-08-31"]
+    if case == "wrong_day":
+        for atom in history["evidence_items"]:
+            atom["date"] = "2026-07-30"
+    if case == "wrong_org":
+        history["org_codes"] = ["O2"]
+        for atom in history["evidence_items"]:
+            atom["org_code"] = "O2"
+    # 背景原子只有重新鉴权后才可作为基期；当前差值不能以背景运行里的复制品为锚。
+    if case == "history_anchor":
+        history["evidence_items"].append({**next(a for a in current["evidence_items"]
+                                                 if a["ref"] == request.lineage_ref),
+                                          "ref": "history-mom"})
+        request.lineage_ref = "history-mom"
+        request.summary = "各项存款余额较上月变化为{{history-mom|signed}}。"
+    for source in (current, history):
+        source["actual_dates"] = sorted({atom["date"] for atom in source["evidence_items"]})
+        source["analysis_date"] = source["actual_dates"][-1]
+    by_ref = {s["run_ref"]: s for s in (current, history)}
+    request.run_refs = list(by_ref)
+    request.context_run_refs = [history["run_ref"]]
+    service.authorized_evidence = lambda actor, ref: deepcopy(by_ref[ref])
+    result = compose_analysis_report(service, object(), request)["report"]
+    if case == "history_anchor":
+        assert "lineage" not in result
+    else:
+        children = result["lineage"]["children"]
+        assert all("contribution_pct" in child for child in children) == (case == "correct")
+
+
+def test_reused_source_never_expands_past_selected_facts():
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    source, service, request = report_source()
+    request.context_run_refs = [source["run_ref"]]
+    request.focus_refs = [request.lineage_ref, "retail-mom:2026-08-31"]
+    result = compose_analysis_report(service, object(), request)["report"]["lineage"]
+    assert [child["metric_code"] for child in result["children"]] == ["retail"]
+    assert "balance_display" not in result["parent"]
+    assert "contribution_pct" not in result["children"][0]
+
+
+def test_registered_money_units_and_small_offsetting_contributions_preserve_scale_and_sign():
+    semantics, source, ref = evidence()
+    for metric in semantics.items.values():
+        if metric.source_metric_code == "retail":
+            metric.unit = "万元"
+    source["metric_descriptors"] = [semantics.descriptor(code) for code in semantics.items]
+    values = {"total": ("1100", "1000", "-100"), "retail": ("0.03", "0.03000001", "0.00000001"),
+              "company": ("800", "699.9999", "-100.0001")}
+    for atom in source["evidence_items"]:
+        descriptor = semantics.items[atom["metric_code"]]
+        position = (2 if descriptor.value_basis == "较上月"
+                    else 0 if atom["date"] == "2026-07-31" else 1)
+        atom["unit"] = descriptor.unit
+        atom["value"] = values[descriptor.source_metric_code][position]
+    children = render(semantics, source, ref)["children"]
+    assert [child["contribution_pct"] for child in children] == ["-0.00010", "100.00"]
+
+
+@pytest.mark.parametrize("kind", ["composition", "classification"])
+def test_observation_summary_distinguishes_business_cause_from_amount_contribution(kind):
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    _, service, request = report_source(kind)
+    result = compose_analysis_report(service, object(), request)["report"]
+    assert "无法确认具体原因" in result["summary"]
+    assert "无法确认具体原因或各项贡献" not in result["summary"]
+    assert all("contribution_pct" in c for c in result["lineage"]["children"]) == (
+        kind == "composition"
+    )
+
+
+def test_legacy_difference_cannot_count_twice_for_two_indistinguishable_children():
+    semantics, source, ref = evidence()
+    duplicate = semantics.items["retail"].model_copy(update={"code": "retail-copy"})
+    relations = [{**semantics.extensions["relations"][0],
+                  "children": ["retail", "retail-copy", "company"]}]
+    semantics = MetricSemantics(
+        [*semantics.items.values(), duplicate], actor_id="user", secret="unit-test-secret",
+        topics={}, extensions_document={"relations": relations},
+    )
+    source["metric_descriptors"] = [semantics.descriptor(code) for code in semantics.items]
+    graph = render(semantics, source, ref)
+    assert [child["metric_code"] for child in graph["children"]] == ["company"]
+    assert "contribution_pct" not in graph["children"][0]
