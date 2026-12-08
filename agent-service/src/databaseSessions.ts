@@ -19,6 +19,7 @@ import {
 } from "./databaseSessionStorage.js";
 import type { SessionDatabase, SessionSql, SqlRow } from "./sessionDatabase.js";
 import { parseLegacySession } from "./sessionImport.js";
+import { DIAGNOSTIC_NAMESPACE } from "./inquiryDiagnostics.js";
 
 const LEASE_MS = 45_000;
 interface OpenSession {
@@ -231,8 +232,8 @@ export class DatabaseSessionStore extends NativeSessionStore {
       const row = await this.state(owner, id, sql, true);
       if (!row) return undefined;
       const records = await sql.query(
-        "SELECT * FROM agent_session_records WHERE session_id = ? ORDER BY seq ASC",
-        [id],
+        "SELECT * FROM agent_session_records WHERE session_id = ? AND (namespace_name IS NULL OR namespace_name <> ?) ORDER BY seq ASC",
+        [id, DIAGNOSTIC_NAMESPACE],
       );
       return new StorageBackedSession(
         sessionMetadata(row),

@@ -15,6 +15,8 @@ import {
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import type { AgentServiceConfig } from "./config.js";
 import {createModelTransportDiagnostics} from "./modelTransport.js";
+import {activeDiagnostic, errorCode} from "./inquiryDiagnostics.js";
+import {modelFailure} from "./modelFailure.js";
 
 export const ASK_METRIC_PROVIDER_ID = "ask-metric";
 /** 模型在首次响应时限内未返回任何内容；错误文本含 timeout，由原生重试策略自动重试一次。 */
@@ -28,6 +30,7 @@ interface ResponseProgressWatch {
   signal: AbortSignal;
   progress(event: AssistantMessageEvent): void;
   errorMessage(): string | undefined;
+  metrics(): {first_output_ms: number | null; last_output_ms: number | null; effective_events: number; duration_ms: number; first_response_timeout_ms: number | null; stream_idle_timeout_ms: number | null};
   dispose(): void;
 }
 
@@ -54,6 +57,8 @@ function watchResponseProgress(firstResponseMs?: number, idleMs?: number): Respo
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let errorMessage: string | undefined;
+  const started = performance.now();
+  let firstOutput: number | null = null, lastOutput: number | null = null, effectiveEvents = 0;
   const dispose = () => {clearTimeout(timer); timer = undefined;};
   const arm = (ms: number | undefined, first: boolean) => {
     dispose();
@@ -67,7 +72,14 @@ function watchResponseProgress(firstResponseMs?: number, idleMs?: number): Respo
   };
   arm(firstResponseMs ?? idleMs, true);
   return {signal: controller.signal, errorMessage: () => errorMessage, dispose,
-    progress: event => {if (hasOutputProgress(event)) arm(idleMs, false);}};
+    metrics: () => ({first_output_ms:firstOutput,last_output_ms:lastOutput,effective_events:effectiveEvents,duration_ms:Math.round(performance.now()-started),first_response_timeout_ms:firstResponseMs??idleMs??null,stream_idle_timeout_ms:idleMs??null}),
+    progress: event => {
+      if (!hasOutputProgress(event)) return;
+      lastOutput = Math.round(performance.now()-started);
+      firstOutput ??= lastOutput;
+      effectiveEvents++;
+      arm(idleMs, false);
+    }};
 }
 
 export interface ModelBundle {
@@ -92,7 +104,11 @@ export function wrapStreamsWithAuthorization(
   ): T & {signal: AbortSignal} => {
     // 两阶段计时统一由本层负责；取消旧请求 timeout 参数，避免与响应进度的语义冲突。
     const {timeoutMs: _requestTimeoutMs, ...rest} = options ?? {};
+    const diagnostic = activeDiagnostic(), callId = diagnostic?.currentCallId ?? null;
     const observedFetch = createModelTransportDiagnostics(options?.fetch ?? globalThis.fetch, summary => {
+      const {provider_request_ids, ...timing} = summary;
+      diagnostic?.record("model.transport", {...timing,model_call_id:callId,provider_request_ids:JSON.stringify(provider_request_ids)},
+        summary.error_code || (summary.status !== null && summary.status >= 400) ? "failed" : "info");
       console.info(JSON.stringify({event: "model_transport", at: new Date().toISOString(),
         session_id: options?.sessionId ?? null, model: model.id, ...summary}));
     });
@@ -100,6 +116,8 @@ export function wrapStreamsWithAuthorization(
       signal: options?.signal ? AbortSignal.any([options.signal, watch.signal]) : watch.signal} as T & {signal: AbortSignal};
   };
   const denied = (model: Model<"openai-completions">, error = "CONTEXT_ACCESS_CHANGED"): ReturnType<ProviderStreams["streamSimple"]> => {
+    const diagnostic = activeDiagnostic();
+    diagnostic?.record("model.denied",{model_call_id:diagnostic.currentCallId,error_code:errorCode(error)},"failed",true);
     const stream = createAssistantMessageEventStream();
     const message: AssistantMessage = {
       role: "assistant",
@@ -170,6 +188,7 @@ function normalizeProviderResponse(
   watch: ResponseProgressWatch, signal: AbortSignal,
 ): ReturnType<ProviderStreams["streamSimple"]> {
   const output = createAssistantMessageEventStream();
+  const diagnostic = activeDiagnostic(), callId = diagnostic?.currentCallId ?? null;
   let finished = false;
   let lastMessage: AssistantMessage = {
     role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id,
@@ -191,6 +210,12 @@ function normalizeProviderResponse(
     finished = true;
     watch.dispose();
     signal.removeEventListener("abort", abort);
+    const code = message.stopReason === "error" ? errorCode(message.errorMessage) ?? modelFailure(message.errorMessage??"").code : null;
+    const failureStage = code === MODEL_FIRST_RESPONSE_TIMEOUT ? "model.first_effective_output" :
+      code === MODEL_STREAM_IDLE_EXCEEDED ? "model.stream_idle" : "model.stream";
+    diagnostic?.record("model.stream.end",{model_call_id:callId,...watch.metrics(),stop_reason:message.stopReason,
+      error_code:code, failure_stage:message.stopReason==="error"?failureStage:null,
+      timeout_source:watch.errorMessage()?"agent_progress_watchdog":null},message.stopReason==="error"?"failed":"info",message.stopReason==="error");
     output.end(message);
   };
   const fail = () => {

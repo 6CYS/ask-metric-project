@@ -5,6 +5,7 @@
 import { createContextKey, withContextValue, type Context, type Skill } from "@earendil-works/pi-agent-core";
 import type { BackendClient, BackendUser } from "./backendClient.js";
 import type { EvidenceReference } from "./answerEvidence.js";
+import type { RoundDiagnostics } from "./inquiryDiagnostics.js";
 
 /** 一次独立业务写意图的登记：同一 operation 最多一个；重复相同命令返回原任务 */
 export interface WriteCommandRecord {
@@ -79,6 +80,7 @@ export interface HistoryBridge {
 
 /** 单次用户请求的可信绑定，由宿主在接纳前装配，模型与工具参数不得改写 */
 export interface AskMetricRequestContext {
+  diagnostics?: RoundDiagnostics;
   agentRuntime?: import("./databaseAgentRuntime.js").AgentRuntimeDocument;
   agentRuntimeVersion?: string;
   /** 当前认证用户（后端 /auth/me 校验结果） */

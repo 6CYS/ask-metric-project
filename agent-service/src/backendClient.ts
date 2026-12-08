@@ -7,6 +7,8 @@
  * 不使用随机键；AbortSignal.any 合并调用方取消与 HTTP 超时。
  */
 
+import { activeDiagnostic, errorCode, errorFields } from "./inquiryDiagnostics.js";
+
 export interface BackendUser {
   id: string;
   username: string;
@@ -14,6 +16,7 @@ export interface BackendUser {
   org_code: string;
   org_name: string;
   role_code: string;
+  can_query_all_organizations?: boolean;
 }
 
 export interface AvailabilityRequest {
@@ -288,6 +291,11 @@ export class BackendClient {
   }
 
   private async request<T>(path: string, init: RequestInit = {}, options: CallOptions = {}): Promise<T> {
+    const diagnostic = activeDiagnostic();
+    const started = performance.now();
+    let httpStatus: number | null = null;
+    const fields = () => ({method:init.method??"GET",route:path.split("?")[0]?.split("/").slice(0,5).join("/")??null,
+      request_id:options.requestId??null,trace_id:this.traceId??null,http_status:httpStatus,duration_ms:Math.round(performance.now()-started)});
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     // 合并调用方取消与本地超时；区分取消与超时由调用方按 signal 来源判断
@@ -304,6 +312,7 @@ export class BackendClient {
       if (this.traceId) headers["X-Trace-ID"] = this.traceId;
       if (options.idempotencyKey) headers["Idempotency-Key"] = options.idempotencyKey;
       const response = await fetch(`${this.baseUrl}${path}`, { ...init, signal, headers });
+      httpStatus = response.status;
       if (!response.ok) {
         let message = `HTTP ${response.status}`;
         let code: string | undefined;
@@ -324,8 +333,13 @@ export class BackendClient {
         }
         throw new BackendApiError(response.status, message, code, details);
       }
-      return (await response.json()) as T;
+      const result = (await response.json()) as T;
+      diagnostic?.record("backend.response",fields(),"success");
+      return result;
     } catch (cause) {
+      const code = controller.signal.aborted ? "BACKEND_TIMEOUT" : errorCode(cause) ?? "BACKEND_REQUEST_FAILED";
+      diagnostic?.record("backend.failed",{...fields(),...errorFields(cause),error_code:code},
+        options.signal?.aborted?"info":"failed",!options.signal?.aborted);
       // 用户取消沿用原信号；连接或响应超时与后端返回的服务错误走同一恢复协议。
       if (options.signal?.aborted || cause instanceof BackendApiError) throw cause;
       if (controller.signal.aborted)

@@ -308,6 +308,31 @@ export function getQueryLogSession(id: string, signal?: AbortSignal) {
   return request<import("@/types/queryLogs").LogSession>(`/query-logs/${encodeURIComponent(id)}`, { cache: "no-store", signal })
 }
 
+export function listDiagnosticSessions(filters: Record<string, string>, signal?: AbortSignal) {
+  const params = new URLSearchParams(filters)
+  return request<import("@/types/inquiryDiagnostics").DiagnosticSessionList>(`/query-logs/diagnostics?${params}`, { cache: "no-store", signal })
+}
+
+export function getDiagnosticSession(id: string, signal?: AbortSignal) {
+  return request<import("@/types/inquiryDiagnostics").DiagnosticSessionDetail>(`/query-logs/diagnostics/${encodeURIComponent(id)}`, { cache: "no-store", signal })
+}
+
+export function getDiagnosticRound(id: string, requestId: string, signal?: AbortSignal) {
+  return request<import("@/types/inquiryDiagnostics").DiagnosticDetail>(`/query-logs/diagnostics/${encodeURIComponent(id)}/rounds/${encodeURIComponent(requestId)}`, { cache: "no-store", signal })
+}
+
+export async function exportDiagnostic(id: string, format: "txt" | "json", requests?: string[]) {
+  const params = new URLSearchParams({format})
+  if (requests) params.set("requests", requests.join(","))
+  const response = await requestResponse(`/query-logs/diagnostics/${encodeURIComponent(id)}/export?${params}`, {cache:"no-store"})
+  const url = URL.createObjectURL(await response.blob())
+  const link = document.createElement("a")
+  link.href = url
+  link.download = `ask-metric-${id}${requests?.length === 1 ? "-" + requests[0] : ""}.${format}`
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
 export function createAgentSession() {
   return request<{ session_id: string; created_at: number | string }>("/sessions", { method: "POST" })
 }

@@ -15,6 +15,8 @@ import {
 } from "@lucide/vue"
 import AppShell from "@/components/AppShell.vue"
 import QueryLogInspector from "@/components/query-logs/QueryLogInspector.vue"
+import InquiryDiagnosticsView from "@/components/query-logs/InquiryDiagnosticsView.vue"
+import { useAuth } from "@/composables/useAuth"
 import ChatMarkdown from "@/components/chat/ChatMarkdown.vue"
 import BaseAlert from "@/components/ui/BaseAlert.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
@@ -28,6 +30,15 @@ import "@/styles/queryLogs.css"
 
 const route = useRoute(),
   router = useRouter()
+const auth = useAuth()
+const canDiagnose = computed(() => auth.user.value?.role_code === "SYSTEM_ADMIN" && auth.user.value?.can_query_all_organizations === true)
+const showingDiagnostics = computed(() => canDiagnose.value && route.query.view === "diagnostics")
+function openDiagnostics() {
+  router.push({ query: { view: "diagnostics", ...(selectedId.value ? { diagnosticSession: selectedId.value } : {}) } }).catch(navigationError)
+}
+function closeDiagnostics() {
+  router.push({ query: {} }).catch(navigationError)
+}
 const queryText = (key: string) => (typeof route.query[key] === "string" ? route.query[key] : "")
 const filters = computed<LogFilters>(() => ({
   search: queryText("q"),
@@ -95,17 +106,19 @@ watch(
   },
 )
 watch(
-  () => JSON.stringify(filters.value),
+  () => [JSON.stringify(filters.value), showingDiagnostics.value],
   () => {
+    if (showingDiagnostics.value) { listAbort?.abort(); ++listVersion; return }
     return loadList()
   },
   { immediate: true },
 )
 watch(
-  selectedId,
+  [selectedId, showingDiagnostics],
   () => {
     collapsed.value = new Set()
     session.value = null
+    if (showingDiagnostics.value) { detailAbort?.abort(); ++detailVersion; return }
     return loadDetail()
   },
   { immediate: true },
@@ -218,13 +231,15 @@ async function locateFailure() {
 </script>
 
 <template>
-  <AppShell full-bleed :content-padding="false" :compact-navigation="Boolean(inspector)">
-    <div class="query-log-page" @keydown.esc="inspector && closeInspector()">
+  <AppShell full-bleed :content-padding="false" :compact-navigation="Boolean(inspector) || showingDiagnostics">
+    <InquiryDiagnosticsView v-if="showingDiagnostics" @close="closeDiagnostics" />
+    <div v-else class="query-log-page" @keydown.esc="inspector && closeInspector()">
       <div class="am-topbar">
         <div class="am-topbar-left">
           <span>{{ selectedId ? "问数日志" : "工作台" }}</span
           ><ChevronRight /><span>{{ selectedId ? "会话详情" : "问数日志" }}</span>
         </div>
+        <BaseButton v-if="canDiagnose" variant="outline" @click="openDiagnostics"><CircleAlert />运行诊断</BaseButton>
       </div>
       <div class="am-body">
         <template v-if="!selectedId">

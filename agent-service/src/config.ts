@@ -14,6 +14,9 @@ export interface AgentServiceConfig {
   /** FastAPI 后端内网地址，agent 工具调用经由此处并透传用户 Bearer */
   backendBaseUrl: string;
   backendTimeoutMs: number;
+  diagnosticsEnabled?: boolean;
+  diagnosticsRetentionDays?: number;
+  diagnosticsCleanupEnabled?: boolean;
   /** 首次有效输出后，相邻有效输出的最大空闲时间；不限制整次调用总时长。 */
   modelStreamIdleTimeoutMs?: number;
   /** 从发出请求到收到第一段有效模型输出的时限；超出后按重试策略自动重试。 */
@@ -143,6 +146,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentServiceCo
     port: parsePositiveInt(env.AGENT_SERVICE_PORT, 8020, "AGENT_SERVICE_PORT"),
     backendBaseUrl: (env.BACKEND_BASE_URL ?? "http://127.0.0.1:8010").replace(/\/+$/, ""),
     backendTimeoutMs: parsePositiveInt(env.BACKEND_TIMEOUT_MS, 120_000, "BACKEND_TIMEOUT_MS"),
+    diagnosticsEnabled: parseBoolean(env.AGENT_DIAGNOSTICS_ENABLED, true, "AGENT_DIAGNOSTICS_ENABLED"),
+    diagnosticsRetentionDays: parsePositiveInt(env.AGENT_DIAGNOSTICS_RETENTION_DAYS, 30, "AGENT_DIAGNOSTICS_RETENTION_DAYS"),
+    diagnosticsCleanupEnabled: parseBoolean(env.AGENT_DIAGNOSTICS_CLEANUP_ENABLED, false, "AGENT_DIAGNOSTICS_CLEANUP_ENABLED"),
     modelStreamIdleTimeoutMs: parsePositiveInt(env[modelStreamIdleTimeoutName], 30_000, modelStreamIdleTimeoutName),
     modelFirstResponseTimeoutMs: parsePositiveInt(env.AGENT_MODEL_FIRST_RESPONSE_TIMEOUT_MS, 30_000,
       "AGENT_MODEL_FIRST_RESPONSE_TIMEOUT_MS"),

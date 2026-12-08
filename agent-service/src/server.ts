@@ -22,6 +22,7 @@ import { databaseBusinessSkillSnapshot } from "./databaseBusinessSkills.js";
 import { databaseInquiryTopicSnapshot } from "./databaseInquiryTopics.js";
 import { databaseAgentRuntimeSnapshot, materializeAgentRuntime } from "./databaseAgentRuntime.js";
 import { BackendApiError, BackendClient } from "./backendClient.js";
+import { startDiagnosticCleanup } from "./diagnosticCleanup.js";
 
 async function main(): Promise<void> {
   const config = await loadRuntimeConfig();
@@ -101,6 +102,8 @@ async function main(): Promise<void> {
     return response.ok;
   };
   const app = createApp(config, host, store, evaluations, skillStore, ready);
+  const stopDiagnosticCleanup = store.cluster && config.diagnosticsCleanupEnabled
+    ? startDiagnosticCleanup(store.cluster.database) : undefined;
 
   const server = serve({ fetch: app.fetch, hostname: config.host, port: config.port }, (info) => {
     console.log(`ask-metric-agent-service listening on ${info.address}:${info.port}`);
@@ -111,6 +114,7 @@ async function main(): Promise<void> {
   const shutdown = () => {
     if (stopping) return;
     stopping = true;
+    stopDiagnosticCleanup?.();
     const deregistration = nacos?.stop();
     const evaluationShutdown = evaluations?.shutdown().catch(() => {
       console.warn(sharedSessions ? "测评任务未能在停机前完全结束，需确认停止，不会自动重跑" : "测评任务未能在停机前完全结束，下次启动将标记为中断");

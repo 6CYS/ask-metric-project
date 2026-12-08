@@ -1,0 +1,791 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch, nextTick } from "vue"
+import { useRoute, useRouter } from "vue-router"
+import {
+  ArrowLeft,
+  ChevronRight,
+  CircleAlert,
+  Clock,
+  Download,
+  RefreshCw,
+  Search,
+  X,
+  Bot,
+  UserRound,
+} from "@lucide/vue"
+import { TabsRoot, TabsList, TabsTrigger, TabsContent } from "reka-ui"
+import BaseButton from "@/components/ui/BaseButton.vue"
+import BaseSelect from "@/components/ui/BaseSelect.vue"
+import BaseAlert from "@/components/ui/BaseAlert.vue"
+import {
+  exportDiagnostic,
+  getDiagnosticRound,
+  getDiagnosticSession,
+  getQueryLogSession,
+  listDiagnosticSessions,
+} from "@/lib/agentApi"
+import { logDate, logDuration } from "@/lib/queryLogPresentation"
+import type {
+  DiagnosticDetail,
+  DiagnosticRound,
+  DiagnosticSessionDetail,
+  DiagnosticSessionList,
+} from "@/types/inquiryDiagnostics"
+import type { LogRound } from "@/types/queryLogs"
+import "@/styles/inquiryDiagnostics.css"
+
+defineEmits<{ close: [] }>()
+const route = useRoute(),
+  router = useRouter()
+const selectedId = computed(() =>
+  typeof route.query.diagnosticSession === "string" ? route.query.diagnosticSession : "",
+)
+const selectedRequest = computed(() =>
+  typeof route.query.diagnosticRound === "string" ? route.query.diagnosticRound : "",
+)
+const list = ref<DiagnosticSessionList>(),
+  session = ref<DiagnosticSessionDetail>(),
+  detail = ref<DiagnosticDetail>()
+const originalRounds = ref<LogRound[]>([])
+const search = ref(""),
+  owner = ref(""),
+  range = ref("7d"),
+  status = ref("all")
+const roundSearch = ref(""),
+  roundStatus = ref("all"),
+  roundRange = ref("all"),
+  tab = ref("timeline"),
+  eventFilter = ref("all")
+const format = ref<"txt" | "json">("txt")
+const cursor = ref(""),
+  previousCursors = ref<string[]>([])
+const error = ref(""),
+  busy = ref(false),
+  detailBusy = ref(false),
+  exporting = ref(false)
+let listAbort: AbortController | undefined,
+  sessionAbort: AbortController | undefined,
+  roundAbort: AbortController | undefined
+const dateOptions = [
+  { value: "today", label: "今天" },
+  { value: "7d", label: "近 7 天" },
+  { value: "all", label: "全部日期" },
+]
+const statusOptions = [
+  { value: "all", label: "全部状态" },
+  { value: "anomaly", label: "全部异常" },
+  { value: "failed", label: "失败" },
+  { value: "recovered", label: "异常后完成" },
+  { value: "normal", label: "正常" },
+]
+const formatOptions = [
+  { value: "txt" as const, label: "TXT" },
+  { value: "json" as const, label: "JSON" },
+]
+const eventOptions = [
+  { value: "all", label: "全部事件" },
+  { value: "model", label: "模型" },
+  { value: "tool", label: "工具" },
+  { value: "backend", label: "后端" },
+  { value: "failure", label: "异常事件" },
+]
+const failed = (round: DiagnosticRound) => ["failed", "unknown"].includes(round.outcome)
+const label = (round: DiagnosticRound) =>
+  failed(round)
+    ? "失败"
+    : round.capture_status === "checkpoint"
+      ? "执行未结束"
+      : round.delivery_status === "partial"
+        ? "部分交付"
+        : round.outcome === "aborted"
+          ? "已取消"
+          : round.has_anomaly
+            ? "异常后完成"
+            : ({ completed: "已完成", succeeded: "已完成", success: "已完成", declined: "已拒绝" }[
+                round.outcome
+              ] ?? round.outcome)
+const matches = (round: DiagnosticRound, filter: string) =>
+  filter === "all" ||
+  (filter === "anomaly" && round.has_anomaly) ||
+  (filter === "failed" && failed(round)) ||
+  (filter === "recovered" &&
+    round.has_anomaly &&
+    !failed(round) &&
+    round.capture_status === "finalized") ||
+  (filter === "normal" && !round.has_anomaly)
+const visibleItems = computed(() => list.value?.items ?? [])
+const since = (filter: string) =>
+  filter === "all"
+    ? 0
+    : Date.parse(
+        new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" }) + "T00:00:00+08:00",
+      ) - (filter === "7d" ? 6 * 86400000 : 0)
+const visibleRounds = computed(
+  () =>
+    session.value?.rounds.filter(
+      (round, index) => {
+        const history = original(round.request_id)
+        const keyword = roundSearch.value.trim().toLowerCase()
+        const text = [String(history?.number ?? index + 1), history?.question ?? "", round.model_name, round.request_id]
+        return matches(round, roundStatus.value) && round.started_at >= since(roundRange.value) &&
+          text.some(value => value.toLowerCase().includes(keyword))
+      },
+    ) ?? [],
+)
+const missingRounds = computed(() =>
+  originalRounds.value.filter(
+    (round) => !session.value?.more && !session.value?.rounds.some((item) => item.request_id === round.request_id),
+  ),
+)
+const anomalies = computed(() => visibleRounds.value.filter((round) => round.has_anomaly))
+const anomalyIndex = computed(() =>
+  anomalies.value.findIndex((round) => round.request_id === selectedRequest.value),
+)
+const showLocate = computed(
+  () => anomalies.value.length > 1 || (anomalies.value.length === 1 && anomalyIndex.value < 0),
+)
+const events = computed(
+  () =>
+    detail.value?.events.filter(
+      (event) =>
+        eventFilter.value === "all" ||
+        (eventFilter.value === "failure"
+          ? ["failed", "warning"].includes(event.outcome)
+          : event.event_type.startsWith(eventFilter.value + ".")),
+    ) ?? [],
+)
+const modelCalls = computed(
+  () =>
+    detail.value?.events
+      .filter((event) => event.event_type === "model.call.start")
+      .map((event) => ({
+        start: event,
+        events: detail.value!.events.filter(
+          (item) => item.fields.model_call_id === event.fields.model_call_id,
+        ),
+      })) ?? [],
+)
+const failureEvidence = computed(() => {
+  const record = detail.value
+  const failure = record?.events.find(
+    (event) => event.event_type === "model.stream.end" && event.outcome === "failed",
+  )
+  if (!failure) return ""
+  const transport = record?.events.find(
+    (event) =>
+      event.event_type === "model.transport" &&
+      event.fields.model_call_id === failure.fields.model_call_id,
+  )
+  const facts: string[] = []
+  if (typeof transport?.fields.status === "number")
+    facts.push("模型网关返回 HTTP " + transport.fields.status)
+  if (failure.fields.error_code === "MODEL_FIRST_RESPONSE_TIMEOUT") facts.push("首次有效输出未收到")
+  else if (failure.fields.error_code === "MODEL_STREAM_IDLE_EXCEEDED")
+    facts.push("有效输出中途停顿")
+  if (typeof failure.fields.duration_ms === "number")
+    facts.push("调用耗时 " + logDuration(failure.fields.duration_ms))
+  if (failure.fields.timeout_source === "agent_progress_watchdog")
+    facts.push("Agent 进度计时器触发")
+  return facts.join("，")
+})
+const eventTime = (value: number) =>
+  logDate(value, true) + "." + String(value % 1000).padStart(3, "0")
+const fieldTitle: Record<string, string> = {
+  session_id: "会话 ID",
+  request_id: "请求 ID",
+  operation_id: "执行 ID",
+  model_name: "模型名称",
+  first_output_ms: "首次有效输出 (ms)",
+  last_output_ms: "最后有效输出 (ms)",
+  response_headers_ms: "响应头 (ms)",
+  context_tokens_estimated: "上下文估算 Token",
+  context_window: "上下文窗口",
+  max_tokens: "输出上限",
+  input_tokens: "输入 Token",
+  output_tokens: "输出 Token",
+  total_tokens: "总 Token",
+  error_code: "错误码",
+  failure_stage: "失败阶段",
+  provider_request_ids: "上游请求编号",
+  duration_ms: "耗时 (ms)",
+  status: "状态",
+  model_call_id: "模型调用 ID",
+}
+const eventTitle: Record<string, string> = {
+  "request.start": "接纳请求",
+  "request.resume": "恢复请求",
+  "harness.run.start": "Harness 开始执行",
+  "harness.run.resume": "Harness 恢复执行",
+  "context.prepare": "准备上下文",
+  "model.call.start": "发起模型调用",
+  "model.payload": "模型请求组装",
+  "model.transport": "模型网关传输",
+  "model.stream.end": "模型输出结束",
+  "model.response": "模型返回",
+  "model.usage": "模型 Token 用量",
+  "tool.proposed": "提出工具调用",
+  "tool.admitted": "工具准入",
+  "tool.blocked": "工具调用拦截",
+  "tool.executed": "执行工具",
+  "tool.finished": "工具执行结束",
+  "backend.response": "后端响应",
+  "backend.failed": "后端调用失败",
+  "retry.scheduled": "安排重试",
+  "retry.start": "自动重试",
+  "retry.end": "重试结束",
+  "compaction.start": "上下文压缩开始",
+  "compaction.end": "上下文压缩结束",
+  "run.end": "本轮结束",
+}
+const display = (value: unknown) =>
+  value === null || value === undefined
+    ? "未知"
+    : typeof value === "string"
+      ? value
+      : JSON.stringify(value)
+const original = (id: string) => originalRounds.value.find((round) => round.request_id === id)
+const message = (cause: unknown) => (cause instanceof Error ? cause.message : "运行诊断暂不可用")
+function go(id?: string, requestId?: string) {
+  void router
+    .push({
+      query: {
+        view: "diagnostics",
+        ...(id ? { diagnosticSession: id } : {}),
+        ...(requestId ? { diagnosticRound: requestId } : {}),
+      },
+    })
+    .catch((cause) => (error.value = message(cause)))
+}
+async function loadList(reset = false) {
+  if (reset) {
+    cursor.value = ""
+    previousCursors.value = []
+  }
+  listAbort?.abort()
+  const controller = new AbortController()
+  listAbort = controller
+  busy.value = true
+  error.value = ""
+  try {
+    const result = await listDiagnosticSessions(
+      {
+        session_name: search.value.trim(),
+        username: owner.value.trim(),
+        range: range.value,
+        cursor: cursor.value,
+        status: status.value,
+      },
+      controller.signal,
+    )
+    if (!controller.signal.aborted) list.value = result
+  } catch (cause) {
+    if (!controller.signal.aborted) error.value = message(cause)
+  } finally {
+    if (!controller.signal.aborted) busy.value = false
+  }
+}
+async function loadSession() {
+  sessionAbort?.abort()
+  const controller = new AbortController()
+  sessionAbort = controller
+  const id = selectedId.value
+  session.value = undefined
+  originalRounds.value = []
+  error.value = ""
+  busy.value = true
+  try {
+    const result = await getDiagnosticSession(id, controller.signal)
+    if (controller.signal.aborted) return
+    session.value = result
+    if (result.own) {
+      try {
+        const log = await getQueryLogSession(id, controller.signal)
+        if (!controller.signal.aborted) originalRounds.value = log.rounds
+      } catch {
+        /* 业务日志独立授权，诊断仍可读取。 */
+      }
+    }
+  } catch (cause) {
+    if (!controller.signal.aborted) error.value = message(cause)
+  } finally {
+    if (!controller.signal.aborted) busy.value = false
+  }
+}
+async function loadRound() {
+  roundAbort?.abort()
+  detail.value = undefined
+  if (!selectedId.value || !selectedRequest.value) return
+  const controller = new AbortController()
+  roundAbort = controller
+  detailBusy.value = true
+  tab.value = "timeline"
+  eventFilter.value = "all"
+  try {
+    const record = await getDiagnosticRound(
+      selectedId.value,
+      selectedRequest.value,
+      controller.signal,
+    )
+    if (!controller.signal.aborted) detail.value = record
+  } catch (cause) {
+    if (!controller.signal.aborted) error.value = message(cause)
+  } finally {
+    if (!controller.signal.aborted) detailBusy.value = false
+  }
+}
+watch(selectedId, (id) => (id ? loadSession() : loadList()), { immediate: true })
+watch([selectedId, selectedRequest], () => loadRound(), { immediate: true })
+onBeforeUnmount(() => {
+  listAbort?.abort()
+  sessionAbort?.abort()
+  roundAbort?.abort()
+})
+function nextPage() {
+  if (!list.value?.next_cursor) return
+  previousCursors.value.push(cursor.value)
+  cursor.value = list.value.next_cursor
+  return loadList()
+}
+function prevPage() {
+  cursor.value = previousCursors.value.pop() ?? ""
+  return loadList()
+}
+async function locate() {
+  const round = anomalies.value[(anomalyIndex.value + 1) % anomalies.value.length]
+  if (!round) return
+  go(selectedId.value, round.request_id)
+  await nextTick()
+  document
+    .getElementById("diagnostic-" + round.request_id)
+    ?.scrollIntoView({ block: "nearest", behavior: "smooth" })
+}
+async function download(requests?: string[]) {
+  exporting.value = true
+  error.value = ""
+  try {
+    await exportDiagnostic(selectedId.value, format.value, requests)
+  } catch (cause) {
+    error.value = message(cause)
+  } finally {
+    exporting.value = false
+  }
+}
+</script>
+
+<template>
+  <div class="query-log-page diagnostic-page" @keydown.esc="selectedRequest && go(selectedId)">
+    <div class="am-topbar">
+      <div class="am-topbar-left">
+        <span>工作台</span><ChevronRight /><button class="diagnostic-link" @click="$emit('close')">
+          问数日志</button
+        ><ChevronRight /><span>运行诊断</span
+        ><template v-if="selectedId"><ChevronRight /><span>会话详情</span></template>
+      </div>
+    </div>
+    <div class="am-body">
+      <BaseAlert v-if="error" title="运行诊断读取失败" variant="destructive" class="mb-4">{{
+        error
+      }}</BaseAlert>
+      <template v-if="!selectedId">
+        <div class="am-page-heading">
+          <div>
+            <h1>运行诊断</h1>
+            <p class="am-description">查看请求执行、模型调用及异常证据</p>
+          </div>
+          <BaseButton variant="outline" :disabled="busy" @click="loadList()"
+            ><RefreshCw />刷新</BaseButton
+          >
+        </div>
+        <div class="diagnostic-tabs">
+          <button @click="$emit('close')">会话日志</button
+          ><button aria-pressed="true">运行诊断</button>
+        </div>
+        <div class="am-stats">
+          <div class="am-stat">
+            <p class="am-stat-label">当前页会话</p>
+            <p class="am-stat-number">{{ list?.items.length ?? "—" }}</p>
+          </div>
+          <div class="am-stat">
+            <p class="am-stat-label">当前页诊断轮次</p>
+            <p class="am-stat-number">
+              {{ list?.items.reduce((sum, item) => sum + item.round_count, 0) ?? "—" }}
+            </p>
+          </div>
+          <div class="am-stat">
+            <p class="am-stat-label">异常轮次</p>
+            <p class="am-stat-number diagnostic-error">
+              {{ list?.items.reduce((sum, item) => sum + item.anomaly_count, 0) ?? "—" }}
+            </p>
+          </div>
+        </div>
+        <form class="am-toolbar diagnostic-toolbar" @submit.prevent="loadList(true)">
+          <label class="am-search"
+            ><Search /><input v-model="search" placeholder="搜索会话名称" aria-label="会话名称"
+          /></label>
+          <label class="am-search"
+            ><input v-model="owner" placeholder="搜索用户账号或姓名" aria-label="用户账号或姓名"
+          /></label>
+          <BaseSelect v-model="range" :options="dateOptions" aria-label="日期范围" />
+          <BaseSelect v-model="status" :options="statusOptions" aria-label="异常状态" />
+          <BaseButton variant="outline" type="submit" :disabled="busy">查询</BaseButton>
+        </form>
+        <div v-if="busy" class="diagnostic-empty">正在读取诊断记录…</div>
+        <div v-else class="diagnostic-table-wrap">
+          <table class="am-table diagnostic-table">
+            <thead>
+              <tr>
+                <th>会话名称</th>
+                <th>用户账号</th>
+                <th>诊断轮次</th>
+                <th>异常</th>
+                <th>最后状态</th>
+                <th>最近活动时间</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="item in visibleItems" :key="item.session_id">
+                <td>
+                  <button class="diagnostic-name" @click="go(item.session_id)">
+                    {{ item.title }}</button>
+                </td>
+                <td>
+                  <span>{{ item.owner_username || item.owner_display_name || "账号未记录" }}</span>
+                  <small v-if="item.owner_username && item.owner_display_name && item.owner_display_name !== item.owner_username" class="diagnostic-owner-name">{{ item.owner_display_name }}</small>
+                </td>
+                <td>{{ item.round_count }}{{ item.more ? "+" : "" }}</td>
+                <td :class="{ 'diagnostic-error': item.anomaly_count }">
+                  {{ item.anomaly_count }}
+                </td>
+                <td>
+                  <span
+                    v-if="item.latest"
+                    class="diagnostic-badge"
+                    :class="item.latest.has_anomaly ? 'warning' : 'ok'"
+                    >{{ label(item.latest) }}</span
+                  ><span v-else>无诊断记录</span>
+                </td>
+                <td>{{ logDate(item.last_active_at) }}</td>
+                <td>
+                  <BaseButton variant="ghost" @click="go(item.session_id)"
+                    >查看<ChevronRight
+                  /></BaseButton>
+                </td>
+              </tr>
+              <tr v-if="!visibleItems.length">
+                <td colspan="7" class="diagnostic-empty">当前页没有符合条件的会话</td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="diagnostic-pagination">
+            <div>
+              <BaseButton variant="outline" :disabled="!previousCursors.length" @click="prevPage"
+                >上一页</BaseButton
+              ><BaseButton variant="outline" :disabled="!list?.next_cursor" @click="nextPage"
+                >下一页</BaseButton
+              >
+            </div>
+          </div>
+        </div>
+      </template>
+      <template v-else>
+        <BaseButton variant="ghost" class="mb-4" @click="go()"
+          ><ArrowLeft />返回会话列表</BaseButton
+        >
+        <div v-if="busy && !session" class="diagnostic-empty">正在读取会话…</div>
+        <template v-else-if="session">
+          <div class="am-page-heading">
+            <div>
+              <h1>{{ session.title }}</h1>
+              <p class="am-description">
+                {{ session.owner_username || session.owner_display_name || "账号未记录" }}
+                <template v-if="session.owner_username && session.owner_display_name && session.owner_display_name !== session.owner_username"> · {{ session.owner_display_name }}</template>
+                · {{ session.rounds.length }} 轮诊断
+                <span v-if="anomalies.length" class="diagnostic-badge warning"
+                  >{{ anomalies.length }} 轮异常</span
+                >
+              </p>
+            </div>
+            <div class="diagnostic-actions">
+              <BaseButton v-if="showLocate" variant="outline" @click="locate"
+                ><CircleAlert />{{
+                  anomalyIndex < 0
+                    ? "定位异常（" + anomalies.length + "）"
+                    : "下一处异常（" + (anomalyIndex + 1) + "/" + anomalies.length + "）"
+                }}</BaseButton
+              >
+              <BaseSelect v-model="format" :options="formatOptions" aria-label="导出格式" />
+              <BaseButton
+                variant="outline"
+                :disabled="exporting || !session.rounds.length || session.more"
+                @click="download()"
+                ><Download />导出会话</BaseButton
+              >
+            </div>
+          </div>
+          <div class="diagnostic-toolbar diagnostic-round-toolbar">
+            <span>对话记录 · {{ visibleRounds.length }} 轮</span>
+            <div class="diagnostic-actions">
+              <label class="am-search"
+                ><Search /><input
+                  v-model="roundSearch"
+                  placeholder="搜索轮次、问题或请求 ID"
+                  aria-label="搜索轮次、问题或请求 ID" /></label
+              ><BaseSelect
+                v-model="roundRange"
+                :options="dateOptions"
+                aria-label="轮次日期"
+              /><BaseSelect
+                v-model="roundStatus"
+                :options="statusOptions"
+                aria-label="轮次状态"
+              /><BaseButton
+                variant="ghost"
+                :disabled="!visibleRounds.length || exporting"
+                @click="download(visibleRounds.map((round) => round.request_id))"
+                >导出筛选</BaseButton
+              >
+            </div>
+          </div>
+          <p v-if="session.more" class="diagnostic-notice">
+            当前显示最近 100 条诊断。可输入完整请求 ID 查阅更早的记录。
+            <BaseButton v-if="roundSearch.trim() && !visibleRounds.length" variant="outline" @click="go(selectedId,roundSearch.trim())">按请求 ID 查询</BaseButton>
+          </p>
+          <div class="diagnostic-grid" :class="{ 'has-detail': selectedRequest }">
+            <div>
+              <article
+                v-for="round in visibleRounds"
+                :id="'diagnostic-' + round.request_id"
+                :key="round.request_id"
+                class="diagnostic-turn"
+                :class="{ selected: round.request_id === selectedRequest }"
+              >
+                <div class="diagnostic-turn-head">
+                  <span
+                    ><Clock />第
+                    {{ original(round.request_id)?.number ?? session.rounds.indexOf(round) + 1 }} 轮
+                    · {{ logDate(round.started_at) }}</span
+                  ><span class="diagnostic-badge" :class="round.has_anomaly ? 'warning' : 'ok'">{{
+                    label(round)
+                  }}</span>
+                </div>
+                <div v-if="session.own && original(round.request_id)" class="diagnostic-message">
+                  <UserRound />
+                  <div>
+                    <small>用户提问</small>
+                    <p>{{ original(round.request_id)?.question }}</p>
+                  </div>
+                </div>
+                <div v-if="session.own && original(round.request_id)" class="diagnostic-message">
+                  <Bot />
+                  <div>
+                    <small>系统回答</small>
+                    <p v-for="answer in original(round.request_id)?.answers" :key="answer">
+                      {{ answer }}
+                    </p>
+                  </div>
+                </div>
+                <div v-else class="diagnostic-message">
+                  <Bot />
+                  <div>
+                    <small>执行模型</small>
+                    <p>{{ round.model_name }}</p>
+                    <p v-if="round.error_code">{{ round.error_code }}</p>
+                  </div>
+                </div>
+                <div class="diagnostic-turn-foot">
+                  <span
+                    >{{ logDuration(round.duration_ms) }} · {{ round.summary.retries }} 次重试 ·
+                    {{ round.capture_level === "detailed" ? "详细记录" : "正常摘要" }}</span
+                  ><BaseButton variant="ghost" @click="go(selectedId, round.request_id)"
+                    >{{ selectedRequest === round.request_id ? "正在查看" : "运行诊断"
+                    }}<ChevronRight
+                  /></BaseButton>
+                </div>
+              </article>
+              <template v-if="roundStatus === 'all' && roundRange === 'all' && !roundSearch"
+                ><article v-for="round in missingRounds" :key="round.id" class="diagnostic-turn">
+                  <div class="diagnostic-turn-head">
+                    <span>第 {{ round.number }} 轮 · {{ round.question }}</span
+                    ><span>未记录或已清理</span>
+                  </div>
+                </article>
+                <template v-if="!session.own || !originalRounds.length"
+                  ><article
+                    v-for="round in session.missing_rounds"
+                    :key="round.request_id"
+                    class="diagnostic-turn"
+                  >
+                    <div class="diagnostic-turn-head">
+                      <span>{{ logDate(round.started_at) }} · 对话记录</span
+                      ><span>未记录或已清理</span>
+                    </div>
+                  </article></template
+                ></template
+              >
+              <p
+                v-if="
+                  !visibleRounds.length && !missingRounds.length && !session.missing_rounds.length
+                "
+                class="diagnostic-empty"
+              >
+                没有可用的诊断记录
+              </p>
+            </div>
+            <aside v-if="selectedRequest" class="diagnostic-inspector">
+              <div class="diagnostic-inspector-head">
+                <div>
+                  <h3>运行诊断</h3>
+                  <p class="am-description">{{ detail?.node_id ?? "正在读取诊断" }}</p>
+                </div>
+                <div class="diagnostic-actions">
+                  <BaseButton
+                    variant="outline"
+                    :disabled="!detail || exporting"
+                    @click="download([selectedRequest])"
+                    ><Download />导出本轮</BaseButton
+                  ><BaseButton
+                    variant="ghost"
+                    size="icon"
+                    aria-label="关闭诊断面板"
+                    @click="go(selectedId)"
+                    ><X
+                  /></BaseButton>
+                </div>
+              </div>
+              <div v-if="detailBusy" class="diagnostic-empty">正在读取本轮诊断…</div>
+              <template v-else-if="detail">
+                <div
+                  class="diagnostic-summary"
+                  :class="detail.has_anomaly ? (failed(detail) ? 'failed' : 'warning') : 'ok'"
+                >
+                  <strong
+                    >{{ label(detail) }} ·
+                    {{ detail.capture_level === "detailed" ? "详细记录" : "正常摘要" }}</strong
+                  >
+                  <p v-if="failureEvidence">{{ failureEvidence }}</p>
+                  <p v-if="detail.failure_stage">{{ detail.failure_stage }}</p>
+                  <code v-if="detail.error_code">{{ detail.error_code }}</code>
+                  <p v-if="detail.truncated || detail.capture_warnings.length">
+                    记录可能不完整 · {{ detail.dropped_event_count }} 条省略 ·
+                    {{ detail.capture_warnings.join("、") }}
+                  </p>
+                </div>
+                <div class="diagnostic-metrics">
+                  <div>
+                    <small>总耗时</small><strong>{{ logDuration(detail.duration_ms) }}</strong>
+                  </div>
+                  <div>
+                    <small>模型调用</small><strong>{{ detail.summary.model_calls }} 次</strong>
+                  </div>
+                  <div>
+                    <small>重试</small><strong>{{ detail.summary.retries }} 次</strong>
+                  </div>
+                  <div>
+                    <small>总 Token</small
+                    ><strong>{{ detail.summary.total_tokens?.toLocaleString() ?? "未知" }}</strong>
+                  </div>
+                </div>
+                <TabsRoot v-model="tab"
+                  ><TabsList class="am-detail-tabs"
+                    ><TabsTrigger value="timeline" class="am-detail-tab">执行时间线</TabsTrigger
+                    ><TabsTrigger value="model" class="am-detail-tab">模型与 Token</TabsTrigger
+                    ><TabsTrigger value="request" class="am-detail-tab"
+                      >请求信息</TabsTrigger
+                    ></TabsList
+                  >
+                  <TabsContent value="timeline">
+                    <div class="diagnostic-event-toolbar">
+                      <span>{{ events.length }} 个事件 · 按执行顺序</span
+                      ><BaseSelect
+                        v-model="eventFilter"
+                        :options="eventOptions"
+                        aria-label="事件筛选"
+                      />
+                    </div>
+                    <p v-if="!events.length" class="diagnostic-empty">
+                      {{
+                        detail.capture_level === "summary"
+                          ? "正常轮次仅保存汇总统计"
+                          : "暂无匹配事件"
+                      }}
+                    </p>
+                    <details
+                      v-for="event in events"
+                      :key="event.event_id"
+                      class="diagnostic-event"
+                      :class="event.outcome"
+                    >
+                      <summary>
+                        <span
+                          ><small>{{ eventTime(event.occurred_at) }} · {{ event.node_id }}</small
+                          ><strong>{{ eventTitle[event.event_type] ?? event.event_type }}</strong
+                          ><small v-if="event.fields.error_code">{{
+                            event.fields.error_code
+                          }}</small></span
+                        ><ChevronRight />
+                      </summary>
+                      <dl class="diagnostic-fields">
+                        <template v-for="(value, key) in event.fields" :key="key"
+                          ><dt>{{ fieldTitle[key] ?? key }}</dt>
+                          <dd>{{ display(value) }}</dd></template
+                        >
+                      </dl>
+                    </details>
+                  </TabsContent>
+                  <TabsContent value="model"
+                    ><dl class="diagnostic-fields">
+                      <template v-for="(value, key) in detail.summary" :key="key"
+                        ><dt>{{ fieldTitle[key] ?? key }}</dt>
+                        <dd>{{ display(value) }}</dd></template
+                      >
+                    </dl>
+                    <details
+                      v-for="(call, index) in modelCalls"
+                      :key="call.start.event_id"
+                      class="diagnostic-event"
+                    >
+                      <summary>
+                        <strong
+                          >模型调用 #{{ index + 1 }} · {{ call.start.fields.model_name }}</strong
+                        ><ChevronRight />
+                      </summary>
+                      <div
+                        v-for="event in call.events"
+                        :key="event.event_id"
+                        class="diagnostic-call"
+                      >
+                        <small>{{ eventTitle[event.event_type] ?? event.event_type }}</small>
+                        <dl class="diagnostic-fields">
+                          <template v-for="(value, key) in event.fields" :key="key"
+                            ><dt>{{ fieldTitle[key] ?? key }}</dt>
+                            <dd>{{ display(value) }}</dd></template
+                          >
+                        </dl>
+                      </div>
+                    </details></TabsContent
+                  >
+                  <TabsContent value="request"
+                    ><dl class="diagnostic-fields">
+                      <template
+                        v-for="(value, key) in Object.fromEntries(
+                          Object.entries(detail).filter(
+                            ([key]) => !['events', 'summary'].includes(key),
+                          ),
+                        )"
+                        :key="key"
+                        ><dt>{{ fieldTitle[key] ?? key }}</dt>
+                        <dd>{{ display(value) }}</dd></template
+                      >
+                    </dl></TabsContent
+                  >
+                </TabsRoot>
+              </template>
+              <p v-else class="diagnostic-empty">本轮诊断不可用</p>
+            </aside>
+          </div>
+        </template>
+      </template>
+    </div>
+  </div>
+</template>

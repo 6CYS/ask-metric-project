@@ -8,6 +8,7 @@
  */
 import {
   AgentHarness,
+  estimateContextTokens,
   BACKGROUND_CONTEXT,
   LaneBusy,
   operationMeta,
@@ -64,6 +65,9 @@ import type { ModelBundle } from "./models.js";
 import { materializeAgentRuntime, type AgentRuntimeSnapshot } from "./databaseAgentRuntime.js";
 import type { ConfigurationVersions } from "./configurationVersions.js";
 import { modelUsage } from "./modelUsage.js";
+import { activeDiagnostic, diagnosticAddress, diagnosticWarning, errorCode, errorFields, RoundDiagnostics, withDiagnostic } from "./inquiryDiagnostics.js";
+import { modelFailure } from "./modelFailure.js";
+import { readFileSync } from "node:fs";
 import { NativeSessionStore } from "./nativeSessions.js";
 import { SessionCoordinationError } from "./databaseSessionStorage.js";
 import {
@@ -101,6 +105,12 @@ import { PARTIAL_ANALYSIS } from "./tools/partialAnalysis.js";
 
 /** 原生应用 values 的命名空间；此命名空间只存归属与请求关联；业务状态使用独立 business 命名空间 */
 const NS = "askmetric";
+const applicationVersion: string | null = (() => {
+  try {
+    const manifest = JSON.parse(readFileSync(new URL("../../manifest.json", import.meta.url), "utf8")) as {source_commit?: unknown};
+    return typeof manifest.source_commit === "string" && /^[a-f0-9]{7,64}$/iu.test(manifest.source_commit) ? manifest.source_commit : null;
+  } catch { return null; }
+})();
 
 /**
  * 常驻内存治理：会话数量不设上限（历史只是磁盘文件），只回收内存中的 harness 与文件句柄。
@@ -676,6 +686,7 @@ export class HarnessHost {
     harness.events.on("usage", (event, context) => {
       if (event.row.adjustment) return;
       const request = requireRequestContext(context);
+      request.diagnostics?.modelUsage(modelUsage(event.row.usage));
       console.info(
         JSON.stringify({
           event: "model_usage",
@@ -705,6 +716,7 @@ export class HarnessHost {
         attempt: event.attempt,
         startedAt: performance.now(),
       };
+      request.diagnostics?.startModel({model_name:event.model.id,step:event.step,attempt:event.attempt,context_window:event.model.contextWindow,max_tokens:event.model.maxTokens});
       const timings = request.timings;
       if (timings) {
         timings.modelStartedAt = performance.now();
@@ -712,9 +724,35 @@ export class HarnessHost {
       }
       return undefined;
     });
-    harness.events.on("retry_start", (_event, context) => {
-      invalidateAnswerStream(requireRequestContext(context));
+    harness.events.on("retry_scheduled", (event) => {
+      activeDiagnostic()?.record("retry.scheduled",{step:event.step,attempt:event.attempt,max_attempts:event.maxAttempts,delay_ms:event.delayMs,error_code:errorCode(event.errorMessage)},"warning");
     });
+    harness.events.on("retry_start", (event, context) => {
+      const request = requireRequestContext(context);
+      request.diagnostics?.record("retry.start",{step:event.step,attempt:event.attempt},"warning");
+      invalidateAnswerStream(request);
+    });
+    harness.events.on("retry_end", (event) => {
+      activeDiagnostic()?.record("retry.end",{attempt:event.attempt,step:event.step,error_code:errorCode(event.finalError)},event.success?"success":"failed");
+    });
+    harness.events.on("run_start", (event) => { activeDiagnostic()?.record("harness.run.start",{run_id:event.runId}); });
+    harness.events.on("run_resume", (event) => { activeDiagnostic()?.record("harness.run.resume",{run_id:event.runId}); });
+    harness.events.on("run_suspend", (event) => { activeDiagnostic()?.record("harness.run.suspend",{run_id:event.runId,reason:event.reason}); });
+    harness.events.on("turn_start", (event) => { activeDiagnostic()?.record("harness.turn.start",{turn_id:event.turnId}); });
+    harness.events.on("turn_end", (event) => { activeDiagnostic()?.record("harness.turn.end",{turn_id:event.turnId,stop_reason:event.message.stopReason,tool_results:event.toolResults.length}); });
+    harness.events.on("fault", (event) => { activeDiagnostic()?.record("harness.fault",{error_code:errorCode(event.code)},"failed",true); });
+    harness.events.on("handler_error", (event) => {
+      const diagnostic = activeDiagnostic();
+      if (!diagnostic) return;
+      const error = new Error(event.error);
+      error.stack = event.stack ?? "";
+      diagnostic.record("harness.handler_error",{handler_kind:event.kind,handler:event.kind==="hook"?event.hook:event.event,...errorFields(error)},"failed",true);
+    });
+    harness.events.on("run_end", (event) => {
+      activeDiagnostic()?.record("harness.run.end",{run_id:event.runId,status:event.status,error_code:errorCode(event.error?.code)},event.status==="failed"?"failed":"info");
+    });
+    harness.events.on("compaction_start", (event) => { activeDiagnostic()?.record("compaction.start",{reason:event.reason}); });
+    harness.events.on("compaction_end", (event) => { activeDiagnostic()?.record("compaction.end",{reason:event.reason,status:event.status,error_code:errorCode(event.error?.code)},event.status==="failed"?"failed":"info",event.status==="failed"); });
     harness.events.on("message_update", (event, context) => {
       const request = requireRequestContext(context);
       if (event.message.role === "assistant") {
@@ -784,6 +822,7 @@ export class HarnessHost {
             request,
           );
       const diagnostics = modelPayloadDiagnostics(payload);
+      request.diagnostics?.record("model.payload",{model_call_id:request.diagnostics.currentCallId,final_payload_bytes:diagnostics.final_payload_bytes,message_count:diagnostics.message_count,output_token_limit:typeof diagnostics.output_token_limit === "number" ? diagnostics.output_token_limit : null,final_input_tokens_estimated:null,estimate_unavailable_reason:"PROVIDER_PAYLOAD_TOKENIZER_UNAVAILABLE",messages_signature:diagnostics.messages_signature,system_signature:diagnostics.system_signature,tools_signature:diagnostics.tools_signature});
       if (request.modelCall) request.modelCall.finalPayloadBytes = diagnostics.final_payload_bytes;
       console.info(
         JSON.stringify({
@@ -836,6 +875,10 @@ export class HarnessHost {
       const request = requireRequestContext(context);
       if (["error", "aborted", "length"].includes(event.message.stopReason))
         invalidateAnswerStream(request);
+      const overflow = isContextOverflow(event.message);
+      const responseCode = overflow ? "MODEL_CONTEXT_OVERFLOW" : event.message.stopReason === "length" ? "MODEL_OUTPUT_TRUNCATED" :
+        event.message.stopReason === "error" ? errorCode(event.message.errorMessage) ?? modelFailure(event.message.errorMessage??"").code : null;
+      request.diagnostics?.record("model.response",{model_call_id:request.diagnostics.currentCallId,stop_reason:event.message.stopReason,error_code:responseCode,duration_ms:request.modelCall?Math.round(performance.now()-request.modelCall.startedAt):null,context_overflow:overflow,content_blocks:event.message.content.length},["error","length"].includes(event.message.stopReason)?"failed":"info",["error","length"].includes(event.message.stopReason));
       if (request.modelCall?.step === "compaction" || request.modelCall?.step === "branch_summary")
         return undefined;
       // 在业务恢复改写前记录终止原因和体积，诊断截断时不保存正文或工具参数。
@@ -894,6 +937,8 @@ export class HarnessHost {
     });
     harness.hooks.on("transform_context", async (event, context) => {
       const request = requireRequestContext(context);
+      const contextStarted = performance.now();
+      request.diagnostics?.record("context.prepare",{message_count:event.messages.length,context_tokens_estimated:estimateContextTokens(event.messages).tokens,estimate_method:"pi_history_estimate",context_window:this.runtimeConfig(request).model.contextWindow});
       const suffix = this.runtimeConfig(request).model.userMessageSuffix;
       const currentSkills = request.businessSkills ?? skills;
       const date = new Intl.DateTimeFormat("en-CA", {
@@ -1001,6 +1046,11 @@ export class HarnessHost {
           };
         const methods = currentSkills
           .map(({ name, description }) => ({ name, description }));
+        request.diagnostics?.record("context.ready",{model_call_id:request.diagnostics.currentCallId,
+          duration_ms:Math.round(performance.now()-contextStarted),message_count:injected.length,
+          context_tokens_estimated:estimateContextTokens(injected).tokens,estimate_method:"pi_transformed_messages_estimate",
+          reference_bytes:Buffer.byteLength(reference),authorized_history_messages:history.authorizedMessages.length,
+          referenced_tasks:sources.tasks.size,skill_count:methods.length});
         return {
           messages: injected,
           systemPrompt:
@@ -1016,6 +1066,7 @@ export class HarnessHost {
         };
       } catch (error) {
         // 原生变换钩子会捕获异常并沿用原文；必须同时撤销提供方授权并清空发送副本。
+        request.diagnostics?.record("context.failed",errorFields(error),"failed",true);
         this.markContextAccessChanged(request.sessionId);
         console.error(
           JSON.stringify({
@@ -1036,6 +1087,7 @@ export class HarnessHost {
       }
     });
     harness.hooks.on("before_compaction", (event) => {
+      activeDiagnostic()?.record("compaction.prepare",{tokens_before:event.preparation.tokensBefore,retained_messages:event.preparation.retainedTail.length,tokens_after_estimated:estimateContextTokens(event.preparation.retainedTail).tokens});
       // 业务记忆保存在 Session 领域账本；压缩只收束消息，不用模型自由摘要重写确认及来源。
       return {
         compaction: {
@@ -1418,6 +1470,26 @@ export class HarnessHost {
   }
 
   /** 驱动已接纳的 operation；原生结果提交后调用方才允许发送终态 */
+  private async startDiagnostics(hosted: HostedSession, request: AskMetricRequestContext, recovering = false) {
+    if (this.config.diagnosticsEnabled === false) return;
+    const config = this.runtimeConfig(request);
+    try {
+      const prior = recovering ? await hosted.session.getValue(diagnosticAddress(request.requestId), BACKGROUND_CONTEXT) : undefined;
+      if (prior?.value.capture_status === "finalized") return;
+      const diagnostics = RoundDiagnostics.create({ session_id:request.sessionId,request_id:request.requestId,operation_id:request.operationId,lane:"main",
+        model_name:config.model.name.slice(0,128),model_context_window:config.model.contextWindow,model_max_tokens:config.model.maxTokens,
+        first_response_timeout_ms:config.modelFirstResponseTimeoutMs??null,stream_idle_timeout_ms:config.modelStreamIdleTimeoutMs??null,max_retries:config.modelRetry.enabled?config.modelRetry.maxRetries:0,
+        config_version:request.agentRuntimeVersion??null,skill_version:request.businessSkillVersion??null,topic_version:request.inquiryTopicVersion??null,app_version:applicationVersion },
+        record => hosted.session.setValue(diagnosticAddress(request.requestId),record,BACKGROUND_CONTEXT),
+        {retentionDays:this.config.diagnosticsRetentionDays??30,...(prior ? {previous:prior.value} : {})});
+      if (!diagnostics) diagnosticWarning(request.sessionId,request.requestId,"BUFFER_LIMIT");
+      else {
+        request.diagnostics = diagnostics;
+        diagnostics.record(recovering?"request.resume":"request.start",{recovery_gap_possible:recovering});
+      }
+    } catch { diagnosticWarning(request.sessionId,request.requestId,"INITIALIZATION_FAILED"); }
+  }
+
   async drivePrompt(
     hosted: HostedSession,
     admitted: Extract<AdmitOutcome, { ok: true }>,
@@ -1431,12 +1503,19 @@ export class HarnessHost {
       };
     }
     const ownsActiveRequest = !hosted.activeRequest;
-    if (ownsActiveRequest) hosted.activeRequest = admitted.request;
-    const driven = await hosted.lane
-      .drive(
-        { operationId: admitted.operationId, waitForRetry: true, pollDeferred: false },
-        admitted.context,
-      )
+    if (ownsActiveRequest) {
+      hosted.activeRequest = admitted.request;
+      await this.startDiagnostics(hosted, admitted.request);
+    }
+    // 将模型传输绑定到原生驱动的诊断上下文。
+    const driven = await withDiagnostic(admitted.request.diagnostics, () => hosted.lane.drive({operationId:admitted.operationId,waitForRetry:true,pollDeferred:false},admitted.context))
+      .then(async result => {
+        if (ownsActiveRequest) await admitted.request.diagnostics?.finish(result.ok ? result.value.kind === "settled" ? result.value.outcome.status : "waiting" : "unknown",result.ok && result.value.kind === "settled" ? result.value.outcome.error?.code : null);
+        return result;
+      }, async error => {
+        if (ownsActiveRequest) { admitted.request.diagnostics?.record("drive.failed",errorFields(error),"failed"); await admitted.request.diagnostics?.finish("unknown"); }
+        throw error;
+      })
       .finally(() => {
         if (ownsActiveRequest && hosted.activeRequest === admitted.request)
           delete hosted.activeRequest;
@@ -1682,12 +1761,15 @@ export class HarnessHost {
           businessKnowledgeContextTerms(await requestContext.turnMessages?.() ?? []),
         );
         const ownsActiveRequest = !hosted.activeRequest;
-        if (ownsActiveRequest) hosted.activeRequest = requestContext;
-        const result = await hosted.lane
-          .drive(
+        if (ownsActiveRequest) { hosted.activeRequest = requestContext; await this.startDiagnostics(hosted,requestContext,true); }
+        const result = await withDiagnostic(requestContext.diagnostics, () => hosted.lane.drive(
             { operationId: operation.operationId, waitForRetry: true, pollDeferred: false },
             withRequestContext(requestContext, BACKGROUND_CONTEXT),
-          )
+          ))
+          .then(async result => {
+            if (ownsActiveRequest) await requestContext.diagnostics?.finish(result.ok ? result.value.kind === "settled" ? result.value.outcome.status : "waiting" : "unknown",result.ok && result.value.kind === "settled" ? result.value.outcome.error?.code : null);
+            return result;
+          },async error => { if (ownsActiveRequest) {requestContext.diagnostics?.record("drive.failed",errorFields(error),"failed"); await requestContext.diagnostics?.finish("unknown");} throw error; })
           .finally(() => {
             if (ownsActiveRequest && hosted.activeRequest === requestContext)
               delete hosted.activeRequest;
