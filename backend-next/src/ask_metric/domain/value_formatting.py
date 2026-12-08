@@ -1,6 +1,6 @@
 """受控数值展示：只派生可核验的展示文本，不修改事实和计算精度。"""
 
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
+from decimal import ROUND_HALF_UP, ROUND_DOWN, Decimal, InvalidOperation, localcontext
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -69,7 +69,28 @@ def _ranking_judgment(atom: dict) -> bool:
     )
 
 
-def format_value(atom: dict, metric: dict, spec: ValueFormat | None) -> dict | None:
+def _catalog_display_name(metric: dict) -> str:
+    name = metric.get("base_name") or metric.get("name", "")
+    if not metric.get("base_name"):
+        for suffix in ("当日数", "较同期", "较上月", "较年初", "较上季"):
+            if name.endswith(suffix):
+                name = name.removesuffix(suffix)
+                break
+    return name.split("_", 1)[0]
+
+
+def _confirmed_display_amount(metric: dict) -> bool:
+    """仅解析正式目录的基础名称和取值口径，供展示分类使用。"""
+    if (metric.get("value_policy") != "source_raw_v1" or metric.get("source_value_encoding")
+            or metric.get("quantity_kind") in {"ratio", "ranking"}):
+        return False
+    name = _catalog_display_name(metric)
+    if (metric.get("analysis_hint") or {}).get("comparison_role") == "rate" or name.endswith("增幅"):
+        return False
+    return name.endswith(("金额", "余额"))
+
+
+def format_value(atom: dict, metric: dict, spec: ValueFormat | None, *, user_display: bool = False) -> dict | None:
     # 排名是执行器产生的结论，不是金额事实；只展示已授权的名次，报告仍核验比较依据。
     if _ranking_judgment(atom):
         return (
@@ -87,6 +108,12 @@ def format_value(atom: dict, metric: dict, spec: ValueFormat | None) -> dict | N
                 "ANALYSIS_REPORT_FORMAT", "原值展示须引用未经换算的来源事实。", status_code=422
             )
         exact = format(value, "f")
+        if user_display:
+            with localcontext() as precision:
+                precision.prec = max(60, len(value.as_tuple().digits) + abs(value.adjusted()) + 20)
+                places = 3 if abs(value) >= 1 or not value else max(0, 2 - value.adjusted())
+                compact = value.quantize(Decimal(1).scaleb(-places), rounding=ROUND_DOWN)
+                return {"kind": "raw", "display": _compact(compact), "value": exact, "unit": "", "rounded": compact != value, "notice": ""}
         return {"kind": "raw", "display": exact, "value": exact, "unit": "", "rounded": False,
                 "notice": ""}
     old_unit = None if raw else atom.get("unit") or metric.get("unit")
@@ -142,8 +169,10 @@ def format_value(atom: dict, metric: dict, spec: ValueFormat | None) -> dict | N
             difference = atom.get("type") == "calculation" and (
                 atom.get("name") == "difference" or atom.get("comparison_role") == "difference"
             )
-            percent_unit = "个百分点" if difference and not raw else "%"
-            if not raw and encoding == "ratio":
+            hint = metric.get("analysis_hint") or {}
+            absolute_difference = difference or atom.get("comparison_role") == "difference" or hint.get("comparison_role") == "difference"
+            percent_unit = "个百分点" if (absolute_difference if user_display else difference and not raw) else "%"
+            if (user_display or not raw) and encoding == "ratio":
                 result = _display(value * 100, 2, percent_unit)
             elif encoding == "percent":
                 result = _display(value, 2, percent_unit)
@@ -153,7 +182,11 @@ def format_value(atom: dict, metric: dict, spec: ValueFormat | None) -> dict | N
                 # 未确认编码只能交付实际源值；截取小数位后就不能再标为原值。
                 exact = format(value, "f")
                 notice = "，比例口径待确认"
-                result = {"display": "原值" + exact + notice, "value": exact, "unit": "原值",
+                shown = exact
+                if user_display:
+                    places = 3 if abs(value) >= 1 or not value else max(0, 2 - value.adjusted())
+                    shown = _compact(value.quantize(Decimal(1).scaleb(-places), rounding=ROUND_DOWN))
+                result = {"display": ("" if user_display else "原值") + shown + notice, "value": exact, "unit": "原值",
                           "rounded": False, "notice": notice, "encoding_unconfirmed": True}
         else:
             result = _display(value, 4, "")
@@ -165,16 +198,21 @@ def value_presentations(
     formats_by_ref: dict[str, ValueFormat | None] | None = None,
     fallback: bool = False,
     default_amount_refs: set[str] | None = None,
+    user_display: bool = False,
 ) -> dict[str, dict]:
-    if not formats and not fallback and not default_amount_refs:
+    if not formats and not fallback and not default_amount_refs and not user_display:
         return {}  # 历史请求沿用原协议，不重新解释已保存正文。
     atoms, metrics, identities = {}, {}, {}
     amount_facts: set[str] = set()
+    display_amount_facts: set[str] = set()
     for source in sources:
         catalog = {item["code"]: item for item in source["metric_descriptors"]}
         amount_codes = {
             code for code, metric in catalog.items()
             if is_raw_amount_base(metric) or is_raw_amount_difference(metric, catalog.values())
+        }
+        display_amount_codes = {
+            code for code, metric in catalog.items() if user_display and _confirmed_display_amount(metric)
         }
         for atom in source["evidence_items"]:
             ref = atom["ref"]
@@ -182,6 +220,8 @@ def value_presentations(
             atoms[ref], metrics[ref] = atom, metric
             if atom.get("type") == "fact" and atom.get("metric_code") in amount_codes:
                 amount_facts.add(ref)
+            if atom.get("type") == "fact" and atom.get("metric_code") in display_amount_codes:
+                display_amount_facts.add(ref)
             derived_percent = (
                 atom.get("type") == "calculation"
                 and atom.get("unit") == "%"
@@ -233,7 +273,7 @@ def value_presentations(
     resolved: dict[str, ValueFormat | None] = {}
     for ref, identity in identities.items():
         spec = selected.get(identity)
-        if ref in amount_facts:
+        if ref in amount_facts or ref in display_amount_facts:
             if spec and spec.kind in {"ratio", "count", "ranking"}:
                 name = metrics[ref].get("name") or metrics[ref]["code"]
                 guidance = (
@@ -246,18 +286,24 @@ def value_presentations(
                     f"「{name}」是金额，请按金额或原数值展示。{guidance}",
                     status_code=422,
                 )
-            if spec is None and (fallback or default_amount_refs and ref in default_amount_refs):
+            if user_display or spec is None and (fallback or default_amount_refs and ref in default_amount_refs):
                 spec = ValueFormat(ref=ref, kind="money")
+        elif user_display and atoms[ref].get("type") in {"fact", "calculation"}:
+            metric = metrics[ref]
+            if (metric.get("source_value_encoding") in {"ratio", "percent"} or metric.get("quantity_kind") == "ratio"
+                    or atoms[ref].get("unit") == "%" or metric.get("value_policy") == "source_raw_v1"
+                    and _catalog_display_name(metric).endswith(("率", "占比", "增幅"))):
+                spec = ValueFormat(ref=ref, kind="ratio")
         resolved[ref] = spec
     if formats_by_ref is not None:
         formats_by_ref.update(resolved)
     presentations = {}
     for ref, atom in atoms.items():
-        if not formats and not resolved[ref]:
+        if not formats and not resolved[ref] and not user_display:
             continue
-        result = format_value(atom, metrics[ref], resolved[ref])
+        result = format_value(atom, metrics[ref], resolved[ref], user_display=user_display)
         if result:
-            # 报告配图按正式金额判断可比性；模型指定的金额展示不单独构成依据。
+            # 配图可比性只由已核验金额认定；目录名称和正文格式仅决定展示。
             if ref in amount_facts and result["kind"] == "money":
                 result["verified_amount"] = True
             presentations[ref] = result

@@ -18,7 +18,7 @@ export interface AnalysisEvidence extends BusinessEvidence {
   metric_descriptors: Array<{binding_ref: string; code: string; name?: string;
     value_policy?: string | null; value_basis?: string | null; quantity_kind?: string | null;
     source_value_encoding?: "ratio" | "percent" | null;
-    analysis_hint?: {comparison_role?: string} | null}>;
+    analysis_hint?: {topic?: string; metric_id?: string; comparison?: string; comparison_role?: string} | null}>;
   verified_findings?: VerifiedFindings;
   evidence_items?: Array<{ref: string; type?: string; metric_code?: string; metric_name?: string;
     org_code?: string; date?: string; value?: string; display?: string; value_policy?: string | null; judgment_kind?: string; input_refs?: string[]; step_ids?: string[]}>;

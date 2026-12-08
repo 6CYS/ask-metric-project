@@ -34,6 +34,7 @@ from ask_metric.application.report_quantities import (
     QUANTITY_PATTERN,
     QUANTITY_UNIT_PATTERN,
     matches_fact_quantity,
+    normalize_amount_literals,
     parse_quantity,
 )
 from ask_metric.application.verified_findings import (
@@ -676,9 +677,10 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 and (match[2] in {"signed", "change"}
                      or match[2] == "cite" and CITED_QUANTITY.search(text, 0, match.start()))
             )
+    user_display = request.explicit_comparison_values and all(source.get("execution_mode") == "inquiry" for source in sources)
     presentations = value_presentations(
         sources, request.value_formats, formats_by_ref=formats_by_ref, fallback=request.fallback,
-        default_amount_refs=default_amount_refs,
+        default_amount_refs=default_amount_refs, user_display=user_display,
     )
     unconfirmed_codes = {code for code, metric in metrics.items() if unconfirmed_ratio(metric)}
     expanded_refs(atoms)
@@ -984,12 +986,12 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         def change_value(ref):
             atom = atoms[ref]
             if not is_temporal_comparison(atom) or atom.get("value") is None:
-                reject_number("方向展示需要正式比较值")
+                reject_number(f"{ref}（{atom.get('metric_name') or atom.get('metric_code') or '当前数值'}）的方向展示需要正式比较值，请用普通引用说明口径或补查可比证据")
             value = Decimal(str(atom["value"]))
             if ref in presentations:
                 unsigned = format_value(
                     {**atom, "value": value.copy_abs()}, metrics.get(atom.get("metric_code"), {}),
-                    formats_by_ref.get(ref),
+                    formats_by_ref.get(ref), user_display=user_display,
                 )
                 if unsigned is None:
                     reject_number("比较值无法按已确认格式展示")
@@ -1223,7 +1225,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         rendered = "".join([*fragments, value_text[cursor:]])
         if used_refs is not None:
             used_refs.update(expanded_refs([*refs, *literal_refs, *(references or [])]))
-        return rendered
+        return normalize_amount_literals(rendered) if user_display else rendered
 
     summary_refs: set[str] = set()
     body_evidence: list[BodyEvidence] = []

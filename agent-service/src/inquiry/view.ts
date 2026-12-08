@@ -157,7 +157,7 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
         "semantic_source", "semantic_status", "limitations", "value_policy", "source_value_encoding"]),
       ...(basis !== undefined ? {basis} : {}), ...(role !== undefined ? {comparison_role: role} : {}),
       ...(atom.type === "fact" ? {reference_usage: formalChange ? "change_or_value" : "value_only"} : {}),
-      ...(unconfirmedCatalogValue ? {interpretation: "正式比较身份与业务定义尚未确认；可展示该项数值，不能仅凭目录名称判断升降或风险水平。"} : {}),
+      ...(unconfirmedCatalogValue ? {interpretation: "正式比较身份与业务定义尚未确认；可展示该项数值，不能仅凭目录名称判断升降或风险水平。金额和已确认比例按服务端统一格式展示。"} : {}),
       ...(encoding !== undefined ? {value_encoding: encoding} : {})};
     const key = JSON.stringify([metricCode, date, unit, basis, role]), reason = unavailable.get(ref);
     if (reason) {
