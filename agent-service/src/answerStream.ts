@@ -101,6 +101,7 @@ export class AnswerStreamProjector {
   private pending = "";
   private automaticCharts = false;
   private form: AnswerPreviewForm = "body";
+  private reportPlanId: string | undefined;
   private reportPreviewStops: number[] = [];
   private processed = "";
   private sent = "";
@@ -122,6 +123,7 @@ export class AnswerStreamProjector {
       signal: AbortSignal,
       automaticCharts: boolean,
       form: AnswerPreviewForm,
+      reportPlanId?: string,
     ) => Promise<AnswerStreamPreview | null | undefined>,
     private readonly compileDraft?: (
       arguments_: Record<string, unknown>,
@@ -204,7 +206,10 @@ export class AnswerStreamProjector {
             compiled === undefined
           )
             return;
-          this.acceptBody(compiled, ended, automaticCharts, "report");
+          const report: unknown = call.arguments.report;
+          const planId = report && typeof report === "object" && "plan_id" in report &&
+            typeof report.plan_id === "string" ? report.plan_id : undefined;
+          this.acceptBody(compiled, ended, automaticCharts, "report", planId);
         })
         .catch(() => {
           // 不完整结构等待下一片段；正式调用仍返回具体格式错误，不绕过校验。
@@ -216,7 +221,7 @@ export class AnswerStreamProjector {
     this.acceptBody(body, ended, automaticCharts, diagnosis === undefined ? "body" : "diagnosis");
   }
 
-  private acceptBody(body: string, ended: boolean, automaticCharts: boolean, form: AnswerPreviewForm): void {
+  private acceptBody(body: string, ended: boolean, automaticCharts: boolean, form: AnswerPreviewForm, planId?: string): void {
     const compiledReport = form === "report";
     const prefix = completeAnswerPrefix(body, ended || compiledReport, true);
     if (
@@ -225,10 +230,18 @@ export class AnswerStreamProjector {
       (!this.pending.startsWith(prefix) || !body.startsWith(this.source))
     )
       this.reset("superseded");
+    if (this.pending && (this.form !== form || this.reportPlanId !== planId)) this.reset("superseded");
+    const needsFinalChartPreview = compiledReport && automaticCharts && !this.automaticCharts && prefix === this.processed;
     this.automaticCharts = automaticCharts;
-    if (this.pending && this.form !== form) this.reset("superseded");
     this.form = form;
+    this.reportPlanId = planId;
     this.source = body;
+    // 正文可能与末个草稿完全相同；工具参数结束后才知道是否需要自动配图。
+    if (needsFinalChartPreview && this.pending === prefix) {
+      this.processed = "";
+      this.scheduleFlush();
+      return;
+    }
     // 原文仅追加时，后续 Markdown 可能让候选边界退回；已核验前文仍有效。
     if (!prefix.trim() || this.pending.startsWith(prefix)) return;
     if (
@@ -305,6 +318,7 @@ export class AnswerStreamProjector {
         controller.signal,
         this.automaticCharts && stop === undefined,
         this.form,
+        ...(this.reportPlanId ? [this.reportPlanId] : []),
       );
       if (this.closed || generation !== this.generation || controller.signal.aborted) return;
       this.transientFailures = 0;

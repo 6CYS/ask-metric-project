@@ -114,6 +114,24 @@ describe("结构化报告流式编译", () => {
     expect(chartRequests.at(-1)).toBe(true);
     projector.close();
   });
+  it("完整方案正文与草稿相同时仍按原方案补发已核验图表", async () => {
+    const body = "完整经营摘要。";
+    const render = vi.fn((text: string, _signal: AbortSignal, charts: boolean, _form: string, planId?: string) => {
+      expect(planId).toBe("original");
+      return Promise.resolve(charts ? {text, charts: []} : text);
+    });
+    const send = vi.fn();
+    const projector = new AnswerStreamProjector(send, render, () => Promise.resolve(body));
+    const call = {type: "toolCall" as const, id: "answer", name: "analysis_answer",
+      arguments: {report: {plan_id: "original", overview: "摘要", sections: [{section_id: "s", text: ""}]}}};
+    projector.onWatchEvent(update("", false, [call]), mode);
+    await tick();
+    projector.onWatchEvent(update("", true, [call]), mode);
+    await tick();
+    expect(render.mock.calls.map(([, , automatic]) => automatic)).toEqual([false, true]);
+    expect(send.mock.calls.at(-1)?.[1]).toMatchObject({text: body, charts: []});
+    projector.close();
+  });
   it.each(["empty", "missing", "temporary"])("中间分组 %s 时仍核验完整章节，图表只随最终预览发布", async (failure) => {
     const summary = "# 报告\n\n摘要{{f1}}。";
     const body = summary + "\n\n## 盈利\n\n判断需结合下表口径。\n\n| 指标 | 值 |\n|---|---|\n| 利润 | {{f1}} |";

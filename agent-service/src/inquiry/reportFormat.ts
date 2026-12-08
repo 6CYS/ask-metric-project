@@ -118,7 +118,7 @@ type Fact = { atom: Row; metric: Row };
 
 const comparisonPeriods = new Map([["较同期", "yoy"], ["较上月", "mom"], ["较年初", "ytd"]]);
 
-/** 只量化已签发判断对应的正式金额差额，其余情况沿用原判断的表达。 */
+/** 核对金额差额的正式期间、量纲和正负号；金额的精度和单位仍由后端统一渲染。 */
 function amountChange({ atom, metric }: Fact, format: string | undefined) {
   const base = text(metric.base_name), basis = text(metric.value_basis);
   const period = comparisonPeriods.get(basis), hint = record(metric.analysis_hint);
@@ -138,7 +138,7 @@ function amountChange({ atom, metric }: Fact, format: string | undefined) {
   }
   const field = raw || format === "money" ? "|format=money" : "";
   return {
-    org: text(atom.org_code), date: text(atom.date), base, basis, direction,
+    org: text(atom.org_code), date: text(atom.date), period, direction,
     clause: `${base}${basis}{{${text(atom.ref)}|change${field}}}`,
   };
 }
@@ -263,7 +263,8 @@ function reportEvidence(plan: SelectedReportPlan, sources: ReportSource[]) {
       facts.set(key, entries);
     }
   }
-  function table(section: ReportLayout["sections"][number], budget: Budget): string {
+  function table(section: ReportLayout["sections"][number], budget: Budget,
+    selected: Map<string, ReturnType<typeof parseNarrativeReference>>, shownFacts: Set<string>): string {
     if (!section.table || !section.metric_codes.length) return "";
     const header = `| 指标 | 统计日期 | ${orgs.map((org) => cell(names.get(org) ?? org)).join(" | ")} |\n| --- | --- | ${orgs.map(() => "---").join(" | ")} |`;
     const lines: string[] = [];
@@ -280,22 +281,26 @@ function reportEvidence(plan: SelectedReportPlan, sources: ReportSource[]) {
         continue;
       }
       for (const date of dates) {
-        let factCells = 0;
+        const rowRefs: string[] = [];
         const values = orgs.map((org) => {
           const entries = facts.get(JSON.stringify([code, date, org])) ?? [];
           const cell = factCell(entries);
-          if (cell.fact) factCells += 1;
-          return cell.value;
+          if (!cell.fact) return cell.value;
+          const ref = text(cell.fact.atom.ref);
+          rowRefs.push(ref);
+          const format = selected.get(ref)?.format;
+          return format ? `{{${ref}|format=${format.kind}${format.unit ? `|unit=${format.unit}` : ""}}}` : cell.value;
         });
         const line = `| ${cell(text(metric.name) || code)} | ${cell(date)} | ${values.join(" | ")} |`;
         if (
-          usedCells + factCells > budget.cells ||
+          usedCells + rowRefs.length > budget.cells ||
           usedCharacters + line.length + 1 > budget.characters
         ) {
           omitted = true;
           continue;
         }
-        usedCells += factCells;
+        for (const ref of rowRefs) shownFacts.add(ref);
+        usedCells += rowRefs.length;
         usedCharacters += line.length + 1;
         lines.push(line);
       }
@@ -365,8 +370,9 @@ function reportEvidence(plan: SelectedReportPlan, sources: ReportSource[]) {
   }
 
   // 摘要和各节由模型选择重点，机构、期间、正式取值和比较判断来自重新核验的原子。
-  function observations(draft: string, metricCodes: string[], maxLength: number, overview = false): string {
-    const { codes, eligible, matching, selected } = resolveReferences(draft, metricCodes);
+  function observations(references: ReturnType<typeof resolveReferences>, maxLength: number,
+    overview = false, shownFacts: ReadonlySet<string> = new Set()): string {
+    const { codes, eligible, matching, selected } = references;
     const candidates = [...factByRef.values()].filter(({ atom }) => codes.has(text(atom.metric_code)));
     candidates.sort((a, b) => text(b.atom.date).localeCompare(text(a.atom.date)));
     const selectedFacts = [
@@ -412,33 +418,38 @@ function reportEvidence(plan: SelectedReportPlan, sources: ReportSource[]) {
       const change = amountChange(factByRef.get(ref)!, selected.get(ref)?.format?.kind);
       if (change) comparisons.set(ref, change);
     }
-    const quantified = new Set<string>();
-    const changes = [...comparisons];
-    if (overview) {
-      // 两个独立指标可描述升降分化，不据此推导因果或经营优劣。
-      for (const [upRef, up] of changes) {
-        if (up.direction !== "increase") continue;
-        const other = changes.find(([, down]) => down.direction === "decrease" && down.org === up.org &&
-          down.basis === up.basis && down.base !== up.base);
-        if (!other) continue;
-        const [downRef, down] = other;
-        const secondDate = down.date === up.date ? "" : `截至${down.date}，`;
-        const subject = names.get(up.org) ?? up.org;
-        const periods = up.date === down.date ? "" : "按各指标的统计日，";
-        if (append(`${periods}${subject}的${up.base}与${down.base}一升一降。截至${up.date}，${up.clause}，而${secondDate}${down.clause}。`)) {
-          quantified.add(upRef);
-          quantified.add(downRef);
-        }
-        break;
-      }
+    // 已选择且绑定正式金额基项的差额也可直接核验，无需依赖限量展示的判断列表。
+    for (const fact of selectedFacts) {
+      const ref = text(fact.atom.ref);
+      if (comparisons.has(ref) || !text(fact.metric.source_amount_base_code)) continue;
+      const change = amountChange(fact, selected.get(ref)?.format?.kind);
+      if (change) comparisons.set(ref, change);
     }
-    // 同一主体、同日的其余变化共用日期；分段避免长章节耗尽一次追加的预算。
-    for (const [ref, change] of changes) {
+    const quantified = new Set<string>();
+    const orderedRefs = [...new Set([...selected.keys(), ...comparisons.keys()])];
+    const changes = orderedRefs.flatMap(ref => {
+      const item = comparisons.get(ref);
+      return item ? [{ref, item}] : [];
+    });
+    // 同一机构、期间和方向的变动若已逐项列表，正文只举首个选中的指标。异向、异期仍分别说明。
+    const tableComparisons = new Set<string>();
+    const highlights = changes.filter(({ ref, item }) => {
+      if (!shownFacts.has(ref)) return true;
+      const group = JSON.stringify([item.org, item.date, item.period, item.direction]);
+      if (!tableComparisons.has(group)) {
+        tableComparisons.add(group);
+        return true;
+      }
+      quantified.add(ref);
+      return false;
+    });
+    for (const {ref, item: change} of highlights) {
       if (quantified.has(ref)) continue;
-      const group = changes.filter(([id, item]) => !quantified.has(id) && item.org === change.org &&
+      const group = highlights.filter(({ref: id, item}) => !quantified.has(id) && item.org === change.org &&
         item.date === change.date).slice(0, 3);
-      if (!append(`${names.get(change.org) ?? change.org}截至${change.date}，${group.map(([, item]) => item.clause).join("，")}。`)) break;
-      for (const [id] of group) quantified.add(id);
+      const scope = `截至${change.date}，${names.get(change.org) ?? change.org}的`;
+      if (!append(scope + group.map(({item}) => item.clause).join("，") + "。")) break;
+      for (const {ref: id} of group) quantified.add(id);
     }
     for (const atom of judgmentsToShow) {
       const inputs = subjectInputs(atom);
@@ -459,7 +470,7 @@ function reportEvidence(plan: SelectedReportPlan, sources: ReportSource[]) {
     for (const { atom, metric } of explicit ? selectedFacts : candidates) {
       const ref = text(atom.ref),
         key = JSON.stringify([atom.org_code, atom.metric_code]);
-      if (quantified.has(ref) || (!selected.has(ref) && covered.has(ref)) || (!explicit && seen.has(key))) continue;
+      if (shownFacts.has(ref) || quantified.has(ref) || (!selected.has(ref) && covered.has(ref)) || (!explicit && seen.has(key))) continue;
       seen.add(key);
       const format = selected.get(ref)?.format;
       const field = format
@@ -562,7 +573,7 @@ export function compileReportBody(
     cells: 200,
     characters: Math.max(0, 32000 - 2000 - layout.sections.length * 1500 - layoutOverhead),
   };
-  const overview = observations(text(report.overview), [], 2000, true);
+  const overview = observations(resolveReferences(text(report.overview), []), 2000, true);
   const parts = [
     `# ${cell(layout.title)}`,
     "## 经营摘要",
@@ -576,23 +587,23 @@ export function compileReportBody(
     const adviceOnly = recommendationsSection(section.id);
     const advice = text(item?.recommendations).trim();
     if (advice.includes("{{")) resolveReferences(advice, section.metric_codes);
-    if (adviceOnly && draft.includes("{{")) resolveReferences(draft, section.metric_codes);
     if (advice && adviceOnly && draft.length + advice.length > 1500)
       throw new NarrativeReferenceError(
         "同一建议章节的正文和后续建议合计最多1500字，请保留优先核查事项。",
       );
-    const analysis =
-      !adviceOnly && (section.metric_codes.length || draft)
-        ? observations(draft, section.metric_codes, 1500 - advice.length)
-        : "";
+    const references = resolveReferences(draft, section.metric_codes);
+    const shownFacts = new Set<string>();
+    const evidence = table(section, budget, references.selected, shownFacts);
+    const analysis = !adviceOnly && (section.metric_codes.length || draft)
+      ? observations(references, 1500 - advice.length, false, shownFacts)
+      : "";
     const narrative = [adviceOnly ? draft : analysis, advice ? `后续核查建议：${advice}` : ""]
       .filter(Boolean)
       .join("\n\n");
     const stable = !legacy || ended || index < items.length - 1;
-    const evidence = stable ? table(section, budget) : "";
     parts.push(`## ${cell(section.title)}`);
     if (narrative) parts.push(narrative);
-    if (evidence) parts.push(evidence);
+    if (stable && evidence) parts.push(evidence);
     if (stable && !narrative && !evidence) parts.push("本次未形成该项分析。");
     if (!stable) break;
   }

@@ -633,6 +633,7 @@ export function createInquiryReportPreview() {
     signal?: AbortSignal,
     automaticCharts = true,
     form: AnswerPreviewForm = "body",
+    planId?: string,
   ): Promise<AnswerStreamPreview | null | undefined> => {
     try {
       signal?.throwIfAborted();
@@ -684,6 +685,9 @@ export function createInquiryReportPreview() {
         let result: AnswerStreamPreview = text;
         if (automaticCharts && bodyEvidence) {
           const report = { summary: text, body_evidence: bodyEvidence };
+          // 已编译正文无需再次套用模板；最终预览的配图仍须对应编译时选中的本轮方案。
+          const chartPlan = form === "report" && (!reportPlan || planId && reportPlan.id !== planId)
+            ? selectedReportPlan(await request.turnMessages?.() ?? [], planId) ?? null : reportPlan;
           const generated = await buildInquiryChart(
             usable,
             undefined,
@@ -692,7 +696,8 @@ export function createInquiryReportPreview() {
               (ref) => !calculationAtomRefs.has(ref),
             ),
             signal,
-            reportPlan,
+            chartPlan,
+            details.value_presentations,
           );
           result = { text, charts: layoutReportCharts(presentReportCharts(generated.charts, details.value_presentations), report, true) };
         } else if (automaticCharts && previous?.bodyEvidence) {
@@ -795,6 +800,7 @@ export async function executeInquiryReport(
         verifiedRefs.filter((ref) => !calculationAtomRefs.has(ref)),
         signal,
         reportPlan,
+        details.value_presentations,
       );
       charts.push(...generated.charts);
       if (generated.notice) chartNotices.add(generated.notice);

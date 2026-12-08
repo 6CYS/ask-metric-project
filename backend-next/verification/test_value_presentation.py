@@ -3,7 +3,24 @@
 from decimal import Decimal
 
 import pytest
+
+from ask_metric.domain.value_formatting import ValueFormat, value_presentations
 from ask_metric.domain.value_presentation import display_number, money_reply_fields
+
+
+@pytest.mark.parametrize(
+    "name,kind,verified",
+    [("存款余额", "money", True), ("存款余额", "raw", False), ("待核定指标", "money", False)],
+)
+def test_only_formal_amount_facts_enable_amount_comparison(name, kind, verified):
+    metric = {"code": "M", "name": name, "value_basis": "当日数", "value_policy": "source_raw_v1"}
+    fact = {"ref": "A", "type": "fact", "metric_code": "M", "value": "-12.47"}
+    source = {"metric_descriptors": [metric], "evidence_items": [fact]}
+    result = value_presentations([source], [ValueFormat(ref="A", kind=kind)])["A"]
+    assert result.get("verified_amount", False) is verified
+    if verified:
+        assert result["value"] == "-0.001247"
+        assert result["unit"] == "万元"
 
 
 @pytest.mark.parametrize(

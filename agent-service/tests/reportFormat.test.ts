@@ -128,7 +128,9 @@ describe("查询方案报告格式", () => {
       {report: {plan_id: plan.id, overview, sections}}, reportPlan, [{evidence}], ended);
     const summary = (body: string) => body.split("## 规模")[0]!;
     const automatic = summary(render("总量增长，盈利表现需要核实。"));
-    expect(automatic).toContain("甲行的各项存款余额与净利润一升一降");
+    expect(automatic).not.toContain("一升一降");
+    expect(automatic).toContain("2026-08-27，甲行");
+    expect(automatic).toContain("2026-07-31，甲行");
     expect(automatic).toContain("各项存款余额较同期{{deposit|change}}");
     expect(automatic).toContain("净利润较同期{{profit|change}}");
     expect(automatic).toContain("2026-08-27");
@@ -142,22 +144,57 @@ describe("查询方案报告格式", () => {
     const changedBasis = { ...evidence, metric_descriptors: evidence.metric_descriptors.map(metric =>
       metric.code === "deposit" ? {...metric, value_basis: "较年初"} : metric) };
     const onlySummary = {report: {plan_id: plan.id, overview: "{{deposit}}、{{profit}}", sections: []}};
-    expect(summary(compileReportBody(onlySummary, reportPlan, [{evidence: changedBasis}]))).not.toContain("一升一降");
+    expect(summary(compileReportBody(onlySummary, reportPlan, [{evidence: changedBasis}]))).toContain("各项存款余额较年初{{deposit|change}}");
     for (const semantics of [{quantity_kind: "ratio"}, {source_value_encoding: "percent"}, {analysis_hint: {comparison_role: "rate"}}, {analysis_hint: {comparison: "mom"}}]) {
       const ratio = {...evidence, metric_descriptors: evidence.metric_descriptors.map(metric =>
         metric.code === "deposit" ? {...metric, ...semantics, value_policy: "source_raw_v1"} : metric)};
       const body = summary(compileReportBody(onlySummary, reportPlan, [{evidence: ratio}]));
       expect(body).not.toContain("{{deposit|change|format=money}}");
-      expect(body).not.toContain("一升一降");
+      expect(body).not.toContain("各项存款余额较同期{{deposit|change");
     }
     const wrongPeriod = {...evidence, evidence_items: evidence.evidence_items.map(atom =>
       atom.ref === "deposit" ? {...atom, comparison_role: "rate"} : atom)};
-    expect(summary(compileReportBody(onlySummary, reportPlan, [{evidence: wrongPeriod}]))).not.toContain("一升一降");
+    expect(summary(compileReportBody(onlySummary, reportPlan, [{evidence: wrongPeriod}]))).not.toContain("各项存款余额较同期{{deposit|change");
     const anotherBank = { ...evidence, evidence_items: evidence.evidence_items.map(item =>
       item.ref.endsWith("profit") ? {...item, org_code: "B"} : item) };
-    expect(summary(compileReportBody(onlySummary, {...reportPlan, org_codes: ["A", "B"]}, [{evidence: anotherBank}]))).not.toContain("一升一降");
+    expect(summary(compileReportBody(onlySummary, {...reportPlan, org_codes: ["A", "B"]}, [{evidence: anotherBank}]))).toContain("2026-07-31，乙行的净利润");
     expect(render("{{loan}}、{{deposit}}")).not.toContain("资产转移");
+    const scale = render("{{loan}}、{{deposit}}").split("## 规模")[1]!.split("| 指标 |")[0]!;
+    expect(scale).toContain("各项存款余额较同期{{deposit|change}}");
+    expect(scale).not.toMatch(/loan\||变动额分别为/);
+    const mixed = {...evidence, evidence_items: evidence.evidence_items.map(atom =>
+      atom.ref === "loan" ? {...atom, value: "-1"} : atom)};
+    const mixedSection = compileReportBody({report: {plan_id: plan.id, overview: "", sections}},
+      reportPlan, [{evidence: mixed}]).split("## 规模")[1]!;
+    expect(mixedSection).toContain("各项存款余额较同期{{deposit|change}}");
+    expect(mixedSection).toContain("各项贷款余额较同期{{loan|change}}");
     expect(render("{{loan}}、{{deposit}}").startsWith(render("{{loan}}、{{deposit}}", false))).toBe(true);
+  });
+
+  it("已列入表格的单值保留正式展示格式，不逐行重复；正式金额差额可以在正文中说明方向", () => {
+    const evidence = { ...sources[0]!.evidence, org_codes: ["A"], org_names: ["甲行"],
+      metric_descriptors: [
+        { code: "P", name: "营业收入金额当日数", base_name: "营业收入金额", value_basis: "当日数", value_policy: "source_raw_v1" },
+        { code: "D", name: "营业收入金额较同期", base_name: "营业收入金额", value_basis: "较同期",
+          source_amount_base_code: "P", value_policy: "source_raw_v1" },
+      ],
+      evidence_items: [
+        { ref: "current", type: "fact", metric_code: "P", org_code: "A", date: "2026-07-31", value: "123000" },
+        { ref: "delta", type: "fact", metric_code: "D", org_code: "A", date: "2026-07-31", value: "-4500" },
+      ],
+    };
+    const reportPlan = { ...plan, org_codes: ["A"], report_layout: { ...layout, sections: [
+      { id: "profit", title: "盈利表现", metric_codes: ["P", "D"], table: true },
+    ] } };
+    const draft = { ...report, sections: [{section_id: "profit",
+      text: "新产品贡献了全部增量{{current|format=money}}，收入仍大幅上升{{delta|format=money}}。"}] };
+    const body = compileReportBody({ report: draft }, reportPlan, [{evidence}]);
+    const section = body.split("## 盈利表现")[1]!;
+    const [prose, table] = section.split("| 指标 |");
+    expect(prose).not.toMatch(/新产品|上升|当日数为|current/);
+    expect(prose).toContain("营业收入金额较同期{{delta|change|format=money}}");
+    expect(table).toContain("{{current|format=money}}");
+    expect(table).toContain("{{delta|format=money}}");
   });
 
   it("成员行数据不能变成全省汇总结论，带真实引用的错误方向也不能发布", () => {

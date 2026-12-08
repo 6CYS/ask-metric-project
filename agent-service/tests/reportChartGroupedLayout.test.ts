@@ -90,6 +90,32 @@ function singleInstitutionRequest(sections = layout.sections) {
 }
 
 describe("单机构报告按业务章节自动配图", () => {
+  it("新查询只采用经后端确认的可比金额，每节优先显示一张同口径变化图", async () => {
+    const input = source(["R", "P", "RY", "PY", "ratio"], ["A"]);
+    const refs = input.evidence.evidence_items.map(atom => atom.ref);
+    const order = ["P", "ratio", "R", "PY", "RY"];
+    const req = singleInstitutionRequest([{id: "profit", title: "盈利表现", table: true, metric_codes: order}]);
+    const formats = Object.fromEntries(refs.map(ref => [ref, {
+      kind: "money", verified_amount: true, value: "-0.001247", unit: "万元", display: "负值，绝对值小于0.01万元",
+    }]));
+    Object.assign(formats["run.ratio.A"]!, {kind: "ratio", unit: "比值", value: "0.02", display: "比值0.02"});
+    for (const item of input.evidence.evidence_items) {
+      Object.assign(item, {value_policy: "source_raw_v1", unit: null, value: "-12.47", display: "-12.47"});
+    }
+    const charts = async (selected = refs) =>
+      (await buildInquiryChart([input], undefined, req, selected, undefined, undefined, formats)).charts;
+    expect(await charts()).toMatchObject([{
+      type: "bar", title: "盈利表现 · 同比变化", unit: "万元", source_refs: ["run.PY.A", "run.RY.A"],
+      points: [{value: "-0.001247", display: "负值，绝对值小于0.01万元"}, {value: "-0.001247"}],
+    }]);
+    // 同比口径只剩一项，仍能使用已明确单位的两个当期事实。
+    expect(await charts(refs.filter(ref => ref !== "run.RY.A"))).toMatchObject([{
+      source_refs: ["run.P.A", "run.R.A"],
+    }]);
+    formats["run.PY.A"]!.verified_amount = false;
+    formats["run.R.A"]!.verified_amount = false;
+    expect(await charts()).toEqual([]);
+  });
   it("同章节可比指标按配置顺序成图，本期与同比分别展示，不混入其他业务", async () => {
     const input = source(["P", "R", "PY", "RY", "S", "T", "OTHER"], ["A"]);
     input.evidence.evidence_items.find((atom) => atom.metric_code === "PY")!.value = "-5.25";

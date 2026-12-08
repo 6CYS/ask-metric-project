@@ -376,11 +376,11 @@ export function createApp(
       const previewReport = createInquiryReportPreview();
       const projector = new AnswerStreamProjector((type, data) => {
         if (!stream.aborted) void send(type, data).catch(() => {});
-      }, (body, signal, automaticCharts, form) => {
+      }, (body, signal, automaticCharts, form, planId) => {
         const activeRequest = hosted.activeRequest;
         if (!activeRequest || activeRequest.operationId !== observedOperationId) return Promise.resolve(undefined);
         // 只借用本轮证据，重连的读取权限由本次认证身份与客户端重新核验。
-        return previewReport(body, { ...activeRequest, actor: user, backend }, signal, automaticCharts, form);
+        return previewReport(body, { ...activeRequest, actor: user, backend }, signal, automaticCharts, form, planId);
       }, (args, ended) => {
         const activeRequest = hosted.activeRequest;
         if (!activeRequest || activeRequest.operationId !== observedOperationId) return Promise.resolve(undefined);
@@ -546,7 +546,7 @@ export function createApp(
       const previewReport = createInquiryReportPreview();
       const projector = new AnswerStreamProjector((type, data) => {
         if (store.cluster || !stream.aborted) void send(type, data).catch(() => {});
-      }, (body, signal, automaticCharts, form) => previewReport(body, admitted.request, signal, automaticCharts, form),
+      }, (body, signal, automaticCharts, form, planId) => previewReport(body, admitted.request, signal, automaticCharts, form, planId),
       (args, ended) => compileInquiryReportDraft(args, admitted.request, ended));
 
       // 观察与驱动分离：浏览器断线只取消观察，不中止执行

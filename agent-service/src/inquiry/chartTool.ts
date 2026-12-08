@@ -45,7 +45,7 @@ export function inquiryCharts(messages: AgentMessage[]): InquiryChartSelection[]
 /** 比较与趋势直接按事实维度成图；仅结构候选读取正式组成关系，不额外取数。 */
 export async function buildInquiryChart(sources: Parameters<typeof buildReportChart>[0], selection: ReportChartSelection | undefined,
   request: AskMetricRequestContext, narrativeRefs?: readonly string[], signal?: AbortSignal,
-  reportPlan?: SelectedReportPlan | null) {
+  reportPlan?: SelectedReportPlan | null, valuePresentations?: unknown) {
   signal?.throwIfAborted();
   const topics = new Map<string, Record<string, unknown> | undefined>();
   async function readTopic(id: string) {
@@ -73,7 +73,7 @@ export async function buildInquiryChart(sources: Parameters<typeof buildReportCh
   const plan = reportPlan === undefined ? selectedReportPlan((await request.turnMessages?.()) ?? []) : reportPlan;
   if (plan) {
     const sectionCharts = reportChartSectionCharts(sources, plan.report_layout.sections.filter(section => section.table),
-      plan.org_codes, narrativeRefs);
+      plan.org_codes, narrativeRefs, valuePresentations);
     const covered = new Set(sectionCharts.flatMap(chart => chart.source_refs));
     result.charts = [...sectionCharts, ...result.charts.filter(chart =>
       chart.type !== "bar" || !chart.source_refs.every(ref => covered.has(ref)))];

@@ -39,6 +39,11 @@ export interface BusinessGroupedChart {
 }
 export type BusinessReportChart = BusinessPieChart | BusinessSeriesChart | BusinessGroupedChart;
 
+function hasChartValue(format: Row): format is Row & {value: string; display: string; unit: string} {
+  return typeof format.value === "string" && numeric.test(format.value) && Number.isFinite(Number(format.value))
+    && typeof format.display === "string" && !!format.display && typeof format.unit === "string" && !!format.unit;
+}
+
 /** 来源和可比性核验后才应用展示；来源顺序与分组矩阵保持一致。 */
 export function presentReportCharts(charts: BusinessReportChart[], presentations: unknown): BusinessReportChart[] {
   const formats = record(presentations);
@@ -47,8 +52,7 @@ export function presentReportCharts(charts: BusinessReportChart[], presentations
     const values = refs.map(ref => record(formats[ref]));
     const points = chart.type === "grouped_bar" ? chart.series.flatMap(series => series.points) : chart.points;
     if (values.length !== points.length || !values.length || values.some(value =>
-      typeof value.value !== "string" || !numeric.test(value.value) || !Number.isFinite(Number(value.value))
-      || typeof value.display !== "string" || !value.display || !value.unit || value.unit !== values[0]?.unit)) return chart;
+      !hasChartValue(value) || value.unit !== values[0]?.unit)) return chart;
     const formatted = <T extends {value: string; display: string}>(point: T, index: number): T => ({
       ...point, value: String(values[index]!.value), display: String(values[index]!.display),
     });
@@ -324,15 +328,23 @@ function groupedChart(values: Point[]): BusinessGroupedChart | undefined {
 /** 按报告章节组合可比指标；单机构比较指标，多机构继续核对完整矩形。 */
 export function reportChartSectionCharts(sources: Source[],
   sections: readonly {title: string; metric_codes: readonly string[]}[], orgCodes: readonly string[],
-  narrativeRefs?: readonly string[]): Array<BusinessSeriesChart | BusinessGroupedChart> {
+  narrativeRefs?: readonly string[], presentations?: unknown): Array<BusinessSeriesChart | BusinessGroupedChart> {
   const available = candidates(sources);
   const values = available && automaticPoints(available, narrativeRefs);
   if (!values) return [];
   const primaryRefs = new Set(sources.filter(source => record(source.evidence).inquiry_scope_role !== "reference")
     .flatMap(source => rows(record(source.evidence).evidence_items).map(atom => text(atom.ref))));
-  const scoped = values.filter(item => orgCodes.includes(item.org) && primaryRefs.has(item.ref));
   // 以已选报告范围判定，不能把多机构缺数当成单机构报告。
   const singleOrganization = new Set(orgCodes).size === 1;
+  const formats = record(presentations), converted = new Set<string>();
+  const scoped = values.filter(item => orgCodes.includes(item.org) && primaryRefs.has(item.ref)).map(item => {
+    if (!singleOrganization || !item.raw) return item;
+    const format = record(formats[item.ref]);
+    // 金额类别由服务端依据正式指标确认。绘图使用未舍入的换算值，标签使用报告展示文本。
+    if (format.verified_amount !== true || format.kind !== "money" || !hasChartValue(format)) return item;
+    converted.add(item.ref);
+    return {...item, raw: false, unit: format.unit, value: format.value, display: format.display};
+  });
   return sections.flatMap(section => {
     const groups = new Map<string, Point[]>();
     for (const code of section.metric_codes) {
@@ -342,15 +354,24 @@ export function reportChartSectionCharts(sources: Source[],
         group.push(item); groups.set(key, group);
       }
     }
-    return [...groups.values()].flatMap(group => {
+    const amountCharts: Array<{chart: BusinessSeriesChart | BusinessGroupedChart; change: boolean}> = [];
+    const charts = [...groups.values()].flatMap(group => {
       const distinct = distinctPoints(group);
       const chart = distinct && (singleOrganization
         ? seriesChart(distinct, {type: "bar", evidence_refs: distinct.map(item => item.ref)})
         : groupedChart(distinct));
       const basis = distinct && unique(distinct, "valueBasis").size === 1 ? distinct[0]?.valueBasis : "";
+      if (!chart) return [];
       const comparison = basis === "较同期" ? "同比变化" : basis === "较上月" ? "环比变化" : "";
-      return chart ? [{...chart, title: `${section.title}${comparison ? ` · ${comparison}` : ""}`}] : [];
+      const titled = {...chart, title: `${section.title}${comparison ? ` · ${comparison}` : ""}`};
+      if (!chart.source_refs.some(ref => converted.has(ref))) return [titled];
+      amountCharts.push({chart: titled, change: !!comparison});
+      return [];
     });
+    // 明细表已列出各期金额；新增的单机构金额比较每节保留一张，优先变化、其次较新时点。
+    const preferred = amountCharts.sort((a, b) => Number(b.change) - Number(a.change)
+      || b.chart.dates[0]!.localeCompare(a.chart.dates[0]!))[0];
+    return preferred ? [...charts, preferred.chart] : charts;
   });
 }
 

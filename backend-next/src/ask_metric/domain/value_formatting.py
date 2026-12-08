@@ -251,9 +251,14 @@ def value_presentations(
         resolved[ref] = spec
     if formats_by_ref is not None:
         formats_by_ref.update(resolved)
-    return {
-        ref: result
-        for ref, atom in atoms.items()
-        if (formats or resolved[ref])
-        and (result := format_value(atom, metrics[ref], resolved[ref]))
-    }
+    presentations = {}
+    for ref, atom in atoms.items():
+        if not formats and not resolved[ref]:
+            continue
+        result = format_value(atom, metrics[ref], resolved[ref])
+        if result:
+            # 报告配图按正式金额判断可比性；模型指定的金额展示不单独构成依据。
+            if ref in amount_facts and result["kind"] == "money":
+                result["verified_amount"] = True
+            presentations[ref] = result
+    return presentations
