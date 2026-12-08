@@ -6,7 +6,7 @@ import BackendNextDebugPanel from "@/components/chat/BackendNextDebugPanel.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseSelect from "@/components/ui/BaseSelect.vue"
 import { getBackendNextTask } from "@/lib/api"
-import { groupCatalogSteps, toolCallLabel, type ToolCallStep, type ToolCallSummary } from "@/lib/toolCallSummary"
+import { groupBusinessSteps, toolCallLabel, type ToolCallStep, type ToolCallSummary } from "@/lib/toolCallSummary"
 import type { BackendNextTaskResult } from "@/types/api"
 
 const props = defineProps<{
@@ -41,12 +41,15 @@ const allSteps = computed(() => [
   ...(props.activities ?? []).map(item => ({ ...item, tool: "", elapsedMs: (item.elapsedMs ?? 0) >= 500 ? item.elapsedMs : undefined })),
   ...props.tools,
 ])
-const finishedSteps = computed(() => groupCatalogSteps(allSteps.value).filter(call => call.status !== "running"))
+const finishedSteps = computed(() => groupBusinessSteps(allSteps.value, props.pending).filter(call => call.status !== "running"))
 const lastQueryWithData = computed(() => finishedSteps.value
   .map(call => call.tool === "metric_query" && call.status === "done" && call.summary?.queryOutcome === "returned_data")
   .lastIndexOf(true))
 function stepNote(call: ToolCallStep, index: number) {
   const summary = call.summary
+  if (props.pending && summary?.recovery) return summary.recovery === "answer" ? "正在整理回答" : "正在调整查询条件"
+  if (!props.pending && call.status === "error" && summary?.recovery) return summary.recovery === "answer"
+    ? "回答整理未完成" : summary.recovery === "schema" ? "查询条件未能完成核对" : summary.note
   if (call.tool === "metric_query" && call.status === "error" && summary?.queryOutcome === "unspecified_error"
     && index < lastQueryWithData.value) return `${summary.note}，后续查询已取得数据`
   return summary?.note
@@ -204,7 +207,8 @@ function toggle(next: "timing" | "debug") { mode.value = mode.value === next ? n
       <ol class="ml-1.5 list-none border-l border-border/60 pl-4">
         <li v-for="(call, index) in finishedSteps" :key="call.id ?? index" class="relative py-1">
           <span class="absolute -left-4 top-3 flex size-3 -translate-x-1/2 -translate-y-1/2 items-center justify-center bg-background" aria-hidden="true">
-            <CircleAlert v-if="call.status === 'error'" class="size-3" />
+            <LoaderCircle v-if="pending && call.status === 'error' && call.summary?.recovery" class="size-3 animate-spin" />
+            <CircleAlert v-else-if="call.status === 'error'" class="size-3" />
             <Check v-else-if="call.status === 'done'" class="size-3 text-muted-foreground/70" />
             <span v-else class="size-1 rounded-full bg-muted-foreground/45" />
           </span>

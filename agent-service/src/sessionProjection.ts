@@ -19,7 +19,10 @@ import {AUTHENTICATION_REQUIRED, authenticationFailure} from "./runtime/authenti
 import {isConversationRouteCorrection} from "./tools/turnContract.js";
 
 /** 同一正式回执同时投影任务状态和结果表；不从模型正文重建业务结果。 */
-function browserToolDetails(details: unknown): unknown {
+function browserToolDetails(details: unknown, isError = false, content?: unknown): unknown {
+  if (isError && details == null && Array.isArray(content) && content.length === 1 &&
+      typeof content[0]?.text === "string" && content[0].text.startsWith('Validation failed for tool "'))
+    return {kind: "tool_schema_error", status: "error", code: "TOOL_SCHEMA_VALIDATION"};
   if (!isSemanticFeedback(details) || !details.state.evidence) return details;
   return {...details.state.evidence, semantic_task: details};
 }
@@ -215,7 +218,7 @@ export function projectEntries(entries: Entry[], results: readonly OperationResu
         role: "tool",
         tool: message.toolName ?? "",
         tool_call_id: message.toolCallId ?? "",
-        details: browserToolDetails(message.details) ?? null,
+        details: browserToolDetails(message.details, Boolean(message.isError), message.content) ?? null,
         is_error: Boolean(message.isError),
         timestamp,
         entry_id: entry.id,
@@ -363,7 +366,7 @@ export function projectWatchEvent(event: {
   frame?: { type?: string; delta?: string };
   toolName?: string;
   toolCallId?: string;
-  result?: { details?: unknown };
+  result?: { details?: unknown; content?: unknown };
   isError?: boolean;
   step?: string;
   attempt?: number;
@@ -403,7 +406,7 @@ export function projectWatchEvent(event: {
       type: "tool_end",
       tool: event.toolName ?? "",
       tool_call_id: event.toolCallId ?? "",
-      details: browserToolDetails(event.result?.details) ?? null,
+      details: browserToolDetails(event.result?.details, Boolean(event.isError), event.result?.content) ?? null,
       isError: Boolean(event.isError),
       ...(answer ? {answer} : {}),
     };

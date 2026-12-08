@@ -224,6 +224,8 @@ const eventTitle: Record<string, string> = {
   "model.response": "模型返回",
   "model.usage": "模型 Token 用量",
   "tool.proposed": "提出工具调用",
+  "tool.arguments_normalized": "自动调整参数结构",
+  "tool.schema_failed": "参数校验未通过",
   "tool.admitted": "工具准入",
   "tool.blocked": "工具调用拦截",
   "tool.executed": "执行工具",

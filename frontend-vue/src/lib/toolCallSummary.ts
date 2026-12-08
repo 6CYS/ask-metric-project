@@ -6,6 +6,10 @@ export type ToolCallSummary = {
   failed?: boolean
   /** 用于同一条消息内关联后续取数进展；读取历史结果不计入新取数。 */
   queryOutcome?: "returned_data" | "unspecified_error"
+  recovery?: "schema" | "conditions" | "answer"
+  targetRef?: string
+  answerComplete?: boolean
+  answerDelivered?: boolean
   /** 目录状态用于合并进度，不从展示文案或累计候选快照反推结果。 */
   catalogSearch?: CatalogSearchSummary
 }
@@ -220,6 +224,25 @@ export function groupCatalogSteps(steps: readonly ToolCallStep[]): ToolCallStep[
   return grouped
 }
 
+/** 本轮真实交付成功后才收敛已恢复的内部步骤；未恢复的查询和服务异常保留。 */
+export function groupBusinessSteps(steps: readonly ToolCallStep[], pending = false): ToolCallStep[] {
+  const complete = steps.some(step => step.status === "done" && step.summary?.answerComplete)
+  const retained = steps.filter((step, index) => {
+    if (step.status !== "error" || !step.summary?.recovery) return true
+    const later = steps.slice(index + 1)
+    if (step.summary.recovery === "answer") return !later.some(item => item.status === "done" && item.summary?.answerDelivered)
+    if (!complete) return true
+    return !later.some(item => item.tool === step.tool && item.status === "done" &&
+      (!step.summary?.targetRef || item.summary?.targetRef === step.summary.targetRef))
+  })
+  const projected = pending ? retained.filter((step, index) => {
+    const next = retained[index + 1]
+    return !(step.status === "error" && step.summary?.recovery && next?.status === "error" &&
+      next.tool === step.tool && next.summary?.recovery === step.summary.recovery && next.summary.targetRef === step.summary.targetRef)
+  }) : retained
+  return groupCatalogSteps(projected)
+}
+
 /** 解析条件后宿主会就地执行查询，此时同一步骤的回执已是查询结果。 */
 export function toolCallLabel(tool: string, details?: unknown) {
   const value = asDetails(details)
@@ -355,6 +378,9 @@ export function toolCallSummary(details: unknown, isError = false): ToolCallSumm
   let note: string | undefined
   let queryOutcome: ToolCallSummary["queryOutcome"]
   let catalogSearch: CatalogSearchSummary | undefined
+  let recovery: ToolCallSummary["recovery"]
+  const snapshot = (value as Details & {inquiry_target_snapshot?: {ref?: unknown}}).inquiry_target_snapshot
+  const targetRef = typeof snapshot?.ref === "string" ? snapshot.ref : undefined
   if (metricResultKinds.has(kind)) note = resultNote(value)
   else if (["business_overview", "business_report", "analysis_evidence"].includes(kind)) {
     conditions = queryConditions(value)
@@ -370,8 +396,15 @@ export function toolCallSummary(details: unknown, isError = false): ToolCallSumm
     }
   }
   else if (kind === "semantic_results") note = batchResultNote(value)
+  else if (kind === "tool_schema_error") {
+    note = "查询条件正在调整"
+    recovery = "schema"
+  }
   else if (kind === "inquiry_query_error") {
     note = typeof value.code === "string" ? queryFailureNotes.get(value.code) : undefined
+    if (["INQUIRY_TARGET_INVALID", "INQUIRY_TARGET_STALE", "INQUIRY_TARGET_REQUIRED", "ANALYSIS_BINDING_INVALID"].includes(String(value.code))) {
+      recovery = "conditions"
+    }
     if (!note) {
       note = "这一步没有返回结果"
       queryOutcome = "unspecified_error"
@@ -390,7 +423,10 @@ export function toolCallSummary(details: unknown, isError = false): ToolCallSumm
     ? (Array.isArray(value.entries) ? (value.entries.length ? `找到 ${value.entries.length} 条参考信息` : "暂未找到相关业务说明") : "已完成业务说明查找")
     : "业务说明暂不可用"
   else if (kind === "inquiry_chart") note = value.status === "succeeded" ? "已准备图表展示" : "图表准备未完成"
-  else if (kind === "analysis_answer") note = "回答尚未生成"
+  else if (kind === "analysis_answer") {
+    note = "正在整理回答所需的数据和依据"
+    if (value.status === "ARGUMENT_ERROR") recovery = "answer"
+  }
   else if (kind === "conversation_reply") note = value.status === "answered" ? "已生成说明或澄清问题" : "说明或澄清未完成"
   else if (kind === "business_context") note = businessContextNote(value)
   else if (kind === "data_availability") {
@@ -410,5 +446,7 @@ export function toolCallSummary(details: unknown, isError = false): ToolCallSumm
   return conditions || note ? { ...(conditions ? { conditions } : {}), ...(note ? { note } : {}),
     ...(catalogSearch ? { catalogSearch } : {}),
     ...(queryOutcome ? { queryOutcome } : {}),
-    ...(failed ? { failed: true } : {}) } : undefined
+    ...(failed ? { failed: true } : {}), ...(recovery ? {recovery} : {}), ...(targetRef ? {targetRef} : {}),
+    ...(kind === "business_report" && value.status === "succeeded" && !isError ? {answerDelivered: true,
+      ...(value.partial_analysis !== true ? {answerComplete: true} : {})} : {}) } : undefined
 }
