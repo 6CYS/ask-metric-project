@@ -228,13 +228,14 @@ async function prepareInquiryReport(
   const target = needsTargetCoverage ? currentInquiryTarget(messages, request.operationId) : undefined;
   const targetCoverage = target ? inquiryTargetCoverage(messages, target) : undefined;
   const commonRun = targetCoverage?.common_run_ref;
+  const commonRefs = targetCoverage?.common_run_refs ?? (commonRun ? [commonRun] : undefined);
   const queried = turnEvidence.filter(
     (item): item is Source =>
       item.evidence.kind === "analysis_evidence" &&
       item.evidence.status === "succeeded" &&
       typeof (item.evidence as AnalysisEvidence).run_ref === "string",
   );
-  const available = queried.filter(({evidence}) => !commonRun || evidence.run_ref === commonRun || evidence.inquiry_scope_role === "reference");
+  const available = queried.filter(({evidence}) => !commonRefs || commonRefs.includes(evidence.run_ref) || evidence.inquiry_scope_role === "reference");
   if (!available.length)
     throw new BackendApiError(
       422,
@@ -511,7 +512,7 @@ async function prepareInquiryReport(
   const hasScopeNotice = usable.some(({evidence}) => Boolean((evidence as {unresolved_org_notice?: string}).unresolved_org_notice));
   const planningGaps = [
     ...batchGaps, ...sourceGaps,
-    ...(fallback && target?.time.date_selection === "latest_common" && !commonRun
+    ...(fallback && target?.time.date_selection === "latest_common" && !commonRefs
       ? ["尚未在同一次查询中核实全部指标和机构的共同统计日，单项结果只能按各自的实际日期参考。"] : []),
     ...(!hasScopeNotice && unresolved?.length ? [`${unresolved.join("、")}的机构身份或权限尚无法确认，本轮仅查询已确认机构。`] : []),
     ...(request.businessSkillUnavailable ? [

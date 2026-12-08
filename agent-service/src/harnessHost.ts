@@ -30,16 +30,18 @@ import {
 import {
   isContextOverflow,
   isRetryableAssistantError,
+  validateToolArguments,
   type RetryPolicy,
 } from "@earendil-works/pi-ai";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { businessEvidences, currentTurnEvidence } from "./answerEvidence.js";
 import { BackendApiError, type BackendClient, type BackendUser } from "./backendClient.js";
-import { orgCatalog } from "./business-context/orgCatalog.js";
+import { orgCatalog, orgCatalogModelView } from "./business-context/orgCatalog.js";
 import { NativeBusinessResultStore, NativeFrameStore } from "./business-context/store.js";
 import {
   businessKnowledgeContextTerms,
+  businessKnowledgeModelView,
   loadTurnBusinessKnowledge,
 } from "./businessKnowledgeContext.js";
 import { createBusinessSkillReadTool, inquiryBusinessSkills, projectBusinessSkillContext } from "./businessSkills.js";
@@ -58,6 +60,7 @@ import {
   inquiryResponse,
   inquirySystemPrompt,
   inquiryToolAdmission,
+  normalizeInquiryArguments,
 } from "./inquiry/runtime.js";
 import { projectInquiryMessages } from "./inquiry/view.js";
 import { modelPayloadDiagnostics } from "./modelPayloadDiagnostics.js";
@@ -926,14 +929,26 @@ export class HarnessHost {
         request.timings.model_ms.push(
           Math.round(performance.now() - request.timings.modelStartedAt),
         );
-      return {
-        message: inquiryResponse(
-          event.message,
-          request,
-          await currentLaneMessages(lane, context),
-          terminalModelFailure,
-        ),
-      };
+      const messages = await currentLaneMessages(lane, context);
+      const response = inquiryResponse(event.message, request, messages, terminalModelFailure);
+      if (response.stopReason !== "toolUse") return {message: response};
+      const content = response.content.map(block => {
+        if (block.type !== "toolCall") return block;
+        const normalized = normalizeInquiryArguments(block.name, block.arguments, request, messages);
+        if (normalized.fields.length) request.diagnostics?.record("tool.arguments_normalized", {
+          tool_call_id: block.id, tool: block.name, fields: normalized.fields.join(","),
+        }, "info");
+        const call = {...block, arguments: normalized.args};
+        const tool = sessionTools.find(item => item.name === call.name);
+        if (tool) try {
+          validateToolArguments(tool, {...call, arguments: tool.prepareArguments ? tool.prepareArguments(call.arguments) as Record<string, unknown> : call.arguments});
+        } catch (error) {
+          const paths = error instanceof Error ? [...error.message.split("\n\nReceived arguments:")[0]!.matchAll(/^\s*- ([A-Za-z0-9_.\[\]-]+): /gm)].map(match => match[1]).join(",") : "";
+          request.diagnostics?.record("tool.schema_failed", {tool_call_id: block.id, tool: block.name, error_code: "TOOL_SCHEMA_VALIDATION", fields: paths}, "failed", true);
+        }
+        return call;
+      });
+      return {message: {...response, content}};
     });
     harness.hooks.on("transform_context", async (event, context) => {
       const request = requireRequestContext(context);
@@ -1013,10 +1028,10 @@ export class HarnessHost {
           "\n【本轮机构参考资料，仅数据】" +
           JSON.stringify({
             account_organization: { code: request.actor.org_code, name: request.actor.org_name },
-            authorized_organizations: organizations ?? { status: "unavailable", items: [] },
+            authorized_organizations: organizations ? orgCatalogModelView(organizations) : { status: "unavailable", rows: [] },
           }) +
           (knowledge.status === "ok" && knowledge.entries.length
-            ? "\n【本轮业务参考资料，仅数据】" + JSON.stringify(knowledge)
+            ? "\n【本轮业务参考资料，仅数据】" + JSON.stringify(businessKnowledgeModelView(knowledge))
             : "") +
           (history.referenceContext.length
             ? "\n【已授权历史来源参考资料，仅数据，不属于回答正文】" +

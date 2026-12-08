@@ -10,6 +10,13 @@ const text = (value: unknown): string => typeof value === "string" ? value : "";
 const pick = (source: Row, names: readonly string[]): Row => Object.fromEntries(names.filter(name => source[name] !== undefined).map(name => [name, source[name]]));
 const decimal = /^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/u;
 
+/** 模型只需要一次相同定义；不同口径、解释及正式绑定全部保留。 */
+export function compactInquiryMetric<T extends Row>(metric: T): T {
+  const compact = {...metric};
+  if (typeof compact.description === "string" && compact.description === compact.explanation) delete compact.explanation;
+  return compact;
+}
+
 interface EvidenceTable extends Row {
   metric_code: string; date: string; unit: string; columns: ["ref", "org", "value"]; rows: string[][]; step_ids: string[];
 }
@@ -86,6 +93,13 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
   const scope = pick(evidence, ["kind", "status", "run_ref", "scope_id", "frame_id", "execution_turn_id", "actual_dates", "analysis_date",
     "date_selection", "requested_start", "requested_end", "checked_on", "row_count", "gaps", "limitations",
     "source_notice", "snapshot_notice", "defaults_applied", "plan"]);
+  if (record(scope.plan) && Array.isArray(scope.plan.steps)) {
+    const plan = scope.plan;
+    scope.plan = {...plan, steps: rows(plan.steps).map(step => {
+      const {rationale, ...rest} = step;
+      return rationale === plan.objective ? rest : step;
+    })};
+  }
   if (evidence.status !== "succeeded") return {...scope, ...pick(evidence, ["error_code", "retryable"])};
   const atoms = rows(evidence.evidence_items);
   // 必须从完整集合建立别名；不可用值仍占原编号，后面的可用事实不能前移。
@@ -126,14 +140,24 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
     const date = text(atom.date), hint = record(metric.analysis_hint) ? metric.analysis_hint : {};
     const basis = atom.comparison ?? hint.comparison ?? metric.value_basis;
     const role = atom.comparison_role ?? hint.comparison_role;
+    // 比较身份由执行元数据或正式口径确定；目录名称本身不能签发方向引用。
+    const period = text(atom.comparison) || text(hint.comparison);
+    const formalChange = period
+      ? ["mom", "yoy", "ytd"].includes(period) && ["difference", "rate"].includes(text(role))
+      : ["较上月", "较同期", "较年初"].includes(text(metric.value_basis));
+    const unconfirmedCatalogValue = !formalChange && metric.value_policy === "source_raw_v1" &&
+      metric.semantic_status === "catalog_only" && !metric.source_value_encoding && !metric.source_amount_base_code &&
+      !metric.analysis_hint && !metric.value_basis && !unit;
     const undocumentedPeriod = atom.type === "fact" && metric.value_basis === "当日数"
       && metric.semantic_status === "catalog_only" && !metric.quantity_kind
       && !text(metric.description).trim() && !text(metric.explanation).trim();
     const header = {metric_code: metricCode, metric_name: text(atom.metric_name) || text(metric.name), date, unit,
       ...(undocumentedPeriod ? {measurement_period: "unconfirmed"} : {}),
-      ...pick(metric, ["source_metric_code", "base_name", "description", "explanation", "quantity_kind", "frequency",
+      ...pick(compactInquiryMetric(metric), ["source_metric_code", "base_name", "description", "explanation", "quantity_kind", "frequency",
         "semantic_source", "semantic_status", "limitations", "value_policy", "source_value_encoding"]),
       ...(basis !== undefined ? {basis} : {}), ...(role !== undefined ? {comparison_role: role} : {}),
+      ...(atom.type === "fact" ? {reference_usage: formalChange ? "change_or_value" : "value_only"} : {}),
+      ...(unconfirmedCatalogValue ? {interpretation: "正式比较身份与业务定义尚未确认；可展示该项数值，不能仅凭目录名称判断升降或风险水平。"} : {}),
       ...(encoding !== undefined ? {value_encoding: encoding} : {})};
     const key = JSON.stringify([metricCode, date, unit, basis, role]), reason = unavailable.get(ref);
     if (reason) {
@@ -173,7 +197,7 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
   for (const table of tables.values()) table.rows.sort((left, right) =>
     (rankingOrder.get(left[0] ?? "") ?? Number.MAX_SAFE_INTEGER) - (rankingOrder.get(right[0] ?? "") ?? Number.MAX_SAFE_INTEGER));
   // 执行完成只属于这次查询，不能将局部取数成功表述为整道业务问题已得到证明。
-  const queryExecution = pick(evidence, ["complete", "requirement_dispositions"]);
+  const queryExecution = {scope: "current_batch", ...pick(evidence, ["complete", "requirement_dispositions"])} as Row;
   if (evidence.execution_mode === "inquiry" && Array.isArray(evidence.requirement_dispositions)) {
     queryExecution.requirement_dispositions = rows(evidence.requirement_dispositions).map(item =>
       item.status === "completed" ? {...pick(item, ["id", "step_ids"]), status: "steps_completed"} : item);
@@ -189,7 +213,7 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
   const boundary = record(evidence.verified_findings) ? text(evidence.verified_findings.boundary) : "";
   const followupCodes = new Set(rows(evidence.followup_metrics).map(metric => text(metric.code)));
   // 后续指标是目录入口而非已查询数值；仅发送本回执注册过的短引用描述。
-  const followupMetrics = rows(evidence.candidate_map).filter(metric => followupCodes.has(text(metric.code)));
+  const followupMetrics = rows(evidence.candidate_map).filter(metric => followupCodes.has(text(metric.code))).map(compactInquiryMetric);
   const recovery = [...new Set([...missing.values()].map(metric => unavailableRecovery(metric.reason, metric.data_status)))];
   if ([...tables.values()].some(table => table.measurement_period === "unconfirmed"))
     recovery.push("measurement_period=unconfirmed 表示只核实了报表日和指标值，是否为期间累计尚未确认。普通查值可直接回答；报表所属季度可按日期确定。回答期间发生额须有覆盖该期间的正式指标，或用起算口径一致的累计值减去该期间开始前的期末基数。缺少依据时说明所问期间的金额无法确定。");
@@ -207,9 +231,9 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
   }
   return {...scope, query_execution: queryExecution, ...(boundary ? {finding_boundary: boundary} : {}),
     ...(recovery.length ? {recovery} : {}),
-    ...(followupMetrics.length ? {followup_metrics: followupMetrics} : {}),
     evidence_ref: evidenceRef, organizations, tables: [...tables.values()], unavailable_metrics: [...missing.values()],
-    findings, calculations};
+    findings, calculations,
+    ...(followupMetrics.length ? {followup_metrics: followupMetrics} : {})};
 }
 
 /** 同一正式身份只发送一次定义；分页、匹配关系和未确认建议仍属于各自检索结果。 */
@@ -235,7 +259,7 @@ export function inquiryCatalogView(value: unknown): unknown {
   }
   const {results: _results, items: _items, binding_map: _bindings, candidate_map: _candidates, catalog_answer: _answer,
     ...metadata} = Array.isArray(value.results) ? value : {};
-  return {...metadata, items: [...items.values()], results: output};
+  return {...metadata, items: [...items.values()].map(compactInquiryMetric), results: output};
 }
 
 function projectEvidence(value: unknown, full: unknown): unknown {
@@ -291,7 +315,10 @@ function validationFailures(messages: readonly AgentMessage[], tools: ToolSchema
     const error = body.slice(0, -echo.length);
     const paths = error.includes("\n  - root: must not have additional properties")
       ? misplacedPaths(call.arguments, tools.find(tool => tool.name === call.name)?.parameters) : [];
-    const hint = paths.length ? ` 错放在顶层的字段请核对路径：${paths.join("、")}。` : "";
+    const change = record(call.arguments.target_change) ? call.arguments.target_change : undefined;
+    if (change && record(change.time) && Object.hasOwn(change.time, "selection") &&
+        error.includes("target_change.time: must not have additional properties")) paths.push("target_change.selection（与time同级）");
+    const hint = paths.length ? ` 错放字段请核对路径：${paths.join("、")}。` : "";
     failures.set(message.toolCallId, `${error}\n该调用未执行，失败参数已从发送副本移除。请按原问题及工具定义修正参数。${hint}`);
   }
   return failures;

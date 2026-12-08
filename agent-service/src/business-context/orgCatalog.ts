@@ -4,6 +4,15 @@ import type {AskMetricRequestContext} from "../requestContext.js";
 export interface OrgCatalogItem {code: string; name: string; aliases: string[]}
 export interface OrgCatalog {items: OrgCatalogItem[]; status?: "temporary_error"}
 
+/** 模型侧共享列名；原始目录及别名解析仍使用完整授权清单。 */
+export function orgCatalogModelView(catalog: OrgCatalog) {
+  return {
+    ...(catalog.status ? {status: catalog.status} : {}),
+    columns: ["code", "name", "aliases"],
+    rows: catalog.items.map(item => [item.code, item.name, item.aliases]),
+  };
+}
+
 /**
  * 一轮只拉取一次有权机构清单；与 metricMentions 同一缓存约定：
  * 只缓存成功结果，临时失败不缓存（同轮后续调用和重试重新拉取）。

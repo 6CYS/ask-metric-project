@@ -1,7 +1,7 @@
 import {Type} from "@earendil-works/pi-ai";
 import type {AgentHarnessTool} from "@earendil-works/pi-agent-core";
 import type {AskMetricRequestContext} from "../requestContext.js";
-import {searchBusinessKnowledge} from "../businessKnowledgeContext.js";
+import {businessKnowledgeModelView, searchBusinessKnowledge} from "../businessKnowledgeContext.js";
 import {analysisCandidates, catalogBindingState} from "../analysis/bindings.js";
 import {isDeepStrictEqual} from "node:util";
 import {currentTurnMessages} from "../tools/turnContract.js";
@@ -28,7 +28,7 @@ export function createInquiryKnowledgeTool(): AgentHarnessTool<AskMetricRequestC
       });
       const reuse = repeated ? {reused: true, no_new_evidence: true} : {};
       const view = repeated ? {status: "ok", ...reuse,
-        notice: "本轮已返回同主题、同版本的知识，正文和linked_catalog见之前回执，没有新增信息。已有适用正式指标引用就metric_query，缺少指标就metric_search；不要以反复读取方法代替业务取数。其他确有需要的新主题仍可检索。"} : result;
+        notice: "本轮已返回同主题、同版本的知识，正文和linked_catalog见之前回执，没有新增信息。已有适用正式指标引用就metric_query，缺少指标就metric_search；不要以反复读取方法代替业务取数。其他确有需要的新主题仍可检索。"} : businessKnowledgeModelView(result);
       return {content: [{type: "text", text: JSON.stringify(view)}], isError: result.status === "unavailable",
         details: {kind: "business_knowledge_search", query, ...result,
           ...reuse,

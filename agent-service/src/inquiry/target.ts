@@ -275,6 +275,7 @@ export function currentInquiryAttributionRequest(messages: readonly AgentMessage
 export interface InquiryTargetCoverage {
   target_ref: string;
   common_run_ref?: string;
+  common_run_refs?: string[];
   requested_time: QueryDate;
   covered_org_codes: string[];
   missing_org_codes: string[];
@@ -312,7 +313,7 @@ export function inquiryTargetCoverage(
   const coveredDates = new Map<string, Set<string>>();
   const latest = target.time.date_selection === "latest_snapshot";
   const common = target.time.date_selection === "latest_common";
-  const commonRuns: Array<{ref: string; metrics: string[]}> = [];
+  const commonRuns: Array<{ref: string; metrics: string[]; day?: string}> = [];
   const availability: unknown[] = [];
   const requiredMetrics = new Set<string>();
   const factsByDay = new Map<string, Map<string, Set<string>>>();
@@ -348,6 +349,7 @@ export function inquiryTargetCoverage(
       if (evidence.kind !== "analysis_evidence" || evidence.status !== "succeeded") continue;
       const receipt = evidence as AnalysisEvidence & {
         complete?: boolean;
+        actual_dates?: string[];
         inquiry_date?: QueryDate;
         inquiry_scope?: ResolvedOrganizations;
         inquiry_target_snapshot?: InquiryTargetSnapshot;
@@ -382,8 +384,14 @@ export function inquiryTargetCoverage(
         if (receipt.date_selection === "latest_common" && time.date_selection === "latest_common" &&
             time.anchor_date === target.time.anchor_date && metrics.length &&
             receipt.org_codes.length === target.organizations.codes.length &&
-            target.organizations.codes.every(code => receipt.org_codes.includes(code)))
-          commonRuns.push({ref: receipt.run_ref, metrics});
+            target.organizations.codes.every(code => receipt.org_codes.includes(code))) {
+          const dates = receipt.actual_dates ?? [];
+          const day = dates.length === 1 && receipt.complete === true ? dates[0] : undefined;
+          const observed = new Map<string, Map<string, Set<string>>>();
+          if (day) collectExactDayFacts(observed, day, receipt, target.organizations.codes, new Set(metrics));
+          const completeDay = day && target.organizations.codes.every(org => metrics.every(metric => observed.get(day)?.get(org)?.has(metric)));
+          commonRuns.push({ref: receipt.run_ref, metrics, ...(completeDay ? {day} : {})});
+        }
         continue;
       }
       if (targetDates) {
@@ -429,7 +437,14 @@ export function inquiryTargetCoverage(
   // 全轮已声明的指标均须有同日实值，后续缩小探查范围不能抹去较早声明的指标。
   const metrics = [...requiredMetrics], orgs = target.organizations.codes, anchor = target.time.anchor_date;
   const commonRun = commonRuns.reverse().find(run => metrics.every(metric => run.metrics.includes(metric)));
-  if (commonRun) for (const code of orgs) covered.add(code);
+  // 各子集的正式最近共同日相同，并且各机构各指标均有实值，则全组的最近共同日也是该日。
+  // 选择同日完整来源，避免为已经证明的交集重新执行整批查询。
+  const commonGroup = !commonRun ? [...new Set(commonRuns.flatMap(run => run.day ? [run.day] : []))].flatMap(day => {
+    const group = commonRuns.filter(run => run.day === day);
+    const codes = new Set(group.flatMap(run => run.metrics));
+    return metrics.every(metric => codes.has(metric)) ? [group.map(run => run.ref)] : [];
+  })[0] : undefined;
+  if (commonRun || commonGroup?.length) for (const code of orgs) covered.add(code);
   for (const [day, observed] of factsByDay) {
     if (anchor && orgs.every(org => metrics.every(metric => observed.get(org)?.has(metric))) &&
         availability.some(item => isLatestRecordedDate(item, day, anchor, orgs, metrics))) {
@@ -444,6 +459,7 @@ export function inquiryTargetCoverage(
   return {
     target_ref: target.ref,
     ...(commonRun ? {common_run_ref: commonRun.ref} : {}),
+    ...(commonGroup?.length ? {common_run_refs: commonGroup} : {}),
     requested_time: target.time,
     covered_org_codes: target.organizations.codes.filter((code) => covered.has(code)),
     missing_org_codes: missingIndexes.map((index) => target.organizations.codes[index]!),

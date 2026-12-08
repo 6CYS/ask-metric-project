@@ -84,7 +84,7 @@ const queryParameters = Type.Object(
           "所有已接纳目标已完成本轮取数后，显式设为true进行其他独立补查；不能与target_ref同时填写。",
       }),
     ),
-    purpose: Type.String({ minLength: 1, maxLength: 500 }),
+    purpose: Type.String({ minLength: 1, maxLength: 500, description: "本批要解决的业务问题；成组选择所需指标，补查时说明现有证据尚待解决的事项。" }),
     metric_refs: Type.Array(Type.String({ minLength: 1 }), {
       minItems: 1,
       maxItems: MAX_QUERY_METRICS,
@@ -126,7 +126,7 @@ const queryParameters = Type.Object(
       ],
       {
         description:
-          "observe直接读取正式指标（含正式差额、增幅）；compare从同一指标的不同期间值计算变化，不能把变化额当作原指标的上期值；ranking对所选指标在机构间排序，不要求另找名称含排名的指标。filter按同一统计日逐机构执行阈值筛选，返回命中机构和数量。",
+          "observe直接读取正式指标（含正式差额、增幅）；compare从同一指标的不同期间值计算变化，不能把变化额当作原指标的上期值；trend查询多个统计期的变化，structure按正式指标关系计算结构；ranking对所选指标在机构间排序，无需另找排名指标；filter按同一统计日逐机构核验阈值。",
       },
     ),
     criteria: Type.Optional(Type.Array(Type.Object({
@@ -153,6 +153,7 @@ const queryParameters = Type.Object(
         minItems: 1,
         maxItems: 3,
         uniqueItems: true,
+        description: "compare的基期：mom环比、yoy同比、ytd较年初。",
       }),
     ),
     top_n: Type.Optional(
@@ -1548,7 +1549,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
     label: "查询指标数据",
     parameters: queryParameters,
     description:
-      "使用metric_search或业务知识linked_catalog的正式binding_ref直接取数；按原问题选择指标和方法，可依据结果继续补查。参考资料有已接纳目标时，多目标须选target_ref、单目标可省略；宿主重新绑定已确认指标、机构和日期，模型参数不能覆盖。目标都已完成取数后可用independent=true独立补查。普通问数每轮首次调用通过target_change声明会话主目标；后续省略声明。scope/org_names/date只选择本次取数的机构和期间，省略时继承主目标；可选择主目标内的部分机构或其他期间，不改写主目标。ranking可用scope=all_banks查询包含主目标的授权同业排名，保留原主机构；其他主目标之外的参考机构使用independent=true，不携带target_change。旧无目标协议显式提交机构，date可指定期间，省略时按所选机构和指标沿用已确认期间；不同期间返回date_groups，按对应分组分别查询。正文机构以回执为准，不能把全省汇总、账号机构和用户指定机构互称别名。observe也适用于正式差额/同比指标直接取值；compare用于同指标基期计算。",
+      "使用metric_search或linked_catalog返回的正式引用，按业务目的批量查询；缺少适用引用时先检索，不自行拼接指标编码。每批回执提供实际证据和可补查候选，按尚缺证据决定后续行动。已接纳目标由target_ref绑定；其他主目标之外的参考机构用independent=true且不携带target_change。旧协议返回date_groups时按对应分组执行。",
     execute: async (_id, input, _update, request, _invocation, context) => {
       const result = await executeWithInquiryTarget(
         input,
