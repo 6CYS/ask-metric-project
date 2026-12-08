@@ -24,10 +24,17 @@ export function businessReportPresentation(details: MetricAskDetails): AnalysisR
     || !validLayout(view.layout) || !validLabels(view.labels)) return undefined
   if (view.body_mode !== undefined && view.body_mode !== "narrative") return undefined
   const charts = Array.isArray(report.charts) ? report.charts.filter(isBusinessReportChart) : []
+  // 旧回执没有文档类型；报告编排器将一级标题和经营摘要作为固定开头。
+  const legacyReport = view.document_kind === undefined && !details.narrative_repaired &&
+    /^# [^\r\n]+\r?\n(?:[ \t]*\r?\n)*## 经营摘要[ \t]*(?:\r?\n|$)/.test(report.summary.trimStart())
+  const documentKind = legacyReport ? "operating_report" : view.document_kind
   return { summary: report.summary, sections: report.sections, scope: view.scope,
     source_notices: [...new Set(view.source_notices.filter(Boolean))], limitations: [...new Set(view.limitations.filter(Boolean))],
     gaps: [...new Set(details.gaps ?? [])], partial: details.partial_analysis === true,
     ...(charts.length ? { charts } : {}),
+    ...(documentKind ? { document_kind: documentKind } : {}),
+    ...(typeof view.document_title === "string" && view.document_title.trim()
+      ? { document_title: view.document_title.trim() } : {}),
     ...(view.body_mode ? { body_mode: view.body_mode } : {}),
     ...(view.default_result_view === "table" ? { default_result_view: view.default_result_view } : {}),
     ...(view.profile ? { profile: view.profile } : {}), ...(view.density ? { density: view.density } : {}),

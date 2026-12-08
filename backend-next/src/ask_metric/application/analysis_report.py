@@ -59,6 +59,7 @@ RANK_COUNT_FIELDS = ("higher_count", "lower_count", "equal_count")
 REFERENCE_MODES = "|".join(("cite", "signed", "change", "direction", *RANK_COUNT_FIELDS))
 REFERENCE_TOKEN = re.compile(r"\{\{([^{}|]+)(?:\|(" + REFERENCE_MODES + r"))?\}\}")
 CITED_QUANTITY = re.compile(r"(" + QUANTITY_PATTERN + r")(?:\*\*|__)?[ \t]*$")
+REPORT_HEADING = re.compile(r"\A# [ \t]*([^\s\r\n][^\r\n]*)\r?\n(?=\s*\S)")
 
 
 class ReportSection(BaseModel):
@@ -94,6 +95,7 @@ class PresentationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     profile: Literal["brief", "snapshot", "trend", "diagnostic", "multi_topic"] | None = None
     density: Literal["compact", "medium", "detailed"] | None = None
+    document_kind: Literal["report"] | None = None
 
 
 class AnalysisReportRequest(BaseModel):
@@ -1247,6 +1249,20 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     )
     filter_views = None
     companion_gaps: list[str] = []
+    topic_report = (request.presentation is not None
+                    and request.presentation.document_kind == "report" and not request.fallback
+                    and REPORT_HEADING.match(request.summary.lstrip()) is not None)
+
+    def projected_opening(default_topic: str) -> list[str]:
+        # 事实重建会去除未经证实的断言，标题同样只使用正式指标名称或中性的主题名。
+        if not topic_report or empty_inquiry:
+            return []
+        names = {m.get("base_name") or m["name"] for source in sources
+                 for m in source["metric_descriptors"]}
+        topic = next(iter(names)) if len(names) == 1 else default_topic
+        body_evidence.append({"paragraph": 1, "evidence_refs": []})
+        return [f"# {topic}分析报告"]
+
     def append_factual_paragraphs(body: list[str], items: list[NarrativeParagraph]) -> None:
         for item in items:
             validate_references(item["text"], item["evidence_refs"])
@@ -1308,7 +1324,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     # 没有可用事实且存在冲突或取数异常时，按原始任务区分已查空和未完成。
     has_compound_filter_table = False
     if filter_sources and not (empty_inquiry and (has_fact_conflicts or execution_uncertain)):
-        paragraphs = []
+        paragraphs = projected_opening("指标筛选")
         sections = []
         filter_views = []
         included_filter_coordinates = set()
@@ -1378,7 +1394,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         summary = "\n\n".join(paragraphs)
     elif observations_only and not empty_inquiry:
         # 已签发的方向判断只说明相对某一基期的变化。其他类型的归因或计算保留原有交付。
-        paragraphs = []
+        paragraphs = projected_opening("指标变动")
         tokens = request.summary or "".join("{{" + ref + "}}" for ref in chosen)
         text = fact_projection(reference_displays(tokens)[0])
         append_factual_paragraphs(paragraphs, [{"text": text, "evidence_refs": chosen}])
@@ -1391,7 +1407,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         presentations.get(ref, {}).get("kind") == "raw" or presentations.get(ref, {}).get("encoding_unconfirmed")
         for ref in value_refs
     )):
-        paragraphs = []
+        paragraphs = projected_opening("指标变动" if observation_diagnosis else "指标取值")
         displays, _ = reference_displays(request.summary)
         directions = {ref for ref, mode in displays.items() if mode == "direction"}
         described = set()
@@ -1809,6 +1825,10 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         for source in coverage_sources
     ]
     presentation = _presentation_plan(request, sources, sections, rows)
+    if topic_report and not repaired and not omitted_tables:
+        heading = REPORT_HEADING.match(summary)
+        if heading:
+            presentation["document_title"] = heading[1].strip()
     # 缺口只补入正式可见正文一次，复制和历史展示复用同一正文。
     visible_body = "\n".join([summary, *(item["text"] for item in sections)])
     visible_gaps = gaps

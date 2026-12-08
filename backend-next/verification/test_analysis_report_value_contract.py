@@ -402,6 +402,37 @@ def test_diagnostic_with_verified_direction_and_no_value_refs_only_delivers_obse
     assert "无法确认具体原因" in answer["summary"] and "31元" not in answer["summary"]
 
 
+def test_topic_document_uses_the_visible_heading_after_date_normalization():
+    draft = "# 存款分析报告（截至2026-08-27）\n\n余额为{{total}}。"
+    result = report(draft, presentation={"document_kind": "report"})["report"]
+    assert result["presentation"]["document_title"] == "存款分析报告"
+    assert result["summary"] == "# 存款分析报告\n\n余额为100元。"
+    assert "document_title" not in report(draft)["report"]["presentation"]
+
+
+@pytest.mark.parametrize("use_direction", [False, True])
+def test_projected_topic_document_keeps_only_supported_observations_and_a_neutral_title(use_direction):
+    source = evidence("-31")
+    ref = source["verified_findings"]["items"][0]["ref"] if use_direction else "personal"
+    draft = "# 清收直接导致存款下跌\n\n清收直接导致变化。{{" + ref + "}}"
+    options = dict(source=source, presentation={"document_kind": "report", "profile": "diagnostic"})
+    result = report(draft, **options)["report"]
+    title = result["presentation"]["document_title"]
+    assert result["summary"].startswith("# " + title + "\n\n")
+    assert title.endswith("分析报告")
+    assert "清收直接导致" not in result["summary"]
+    assert "无法确认具体原因" in result["summary"]
+    assert result["body_evidence"][0]["evidence_refs"] == []
+    assert result["body_evidence"][1]["evidence_refs"]
+    assert result["summary"].startswith(report(draft, preview=True, **options)["preview_text"])
+
+
+def test_recovered_document_does_not_reissue_a_requested_report_title():
+    result = report("# 专题报告\n\n{{total}}", fallback=True, focus_refs=["total"],
+                    presentation={"document_kind": "report"})["report"]
+    assert "document_title" not in result["presentation"]
+
+
 def test_recovery_can_deliver_a_balance_with_one_comparison_direction():
     options = dict(source=evidence("-31"), fallback=True, focus_refs=["total_mom", "personal"])
     answer = report("{{total_mom|direction}}{{personal}}", **options)["report"]["summary"]

@@ -124,7 +124,11 @@ async function downloadAuthenticated(path: string, fallbackName: string) {
   const disposition = response.headers.get("content-disposition") ?? ""
   const encoded = disposition.match(/filename\*=UTF-8''([^;]+)/)?.[1]
   const filename = encoded ? decodeURIComponent(encoded) : fallbackName
-  const url = URL.createObjectURL(await response.blob())
+  downloadBlob(await response.blob(), filename)
+}
+
+export function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob)
   const anchor = document.createElement("a")
   anchor.href = url
   anchor.download = filename

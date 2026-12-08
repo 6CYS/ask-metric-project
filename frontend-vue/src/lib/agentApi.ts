@@ -1,7 +1,7 @@
 import { clearAccessToken, getAccessToken, setAuthFailureReason } from "@/lib/authSession"
 import { agentApiBase } from "@/lib/apiBase"
 import type { AssistantBlock } from "@/lib/assistantText"
-import type { BackendNextClarification, BusinessReportChart, TimeVariant } from "@/types/api"
+import type { AnalysisReportView, BackendNextClarification, BusinessReportChart, TimeVariant } from "@/types/api"
 
 /**
  * 智能助手（agent-service）接口封装。
@@ -160,12 +160,15 @@ export interface MetricAskDetails {
   /** 备选时间口径，与 clarification 同层下发；前端渲染切换 chips，点选后以 time_override 重查。 */
   time_variants?: TimeVariant[]
   partial_analysis?: boolean
+  narrative_repaired?: boolean
   gaps?: string[]
   report?: {
     summary?: string
     sections?: Array<{ title: string; text: string }>
     charts?: BusinessReportChart[]
     presentation?: {
+      document_kind?: AnalysisReportView["document_kind"]
+      document_title?: string
       body_mode?: "narrative"
       default_result_view?: "table"
       version: number; scope: string; source_notices: string[]; limitations: string[]

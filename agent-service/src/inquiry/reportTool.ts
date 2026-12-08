@@ -36,6 +36,9 @@ import { compileReportBody, selectedReportPlan, structuredReportSchema } from ".
 
 const parameters = Type.Object(
   {
+    document_kind: Type.Optional(Type.Literal("report", {
+      description: "用户要求专题报告且不采用固定方案时设置。正文用body，归因报告用diagnosis；首行写# 加纯文本标题，空行后填写报告内容并引用真实依据。",
+    })),
     diagnosis: Type.Optional(Type.String({
       minLength: 1, maxLength: 24000,
       description: "用户要求说明变化的原因或贡献时，在此填写归因分析正文。引用格式同 body，指出已证实的同期间线索与仍缺少的依据。普通取值和比较用 body，按方案编制报告用 report。",
@@ -202,6 +205,10 @@ function omitRequestedLiteral(body: string, request: AskMetricRequestContext, so
   return body;
 }
 
+function reportHeading(markdown: string): string | undefined {
+  return /^# [ \t]*([^\s][^\r\n]*)\r?\n(?=\s*\S)/u.exec(markdown)?.[1]?.trim();
+}
+
 /** 正式交付和预览共享来源、引用及计算身份转换，数值仍由后端统一核验。 */
 async function prepareInquiryReport(
   input: Static<typeof parameters>,
@@ -212,6 +219,7 @@ async function prepareInquiryReport(
   if (input.diagnosis !== undefined && (input.body !== undefined || input.report !== undefined))
     throw new NarrativeReferenceError("普通正文、归因分析和方案报告只提交一种。");
   const ordinaryBody = input.diagnosis ?? input.body;
+  const topicalReport = input.document_kind === "report" && !input.report;
   if (!ordinaryBody?.trim() && !input.report)
     throw new BackendApiError(422, "请提交完整回答正文。", "ANALYSIS_REPORT_SUMMARY");
   if (input.chart && input.charts !== undefined)
@@ -222,9 +230,10 @@ async function prepareInquiryReport(
     );
   const turnEvidence = (await request.answerEvidence?.()) ?? [];
   const needsTargetCoverage = Boolean(request.inquiryTargetContext && !request.inquiryAdmission);
-  const previewNeedsPlan = preview && !options.compiledReport && turnEvidence.some(({evidence}) =>
+  const previewNeedsPlan = preview && !topicalReport && !options.compiledReport && turnEvidence.some(({evidence}) =>
     evidence.kind === "analysis_evidence" && "topic_execution" in evidence);
-  const messages = !preview || previewNeedsPlan || needsTargetCoverage ? ((await request.turnMessages?.()) ?? []) : [];
+  const messages = !preview || previewNeedsPlan || needsTargetCoverage || topicalReport
+    ? ((await request.turnMessages?.()) ?? []) : [];
   const target = needsTargetCoverage ? currentInquiryTarget(messages, request.operationId) : undefined;
   const targetCoverage = target ? inquiryTargetCoverage(messages, target) : undefined;
   const commonRun = targetCoverage?.common_run_ref;
@@ -253,7 +262,7 @@ async function prepareInquiryReport(
       ),
   );
   const sourcesWithCalculations = [...available, ...calculations];
-  const reportPlan = selectedReportPlan(messages, input.report?.plan_id);
+  const reportPlan = topicalReport ? undefined : selectedReportPlan(messages, input.report?.plan_id);
   // 预览接收同一编译器已生成的累计正文，不再次附表。
   const draft = options.compiledReport
     ? (ordinaryBody ?? "")
@@ -281,6 +290,8 @@ async function prepareInquiryReport(
   );
   const rawRef = (ref: string) => aliases.get(ref) ?? ref;
   const narrative = normalizeReportNarrative({ body });
+  if (topicalReport && !preview && !fallback && !reportHeading(narrative.summary))
+    throw new NarrativeReferenceError("专题报告首行使用“# 标题”，换行后填写报告正文。");
   let refs = [...new Set(narrativeEvidenceRefs(narrative.summary).map(rawRef))];
   let unknownDraftRefs = refs.filter((ref) => !known.has(ref));
   const explicitSelections = input.charts ?? (input.chart ? [input.chart] : undefined);
@@ -302,7 +313,7 @@ async function prepareInquiryReport(
     ? emptyCurrentRun(available[0]!.evidence, request.operationId) : undefined;
   const batchGaps = inquiryBatchGaps(messages, request.operationId);
   if (unknownDraftRefs.length && commonRun && commonRun === emptyRun && targetCoverage?.complete &&
-      !preview && !fallback && !reportPlan && !input.report && !chartChoices.length &&
+      !preview && !fallback && !reportPlan && !input.report && !topicalReport && !chartChoices.length &&
       !batchGaps.length && !inquirySourceGaps(available).length) {
     const gaps = commonGapForDraft(available[0]!, queried, unknownDraftRefs, targetCoverage.target_ref);
     if (gaps) {
@@ -365,7 +376,7 @@ async function prepareInquiryReport(
   } = selectReportSources(available, request.operationId, referenced);
   const historical = usable.filter((item) => contextRefs.includes(item.evidence.run_ref));
   const reuseOnly = historical.length === usable.length;
-  if (!refs.length && ((reuseOnly && !gapRefs.length) || (preview && !options.compiledReport)))
+  if (!refs.length && ((topicalReport && !fallback) || (reuseOnly && !gapRefs.length) || (preview && !options.compiledReport)))
     throw new BackendApiError(
       422,
       "请用正文中的真实引用明确本次关注的指标；数字使用{{e1.v1}}，已写数值紧随{{e1.v1|cite}}关联依据。",
@@ -543,7 +554,10 @@ async function prepareInquiryReport(
     fact_bindings: factBindings,
     explicit_comparison_values: true,
     ...(valueOnly ? {value_refs: refs} : {}),
-    ...(diagnostic ? {presentation: {profile: "diagnostic" as const}} : {}),
+    ...(diagnostic || topicalReport ? {presentation: {
+      ...(diagnostic ? {profile: "diagnostic" as const} : {}),
+      ...(topicalReport ? {document_kind: "report" as const} : {}),
+    }} : {}),
     ...(formats.length ? {value_formats: formats} : {}),
     sections: narrative.sections,
     ...(selectedCalculations.length
@@ -649,8 +663,12 @@ export function createInquiryReportPreview() {
   ): Promise<AnswerStreamPreview | null | undefined> => {
     try {
       signal?.throwIfAborted();
+      const input = {
+        ...(form === "diagnosis" || form === "report_diagnosis" ? {diagnosis: body} : {body}),
+        ...(form === "report_body" || form === "report_diagnosis" ? {document_kind: "report" as const} : {}),
+      };
       const { payload, refs, usable, calculationAtomRefs, reportPlan } =
-        await prepareInquiryReport(form === "diagnosis" ? {diagnosis: body} : {body}, request, {
+        await prepareInquiryReport(input, request, {
           preview: true, compiledReport: form === "report",
         });
       const { summary, ...sources } = payload;
@@ -888,6 +906,18 @@ export async function executeInquiryReport(
     };
     if (fallback) details = markPartialAnalysisReport(details, "corrections_exhausted");
     const finalReport = details.report as Record<string, unknown>;
+    const presentation = finalReport.presentation;
+    if (presentation && typeof presentation === "object" && !Array.isArray(presentation)) {
+      const {document_title: verifiedTitle, ...view} = presentation as Record<string, unknown>;
+      const title = typeof finalReport.summary === "string" ? reportHeading(finalReport.summary) : undefined;
+      // 专题的观察值可能重建正文和中性标题；签发以最终事实回执为准。
+      const complete = !fallback && details.partial_analysis === false && !details.narrative_repaired;
+      const reportDocument = title && complete && (input.report && reportPlan
+        ? title === reportHeading(payload.summary) : input.document_kind === "report" && verifiedTitle === title);
+      finalReport.presentation = reportDocument
+        ? {...view, document_kind: "report", document_title: title}
+        : {...view, document_kind: "answer"};
+    }
     details = {
       ...details,
       report: { ...finalReport, charts: layoutReportCharts(presentReportCharts(charts, details.value_presentations), finalReport, automaticCharts) },

@@ -741,7 +741,7 @@ export function inquirySystemPrompt(
   topicsEnabled = false,
 ): string {
   const answerChannel = answerStreaming
-    ? "已有正式查询结果（含空结果）时，直接调用analysis_answer，普通取值和比较用body，要求解释原因或贡献时用diagnosis；按已执行的report_layout方案出报告时使用report，图表按需提供charts。不先输出assistant正文。"
+    ? "已有正式查询结果（含空结果）时，直接调用analysis_answer，普通取值和比较用body，要求解释原因或贡献时用diagnosis，图表按需提供charts。不先输出assistant正文。"
     : "已有正式查询结果（含空结果）时，普通取值和比较直接写正常assistant正文，要求解释原因或贡献时用diagnosis字段调用analysis_answer。";
   const targetProtocol = targetContextEnabled
     ? "普通问数参考资料中的current_target是当前业务目标。首次取数用target_change声明新目标或更新已改变的条件，明确归因子问将原文放入attribution_request，后续同目标取数省略；局部查询用scope/org_names/date，不改变主目标。首次未指定机构使用账号机构。各项最近可用值用target_change.selection=latest；明确要求共同日期用latest_common，一次提交全部机构和指标。跨轮延续最新策略需用update指定selection；若指上次实际统计期，用历史来源的实际日期填写time.expression，无法确认时先澄清。已接纳可信选择用target_ref，由宿主绑定。"
@@ -759,7 +759,7 @@ export function inquirySystemPrompt(
 ${targetProtocol}
 正式指标口径依据目录定义，只有关键条件仍有歧义且影响查询时才澄清。指定期间缺数可用metric_availability核实覆盖，清楚说明原统计期无法回答；其他日期只能作为标明的参考。不同实际日期不得当作同日比较。历史数值先analysis_read核验当前授权来源，较早回指可用session_history_read定位。新增业务计算使用analysis_calculate，正式变化和已有计算直接复用。数值大小不能证明异常、单位或因果。
 
-根据本轮问题和证据自由组织正文，重点回答用户关心的内容。简单查询直接给出结果，复杂分析围绕关键发现展开。仅说明影响当前结论的必要限制，历史回答的结构和措辞无需沿用。用户要求完整报告且已选择方案时，方案规定的标题、对照表和段落组织属于本次交付要求。正文所有业务数值（包括摘要、分析和结论中的重复引用）使用{{e1.v1}}等受控占位符，依据实际机构、指标、日期和口径。正文遵循analysis_answer的格式；回执reference_usage=change_or_value时可用|change自动生成完整方向和幅度，勿再写增减词。value_only只能引用数值，缺少正式比较依据时不声称变化。只问升降可用正式比较引用|direction；金额统一万元，已确认比例统一百分数；格式由服务端确定。未知比例编码或明确未确认的源单位据实说明。measurement_period=unconfirmed时不可把报表日累计值当成期间发生额；不手写换算的数字或单位。评价和因果解释依据实际证据，不凭绝对数值断定高低。只在具备合适证据时选择图表，正文不逐行抄录明细、不写内部工具或校验过程。
+根据本轮问题和证据自由组织正文，重点回答用户关心的内容。简单查询直接给出结果，复杂分析围绕关键发现展开。仅说明影响当前结论的必要限制，历史回答的结构和措辞无需沿用。用户要求编写报告，或把上文整理成报告时，通过analysis_answer交付。整理上文先用analysis_read重验所指来源，沿用对应机构、指标和期间。若已执行的report_layout与所要报告相符，用report提交plan_id、overview和方案规定的sections；其他专题用body（归因报告用diagnosis），同时传document_kind="report"，正文以单独一行的 Markdown 一级标题开头，空行后写分析。普通分析或明确只要简述时省略document_kind。正文所有业务数值（包括摘要、分析和结论中的重复引用）使用{{e1.v1}}等受控占位符，依据实际机构、指标、日期和口径。正文遵循analysis_answer的格式；回执reference_usage=change_or_value时可用|change自动生成完整方向和幅度，勿再写增减词。value_only只能引用数值，缺少正式比较依据时不声称变化。只问升降可用正式比较引用|direction；金额统一万元，已确认比例统一百分数；格式由服务端确定。未知比例编码或明确未确认的源单位据实说明。measurement_period=unconfirmed时不可把报表日累计值当成期间发生额；不手写换算的数字或单位。评价和因果解释依据实际证据，不凭绝对数值断定高低。只在具备合适证据时选择图表，正文不逐行抄录明细、不写内部工具或校验过程。
 
 ${answerChannel} 最终自然正文由服务端核验。按实际校验反馈纠正引用、条件或内容，必要时定向补查，不重新调查已取得的事实。只有整轮仅寒暄等普通对话时才用respond_without_business_action的greeting等类型；需补充查询条件时用respond_without_business_action的clarification，已读取正式资料的解释用business_explanation和answer，已检索无适用资料用catalog_gap；业务数值须有正式查询证据。`;
 }

@@ -4,17 +4,8 @@ import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseModal from "@/components/ui/BaseModal.vue"
 import BaseSelect from "@/components/ui/BaseSelect.vue"
 import BaseTooltip from "@/components/ui/BaseTooltip.vue"
-import { BarChart, LineChart, PieChart, RadarChart, ScatterChart } from "echarts/charts"
-import {
-  DataZoomComponent,
-  GridComponent,
-  LegendComponent,
-  RadarComponent,
-  TooltipComponent,
-} from "echarts/components"
-import { init, use, type ECharts, type EChartsCoreOption } from "echarts/core"
-import { LabelLayout } from "echarts/features"
-import { CanvasRenderer } from "echarts/renderers"
+import { initBusinessChart } from "@/lib/businessChartEngine"
+import type { ECharts, EChartsCoreOption } from "echarts/core"
 import {
   computed,
   nextTick,
@@ -35,21 +26,6 @@ import {
   type ReportChartView,
 } from "@/lib/businessReportChart"
 import type { BusinessPieChart, BusinessReportChart, BusinessSeriesChart } from "@/types/api"
-
-use([
-  LineChart,
-  BarChart,
-  PieChart,
-  RadarChart,
-  ScatterChart,
-  DataZoomComponent,
-  GridComponent,
-  LegendComponent,
-  RadarComponent,
-  TooltipComponent,
-  LabelLayout,
-  CanvasRenderer,
-])
 
 const props = defineProps<{
   decision?: VisualizationDecision
@@ -324,7 +300,7 @@ async function renderChart() {
     return
   }
   const interaction = retainedInteraction()
-  chart ??= init(chartElement.value)
+  chart ??= initBusinessChart(chartElement.value)
   chart.setOption(chartOption.value, { notMerge: true })
   interaction.selected?.forEach((selected) => chart?.setOption({ legend: { selected } }))
   interaction.zoom?.forEach((zoom, index) =>

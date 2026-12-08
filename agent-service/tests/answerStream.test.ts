@@ -51,6 +51,18 @@ const tick = async () => {
 };
 
 describe("结构化报告流式编译", () => {
+  it.each(["body", "diagnosis"])("专题 %s 的预览保留交付类型及归因意图", async (field) => {
+    const render = vi.fn(async (text: string) => text);
+    const projector = new AnswerStreamProjector(vi.fn(), render);
+    const body = "# 贷款专题\n\n已有数据。";
+    projector.onWatchEvent(update("", true, [
+      {type: "toolCall", id: "answer", name: "analysis_answer", arguments: {document_kind: "report", [field]: body}},
+    ]), mode);
+    await tick();
+    expect(render).toHaveBeenCalledWith(body, expect.any(AbortSignal), true,
+      field === "body" ? "report_body" : "report_diagnosis");
+    projector.close();
+  });
   it("归因正文的首个完整句直接走同一归因预览，不发布普通草稿", async () => {
     const send = vi.fn();
     const render = vi.fn((_body, _signal, _charts, form) => Promise.resolve(form === "diagnosis" ? "已核实的观察。" : "未经证实的原因。"));

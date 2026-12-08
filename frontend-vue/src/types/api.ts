@@ -261,6 +261,8 @@ export type BusinessReportChart = BusinessPieChart | BusinessSeriesChart | Busin
 
 /** 已由服务端校验的报告内容；只负责展示，不在前端重新生成业务结论。 */
 export type AnalysisReportView = {
+  document_kind?: "report" | "operating_report" | "answer"
+  document_title?: string
   summary: string
   sections: Array<{ title: string; text: string }>
   scope: string

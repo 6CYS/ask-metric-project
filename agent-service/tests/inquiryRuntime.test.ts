@@ -19,6 +19,11 @@ import { createPartialAnalysisTool, PARTIAL_ANALYSIS } from "../src/tools/partia
 import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
 
 describe("正文交付通道提示", () => {
+  it.each([false, true])("专题报告的交付字段在流式开关为 %s 时均对模型可见", (streaming) => {
+    const prompt = inquirySystemPrompt("2026-12-08", false, streaming);
+    expect(prompt).toContain('document_kind="report"');
+  });
+
   it("默认及关闭流式时保留自然 assistant 正文契约", () => {
     const prompt = inquirySystemPrompt("2026-10-28");
     expect(prompt).toBe(inquirySystemPrompt("2026-10-28", false, false));

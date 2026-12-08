@@ -8,7 +8,7 @@ import type { BusinessReportChart } from "./analysis/reportCharts.js";
 
 export type AnswerStreamMode = NonNullable<AskMetricRequestContext["answerStream"]>;
 export type AnswerResetReason = "tool_call" | "retry" | "error" | "superseded";
-export type AnswerPreviewForm = "body" | "diagnosis" | "report";
+export type AnswerPreviewForm = "body" | "diagnosis" | "report" | "report_body" | "report_diagnosis";
 export type AnswerStreamPreview = string | { text: string; charts?: BusinessReportChart[] };
 export type AnswerStreamData =
   | { call_seq: number; mode: "text" | "reply"; text: string; charts?: BusinessReportChart[] }
@@ -218,7 +218,10 @@ export class AnswerStreamProjector {
     }
     this.draftRevision++;
     this.reportDraftKey = undefined;
-    this.acceptBody(body, ended, automaticCharts, diagnosis === undefined ? "body" : "diagnosis");
+    const document = call.arguments.document_kind === "report";
+    const form = diagnosis === undefined ? (document ? "report_body" : "body")
+      : (document ? "report_diagnosis" : "diagnosis");
+    this.acceptBody(body, ended, automaticCharts, form);
   }
 
   private acceptBody(body: string, ended: boolean, automaticCharts: boolean, form: AnswerPreviewForm, planId?: string): void {
