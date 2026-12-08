@@ -2,7 +2,16 @@
 import { computed, nextTick, onActivated, onMounted, reactive, ref, watch } from "vue"
 import { useRoute, useRouter, type LocationQuery } from "vue-router"
 import { TabsContent, TabsList, TabsRoot, TabsTrigger } from "reka-ui"
-import { ArrowLeft, LoaderCircle, Pencil, Power, PowerOff, RefreshCw, Trash2 } from "@lucide/vue"
+import {
+  ArrowLeft,
+  ChevronRight,
+  LoaderCircle,
+  Pencil,
+  Power,
+  PowerOff,
+  RefreshCw,
+  Trash2,
+} from "@lucide/vue"
 
 import AppShell from "@/components/AppShell.vue"
 import MetricKnowledgePanel from "@/components/metrics/MetricKnowledgePanel.vue"
@@ -18,7 +27,7 @@ import { useManagementResource } from "@/composables/useManagementResource"
 import MetricCatalogDirectory from "@/components/metrics/MetricCatalogDirectory.vue"
 import MetricCatalogText from "@/components/metrics/MetricCatalogText.vue"
 import MetricDerivationsPanel from "@/components/metrics/MetricDerivationsPanel.vue"
-import { baseLabel, catalogKind } from "@/lib/metricCatalog"
+import { baseLabel, catalogKind, catalogOwner } from "@/lib/metricCatalog"
 import { createMetric, deleteMetric, listMetrics, updateMetric } from "@/lib/api"
 import type { MetricItem, MetricPayload } from "@/types/api"
 
@@ -30,6 +39,7 @@ type DirectoryHandle = {
   scope: "enabled" | "all"
   search: string
   restoreFocus(): Promise<void>
+  showCreatedMetric(code: string): Promise<void>
 }
 const directory = ref<DirectoryHandle | null>(null)
 const directoryFrame = ref<HTMLElement | null>(null)
@@ -39,15 +49,20 @@ const selectedCode = computed(() =>
   typeof route.query.metric === "string" ? route.query.metric : "",
 )
 const selectedMetric = computed(() => byCode.value.get(selectedCode.value))
-const isBase = computed(() =>
-  Boolean(selectedMetric.value && catalogKind(selectedMetric.value) === "基础指标"),
+const selectedKind = computed(() => selectedMetric.value && catalogKind(selectedMetric.value))
+const isBase = computed(() => selectedKind.value === "基础指标")
+const owner = computed(() =>
+  selectedKind.value === "衍生指标" && selectedMetric.value
+    ? catalogOwner(selectedMetric.value, { byCode: byCode.value })
+    : undefined,
 )
+function detailLabel(metric: MetricItem, query: LocationQuery) {
+  return query.record !== "1" && catalogKind(metric) === "基础指标"
+    ? baseLabel(metric)
+    : metric.metric_name || metric.metric_code
+}
 const currentLabel = computed(() =>
-  selectedMetric.value
-    ? isBase.value
-      ? baseLabel(selectedMetric.value)
-      : selectedMetric.value.metric_name
-    : "",
+  selectedMetric.value ? detailLabel(selectedMetric.value, route.query) : "",
 )
 const derivedCode = computed(() =>
   typeof route.query.derivative === "string" ? route.query.derivative : "",
@@ -70,9 +85,10 @@ const derivatives = computed(() =>
     : [],
 )
 const history = ref<LocationQuery[]>([])
-const previousMetric = computed(() => {
-  const code = history.value[history.value.length - 1]?.metric
-  return typeof code === "string" ? byCode.value.get(code) : undefined
+const previousLabel = computed(() => {
+  const prior = history.value[history.value.length - 1]
+  const metric = typeof prior?.metric === "string" ? byCode.value.get(prior.metric) : undefined
+  return prior && metric ? detailLabel(metric, prior) : ""
 })
 let directoryScroll = 0
 const auth = useAuth()
@@ -117,6 +133,7 @@ function detailQuery(code: string, tab = "info", child = "", filter = ""): Locat
   const query = { ...route.query }
   for (const key of ["metric", "section", "derivative", "filter", "derivativePage"])
     delete query[key]
+  if (!code || code !== selectedCode.value) delete query.record
   if (code) query.metric = code
   if (tab !== "info") query.section = tab
   if (child) query.derivative = child
@@ -139,14 +156,15 @@ async function openDirectoryMetric(code: string, child = "", filter = "") {
   if (workspaceBusy.value || !byCode.value.has(code)) return
   directoryScroll = directoryFrame.value?.closest("main")?.scrollTop ?? 0
   history.value = []
-  await navigate(
-    detailQuery(code, child || filter ? "derived" : "info", child, filter),
-    !selectedMetric.value,
-  )
+  const query = detailQuery(code, child || filter ? "derived" : "info", child, filter)
+  if (directory.value?.view === "all") query.record = "1"
+  await navigate(query, !selectedMetric.value)
 }
 async function inspectMetric(code: string, tab = "relations", returnQuery = { ...route.query }) {
   if (workspaceBusy.value || !byCode.value.has(code) || code === selectedCode.value) return
-  const visited = history.value.findIndex((q) => q.metric === code)
+  const visited = history.value.findIndex(
+    (q) => q.metric === code && (tab !== "info" || (!q.section && q.record !== "1")),
+  )
   if (visited >= 0) {
     const [prior] = history.value.splice(visited)
     if (prior) await navigate(prior)
@@ -266,7 +284,11 @@ async function submitForm() {
   if (!ok) return
   isDialogOpen.value = false
   editingMetric.value = null
-  if (selectedCode.value !== payload.metric_code) await openDirectoryMetric(payload.metric_code)
+  if (!current) {
+    if (selectedCode.value) await navigate(detailQuery(""))
+    await directory.value?.showCreatedMetric(payload.metric_code)
+    return
+  }
   await relationsPanel.value?.refresh()
 }
 
@@ -367,6 +389,7 @@ onActivated(async () => {
         v-if="resource.hasLoaded.value"
         ref="directory"
         :items="resource.items.value"
+        :initial-view="route.query.record === '1' ? 'all' : 'base'"
         :can-manage="canManage"
         :busy="workspaceBusy"
         @open="openDirectoryMetric"
@@ -380,21 +403,16 @@ onActivated(async () => {
     >
       <div class="mb-4 flex flex-wrap gap-3 text-muted-foreground">
         <BaseButton
-          v-if="previousMetric"
+          v-if="previousLabel"
           variant="ghost"
           size="sm"
           :disabled="workspaceBusy"
           @click="returnToMetric"
         >
-          <ArrowLeft />返回
-          {{
-            catalogKind(previousMetric) === "基础指标"
-              ? baseLabel(previousMetric)
-              : previousMetric.metric_name
-          }}
+          <ArrowLeft />返回 {{ previousLabel }}
         </BaseButton>
         <BaseButton variant="ghost" size="sm" :disabled="workspaceBusy" @click="returnToDirectory">
-          <ArrowLeft v-if="!previousMetric" />返回{{
+          <ArrowLeft v-if="!previousLabel" />返回{{
             directory?.view === "all" ? "全部" : "基础"
           }}指标列表
         </BaseButton>
@@ -420,6 +438,34 @@ onActivated(async () => {
           ><Pencil />{{ isBase ? "编辑基础指标" : "编辑指标" }}</BaseButton
         >
       </header>
+
+      <dl v-if="!isBase" class="mb-4 flex flex-wrap gap-x-9 gap-y-3 border-t pt-3 text-sm">
+        <div>
+          <dt class="text-xs text-muted-foreground">指标类型</dt>
+          <dd class="mt-1">{{ selectedKind }}</dd>
+        </div>
+        <div>
+          <dt class="text-xs text-muted-foreground">取值方式</dt>
+          <dd class="mt-1">{{ selectedMetric.value_basis || "—" }}</dd>
+        </div>
+        <div class="min-w-0 max-w-full">
+          <dt class="text-xs text-muted-foreground">所属基础指标</dt>
+          <dd class="mt-1 break-words">
+            <BaseButton
+              v-if="owner && (owner.enabled || directory?.scope === 'all')"
+              variant="link"
+              size="sm"
+              class="h-auto max-w-full p-0 text-sm whitespace-normal"
+              :disabled="workspaceBusy"
+              @click="inspectMetric(owner.metric_code, 'info')"
+            >
+              {{ baseLabel(owner) }}<ChevronRight class="size-3.5" />
+            </BaseButton>
+            <template v-else-if="owner">{{ baseLabel(owner) }}</template>
+            <template v-else>{{ selectedMetric.source_metric_code?.trim() || "—" }}</template>
+          </dd>
+        </div>
+      </dl>
 
       <TabsRoot :model-value="activeTab" @update:model-value="changeTab">
         <TabsList class="mb-5 flex gap-6 border-b" aria-label="指标维护内容">
@@ -458,7 +504,11 @@ onActivated(async () => {
                 v-if="selectedMetric.description"
                 :text="selectedMetric.description"
                 :query="directory?.search || ''"
-              /><span v-else class="text-muted-foreground">暂未维护业务口径。</span>
+              /><span v-else class="text-muted-foreground">{{
+                selectedKind === "衍生指标"
+                  ? "暂未维护该衍生指标的业务口径。"
+                  : "暂未维护业务口径。"
+              }}</span>
             </p>
           </section>
           <dl

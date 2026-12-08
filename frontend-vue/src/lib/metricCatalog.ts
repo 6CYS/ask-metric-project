@@ -40,9 +40,10 @@ export function indexMetricCatalog(items: MetricItem[]) {
 
 type CatalogIndex = ReturnType<typeof indexMetricCatalog>
 
-export function catalogOwner(metric: MetricItem, index: CatalogIndex) {
+export function catalogOwner(metric: MetricItem, index: Pick<CatalogIndex, "byCode">) {
   const source = metric.source_metric_code?.trim()
-  return source && index.groups.has(source) ? index.byCode.get(source) : undefined
+  const owner = source ? index.byCode.get(source) : undefined
+  return owner && catalogKind(owner) === "基础指标" ? owner : undefined
 }
 
 function matches(fields: (string | null | undefined)[], words: string[]) {

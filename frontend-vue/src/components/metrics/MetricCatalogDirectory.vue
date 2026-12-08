@@ -10,7 +10,12 @@ import { useMetricDirectory } from "@/composables/useMetricDirectory"
 import { baseLabel, catalogKind, catalogOwner, definitionExcerpt } from "@/lib/metricCatalog"
 import type { MetricItem } from "@/types/api"
 
-const props = defineProps<{ items: MetricItem[]; canManage?: boolean; busy?: boolean }>()
+const props = defineProps<{
+  items: MetricItem[]
+  canManage?: boolean
+  busy?: boolean
+  initialView?: "base" | "all"
+}>()
 const emit = defineEmits<{
   open: [code: string, derivedCode?: string, query?: string]
   create: []
@@ -29,6 +34,7 @@ const {
   stats,
   onlyDefinitions,
 } = useMetricDirectory(toRef(props, "items"))
+view.value = props.initialView ?? "base"
 const searchInput = ref<HTMLInputElement>()
 const root = ref<HTMLElement>()
 let lastFocus = ""
@@ -47,12 +53,6 @@ function open(event: MouseEvent, code: string, child?: string, filter?: string) 
   lastFocus = (event.currentTarget as HTMLButtonElement).dataset.focus || ""
   emit("open", code, child, filter)
 }
-function openFlat(event: MouseEvent, metric: MetricItem) {
-  const owner = catalogOwner(metric, index.value)
-  if (owner && owner.metric_code !== metric.metric_code)
-    open(event, owner.metric_code, metric.metric_code, metric.metric_code)
-  else open(event, metric.metric_code)
-}
 function ownerLabel(metric: MetricItem) {
   if (catalogKind(metric) !== "衍生指标") return "—"
   const owner = catalogOwner(metric, index.value)
@@ -70,7 +70,14 @@ async function restoreFocus() {
   const target = button || searchInput.value
   target?.focus()
 }
-defineExpose({ view, search, scope, restoreFocus })
+async function showCreatedMetric(code: string) {
+  view.value = "all"
+  search.value = code
+  page.value = 1
+  lastFocus = "flat-" + code
+  await restoreFocus()
+}
+defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
 </script>
 
 <template>
@@ -100,7 +107,11 @@ defineExpose({ view, search, scope, restoreFocus })
               aria-label="指标显示范围"
               :disabled="busy"
             />
-            <BaseButton v-if="canManage" variant="ghost" :disabled="busy" @click="emit('create')"
+            <BaseButton
+              v-if="canManage && view === 'all'"
+              variant="ghost"
+              :disabled="busy"
+              @click="emit('create')"
               ><Plus />新增</BaseButton
             >
           </div>
@@ -257,7 +268,7 @@ defineExpose({ view, search, scope, restoreFocus })
                   class="catalog-name"
                   :data-focus="'flat-' + metric.metric_code"
                   :disabled="busy"
-                  @click="openFlat($event, metric)"
+                  @click="open($event, metric.metric_code)"
                 >
                   <MetricCatalogText
                     :text="metric.metric_name || '未维护名称'"

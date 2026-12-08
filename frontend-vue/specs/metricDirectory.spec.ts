@@ -1,5 +1,13 @@
-import { createSSRApp, h, nextTick, shallowRef } from "vue"
+import {
+  createSSRApp,
+  h,
+  nextTick,
+  shallowRef,
+  type Component,
+  type ComponentPublicInstance,
+} from "vue"
 import { renderToString } from "vue/server-renderer"
+import MetricCatalogDirectory from "../src/components/metrics/MetricCatalogDirectory.vue"
 import MetricDerivationsPanel from "../src/components/metrics/MetricDerivationsPanel.vue"
 import { describe, expect, it } from "vitest"
 import { useMetricDirectory } from "../src/composables/useMetricDirectory"
@@ -29,6 +37,49 @@ function metric(code: string, overrides: Partial<MetricItem> = {}): MetricItem {
 }
 
 describe("指标目录", () => {
+  it("基础目录即使为空也不提供通用新增", async () => {
+    const html = await renderToString(
+      createSSRApp(MetricCatalogDirectory as Component, { items: [], canManage: true }),
+    )
+    expect(html).toContain("暂无基础指标")
+    expect(html).not.toContain("新增")
+  })
+
+  it("全量详情刷新后从全量目录恢复", async () => {
+    const html = await renderToString(
+      createSSRApp(MetricCatalogDirectory as Component, {
+        items: [metric("D", { source_metric_code: "B" })],
+        initialView: "all",
+      }),
+    )
+    expect(html).toContain('data-focus="flat-D"')
+  })
+
+  it.each([true, false])(
+    "新增完成后按正式编号显示在全量列表，新增按钮受管理权限限制（%s）",
+    async (canManage) => {
+      const items = [
+        metric("BASE"),
+        metric("NEW", { source_metric_code: null }),
+        metric("NEW_SUFFIX"),
+      ]
+      const app = createSSRApp({ render: () => h(MetricCatalogDirectory, { items, canManage }) })
+      app.mixin({
+        async serverPrefetch(this: ComponentPublicInstance) {
+          if (this.$.type !== MetricCatalogDirectory) return
+          const directory = this.$.exposed as { showCreatedMetric(code: string): Promise<void> }
+          await directory.showCreatedMetric("NEW")
+        },
+      })
+      const html = await renderToString(app)
+      expect(html).toContain('value="NEW"')
+      expect(html).toContain('data-focus="flat-NEW"')
+      expect(html).not.toContain('data-focus="flat-NEW_SUFFIX"')
+      expect(html).toContain("未标明")
+      expect(html.includes("新增")).toBe(canManage)
+    },
+  )
+
   it("万条指标按页展示，两种目录各自记住页码，清空搜索后返回第 1 页", () => {
     const items = Array.from({ length: 10000 }, (_, i) => metric("M" + i))
     items[9876] = metric("M9876", {
