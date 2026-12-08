@@ -6,7 +6,7 @@ from collections.abc import Collection, Iterator
 from copy import deepcopy
 from datetime import date
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
-from typing import NoReturn, TypedDict
+from typing import NoReturn, NotRequired, TypedDict
 
 from ask_metric.application.verified_findings import PERIODS, analysis_comparison
 from ask_metric.core.errors import ApplicationError
@@ -17,6 +17,7 @@ from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
 class NarrativeParagraph(TypedDict):
     text: str
     evidence_refs: list[str]
+    chart_refs: NotRequired[list[str]]
 
 
 class NarrativeCoverage(TypedDict):

@@ -270,6 +270,7 @@ export type AnalysisReportView = {
   partial: boolean
   charts?: BusinessReportChart[]
   body_mode?: "narrative"
+  default_result_view?: "table"
   profile?: "brief" | "snapshot" | "trend" | "diagnostic" | "multi_topic"
   density?: "compact" | "medium" | "detailed"
   layout?: Array<"summary" | "data" | "analysis">

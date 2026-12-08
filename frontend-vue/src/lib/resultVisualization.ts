@@ -45,9 +45,12 @@ export function resolveResultVisualization(
   if (!result || !rows.length) return tableOnly("结果为空")
 
   const tablePreferred = prefersTable(question)
+  const chartRequested = CHART_REQUEST_PATTERN.test(question)
   const withPreference = (decision: VisualizationDecision): VisualizationDecision => ({
     ...decision,
-    defaultView: tablePreferred || (decision.points.length < 3 && !CHART_REQUEST_PATTERN.test(question))
+    defaultView: tablePreferred || (!chartRequested && (
+      response.analysis_report?.default_result_view === "table" || decision.points.length < 3
+    ))
       ? "table" : decision.defaultView,
   })
   const organizations = uniqueText(rows, "org_name")
@@ -105,13 +108,18 @@ export function resolveResultVisualization(
     return tableOnly("趋势数据不足三个有效时间点")
   }
 
-  if (result.type === "metric_ranking") {
-    if (rows.length > MAX_RANKING_CHART_POINTS) {
+  const signedRows = (result.type === "metric_query" || result.type === "metric_ranking")
+    && metrics.length === 1 && dates.length === 1 && uniqueText(rows, "metric_code").length <= 1
+    ? signedRankingRows(rows) : undefined
+  const rankingRows = signedRows ?? (result.type === "metric_ranking" ? rows : undefined)
+  if (rankingRows) {
+    if (rankingRows.length > MAX_RANKING_CHART_POINTS) {
       return tableOnly(`排名结果超过${MAX_RANKING_CHART_POINTS}行`)
     }
     if (metrics.length !== 1 || dates.length !== 1) return tableOnly("排名结果指标或统计日期不一致")
-    const points = pointsFromRows(rows, "org_name", "metric_value")
-    if (points.length >= 2 && points.length === rows.length && organizations.length === points.length) {
+    const points = pointsFromRows(rankingRows, "org_name", "metric_value")
+    if (points.length >= 2 && points.length === rankingRows.length
+      && uniqueText(rankingRows, "org_name").length === points.length) {
       return withPreference(buildDecision({
         defaultView: "horizontal_bar",
         allowedViews: ["horizontal_bar", "table"],
@@ -168,7 +176,7 @@ export function resolveResultVisualization(
     const points = pointsFromRows(rows, "metric_name", "metric_value")
     if (points.length >= 2 && points.length === rows.length && metrics.length === points.length) {
       return withPreference(buildDecision({
-        defaultView: CHART_REQUEST_PATTERN.test(question) ? "vertical_bar" : "table",
+        defaultView: chartRequested ? "vertical_bar" : "table",
         allowedViews: ["vertical_bar", "table"],
         categoryField: "metric_name",
         valueField: "metric_value",
@@ -179,6 +187,17 @@ export function resolveResultVisualization(
   }
 
   return tableOnly("结果结构不属于当前可视化范围")
+}
+
+/** 排名明细包含比较范围内的其他机构，图上只展示同一方向的已签发名次。 */
+function signedRankingRows(rows: Record<string, unknown>[]) {
+  const ranked = rows.filter(row => row.rank != null || row.rank_position != null)
+  const position = ranked[0]?.rank_position
+  if (position !== "top" && position !== "bottom") return undefined
+  if (!ranked.every(row => row.rank_position === position && typeof row.rank === "number"
+    && Number.isSafeInteger(row.rank) && row.rank > 0)) return undefined
+  if (new Set(ranked.map(row => row.rank)).size !== ranked.length) return undefined
+  return ranked.sort((left, right) => Number(left.rank) - Number(right.rank))
 }
 
 function buildDecision(input: {

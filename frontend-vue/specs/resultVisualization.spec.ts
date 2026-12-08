@@ -3,6 +3,7 @@ import { createSSRApp } from "vue"
 import { renderToString } from "vue/server-renderer"
 
 import ChatResultContent from "../src/components/chat/ChatResultContent.vue"
+import { businessReportPresentation } from "../src/lib/businessReportPresentation"
 import { resolveResultVisualization } from "../src/lib/resultVisualization"
 import type { ChatResponse } from "../src/types/api"
 
@@ -11,7 +12,7 @@ const rows = ["甲行", "乙行", "丙行"].map((org_name, index) => ({
   org_name, metric_name: "存款余额", stat_date: "2026-08-27", metric_value: String(100000000 * (index + 1)), unit: "元",
 }))
 
-function response(tableRows = rows, type = "metric_ranking"): ChatResponse {
+function response(tableRows: Record<string, unknown>[] = rows, type = "metric_ranking"): ChatResponse {
   return {
     message_id: "chart-message", answer: "机构余额如下。", intent: type,
     result: { type, table: { columns: ["org_name", "metric_name", "stat_date", "metric_value"], rows: tableRows } },
@@ -20,6 +21,28 @@ function response(tableRows = rows, type = "metric_ranking"): ChatResponse {
 }
 
 describe("按真实结果选择图表", () => {
+  it.each([
+    ["metric_query", "top"], ["metric_query", "bottom"], ["metric_ranking", "top"], ["metric_ranking", "bottom"],
+  ])("%s 只按已签发的 %s 名次绘制榜单，参照机构保留在原表", (type, position) => {
+    const ranked = [
+      { ...rows[0]!, rank: 2, rank_position: position },
+      rows[1]!,
+      { ...rows[2]!, rank: 1, rank_position: position },
+    ]
+    const input = response(ranked, type)
+    const decision = resolveResultVisualization(input, "用柱状图展示")
+    expect(decision.defaultView).toBe("horizontal_bar")
+    expect(decision.points.map(point => point.label)).toEqual(["丙行", "甲行"])
+    expect(input.result?.table?.rows).toEqual(ranked)
+
+    const one = response([rows[0]!, rows[1]!, ranked[2]!], type)
+    expect(resolveResultVisualization(one).allowedViews).toEqual(["table"])
+    const mixed = response([
+      { ...rows[0]!, rank: 2, rank_position: "top" }, rows[1]!,
+      { ...rows[2]!, rank: 1, rank_position: "bottom" },
+    ], type)
+    expect(resolveResultVisualization(mixed).points).toHaveLength(3)
+  })
   it("机构排名和三个时间点分别默认柱图、折线图", () => {
     expect(resolveResultVisualization(response()).defaultView).toBe("horizontal_bar")
     const trend = rows.map((row, index) => ({ ...row, org_name: "甲行", stat_date: `2026-0${index + 6}-27` }))
@@ -116,10 +139,34 @@ describe("图表默认交付", () => {
     expect(html).toContain("查看 3 条数据明细")
   })
 
+  it("已交付的区间筛选名单默认保留表格，仍可切换或按明确要求展示机构比较图", async () => {
+    const input = response(rows, "metric_query")
+    input.analysis_report = businessReportPresentation({
+      kind: "business_report", status: "succeeded",
+      report: {
+        summary: "| 机构 | 存款余额 |\n|---|---|\n|甲行|1亿元|\n|乙行|2亿元|\n|丙行|3亿元|",
+        plans: [], sections: [],
+        presentation: { version: 1, scope: "2026-08-27", source_notices: [], limitations: [],
+          body_mode: "narrative", default_result_view: "table" },
+      },
+    })
+    const question = "哪些机构的存款余额在1亿到3亿元之间？"
+    const html = await renderToString(createSSRApp(ChatResultContent, { response: input, question }))
+    expect(html).not.toContain('role="img"')
+    expect(html).toContain("横向柱状图")
+    expect(html).toContain("查看 3 条数据明细")
+    expect(html.match(/<table\b/g)).toHaveLength(1)
+    const explicit = await renderToString(createSSRApp(ChatResultContent, {
+      response: input, question: question + "用柱状图展示。",
+    }))
+    expect(explicit).toContain('role="img"')
+  })
+
   it("已经交付结构饼图时不再自动追加柱图", async () => {
     const input = response()
     input.analysis_report = {
       summary: "结构如下。", sections: [], scope: "2026-08-27", source_notices: [], limitations: [], gaps: [], partial: false, body_mode: "narrative",
+      default_result_view: "table",
       charts: [{ type: "pie", title: "结构", unit: "元", date: "2026-08-27", source_refs: ["a", "b"], points: [{ name: "甲", value: "6", share: "60%", display: "6元" }, { name: "乙", value: "4", share: "40%", display: "4元" }] }],
     }
     const html = await renderToString(createSSRApp(ChatResultContent, { response: input }))

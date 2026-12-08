@@ -166,7 +166,8 @@ export interface MetricAskDetails {
     sections?: Array<{ title: string; text: string }>
     charts?: BusinessReportChart[]
     presentation?: {
-        body_mode?: "narrative"
+      body_mode?: "narrative"
+      default_result_view?: "table"
       version: number; scope: string; source_notices: string[]; limitations: string[]
       profile?: "brief" | "snapshot" | "trend" | "diagnostic" | "multi_topic"
       density?: "compact" | "medium" | "detailed"

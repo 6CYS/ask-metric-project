@@ -1304,6 +1304,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             )
 
     # 没有可用事实且存在冲突或取数异常时，按原始任务区分已查空和未完成。
+    has_compound_filter_table = False
     if filter_sources and not (empty_inquiry and (has_fact_conflicts or execution_uncertain)):
         paragraphs = []
         sections = []
@@ -1322,9 +1323,13 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             for item in detail:
                 paragraphs.append(item["text"])
                 summary_refs.update(item["evidence_refs"])
-                body_evidence.append({
+                paragraph_evidence: BodyEvidence = {
                     "paragraph": len(paragraphs), "evidence_refs": item["evidence_refs"],
-                })
+                }
+                if "chart_refs" in item:
+                    paragraph_evidence["chart_refs"] = item["chart_refs"]
+                    has_compound_filter_table = True
+                body_evidence.append(paragraph_evidence)
         # 子问共享事实时分别交付其计算和判断；名单之外的数值只按独立取数范围展示。
         selected = set(atoms) - original_refs
         draft_refs = set(request.focus_refs) | set(prose_refs(request.summary))
@@ -1892,6 +1897,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 "scope": scope,
                 "source_notices": list(dict.fromkeys([*defaults, first["source_notice"]])),
                 "limitations": limitations,
+                **({"default_result_view": "table"} if has_compound_filter_table else {}),
                 **presentation,
             },
             "plans": plans,

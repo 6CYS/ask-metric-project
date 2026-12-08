@@ -90,6 +90,36 @@ def test_single_filter_delivers_executed_members_with_their_values(fallback):
     assert "| 甲行 |" in summary and "| 乙行 |" not in summary
 
 
+@pytest.mark.parametrize("preview", [False, True])
+@pytest.mark.parametrize("multiple_conditions", [False, True])
+def test_filter_table_keeps_its_sources_and_only_skips_redundant_auto_charts(
+    preview, multiple_conditions,
+):
+    source = filtered_source()
+    if multiple_conditions:
+        step = source["plan"]["steps"][0]
+        observation = source["observations"][0]
+        upper_bound = {**step["criteria"][0], "operator": "lt", "value": "30"}
+        step["criteria"].append(upper_bound)
+        observation["criteria"].append(upper_bound)
+        observation["text"] = "2家机构中，1家满足存款余额大于10元且小于30元，分别为甲行。"
+        source["evidence_items"][-1]["display"] = observation["text"]
+
+    result = report("筛选结果{{matched|cite}}。", source=source, preview=preview)
+    view = result if preview else result["report"]
+    summary = view["preview_text" if preview else "summary"]
+    assert "| 甲行 |" in summary and "| 乙行 |" not in summary
+    table = view["body_evidence"][1]
+    assert table["evidence_refs"] == ["matched", "A"]
+    assert table.get("chart_refs", table["evidence_refs"]) == (
+        [] if multiple_conditions else ["matched", "A"]
+    )
+    if not preview:
+        assert view["presentation"].get("default_result_view") == (
+            "table" if multiple_conditions else None
+        )
+
+
 @pytest.mark.parametrize("both_match", [False, True])
 def test_filtered_rows_keep_the_signed_facts_of_distinct_same_name_organizations(both_match):
     source = filtered_source()

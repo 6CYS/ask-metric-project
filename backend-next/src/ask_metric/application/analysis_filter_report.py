@@ -158,7 +158,11 @@ def filter_narrative(
             for row in table
         ]
         lines.insert(1, "|" + "---|" * len(table[0]))
-        paragraphs.append({"text": "\n".join(lines), "evidence_refs": refs})
+        table_paragraph: NarrativeParagraph = {"text": "\n".join(lines), "evidence_refs": refs}
+        if len(observation["criteria"]) > 1:
+            # 联合筛选已逐行列出命中机构和条件值；这些依据仍可用于显式选图。
+            table_paragraph["chart_refs"] = []
+        paragraphs.append(table_paragraph)
     if not paragraphs:
         paragraphs.append(
             {

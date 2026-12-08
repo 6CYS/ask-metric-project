@@ -29,6 +29,7 @@ export function businessReportPresentation(details: MetricAskDetails): AnalysisR
     gaps: [...new Set(details.gaps ?? [])], partial: details.partial_analysis === true,
     ...(charts.length ? { charts } : {}),
     ...(view.body_mode ? { body_mode: view.body_mode } : {}),
+    ...(view.default_result_view === "table" ? { default_result_view: view.default_result_view } : {}),
     ...(view.profile ? { profile: view.profile } : {}), ...(view.density ? { density: view.density } : {}),
     ...(view.layout ? { layout: view.layout } : {}), ...(view.labels ? { labels: view.labels } : {}) }
 }

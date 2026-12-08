@@ -192,6 +192,54 @@ function automaticPoints(available: NonNullable<ReturnType<typeof candidates>>, 
   return refs.map(ref => available.byRef.get(ref)).filter((item): item is Point => !!item);
 }
 
+type RankingComparison = {participants: Set<string>; ranks: Map<string, number>};
+
+/** 排名回执的 fact_refs 指向上榜机构，comparison_fact_refs 是参与排名的全部事实。 */
+function rankingComparisons(sources: Source[]): RankingComparison[] {
+  return sources.flatMap(({evidence}) => {
+    const source = record(evidence);
+    if (source.inquiry_scope_role === "reference") return [];
+    const observations = rows(source.observations).filter(item => item.type === "ranking");
+    if (!observations.length) return [];
+    const steps = rows(record(source.plan).steps);
+    // 与筛选报告一致：排名仅给同一子问提供候选机构时，以筛选结果决定展示。
+    const scopeOnlySteps = new Set(steps.filter(step => {
+      const children = steps.filter(child => child.ranking_scope_step === step.id);
+      return children.length && Array.isArray(step.answers) && step.answers.every(answer =>
+        children.some(child => Array.isArray(child.answers) && child.answers.includes(answer)));
+    }).map(step => step.id));
+    const facts = new Map(rows(source.evidence_items).filter(atom => atom.type === "fact" && atom.fact_id)
+      .map(atom => [atom.fact_id, atom]));
+    const boards = new Map<string, RankingComparison>();
+    for (const item of observations) {
+      if (scopeOnlySteps.has(item.step_id)) continue;
+      const ids = item.fact_refs, members = item.comparison_fact_refs;
+      if (!Array.isArray(ids) || ids.length !== 1 || !Array.isArray(members) || !members.includes(ids[0])) continue;
+      const fact = facts.get(ids[0]);
+      if (!fact || fact.metric_code !== item.metric || fact.org_code !== item.org_code || fact.date !== item.date
+        || typeof item.rank !== "number" || !Number.isInteger(item.rank) || item.rank < 1) continue;
+      const key = JSON.stringify([item.step_id, item.metric, item.date, item.position]);
+      let board = boards.get(key);
+      if (!board) {
+        board = {participants: new Set(members.map(id => text(facts.get(id)?.ref))), ranks: new Map()};
+        boards.set(key, board);
+      }
+      board.ranks.set(text(fact.ref), item.rank);
+    }
+    return [...boards.values()];
+  });
+}
+
+function organizationComparisons(points: Point[], boards: RankingComparison[]): Point[][] {
+  const matching = boards.filter(board => points.some(point => board.participants.has(point.ref)));
+  if (!matching.length) return [points];
+  // 只重排正文已引用的榜内事实。补充说明和其他榜单均不能向本榜增添机构。
+  const ranked = matching.map(({ranks}) => points.filter(point => ranks.has(point.ref))
+    .sort((left, right) => ranks.get(left.ref)! - ranks.get(right.ref)!));
+  const independent = points.filter(point => !matching.some(board => board.participants.has(point.ref)));
+  return independent.length ? [...ranked, independent] : ranked;
+}
+
 function compositionGroups(values: Point[]): Point[][] {
   const groups = new Map<string, Point[]>();
   for (const item of values) {
@@ -380,6 +428,7 @@ export function buildReportChart(sources: Source[], selection?: ReportChartSelec
   if (!values) return fail();
   if (selection?.type === "pie") return compositionChart(values, topic);
   if (!selection) {
+    const rankings = rankingComparisons(sources);
     const groups = new Map<string, Point[]>();
     for (const item of values) {
       const key = JSON.stringify([item.metric, item.unit, item.period]), group = groups.get(key) ?? [];
@@ -390,14 +439,18 @@ export function buildReportChart(sources: Source[], selection?: ReportChartSelec
       const group = distinctPoints(items);
       if (!group) continue;
       const dates = new Map<string, Point[]>(), organizations = new Map<string, Point[]>();
-      for (const item of group) {
-        const dateValues = dates.get(item.date) ?? [], orgValues = organizations.get(item.org) ?? [];
+      // 两次查询可以返回同一机构的同值事实；先区分榜单来源，再在各图内去重。
+      for (const item of items) {
+        const dateValues = dates.get(item.date) ?? [];
         dateValues.push(item); dates.set(item.date, dateValues);
+      }
+      for (const item of group) {
+        const orgValues = organizations.get(item.org) ?? [];
         orgValues.push(item); organizations.set(item.org, orgValues);
       }
       // 同日机构比较和单机构时序分别成图，不能把不同日期的机构值拼在一根分类轴上。
-      for (const points of dates.values()) {
-        const chart = seriesChart(points);
+      for (const points of [...dates.values()].flatMap(day => organizationComparisons(day, rankings))) {
+        const chart = seriesChart(distinctPoints(points) ?? []);
         if (chart?.type === "bar") {
           if (narrativeRefs !== undefined) chart.title += "（文中机构）";
           charts.push(chart);
