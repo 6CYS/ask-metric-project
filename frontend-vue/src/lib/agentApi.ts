@@ -162,6 +162,7 @@ export interface MetricAskDetails {
   time_variants?: TimeVariant[]
   partial_analysis?: boolean
   narrative_repaired?: boolean
+  fallback_reason?: string
   gaps?: string[]
   report?: {
     lineage?: AnalysisReportView["lineage"]

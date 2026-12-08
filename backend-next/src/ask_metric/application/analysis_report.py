@@ -113,6 +113,7 @@ class AnalysisReportRequest(BaseModel):
     availability_requests: list[AvailabilityRequest] = Field(default_factory=list, max_length=3)
     presentation: PresentationRequest | None = None
     fallback: bool = False
+    fallback_summary: bool = False
     preview: bool = False
     explicit_comparison_values: bool = False
     value_formats: list[ValueFormat] = Field(default_factory=list, max_length=100)
@@ -681,7 +682,10 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 and (match[2] in {"signed", "change"}
                      or match[2] == "cite" and CITED_QUANTITY.search(text, 0, match.start()))
             )
-    user_display = request.explicit_comparison_values and all(source.get("execution_mode") == "inquiry" for source in sources)
+    compact_fallback = request.fallback and request.fallback_summary
+    user_display = (request.explicit_comparison_values or compact_fallback) and all(
+        source.get("execution_mode") == "inquiry" for source in sources
+    )
     presentations = value_presentations(
         sources, request.value_formats, formats_by_ref=formats_by_ref, fallback=request.fallback,
         default_amount_refs=default_amount_refs, user_display=user_display,
@@ -1394,6 +1398,10 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 supplemental[0]["text"] = "补充取值\n" + supplemental[0]["text"]
             append_factual_paragraphs(paragraphs, supplemental)
         summary = "\n\n".join(paragraphs)
+        if compact_fallback:
+            summary = "已核验本轮筛选结果，可展开数据明细查看。"
+            summary_refs.clear()
+            body_evidence.clear()
     elif observations_only and not empty_inquiry:
         # 已签发的方向判断只说明相对某一基期的变化。其他类型的归因或计算保留原有交付。
         paragraphs = projected_opening("指标变动")
@@ -1508,6 +1516,38 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     if first_group and aligned_refs else "")
             paragraphs.append(note + diagnosis_limit)
             body_evidence.append({"paragraph": len(paragraphs), "evidence_refs": sorted(aligned_refs or value_refs), "chart_refs": []})
+        summary, sections = "\n\n".join(paragraphs), []
+    elif compact_fallback and not empty_inquiry:
+        # 正文只选取少量已授权事实。完整结果和原有查询覆盖仍由整组来源生成。
+        latest_facts = {}
+        for source in current or sources:
+            for atom in source["evidence_items"]:
+                ref = atom["ref"]
+                if (atom["type"] != "fact" or atom.get("value") is None or ref in unconfirmed_refs
+                        or not atom.get("date") or not atom.get("org_name") or atom.get("metric_code") not in metrics):
+                    continue
+                key = (atom["org_code"], atom["metric_code"])
+                if key not in latest_facts or atom["date"] > latest_facts[key]["date"]:
+                    latest_facts[key] = atom
+        groups = {}
+        selected = list(latest_facts.values())[:3]
+        for atom in selected:
+            ref = atom["ref"]
+            metric = metrics[atom["metric_code"]]
+            period = comparison_fact(ref) if known_direction(ref) else None
+            label = comparison_label(metric) + PERIODS[period[0]] if period else metric["name"]
+            suffix = "|change" if period and period[1] == "difference" else "|signed"
+            if suffix == "|signed":
+                label += "增幅为" if period else "为"
+            groups.setdefault((atom["date"], atom["org_name"]), []).append(label + "{{" + ref + suffix + "}}")
+        paragraphs = []
+        if selected:
+            text = "。".join(f"截至{day}，{org}的" + "、".join(parts) for (day, org), parts in groups.items())
+            append_factual_paragraphs(paragraphs, [{"text": text + "。", "evidence_refs": [a["ref"] for a in selected]}])
+        else:
+            paragraphs.append("本轮暂无可在正文确认的指标值。")
+        if sum(len(source["rows"]) for source in sources) > len(selected):
+            paragraphs.append("其他已取得的结果可展开数据明细查看。")
         summary, sections = "\n\n".join(paragraphs), []
     elif request.fallback or empty_inquiry:
         # 重写仍失败时只从已授权事实重建；不能拼接草稿残句改变原来的指代和因果。
@@ -1849,7 +1889,9 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         # 无数值的问数由已核验正文解释，覆盖计数留在回执中；部分有值的缺口仍照常披露。
         visible_gaps = [gap for gap in visible_gaps if gap in request.planning_gaps]
     missing_gaps = [gap for gap in dict.fromkeys(visible_gaps) if gap not in visible_body]
-    if missing_gaps:
+    if missing_gaps and compact_fallback:
+        summary = "\n\n".join(filter(None, [summary, "部分指标或查询条件仍待核实。"]))
+    elif missing_gaps:
         summary = "\n\n".join(
             filter(
                 None,

@@ -13,6 +13,7 @@ import {
   type ConversationRecovery,
 } from "../tools/turnContract.js";
 import { hasUnresolvedReportEvidenceError, PARTIAL_ANALYSIS } from "../tools/partialAnalysis.js";
+import { modelFailure } from "../modelFailure.js";
 
 import { createInquiryReportTool, executeInquiryReport } from "./reportTool.js";
 import { MAX_INVESTIGATION_CALLS } from "./limits.js";
@@ -368,7 +369,7 @@ export function inquiryToolAdmission(
     tool === PARTIAL_ANALYSIS &&
     recovery &&
     recovery.toolCallId === `inquiry-recovery-${recovery.operationId}` &&
-    ["model_failure", "action_incomplete"].includes(
+    ["model_failure", "model_timeout", "action_incomplete"].includes(
       (args as { reason?: string } | undefined)?.reason ?? "",
     ) &&
     inquiryRecoveryAvailable(messages, recovery.operationId)
@@ -624,7 +625,8 @@ export function inquiryResponse(
   if (
     (terminalModelFailure || truncated) &&
     inquiryRecoveryAvailable(messages, request.operationId)
-  )
+  ) {
+    const code = terminalModelFailure ? modelFailure(message.errorMessage ?? "").code : undefined;
     return {
       ...message,
       content: [
@@ -632,11 +634,13 @@ export function inquiryResponse(
           type: "toolCall",
           id: `inquiry-recovery-${request.operationId}`,
           name: PARTIAL_ANALYSIS,
-          arguments: { reason: "model_failure" },
+          arguments: { reason: code === "MODEL_FIRST_RESPONSE_TIMEOUT" || code === "MODEL_STREAM_IDLE_EXCEEDED"
+            ? "model_timeout" : "model_failure" },
         },
       ],
       stopReason: "toolUse",
     };
+  }
   if (truncated) {
     // 截断前未选出工具时，丢弃草稿并给原问题一次重新选择工具的机会。
     // 与无证据自由文本共用同一回合的纠正次数，续跑后不会反复重试。

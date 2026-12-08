@@ -131,13 +131,14 @@ export function hasUnresolvedReportEvidenceError(messages: readonly AgentMessage
 }
 const parameters = Type.Object({reason: Type.Union([
   Type.Literal("corrections_exhausted"), Type.Literal("tool_budget"), Type.Literal("action_incomplete"),
-  Type.Literal("model_failure"),
+  Type.Literal("model_failure"), Type.Literal("model_timeout"),
 ])}, {additionalProperties: false});
 const notices = {
   corrections_exhausted: "本轮未能完成分析回答，以下仅列出已核验的数据，暂不作完整分析结论。",
   tool_budget: "本轮分析达到执行次数上限，仅交付已经取得并重新核验的部分数据；原问题尚未完整分析，未完成的主题和补查不作结论。",
   action_incomplete: "本轮未能完成后续分析动作，仅交付已经取得并重新核验的部分数据；原问题尚未完整分析，未完成的主题和补查不作结论。",
   model_failure: "后续模型响应失败，未能完成分析，本轮仅交付已经取得并重新核验的部分数据；原问题尚未完整分析，未完成的主题和文字分析不作结论。",
+  model_timeout: "模型响应超时，后续分析暂未完成。",
 };
 
 /** 缺口必须进入可见正文；已在其他段落呈现的同一条说明不重复追加。 */
@@ -153,6 +154,11 @@ export function markPartialAnalysisReport(details: Record<string, unknown>, reas
   const report = details.report as {summary?: string; sections?: Array<{title: string; text: string}>;
     body_evidence?: Array<{paragraph: number; evidence_refs: string[]}>} | undefined;
   const gaps = [...new Set([notice, ...(details.gaps as string[] ?? [])])];
+  if (reason === "model_timeout") {
+    return {...details, public_answer: [body, notice].filter(Boolean).join("\n\n"),
+      report: {...report, summary: [report?.summary ?? body, notice].filter(Boolean).join("\n\n")},
+      gaps, partial_analysis: true, fallback_reason: reason};
+  }
   const publicAnswer = appendMissingNotices([notice, body].join("\n\n"), gaps);
   const summary = appendMissingNotices([notice, report?.summary ?? body].join("\n\n"), gaps,
     report?.sections?.map(section => `${section.title}\n${section.text}`).join("\n"));
@@ -190,7 +196,9 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
           // 恢复仍核验本轮查询或追问已绑定的范围，不铺开上一轮整个经营报告。
           const gaps = [...inquiryBatchGaps(messages, request.operationId), ...inquirySourceGaps(sources)];
           const details = await request.backend.analysisReport({
-            ...focused, fallback: true, ...(gaps.length ? { planning_gaps: gaps } : {}),
+            ...focused, fallback: true,
+            ...(input.reason === "model_timeout" ? {fallback_summary: true} : {}),
+            ...(gaps.length ? { planning_gaps: gaps } : {}),
           }, {signal: context.abortSignal});
           if (details.kind !== "business_report" || details.status !== "succeeded" || typeof details.public_answer !== "string") throw new Error("INVALID_ANALYSIS_REPORT");
           const partial = markPartialAnalysisReport(details, input.reason);
