@@ -438,7 +438,7 @@ async function changePage(page: number) {
                             :class="getResultColumnAlignClass(column)"
                           >
                             <BaseTooltip :content="getResultValueTooltip(getResultCellValue(row, column), column)">
-                              <span tabindex="0">{{ resultCellValue(row, column) }}</span>
+                              <span tabindex="0" class="block">{{ resultCellValue(row, column) }}</span>
                             </BaseTooltip>
                           </td>
                         </tr>
@@ -453,7 +453,7 @@ async function changePage(page: number) {
                     }}
                   </p>
                   <p class="my-3 text-xs leading-5 text-slate-500">
-                    明细按展示精度截断，不进行单位换算；截断值可悬停或聚焦查看完整原值。
+                    悬停或聚焦任一数值可查看完整原值。
                   </p>
                   <ListPagination
                     v-if="!result.truncated && result.row_count > result.limit"

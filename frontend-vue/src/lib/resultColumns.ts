@@ -57,6 +57,7 @@ const monetaryValueColumns = new Set([
 ])
 
 const numericResultColumns = new Set([...monetaryValueColumns, "rank", "change_rate", "share", "ratio"])
+const detailNumberPattern = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:e([+-]?\d+))?$/i
 
 export function isResultValueColumn(column: string) {
   return monetaryValueColumns.has(normalizeResultColumn(column))
@@ -65,11 +66,11 @@ export function isResultValueColumn(column: string) {
 /** 只截取展示字符串：绝对值 >= 1 保留三位小数，非零小值保留三位有效数字。 */
 function formatDetailNumber(value: unknown) {
   if (typeof value !== "string" && typeof value !== "number") return null
-  const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:e([+-]?\d+))?$/i.exec(String(value).trim())
+  const match = detailNumberPattern.exec(String(value).trim())
   if (!match) return null
   const [, sign = "", whole = "", fraction = "", fractionalOnly = "", power = "0"] = match
   const digits = whole + (fraction || fractionalOnly)
-  if (!/[1-9]/.test(digits)) return { text: "0", truncated: false }
+  if (!/[1-9]/.test(digits)) return "0"
   // 指数只用于定位小数点，不将整个数值转为 Number；极端指数保留原文，避免无界展开。
   const exponent = Number(power)
   if (!Number.isInteger(exponent) || Math.abs(exponent) > 10_000) return null
@@ -81,17 +82,14 @@ function formatDetailNumber(value: unknown) {
   const decimals = point < 0 ? "0".repeat(-point) + digits : digits.slice(point)
   const places = integer === "0" ? decimals.search(/[1-9]/) + 3 : 3
   const kept = decimals.slice(0, places).replace(/0+$/, "")
-  return {
-    text: `${sign}${integer}${kept ? `.${kept}` : ""}`,
-    truncated: /[1-9]/.test(decimals.slice(places)),
-  }
+  return `${sign}${integer}${kept ? `.${kept}` : ""}`
 }
 
 /** SQL 明细不添加千分位；精度与问数明细共用，不修改调用方的原始值。 */
 export function formatRawResultValue(value: unknown, column: string) {
   if (!numericResultColumns.has(normalizeResultColumn(column))) return null
   if (typeof value !== "string" && typeof value !== "number") return null
-  return formatDetailNumber(value)?.text ?? String(value)
+  return formatDetailNumber(value) ?? String(value)
 }
 
 function resultSourceValue(value: unknown, column: string, row: Record<string, unknown>) {
@@ -101,7 +99,7 @@ function resultSourceValue(value: unknown, column: string, row: Record<string, u
     : value
 }
 
-/** 提示与显示值必须取自同一来源；只在丢弃非零小数时提供完整原值。 */
+/** 所有数值都可查看完整原值，保留来源字符串中的精度和尾零。 */
 export function getResultValueTooltip(
   value: unknown,
   column: string,
@@ -109,7 +107,9 @@ export function getResultValueTooltip(
 ) {
   if (!numericResultColumns.has(normalizeResultColumn(column))) return undefined
   const source = resultSourceValue(value, column, row)
-  return formatDetailNumber(source)?.truncated ? `完整原值：${String(source)}` : undefined
+  if (typeof source !== "string" && typeof source !== "number") return undefined
+  const raw = String(source)
+  return detailNumberPattern.test(raw.trim()) ? `完整原值：${raw}` : undefined
 }
 
 /** 按字符串给整数部分加千分位，不经过 Number，避免大数或长小数丢精度；非普通十进制文本原样返回。 */
