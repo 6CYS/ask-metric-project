@@ -1,23 +1,8 @@
 <script setup lang="ts">
-import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import { computed, nextTick, onActivated, onMounted, reactive, ref, watch } from "vue"
-import { useRoute, useRouter } from "vue-router"
+import { useRoute, useRouter, type LocationQuery } from "vue-router"
 import { TabsContent, TabsList, TabsRoot, TabsTrigger } from "reka-ui"
-import {
-  ArrowLeft,
-  ChevronLeft,
-  ChevronRight,
-  LoaderCircle,
-  Pencil,
-  Plus,
-  Power,
-  PowerOff,
-  RefreshCw,
-  Search,
-  Tags,
-  Trash2,
-  X,
-} from "@lucide/vue"
+import { ArrowLeft, LoaderCircle, Pencil, Power, PowerOff, RefreshCw, Trash2 } from "@lucide/vue"
 
 import AppShell from "@/components/AppShell.vue"
 import MetricKnowledgePanel from "@/components/metrics/MetricKnowledgePanel.vue"
@@ -27,39 +12,69 @@ import BaseAlert from "@/components/ui/BaseAlert.vue"
 import BaseBadge from "@/components/ui/BaseBadge.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseModal from "@/components/ui/BaseModal.vue"
-import BaseSelect from "@/components/ui/BaseSelect.vue"
 import ConfirmDialog from "@/components/ui/ConfirmDialog.vue"
 import { useAuth } from "@/composables/useAuth"
 import { useManagementResource } from "@/composables/useManagementResource"
-import { useMetricDirectory } from "@/composables/useMetricDirectory"
+import MetricCatalogDirectory from "@/components/metrics/MetricCatalogDirectory.vue"
+import MetricCatalogText from "@/components/metrics/MetricCatalogText.vue"
+import MetricDerivationsPanel from "@/components/metrics/MetricDerivationsPanel.vue"
+import { baseLabel, catalogKind } from "@/lib/metricCatalog"
 import { createMetric, deleteMetric, listMetrics, updateMetric } from "@/lib/api"
 import type { MetricItem, MetricPayload } from "@/types/api"
-import type { MetricRelationList } from "@/types/metricRelationships"
 
 const route = useRoute()
 const router = useRouter()
 const resource = useManagementResource<MetricItem>(listMetrics)
-const {
-  search,
-  showDisabled,
-  page,
-  pageSize,
-  selectedCode,
-  selectedMetric,
-  previousMetric,
-  filteredItems,
-  totalPages,
-  pageItems,
-  select,
-  inspect,
-  returnToPrevious,
-} = useMetricDirectory(resource.items)
-const directoryScope = computed<"enabled" | "all">({
-  get: () => (showDisabled.value ? "all" : "enabled"),
-  set: (value) => {
-    showDisabled.value = value === "all"
-  },
+type DirectoryHandle = {
+  view: "base" | "all"
+  scope: "enabled" | "all"
+  search: string
+  restoreFocus(): Promise<void>
+}
+const directory = ref<DirectoryHandle | null>(null)
+const directoryFrame = ref<HTMLElement | null>(null)
+const heading = ref<HTMLElement | null>(null)
+const byCode = computed(() => new Map(resource.items.value.map((m) => [m.metric_code, m])))
+const selectedCode = computed(() =>
+  typeof route.query.metric === "string" ? route.query.metric : "",
+)
+const selectedMetric = computed(() => byCode.value.get(selectedCode.value))
+const isBase = computed(() =>
+  Boolean(selectedMetric.value && catalogKind(selectedMetric.value) === "基础指标"),
+)
+const currentLabel = computed(() =>
+  selectedMetric.value
+    ? isBase.value
+      ? baseLabel(selectedMetric.value)
+      : selectedMetric.value.metric_name
+    : "",
+)
+const derivedCode = computed(() =>
+  typeof route.query.derivative === "string" ? route.query.derivative : "",
+)
+const initialFilter = computed(() =>
+  typeof route.query.filter === "string" ? route.query.filter : "",
+)
+const initialDerivationPage = computed(() => {
+  const page = Number(route.query.derivativePage)
+  return Number.isSafeInteger(page) && page > 0 ? page : 1
 })
+const derivatives = computed(() =>
+  isBase.value
+    ? resource.items.value.filter(
+        (m) =>
+          m.source_metric_code === selectedCode.value &&
+          m.metric_code !== selectedCode.value &&
+          (m.enabled || directory.value?.scope === "all" || m.metric_code === derivedCode.value),
+      )
+    : [],
+)
+const history = ref<LocationQuery[]>([])
+const previousMetric = computed(() => {
+  const code = history.value[history.value.length - 1]?.metric
+  return typeof code === "string" ? byCode.value.get(code) : undefined
+})
+let directoryScroll = 0
 const auth = useAuth()
 const canManage = computed(() => auth.user.value?.role_code === "SYSTEM_ADMIN")
 type RefreshablePanel = { refresh(): Promise<unknown> }
@@ -67,25 +82,11 @@ const relationsPanel = ref<RefreshablePanel | null>(null)
 const knowledgePanel = ref<RefreshablePanel | null>(null)
 const relationsBusy = ref(false)
 const knowledgeBusy = ref(false)
-const directoryList = ref<HTMLUListElement | null>(null)
-const activeTab = ref("info")
-const configurationOpen = ref(false)
-const relationshipResult = ref<MetricRelationList | null>(null)
-const configurationIssues = computed(
-  () =>
-    relationshipResult.value?.issues ??
-    (relationshipResult.value?.warnings ?? []).map((message, index) => ({
-      id: `legacy-${index}`,
-      title: "预置关系待核对",
-      message,
-      metric_codes: [],
-    })),
-)
-const metricHasDetails = computed(() => {
-  const metric = selectedMetric.value
-  return Boolean(
-    metric && (metric.synonyms.length || metric.metric_explanation || metric.description),
-  )
+const activeTab = computed(() => {
+  const tab = route.query.section
+  if (tab === "derived" && isBase.value) return tab
+  if ((tab === "relations" || tab === "knowledge") && canManage.value) return tab
+  return "info"
 })
 const routeError = ref("")
 const isDialogOpen = ref(false)
@@ -112,86 +113,85 @@ const workspaceBusy = computed(
     refreshingWorkspace.value,
 )
 
-async function updateMetricRoute(code: string) {
+function detailQuery(code: string, tab = "info", child = "", filter = ""): LocationQuery {
+  const query = { ...route.query }
+  for (const key of ["metric", "section", "derivative", "filter", "derivativePage"])
+    delete query[key]
+  if (code) query.metric = code
+  if (tab !== "info") query.section = tab
+  if (child) query.derivative = child
+  if (filter) query.filter = filter
+  return query
+}
+
+async function navigate(query: LocationQuery, push = false) {
   routeError.value = ""
   try {
-    await router.replace({ path: "/metrics", query: { ...route.query, metric: code } })
+    const target = { path: "/metrics", query }
+    if (push) await router.push(target)
+    else await router.replace(target)
   } catch {
-    routeError.value = "当前指标已选中，但页面地址未更新。请稍后重试。"
+    routeError.value = "未能切换指标页面，请重试。"
   }
 }
 
-async function selectMetric(code: string) {
-  if (workspaceBusy.value || !select(code)) return
-  await revealDirectorySelection()
-  await updateMetricRoute(code)
-}
-
-async function inspectMetric(code: string) {
-  if (workspaceBusy.value || !inspect(code)) return
-  await updateMetricRoute(code)
-}
-
-async function returnToMetric() {
-  if (workspaceBusy.value || !returnToPrevious()) return
-  await updateMetricRoute(selectedCode.value)
-}
-
-async function applyRouteSelection() {
-  if (
-    route.path !== "/metrics" ||
-    resource.isLoading.value ||
-    resource.isBlockingError.value ||
-    workspaceBusy.value
+async function openDirectoryMetric(code: string, child = "", filter = "") {
+  if (workspaceBusy.value || !byCode.value.has(code)) return
+  directoryScroll = directoryFrame.value?.closest("main")?.scrollTop ?? 0
+  history.value = []
+  await navigate(
+    detailQuery(code, child || filter ? "derived" : "info", child, filter),
+    !selectedMetric.value,
   )
-    return
-  const requested = typeof route.query.metric === "string" ? route.query.metric : ""
-  if (requested) {
-    if (selectedCode.value !== requested) {
-      if (!select(requested)) {
-        selectedCode.value = ""
-        routeError.value = "未找到链接中的指标，可能已被删除。请从目录重新选择。"
-        return
-      }
-      await revealDirectorySelection()
-    }
-    routeError.value = ""
+}
+async function inspectMetric(code: string, tab = "relations", returnQuery = { ...route.query }) {
+  if (workspaceBusy.value || !byCode.value.has(code) || code === selectedCode.value) return
+  const visited = history.value.findIndex((q) => q.metric === code)
+  if (visited >= 0) {
+    const [prior] = history.value.splice(visited)
+    if (prior) await navigate(prior)
   } else {
-    routeError.value = ""
-    if (!selectedMetric.value) {
-      const first = filteredItems.value[0]
-      if (first) {
-        select(first.metric_code)
-        await revealDirectorySelection()
-      }
-    }
+    history.value.push(returnQuery)
+    await navigate(detailQuery(code, tab))
   }
 }
-
-watch(
-  [() => route.query.metric, () => route.path, resource.items, workspaceBusy],
-  applyRouteSelection,
-  { flush: "post" },
-)
-
-async function revealDirectorySelection() {
-  await nextTick()
-  const list = directoryList.value
-  if (!list) return
-  const current = list.querySelector<HTMLButtonElement>('[aria-current="true"]')
-  if (!current) {
-    list.scrollTop = 0
+async function inspectDerivation(code: string, filter: string, page: number) {
+  const prior = detailQuery(selectedCode.value, "derived", code, filter)
+  if (page > 1) prior.derivativePage = String(page)
+  await inspectMetric(code, "info", prior)
+}
+async function returnToMetric() {
+  if (workspaceBusy.value) return
+  const prior = history.value.pop()
+  if (prior) await navigate(prior)
+}
+async function returnToDirectory() {
+  if (workspaceBusy.value) return
+  const query = detailQuery("")
+  if (router.options.history.state.back === router.resolve({ path: "/metrics", query }).fullPath) {
+    router.back()
+  } else {
+    await navigate(query)
+  }
+}
+async function changeTab(value: string | number) {
+  if (!workspaceBusy.value && typeof value === "string" && value !== activeTab.value)
+    await navigate(detailQuery(selectedCode.value, value))
+}
+watch(selectedCode, async (code) => {
+  if (!code) {
+    history.value = []
+    if (route.path === "/metrics") {
+      await nextTick()
+      await directory.value?.restoreFocus()
+      directoryFrame.value?.closest("main")?.scrollTo({ top: directoryScroll })
+    }
     return
   }
-  // 目录定位只滚动列表；沿关系浏览时不触发定位。
-  const top = current.offsetTop
-  const bottom = top + current.offsetHeight
-  if (top < list.scrollTop) list.scrollTop = top
-  else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight
-}
-
-watch([search, showDisabled, page], revealDirectorySelection)
-
+  await nextTick()
+  heading.value?.focus({ preventScroll: true })
+  heading.value?.closest("main")?.scrollTo({ top: 0 })
+})
 async function refreshWorkspace() {
   if (workspaceBusy.value) return
   refreshingWorkspace.value = true
@@ -266,7 +266,7 @@ async function submitForm() {
   if (!ok) return
   isDialogOpen.value = false
   editingMetric.value = null
-  if (selectedCode.value !== payload.metric_code) await selectMetric(payload.metric_code)
+  if (selectedCode.value !== payload.metric_code) await openDirectoryMetric(payload.metric_code)
   await relationsPanel.value?.refresh()
 }
 
@@ -301,23 +301,12 @@ async function confirmDelete() {
   const ok = await resource.mutate(() => deleteMetric(metric.metric_code))
   if (!ok) return
   deletingMetric.value = null
-  if (selectedMetric.value?.metric_code === metric.metric_code) return
-  try {
-    const query = { ...route.query }
-    delete query.metric
-    await router.replace({ path: "/metrics", query })
-  } catch {
-    routeError.value = "指标已删除，但页面地址未更新。请从目录重新选择。"
-  }
+  await returnToDirectory()
 }
 
 onMounted(() => resource.load())
 onActivated(async () => {
-  if (resource.isLoading.value || workspaceBusy.value) return
-  await resource.load(true)
-  // 从其他页面打开指标链接时重新定位；本页的关系浏览不经过激活周期。
-  const requested = typeof route.query.metric === "string" ? route.query.metric : ""
-  if (requested && !workspaceBusy.value && select(requested)) await revealDirectorySelection()
+  if (!resource.isLoading.value && !workspaceBusy.value) await resource.load(true)
 })
 </script>
 
@@ -325,14 +314,6 @@ onActivated(async () => {
   <AppShell>
     <PageHeader title="指标管理" description="查找指标，维护它的业务定义、关系和知识。">
       <template #actions>
-        <BaseButton
-          v-if="canManage && configurationIssues.length"
-          variant="ghost"
-          size="sm"
-          :disabled="workspaceBusy"
-          @click="configurationOpen = true"
-          >配置待核对 {{ configurationIssues.length }}</BaseButton
-        >
         <BaseButton
           variant="outline"
           :disabled="workspaceBusy || resource.isLoading.value"
@@ -368,334 +349,225 @@ onActivated(async () => {
       >{{ resource.mutationError.value }}</BaseAlert
     >
 
-    <div class="grid min-w-0 items-start gap-5 min-[1100px]:grid-cols-[18rem_minmax(0,1fr)]">
-      <aside
-        class="min-w-0 overflow-hidden rounded-xl border bg-card min-[1100px]:sticky min-[1100px]:top-5"
-        aria-label="指标目录"
-      >
-        <div class="space-y-3 border-b p-4">
-          <div class="flex items-center justify-between gap-2">
-            <h2 class="sr-only">指标目录</h2>
-            <BaseSelect
-              v-model="directoryScope"
-              :options="[
-                { value: 'enabled', label: '已启用指标' },
-                { value: 'all', label: '全部指标（含停用）' },
-              ]"
-              class="min-h-8! w-44! max-w-full border-transparent! bg-transparent! px-1! hover:bg-muted/50!"
-              :disabled="workspaceBusy"
-              aria-label="指标显示范围"
-            />
-            <BaseButton
-              v-if="canManage"
-              size="sm"
-              variant="ghost"
-              :disabled="
-                workspaceBusy || resource.isLoading.value || resource.isBlockingError.value
-              "
-              @click="openCreateDialog"
-              ><Plus />新增</BaseButton
-            >
-          </div>
-          <label class="relative block">
-            <span class="sr-only">搜索指标</span>
-            <Search
-              class="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground"
-            />
-            <input
-              v-model="search"
-              class="form-control pr-8! pl-9!"
-              placeholder="名称、编号或同义词"
-              :disabled="workspaceBusy || resource.isLoading.value"
-            />
-            <button
-              v-if="search"
-              type="button"
-              class="absolute top-2 right-2 rounded p-0.5 text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
-              :disabled="workspaceBusy"
-              aria-label="清空搜索"
-              @click="search = ''"
-            >
-              <X class="size-4" />
-            </button>
-          </label>
-        </div>
-        <p
-          v-if="resource.isLoading.value"
-          class="flex items-center gap-2 p-5 text-sm text-muted-foreground"
-          role="status"
-        >
-          <LoaderCircle class="size-4 animate-spin" />正在读取指标…
-        </p>
-        <p v-else-if="resource.isBlockingError.value" class="p-5 text-sm text-muted-foreground">
-          请重新读取指标目录。
-        </p>
-        <p v-else-if="!filteredItems.length" class="p-5 text-sm leading-6 text-muted-foreground">
-          {{
-            search
-              ? "未找到匹配指标，请调整关键词或包含已停用指标。"
-              : "暂无指标，可以新增指标或包含已停用指标查看。"
-          }}
-        </p>
-        <ul
-          v-else
-          ref="directoryList"
-          class="relative max-h-[32rem] overflow-y-auto p-2"
-          aria-label="指标搜索结果"
-        >
-          <li v-for="metric in pageItems" :key="metric.metric_code">
-            <BaseTooltip :content="`${metric.metric_name}（${metric.metric_code}）`"
-              ><span
-                class="block w-full rounded-lg focus-visible:outline-2 focus-visible:outline-ring"
-                :tabindex="workspaceBusy ? 0 : undefined"
-                :aria-disabled="workspaceBusy || undefined"
-                :aria-label="metric.metric_name"
-                ><button
-                  type="button"
-                  class="w-full rounded-lg px-3 py-2.5 text-left focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-default"
-                  :class="
-                    selectedCode === metric.metric_code
-                      ? 'bg-accent text-accent-foreground'
-                      : 'hover:bg-muted/50'
-                  "
-                  :disabled="workspaceBusy"
-                  :aria-current="selectedCode === metric.metric_code ? 'true' : undefined"
-                  @click="selectMetric(metric.metric_code)"
-                >
-                  <span class="flex items-start justify-between gap-2"
-                    ><span class="min-w-0 break-words text-sm">{{ metric.metric_name }}</span
-                    ><span
-                      v-if="!metric.enabled"
-                      class="shrink-0 pt-0.5 text-xs text-muted-foreground"
-                      >停用</span
-                    ></span
-                  >
-                </button></span
-              ></BaseTooltip
-            >
-          </li>
-        </ul>
-        <div
-          v-if="!resource.isLoading.value && !resource.isBlockingError.value"
-          class="space-y-2 border-t px-4 py-3"
-        >
-          <p class="text-xs text-muted-foreground" role="status">
-            {{ search ? "匹配 " : "共 " }}{{ filteredItems.length }} 个 · 每页 {{ pageSize }} 个
-          </p>
-          <div class="flex items-center justify-between">
-            <span class="text-xs text-muted-foreground">第 {{ page }} / {{ totalPages }} 页</span>
-            <div class="flex gap-1">
-              <BaseButton
-                size="icon"
-                variant="outline"
-                :disabled="page <= 1 || workspaceBusy"
-                aria-label="上一页指标"
-                @click="page--"
-                ><ChevronLeft
-              /></BaseButton>
-              <BaseButton
-                size="icon"
-                variant="outline"
-                :disabled="page >= totalPages || workspaceBusy"
-                aria-label="下一页指标"
-                @click="page++"
-                ><ChevronRight
-              /></BaseButton>
-            </div>
-          </div>
-        </div>
-      </aside>
-
-      <article
-        v-if="selectedMetric"
-        class="min-w-0 rounded-xl border bg-card p-5"
-        aria-label="当前指标工作区"
-      >
+    <BaseAlert
+      v-if="resource.hasLoaded.value && selectedCode && !selectedMetric"
+      title="未找到链接中的指标"
+    >
+      指标可能已被删除，请从目录重新选择。
+    </BaseAlert>
+    <p
+      v-if="resource.isLoading.value && !resource.hasLoaded.value"
+      class="p-6 text-sm text-muted-foreground"
+      role="status"
+    >
+      正在读取指标目录…
+    </p>
+    <div v-show="!selectedMetric" ref="directoryFrame">
+      <MetricCatalogDirectory
+        v-if="resource.hasLoaded.value"
+        ref="directory"
+        :items="resource.items.value"
+        :can-manage="canManage"
+        :busy="workspaceBusy"
+        @open="openDirectoryMetric"
+        @create="openCreateDialog"
+      />
+    </div>
+    <article
+      v-if="selectedMetric"
+      class="min-w-0 rounded-xl border bg-card p-5"
+      aria-label="当前指标工作区"
+    >
+      <div class="mb-4 flex flex-wrap gap-3 text-muted-foreground">
         <BaseButton
           v-if="previousMetric"
           variant="ghost"
           size="sm"
-          class="mb-3 max-w-full justify-start whitespace-normal text-left text-muted-foreground"
           :disabled="workspaceBusy"
           @click="returnToMetric"
         >
-          <ArrowLeft class="shrink-0" />返回 {{ previousMetric.metric_name }}
-        </BaseButton>
-        <header class="flex flex-wrap items-start justify-between gap-3 pb-5">
-          <div class="min-w-0 flex-1">
-            <h2 class="break-words text-lg font-semibold">{{ selectedMetric.metric_name }}</h2>
-            <div class="mt-2 flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
-              <BaseBadge variant="secondary">{{
-                selectedMetric.enabled ? "已启用" : "已停用"
-              }}</BaseBadge>
-            </div>
-          </div>
-          <BaseButton
-            v-if="canManage"
-            variant="outline"
-            size="sm"
-            :disabled="workspaceBusy"
-            @click="openEditDialog(selectedMetric)"
-            ><Pencil />编辑指标</BaseButton
-          >
-        </header>
-
-        <TabsRoot v-model="activeTab" :unmount-on-hide="false">
-          <TabsList class="mb-5 flex gap-6 border-b" aria-label="指标维护内容">
-            <TabsTrigger class="metric-tab" value="info" :disabled="workspaceBusy"
-              >指标信息</TabsTrigger
-            >
-            <TabsTrigger
-              v-if="canManage"
-              class="metric-tab"
-              value="relations"
-              :disabled="workspaceBusy"
-              >指标关系</TabsTrigger
-            >
-            <TabsTrigger
-              v-if="canManage"
-              class="metric-tab"
-              value="knowledge"
-              :disabled="workspaceBusy"
-              >业务知识</TabsTrigger
-            >
-          </TabsList>
-          <TabsContent
-            value="info"
-            class="space-y-6 outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <dl v-if="metricHasDetails" class="space-y-5 text-sm">
-              <div v-if="selectedMetric.synonyms.length">
-                <dt class="font-medium">同义词</dt>
-                <dd class="mt-2 flex flex-wrap gap-2">
-                  <span
-                    v-for="synonym in selectedMetric.synonyms"
-                    :key="synonym"
-                    class="max-w-full break-words rounded-md bg-muted px-2 py-1"
-                    >{{ synonym }}</span
-                  >
-                </dd>
-              </div>
-              <div v-if="selectedMetric.metric_explanation">
-                <dt class="font-medium">指标说明</dt>
-                <dd class="mt-2 whitespace-pre-wrap break-words leading-7 text-muted-foreground">
-                  {{ selectedMetric.metric_explanation }}
-                </dd>
-              </div>
-              <div v-if="selectedMetric.description">
-                <dt class="font-medium">指标口径</dt>
-                <dd class="mt-2 whitespace-pre-wrap break-words leading-7 text-muted-foreground">
-                  {{ selectedMetric.description }}
-                </dd>
-              </div>
-            </dl>
-            <p v-else class="py-6 text-sm leading-6 text-muted-foreground">
-              尚未补充业务说明、口径和同义词。<template v-if="canManage"
-                >点击“编辑指标”即可维护。</template
-              >
-            </p>
-            <dl class="border-t pt-4 text-xs text-muted-foreground">
-              <dt>指标编号</dt>
-              <dd class="mt-1 break-all select-all">{{ selectedMetric.metric_code }}</dd>
-            </dl>
-            <footer
-              v-if="canManage"
-              class="flex flex-wrap items-center justify-between gap-3 border-t pt-4"
-            >
-              <p class="text-xs text-muted-foreground">
-                {{
-                  selectedMetric.enabled
-                    ? "不再使用的指标可先停用，保留已有定义。"
-                    : "此指标已停用，可重新启用或继续维护。"
-                }}
-              </p>
-              <div class="flex gap-1">
-                <BaseButton
-                  variant="ghost"
-                  size="sm"
-                  :disabled="workspaceBusy"
-                  @click="toggleEnabled(selectedMetric)"
-                >
-                  <LoaderCircle
-                    v-if="togglingMetricCode === selectedCode"
-                    class="animate-spin"
-                  /><PowerOff v-else-if="selectedMetric.enabled" /><Power v-else />{{
-                    selectedMetric.enabled ? "停用" : "启用"
-                  }}
-                </BaseButton>
-                <BaseButton
-                  variant="ghost"
-                  size="sm"
-                  class="text-destructive"
-                  :disabled="workspaceBusy"
-                  @click="openDeleteDialog(selectedMetric)"
-                  ><Trash2 />删除</BaseButton
-                >
-              </div>
-            </footer>
-          </TabsContent>
-          <TabsContent
-            v-if="canManage"
-            value="relations"
-            class="outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <MetricRelationsPanel
-              ref="relationsPanel"
-              :metrics="resource.items.value"
-              :selected-code="selectedCode"
-              @select="inspectMetric"
-              @busy="relationsBusy = $event"
-              @loaded="relationshipResult = $event"
-            />
-          </TabsContent>
-          <TabsContent
-            v-if="canManage"
-            value="knowledge"
-            class="outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <MetricKnowledgePanel
-              ref="knowledgePanel"
-              :metric="selectedMetric"
-              :metrics="resource.items.value"
-              @busy="knowledgeBusy = $event"
-            />
-          </TabsContent>
-        </TabsRoot>
-      </article>
-      <div
-        v-else
-        class="flex min-h-64 flex-col items-center justify-center gap-3 rounded-xl border bg-card p-8 text-center text-sm text-muted-foreground"
-      >
-        <Tags class="size-6" />
-        <p>
+          <ArrowLeft />返回
           {{
-            resource.isLoading.value
-              ? "正在准备指标工作区…"
-              : "从左侧选择一个指标，查看和维护它的资料。"
+            catalogKind(previousMetric) === "基础指标"
+              ? baseLabel(previousMetric)
+              : previousMetric.metric_name
           }}
-        </p>
+        </BaseButton>
+        <BaseButton variant="ghost" size="sm" :disabled="workspaceBusy" @click="returnToDirectory">
+          <ArrowLeft v-if="!previousMetric" />返回{{
+            directory?.view === "all" ? "全部" : "基础"
+          }}指标列表
+        </BaseButton>
       </div>
-    </div>
+      <header class="flex flex-wrap items-start justify-between gap-3 pb-5">
+        <div class="min-w-0 flex-1">
+          <h2 ref="heading" tabindex="-1" class="break-words text-lg font-semibold">
+            {{ currentLabel }}
+          </h2>
+          <div class="mt-2 flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
+            <span class="break-all font-mono text-xs select-all">{{ selectedCode }}</span>
+            <BaseBadge variant="secondary">{{
+              selectedMetric.enabled ? "已启用" : "已停用"
+            }}</BaseBadge>
+          </div>
+        </div>
+        <BaseButton
+          v-if="canManage"
+          variant="outline"
+          size="sm"
+          :disabled="workspaceBusy"
+          @click="openEditDialog(selectedMetric)"
+          ><Pencil />{{ isBase ? "编辑基础指标" : "编辑指标" }}</BaseButton
+        >
+      </header>
 
-    <BaseModal
-      v-model:open="configurationOpen"
-      title="关系配置待核对"
-      description="以下关系需要核对指标关联或定义；其他已配置关系仍可正常查看。"
-      size="lg"
-    >
-      <ul class="divide-y">
-        <li v-for="issue in configurationIssues" :key="issue.id" class="py-3 first:pt-0 last:pb-0">
-          <p class="text-sm font-medium">{{ issue.title }}</p>
-          <p class="mt-1 text-sm leading-6 text-muted-foreground">{{ issue.message }}</p>
-        </li>
-      </ul>
-    </BaseModal>
-
+      <TabsRoot :model-value="activeTab" @update:model-value="changeTab">
+        <TabsList class="mb-5 flex gap-6 border-b" aria-label="指标维护内容">
+          <TabsTrigger class="metric-tab" value="info" :disabled="workspaceBusy"
+            >指标定义</TabsTrigger
+          >
+          <TabsTrigger v-if="isBase" class="metric-tab" value="derived" :disabled="workspaceBusy"
+            >衍生指标
+            <span class="ml-1 rounded bg-muted px-1.5 text-xs">{{
+              derivatives.length
+            }}</span></TabsTrigger
+          >
+          <TabsTrigger
+            v-if="canManage"
+            class="metric-tab"
+            value="relations"
+            :disabled="workspaceBusy"
+            >指标血缘</TabsTrigger
+          >
+          <TabsTrigger
+            v-if="canManage"
+            class="metric-tab"
+            value="knowledge"
+            :disabled="workspaceBusy"
+            >业务知识</TabsTrigger
+          >
+        </TabsList>
+        <TabsContent
+          value="info"
+          class="space-y-6 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <section class="space-y-2 rounded-lg border bg-muted/35 p-4 text-sm">
+            <h3 class="font-semibold">业务口径</h3>
+            <p class="whitespace-pre-wrap break-words leading-7">
+              <MetricCatalogText
+                v-if="selectedMetric.description"
+                :text="selectedMetric.description"
+                :query="directory?.search || ''"
+              /><span v-else class="text-muted-foreground">暂未维护业务口径。</span>
+            </p>
+          </section>
+          <dl
+            v-if="selectedMetric.synonyms.length || selectedMetric.metric_explanation"
+            class="space-y-5 text-sm"
+          >
+            <div v-if="selectedMetric.synonyms.length">
+              <dt class="font-medium">同义词</dt>
+              <dd class="mt-2 flex flex-wrap gap-2">
+                <span
+                  v-for="synonym in selectedMetric.synonyms"
+                  :key="synonym"
+                  class="max-w-full break-words rounded-md bg-muted px-2 py-1"
+                  >{{ synonym }}</span
+                >
+              </dd>
+            </div>
+            <div v-if="selectedMetric.metric_explanation">
+              <dt class="font-medium">指标说明</dt>
+              <dd class="mt-2 whitespace-pre-wrap break-words leading-7 text-muted-foreground">
+                {{ selectedMetric.metric_explanation }}
+              </dd>
+            </div>
+          </dl>
+          <footer
+            v-if="canManage"
+            class="flex flex-wrap items-center justify-between gap-3 border-t pt-4"
+          >
+            <p class="text-xs text-muted-foreground">
+              {{
+                selectedMetric.enabled
+                  ? "不再使用的指标可先停用，保留已有定义。"
+                  : "此指标已停用，可重新启用或继续维护。"
+              }}
+            </p>
+            <div class="flex gap-1">
+              <BaseButton
+                variant="ghost"
+                size="sm"
+                :disabled="workspaceBusy"
+                @click="toggleEnabled(selectedMetric)"
+              >
+                <LoaderCircle
+                  v-if="togglingMetricCode === selectedCode"
+                  class="animate-spin"
+                /><PowerOff v-else-if="selectedMetric.enabled" /><Power v-else />{{
+                  selectedMetric.enabled ? "停用" : "启用"
+                }}
+              </BaseButton>
+              <BaseButton
+                variant="ghost"
+                size="sm"
+                class="text-destructive"
+                :disabled="workspaceBusy"
+                @click="openDeleteDialog(selectedMetric)"
+                ><Trash2 />删除</BaseButton
+              >
+            </div>
+          </footer>
+        </TabsContent>
+        <TabsContent v-if="isBase" value="derived">
+          <MetricDerivationsPanel
+            :key="selectedCode"
+            :items="derivatives"
+            :initial-code="derivedCode"
+            :initial-query="initialFilter"
+            :initial-page="initialDerivationPage"
+            :busy="workspaceBusy"
+            @inspect="inspectDerivation"
+          />
+        </TabsContent>
+        <TabsContent
+          v-if="canManage"
+          value="relations"
+          class="outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <MetricRelationsPanel
+            ref="relationsPanel"
+            :metrics="resource.items.value"
+            :selected-code="selectedCode"
+            @select="inspectMetric($event)"
+            @busy="relationsBusy = $event"
+          />
+        </TabsContent>
+        <TabsContent
+          v-if="canManage"
+          value="knowledge"
+          class="outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <MetricKnowledgePanel
+            ref="knowledgePanel"
+            :metric="selectedMetric"
+            :metrics="resource.items.value"
+            @busy="knowledgeBusy = $event"
+          />
+        </TabsContent>
+      </TabsRoot>
+    </article>
     <BaseModal
       v-model:open="isDialogOpen"
       :busy="resource.isMutating.value"
       size="lg"
-      :title="editingMetric ? '编辑指标' : '新增指标'"
+      :title="
+        editingMetric
+          ? catalogKind(editingMetric) === '基础指标'
+            ? '编辑基础指标'
+            : '编辑指标'
+          : '新增指标'
+      "
       description="维护指标定义和常用叫法。同义词可使用中文或英文逗号分隔。"
     >
       <form id="metric-form" class="grid gap-4" novalidate @submit.prevent="submitForm">
@@ -709,7 +581,7 @@ onActivated(async () => {
           /><span v-if="editingMetric" class="field-help">指标编号不可修改。</span></label
         >
         <label class="form-field"
-          >指标名称<input
+          >正式指标名称<input
             v-model="form.metricName"
             class="form-control"
             placeholder="填写业务使用的指标名称"

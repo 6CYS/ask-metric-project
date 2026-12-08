@@ -1,122 +1,101 @@
 import { describe, expect, it } from "vitest"
 import { createSSRApp, type Component } from "vue"
 import { renderToString } from "vue/server-renderer"
-
 import MetricRelationshipGraph from "../src/components/metrics/MetricRelationshipGraph.vue"
 import type { MetricItem } from "../src/types/api"
 import type { MetricRelation } from "../src/types/metricRelationships"
 
-// ESLint 的 TypeScript 解析器不生成 SFC 类型；组件实现另由 vue-tsc 检查。
-const graph = MetricRelationshipGraph as Component
-
-function metric(code: string): MetricItem {
-  return {
-    metric_code: code,
-    metric_name: `指标${code}`,
-    unit: "元",
-    metric_explanation: "",
-    description: "",
-    synonyms: [],
-    enabled: true,
-  }
-}
-
 function relation(
   parent: string,
   children: string[],
-  kind: MetricRelation["kind"] = "classification",
+  extra: Partial<MetricRelation> = {},
 ): MetricRelation {
   return {
     id: `${parent}-${children.join("-")}`,
     parent,
     children,
-    kind,
-    status: "approved",
-    source: "测试关系",
+    status: "draft",
+    kind: "classification",
+    source: "业务下钻",
     origin: "managed",
     editable: true,
+    ...extra,
   }
 }
+function render(selected: string, relations: MetricRelation[], missing = "", disabled = "") {
+  const codes = new Set([selected, ...relations.flatMap((item) => [item.parent, ...item.children])])
+  const metrics: MetricItem[] = [...codes]
+    .filter((code) => code !== missing)
+    .map((code) => ({
+      metric_code: code,
+      metric_name: `指标${code}`,
+      metric_explanation: "",
+      description: "",
+      synonyms: [],
+      enabled: code !== disabled,
+    }))
+  return renderToString(
+    createSSRApp(MetricRelationshipGraph as Component, { selected, relations, metrics }),
+  )
+}
 
-describe("当前指标的一层关系图谱", () => {
-  it("大扇出只渲染一组相邻节点，并提供翻组入口", async () => {
-    const children = Array.from({ length: 120 }, (_, index) => `CHILD_${index}`)
-    const html = await renderToString(
-      createSSRApp(graph, {
-        selected: "ROOT",
-        metrics: [metric("ROOT"), ...children.map(metric)],
-        relations: children.map((code) => relation("ROOT", [code])),
-        showRetired: false,
-      }),
-    )
-    expect(html).toContain("指标ROOT")
-    expect(html).toContain("指标CHILD_0")
-    expect(html).not.toContain("指标CHILD_119")
-    expect((html.match(/data-metric-node=/g) ?? []).length).toBeLessThanOrEqual(9)
-    expect(html).toContain("下一组下级分类")
-    expect(html).toContain("120")
+describe("指标血缘的直接上下级", () => {
+  it("跨多条维护记录去重，显示本页下级并可按名称编号搜索", async () => {
+    const children = Array.from({ length: 30 }, (_, index) => `CHILD_${index}`)
+    const html = await render("ROOT", [
+      relation("ROOT", children.slice(0, 15)),
+      relation("ROOT", children.slice(15)),
+      relation("ROOT", ["CHILD_0"]),
+    ])
+    expect(html).toContain('aria-label="直接下级"')
+    expect(html).toContain('aria-label="搜索下级名称、编号"')
+    expect(html).toContain('aria-label="下一页"')
+    expect(html).toContain('data-metric-node="CHILD_4"')
+    expect(html).not.toContain('data-metric-node="CHILD_5"')
+    expect(html.match(/data-metric-node=/g)).toHaveLength(6)
+    expect(html).toContain("共 30 条")
   })
-
-  it("只展示直接关系，比例依赖保留分子分母而不展开孙级", async () => {
-    const html = await renderToString(
-      createSSRApp(graph, {
-        selected: "SHARE",
-        metrics: ["SHARE", "PART", "TOTAL", "GRANDCHILD"].map(metric),
-        relations: [
-          relation("SHARE", ["PART", "TOTAL"], "ratio"),
-          relation("PART", ["GRANDCHILD"]),
-        ],
-        showRetired: false,
-      }),
+  it("只展示可绑定的有效下钻边，排除公式、预置投影及停用关系", async () => {
+    const html = await render(
+      "ROOT",
+      [
+        relation("P", ["ROOT"]),
+        relation("ROOT", ["CHILD", "MISSING", "DISABLED"]),
+        relation("ROOT", ["PRESET"], { origin: "topic", editable: false }),
+        relation("ROOT", ["RETIRED"], { status: "retired" }),
+        relation("ROOT", ["SUM"], { kind: "composition" }),
+        relation("RATIO", ["ROOT", "DEN"], { kind: "ratio" }),
+      ],
+      "MISSING",
+      "DISABLED",
     )
-    expect(html).toContain("指标PART")
-    expect(html).toContain("指标TOTAL")
-    expect(html).toContain("分子")
-    expect(html).toContain("分母")
-    expect(html).toContain("分子与分母")
-    expect(html).not.toContain("上级")
-    expect(html).not.toContain("下级")
-    expect(html).not.toContain("指标GRANDCHILD")
+    expect(html.match(/data-metric-node=/g)).toHaveLength(3)
+    for (const code of ["P", "ROOT", "CHILD"]) expect(html).toContain(`data-metric-node="${code}"`)
+    for (const code of ["PRESET", "RETIRED", "SUM", "RATIO", "DEN", "MISSING", "DISABLED"])
+      expect(html).not.toContain(`data-metric-node="${code}"`)
   })
-
-  it.each([
-    { kind: "classification" as const, before: "所属分类", after: "下级分类" },
-    { kind: "composition" as const, before: "所属总量", after: "组成分项" },
-    { kind: "ratio" as const, before: "参与的占比", after: "分子与分母" },
-  ])("$kind 关系用实际业务含义命名两侧", async ({ kind, before, after }) => {
-    const html = await renderToString(
-      createSSRApp(graph, {
-        selected: "ROOT",
-        metrics: ["GROUP", "OTHER", "ROOT", "PART", "TOTAL"].map(metric),
-        relations: [
-          relation("GROUP", ["ROOT", "OTHER"], kind),
-          relation("ROOT", ["PART", "TOTAL"], kind),
-        ],
-        showRetired: false,
-      }),
-    )
-    expect(html).toContain(`aria-label="${before}"`)
-    expect(html).toContain(`aria-label="${after}"`)
+  it("进入中间节点展示唯一上级路径，图区仅绘一跳", async () => {
+    const html = await render("C", [
+      relation("A", ["B"]),
+      relation("B", ["C"]),
+      relation("C", ["D"]),
+      relation("D", ["E"]),
+    ])
+    expect(html).toContain('aria-label="下钻路径"')
+    expect(html).toContain("指标A")
+    expect(html.match(/data-metric-node=/g)).toHaveLength(3)
+    expect(html).not.toContain('data-metric-node="A"')
+    expect(html).not.toContain("指标E")
   })
-
-  it("混合类型仍使用一个图，保留节点的分类和计算角色", async () => {
-    const html = await renderToString(
-      createSSRApp(graph, {
-        selected: "ROOT",
-        metrics: ["GROUP", "OTHER", "ROOT", "PART", "TOTAL"].map(metric),
-        relations: [
-          relation("GROUP", ["OTHER", "ROOT"], "ratio"),
-          relation("ROOT", ["PART"], "classification"),
-          relation("ROOT", ["PART", "TOTAL"], "ratio"),
-        ],
-        showRetired: false,
-      }),
-    )
-    expect((html.match(/aria-label="指标关系图谱"/g) ?? []).length).toBe(1)
-    expect((html.match(/data-metric-node="PART"/g) ?? []).length).toBe(1)
-    expect(html).toContain("当前指标作分母")
-    expect(html).toContain("下级分类 · 分子")
-    expect(html).toContain('aria-label="下级分类 · 分子与分母"')
-    expect(html).not.toContain("下级及公式依赖")
+  it("多个上级展示为并列关系，不能伪造一条祖先路径", async () => {
+    const html = await render("C", [relation("A", ["C"]), relation("B", ["C"])])
+    expect(html).not.toContain('aria-label="下钻路径"')
+    expect(html.match(/data-role="parent"/g)).toHaveLength(2)
+  })
+  it("没有上下级时展示独立指标", async () => {
+    const html = await render("ROOT", [])
+    expect(html.match(/data-metric-node=/g)).toHaveLength(1)
+    expect(html).toContain("暂无已维护的上下级关系。")
+    expect(html).not.toContain("直接下级")
   })
 })

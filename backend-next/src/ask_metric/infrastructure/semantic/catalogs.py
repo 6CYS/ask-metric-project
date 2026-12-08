@@ -47,7 +47,7 @@ class SqlAlchemyMetricCatalogRepository:
     def __init__(self, session: Session) -> None:
         self.session = session
 
-    def _has_source_structure(self) -> bool:
+    def has_source_structure(self) -> bool:
         bind_key = str(self.session.get_bind().url)
         with self._cache_lock:
             if bind_key in self._source_structure_binds:
@@ -78,7 +78,7 @@ class SqlAlchemyMetricCatalogRepository:
                 "base_name": term.base_name, "value_basis": term.value_basis}
 
     def list_disabled(self) -> list[MetricCatalogItem]:
-        source_available = self._has_source_structure()
+        source_available = self.has_source_structure()
         query = (select(MetricTerm).options(defer(MetricTerm.unit))
                  .where(MetricTerm.enabled.is_(False)))
         if source_available:
@@ -89,7 +89,7 @@ class SqlAlchemyMetricCatalogRepository:
                 for term in self.session.execute(query).scalars()]
 
     def list_enabled(self, *, refresh: bool = False) -> list[MetricCatalogItem]:
-        source_available = self._has_source_structure()
+        source_available = self.has_source_structure()
         cache_key = (
             str(self.session.get_bind().url), self._table_version(MetricTerm),
             self._table_version(MetricSynonym), source_available,
@@ -120,7 +120,7 @@ class SqlAlchemyMetricCatalogRepository:
             matches.extend([
                 MetricTerm.metric_name.in_(names), MetricTerm.metric_code.in_(matching_aliases),
             ])
-        source_available = self._has_source_structure()
+        source_available = self.has_source_structure()
         if source_available:
             # 差额回执复核同源的全部当日口径，包括编码和名称都不同的候选。
             sources = select(MetricTerm.source_metric_code).where(

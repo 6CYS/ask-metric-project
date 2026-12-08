@@ -3,7 +3,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field, StringConstraints, field_validator
-from sqlalchemy import delete, func, select
+from sqlalchemy import RowMapping, Select, delete, func, insert, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import load_only
 
@@ -160,39 +160,44 @@ def catalog_overview(
     }
 
 
+def _management_metric_query(uow: SqlAlchemyUnitOfWork) -> Select:
+    query = select(
+        MetricTerm.metric_code, MetricTerm.metric_name, MetricTerm.metric_explanation,
+        MetricTerm.description, MetricTerm.enabled,
+    )
+    if uow.metric_catalog.has_source_structure():
+        query = query.add_columns(
+            MetricTerm.source_metric_code, MetricTerm.base_name, MetricTerm.value_basis,
+        )
+    return query
+
+
+def _metric_response(term: RowMapping, synonyms: list[str]) -> dict[str, object]:
+    return {
+        **term, "unit": None, "synonyms": synonyms,
+        "source_metric_code": term.get("source_metric_code"),
+        "base_name": term.get("base_name"),
+        "value_basis": term.get("value_basis"),
+    }
+
+
 @router.get("/metrics", response_model=MetricCatalogResponse)
 def list_metrics(
     uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)],
 ) -> MetricCatalogResponse:
     with uow:
-        terms = list(
-            uow.session.execute(
-                select(MetricTerm).order_by(MetricTerm.metric_code)
-            ).scalars()
-        )
-        synonym_rows = list(
-            uow.session.execute(
-                select(MetricSynonym)
-                .where(MetricSynonym.enabled.is_(True))
-                .order_by(MetricSynonym.metric_code, MetricSynonym.weight.desc())
-            ).scalars()
-        )
-    aliases: dict[str, list[str]] = {}
-    for row in synonym_rows:
-        aliases.setdefault(row.metric_code, []).append(row.synonym)
+        terms = uow.session.execute(
+            _management_metric_query(uow).order_by(MetricTerm.metric_code)
+        ).mappings().all()
+        aliases: dict[str, list[str]] = {}
+        for code, alias in uow.session.execute(
+            select(MetricSynonym.metric_code, MetricSynonym.synonym)
+            .where(MetricSynonym.enabled.is_(True))
+            .order_by(MetricSynonym.metric_code, MetricSynonym.weight.desc())
+        ):
+            aliases.setdefault(code, []).append(alias)
     return MetricCatalogResponse(
-        items=[
-            {
-                "metric_code": item.metric_code,
-                "metric_name": item.metric_name,
-                "metric_explanation": item.metric_explanation,
-                "description": item.description,
-                "unit": None,
-                "synonyms": aliases.get(item.metric_code, []),
-                "enabled": item.enabled,
-            }
-            for item in terms
-        ]
+        items=[_metric_response(term, aliases.get(term["metric_code"], [])) for term in terms]
     )
 
 
@@ -295,16 +300,12 @@ def _normalized_aliases(values: list[str]) -> list[str]:
     return list(dict.fromkeys(value.strip() for value in values if value.strip()))
 
 
-def _metric_response(term: MetricTerm, synonyms: list[str]) -> dict[str, object]:
-    return {
-        "metric_code": term.metric_code,
-        "metric_name": term.metric_name,
-        "metric_explanation": term.metric_explanation,
-        "description": term.description,
-        "unit": None,
-        "synonyms": synonyms,
-        "enabled": term.enabled,
-    }
+def _commit_metric(uow: SqlAlchemyUnitOfWork, code: str, synonyms: list[str]) -> dict[str, object]:
+    uow.flush()
+    query = _management_metric_query(uow).where(MetricTerm.metric_code == code)
+    result = _metric_response(uow.session.execute(query).mappings().one(), synonyms)
+    uow.commit()
+    return result
 
 
 @router.post("/metrics", status_code=status.HTTP_201_CREATED)
@@ -320,19 +321,17 @@ def create_metric(
             select(MetricTerm.id).where(MetricTerm.metric_code == payload.metric_code)
         ).scalar_one_or_none() is not None:
             raise HTTPException(status_code=409, detail="Metric already exists")
-        term = MetricTerm(
+        # 显式写入维护字段，使尚无来源列的旧目录也能新增手工指标。
+        uow.session.execute(insert(MetricTerm).values(
             metric_code=payload.metric_code,
             metric_name=payload.metric_name,
             metric_explanation=payload.metric_explanation,
             description=payload.description,
             enabled=payload.enabled,
-        )
-        uow.session.add(term)
+        ))
         for value in synonyms:
             uow.session.add(MetricSynonym(metric_code=payload.metric_code, synonym=value))
-        uow.commit()
-        uow.session.refresh(term)
-        return _metric_response(term, synonyms)
+        return _commit_metric(uow, payload.metric_code, synonyms)
 
 
 @router.put("/metrics/{metric_code}")
@@ -357,9 +356,7 @@ def update_metric(
         uow.session.execute(delete(MetricSynonym).where(MetricSynonym.metric_code == metric_code))
         for value in synonyms:
             uow.session.add(MetricSynonym(metric_code=metric_code, synonym=value))
-        uow.commit()
-        uow.session.refresh(term)
-        return _metric_response(term, synonyms)
+        return _commit_metric(uow, metric_code, synonyms)
 
 
 @router.delete("/metrics/{metric_code}", status_code=status.HTTP_204_NO_CONTENT)

@@ -62,5 +62,5 @@ export function useManagementResource<T>(loader: () => Promise<{ items: T[] }>) 
     mutationError.value = ""
   }
 
-  return { items, isLoading, isRefreshing, isMutating, loadError, mutationError, isBlockingError, isRefreshError, load, mutate, clearMutationError }
+  return { items, hasLoaded, isLoading, isRefreshing, isMutating, loadError, mutationError, isBlockingError, isRefreshError, load, mutate, clearMutationError }
 }

@@ -3,16 +3,22 @@
 from decimal import Decimal
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
+from ask_metric.api.dependencies import require_actor
+from ask_metric.api.routes import catalogs
 from ask_metric.application.metric_semantics import MetricSemantics
+from ask_metric.application.requests import ActorContext
 from ask_metric.application.result_enrichment import CatalogResultEnricher
 from ask_metric.application.result_processing import process_query_result
 from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.query_execution import QueryExecutionPlan
 from ask_metric.domain.value_presentation import display_number
 from ask_metric.infrastructure.db.models import MetricSynonym, MetricTerm
+from ask_metric.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 from ask_metric.infrastructure.semantic.catalogs import SqlAlchemyMetricCatalogRepository
 
 
@@ -279,3 +285,53 @@ def test_matching_reloads_same_second_changes_and_disabled_candidates(catalog_da
         assert SqlAlchemyMetricCatalogRepository(session).list_enabled_matching(
             codes={"a"}, names={"new-alias"},
         ) == []
+
+def test_management_api_preserves_source_fields_in_list_and_writes(catalog_database):
+    engine, source_columns = catalog_database
+    sessions = sessionmaker(engine)
+    app = FastAPI()
+    app.include_router(catalogs.router)
+    app.dependency_overrides[catalogs.get_uow] = lambda: SqlAlchemyUnitOfWork(sessions)
+    app.dependency_overrides[require_actor] = lambda: ActorContext(
+        subject="catalog-admin", role_code="SYSTEM_ADMIN",
+        trust_level="authenticated", authentication_method="test",
+    )
+    route = "/api/v1/catalog/metrics"
+    expected = {"source_metric_code": None, "base_name": None, "value_basis": None}
+    structured = ({"source_metric_code": "source-a", "base_name": "甲指标", "value_basis": "余额"}
+                  if source_columns else expected)
+
+    selects = []
+
+    def record(_conn, _cursor, statement, _params, _context, _many):
+        if statement.lower().startswith("select"):
+            selects.append(statement)
+
+    with TestClient(app) as client:
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            rows = client.get(route).json()["items"]
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+        assert len(selects) == 2
+        assert [row["metric_code"] for row in rows] == ["a", "b", "disabled"]
+        assert sorted(rows[0]["synonyms"]) == ["a-alias", "b-alias", "c-alias", "c-alias"]
+        assert rows[0]["synonyms"][0] == "c-alias"
+        assert rows[0]["description"] == "人工维护口径"
+        assert rows[2]["enabled"] is False
+        assert {key: rows[0][key] for key in expected} == structured
+        assert {key: rows[1][key] for key in expected} == expected
+        created = client.post(route, json={"metric_code": "m", "metric_name": "手工指标"})
+        assert created.status_code == 201
+        assert {key: created.json()[key] for key in expected} == expected
+        updated = client.put(route + "/a", json={
+            "metric_code": "a", "metric_name": "甲余额", "description": "新口径",
+            "synonyms": ["甲别名"], "enabled": False,
+        })
+        assert updated.status_code == 200
+        item = updated.json()
+        assert {key: item[key] for key in expected} == structured
+        assert item["description"] == "新口径"
+        assert item["synonyms"] == ["甲别名"]
+        assert item["enabled"] is False
+        assert client.get(route).json()["items"][0] == item

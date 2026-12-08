@@ -1,9 +1,15 @@
 <script setup lang="ts">
-import BaseTooltip from "@/components/ui/BaseTooltip.vue"
-import { computed, ref, watch } from "vue"
-import { ChevronLeft, ChevronRight } from "@lucide/vue"
+import { computed, onBeforeUnmount, onMounted, ref, shallowReactive, watch } from "vue"
+import {
+  ChartNoAxesColumnIncreasing,
+  ChevronLeft,
+  ChevronRight,
+  GitBranch,
+  Search,
+} from "@lucide/vue"
+import ListPagination from "@/components/ListPagination.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
-import { metricNeighborhood } from "@/lib/metricRelationships"
+import { baseLabel, catalogKind } from "@/lib/metricCatalog"
 import type { MetricItem } from "@/types/api"
 import type { MetricRelation } from "@/types/metricRelationships"
 
@@ -11,204 +17,496 @@ const props = defineProps<{
   selected: string
   metrics: MetricItem[]
   relations: MetricRelation[]
-  showRetired: boolean
 }>()
-defineEmits<{ select: [code: string] }>()
-const groupSize = 4
-const parentPage = ref(1)
-const childPage = ref(1)
-const byCode = computed(() => new Map(props.metrics.map((metric) => [metric.metric_code, metric])))
-const neighborhood = computed(() =>
-  metricNeighborhood(props.selected, props.relations, props.showRetired),
-)
-const relationDirections = {
-  classification: { parent: "所属分类", child: "下级分类" },
-  composition: { parent: "所属总量", child: "组成分项" },
-  ratio: { parent: "参与的占比", child: "分子与分母" },
+const emit = defineEmits<{ select: [code: string] }>()
+const pageSize = 5
+interface GraphView {
+  search: string
+  parentPage: number
+  childPage: number
 }
-
-function columnLabel(side: "parent" | "child") {
-  const kinds = new Set(
-    neighborhood.value.relations
-      .filter((relation) => (relation.parent === props.selected) === (side === "child"))
-      .map((relation) => relation.kind),
-  )
-  return [...kinds].map((kind) => relationDirections[kind][side]).join(" · ") || "相关指标"
-}
-
-const columns = computed(() =>
-  [
-    {
-      key: "parent",
-      label: columnLabel("parent"),
-      items: neighborhood.value.parents,
-      page: parentPage.value,
-    },
-    {
-      key: "child",
-      label: columnLabel("child"),
-      items: neighborhood.value.children,
-      page: childPage.value,
-    },
-  ].map((column) => ({
-    ...column,
-    pages: Math.max(1, Math.ceil(column.items.length / groupSize)),
-    visible: column.items.slice((column.page - 1) * groupSize, column.page * groupSize),
-  })),
+// 缓存在当前详情内；沿上级、路径或页内返回时恢复这一指标的筛选和翻页。
+const views = shallowReactive(new Map<string, GraphView>())
+const view = computed(
+  () => views.get(props.selected) ?? { search: "", parentPage: 1, childPage: 1 },
 )
-const name = (code: string) => byCode.value.get(code)?.metric_name || code
-
-function changePage(key: string, page: number) {
-  if (key === "parent") parentPage.value = page
-  else childPage.value = page
+function updateView(change: Partial<GraphView>) {
+  views.set(props.selected, { ...view.value, ...change })
 }
-
-watch(
-  () => props.selected,
-  () => {
-    parentPage.value = 1
-    childPage.value = 1
-  },
-)
-watch(neighborhood, ({ parents, children }) => {
-  parentPage.value = Math.min(parentPage.value, Math.max(1, Math.ceil(parents.length / groupSize)))
-  childPage.value = Math.min(childPage.value, Math.max(1, Math.ceil(children.length / groupSize)))
+const search = computed({
+  get: () => view.value.search,
+  set: (value: string) => updateView({ search: value, childPage: 1 }),
 })
+const byCode = computed(() => new Map(props.metrics.map((metric) => [metric.metric_code, metric])))
+function name(code: string) {
+  const metric = byCode.value.get(code)
+  return metric && catalogKind(metric) === "基础指标"
+    ? baseLabel(metric)
+    : metric?.metric_name || code
+}
+
+const hierarchy = computed(() => {
+  const parents = new Map<string, Set<string>>()
+  const children = new Map<string, Set<string>>()
+  function add(map: Map<string, Set<string>>, source: string, target: string) {
+    const group = map.get(source) ?? new Set<string>()
+    group.add(target)
+    map.set(source, group)
+  }
+  // 业务下钻来自当前版本中维护的分类关系。预置主题投影和计算依赖单独保留在维护清单。
+  for (const relation of props.relations) {
+    if (
+      relation.origin !== "managed" ||
+      relation.kind !== "classification" ||
+      relation.status === "retired" ||
+      !byCode.value.get(relation.parent)?.enabled
+    )
+      continue
+    for (const child of relation.children) {
+      if (child === relation.parent || !byCode.value.get(child)?.enabled) continue
+      add(parents, child, relation.parent)
+      add(children, relation.parent, child)
+    }
+  }
+  return { parents, children }
+})
+const parents = computed(() => [...(hierarchy.value.parents.get(props.selected) ?? [])])
+const children = computed(() => [...(hierarchy.value.children.get(props.selected) ?? [])])
+const path = computed(() => {
+  const codes = [props.selected]
+  const seen = new Set(codes)
+  // 多个上级没有唯一业务路径，从最近一个有分歧的节点开始展示，避免虚构祖先。
+  let group = hierarchy.value.parents.get(props.selected)
+  while (group?.size === 1) {
+    const [parent] = group
+    if (!parent || seen.has(parent)) break
+    codes.unshift(parent)
+    seen.add(parent)
+    group = hierarchy.value.parents.get(parent)
+  }
+  return codes
+})
+const filteredChildren = computed(() => {
+  const query = search.value.trim().toLocaleLowerCase()
+  return query
+    ? children.value.filter((code) => `${name(code)} ${code}`.toLocaleLowerCase().includes(query))
+    : children.value
+})
+const parentPages = computed(() => Math.max(1, Math.ceil(parents.value.length / pageSize)))
+const childPages = computed(() => Math.max(1, Math.ceil(filteredChildren.value.length / pageSize)))
+const parentPage = computed({
+  get: () => Math.min(view.value.parentPage, parentPages.value),
+  set: (value: number) => updateView({ parentPage: value }),
+})
+const childPage = computed({
+  get: () => Math.min(view.value.childPage, childPages.value),
+  set: (value: number) => updateView({ childPage: value }),
+})
+const columns = computed(() => {
+  const groups: {
+    role: "parent" | "current" | "child"
+    label: string
+    codes: string[]
+    count?: number
+  }[] = []
+  if (parents.value.length)
+    groups.push({
+      role: "parent",
+      label: "直接上级",
+      codes: parents.value.slice((parentPage.value - 1) * pageSize, parentPage.value * pageSize),
+      count: parents.value.length,
+    })
+  groups.push({ role: "current", label: "当前指标", codes: [props.selected] })
+  if (children.value.length)
+    groups.push({
+      role: "child",
+      label: "直接下级",
+      codes: filteredChildren.value.slice(
+        (childPage.value - 1) * pageSize,
+        childPage.value * pageSize,
+      ),
+      count: children.value.length,
+    })
+  return groups
+})
+const board = ref<HTMLElement | null>(null)
+const wires = ref<{ from: string; to: string; d: string }[]>([])
+let observer: ResizeObserver | undefined
+function draw() {
+  const surface = board.value
+  const current = surface?.querySelector<HTMLElement>('[data-role="current"]')
+  if (!surface || !current) return
+  const origin = surface.getBoundingClientRect()
+  const edges = []
+  for (const element of surface.querySelectorAll<HTMLElement>("button[data-metric-node]")) {
+    const [from, to] = element.dataset.role === "parent" ? [element, current] : [current, element]
+    const source = from.getBoundingClientRect()
+    const target = to.getBoundingClientRect()
+    const startX = source.right - origin.left
+    const startY = source.top + source.height / 2 - origin.top
+    const endX = target.left - origin.left
+    const endY = target.top + target.height / 2 - origin.top
+    const midpoint = (startX + endX) / 2
+    const radius = Math.min(13, Math.abs(endY - startY) / 2, (endX - startX) / 3)
+    const turn = Math.sign(endY - startY) * radius
+    const d =
+      radius < 0.5
+        ? `M${startX} ${startY} L${endX} ${endY}`
+        : [
+            `M${startX} ${startY} H${midpoint - radius}`,
+            `Q${midpoint} ${startY} ${midpoint} ${startY + turn}`,
+            `V${endY - turn} Q${midpoint} ${endY} ${midpoint + radius} ${endY}`,
+            `H${endX}`,
+          ].join(" ")
+    edges.push({ from: from.dataset.metricNode ?? "", to: to.dataset.metricNode ?? "", d })
+  }
+  wires.value = edges
+}
+function observeNodes() {
+  observer?.disconnect()
+  if (!board.value) return
+  observer?.observe(board.value)
+  board.value.querySelectorAll("[data-metric-node]").forEach((node) => observer?.observe(node))
+  draw()
+}
+onMounted(() => {
+  observer = new ResizeObserver(draw)
+  observeNodes()
+})
+watch(columns, observeNodes, { flush: "post" })
+onBeforeUnmount(() => observer?.disconnect())
 </script>
 
 <template>
-  <div
-    class="relationship-graph grid min-w-0 grid-cols-[minmax(0,1fr)_var(--connection-width)_minmax(0,1.1fr)_var(--connection-width)_minmax(0,1fr)] items-center gap-y-2 rounded-lg bg-muted/30 px-4 py-5"
-    aria-label="指标关系图谱"
+  <nav
+    v-if="path.length > 2"
+    class="flex flex-wrap items-center gap-x-3 gap-y-1 pb-2 text-xs text-muted-foreground"
+    aria-label="下钻路径"
   >
-    <template v-for="column in columns" :key="column.key">
-      <p
-        class="row-start-1 text-center text-xs text-muted-foreground"
-        :class="column.key === 'parent' ? 'col-start-1' : 'col-start-5'"
-      >
-        {{ column.label }}
-        <span v-if="column.items.length" class="ml-1 tabular-nums">{{ column.items.length }}</span>
-      </p>
-      <ul
-        v-if="column.items.length"
-        class="row-start-2 min-w-0"
-        :class="
-          column.key === 'parent' ? 'graph-parents col-start-1' : 'graph-children col-start-5'
-        "
-        :aria-label="column.label"
-      >
-        <li v-for="node in column.visible" :key="node.code" class="graph-neighbor relative py-1.5">
-          <BaseTooltip :content="`${name(node.code)} · ${node.code}`"
-            ><button
-              type="button"
-              :data-metric-node="node.code"
-              class="relative grid min-h-20 w-full min-w-0 content-center gap-2 rounded-lg border bg-card px-3 py-3 text-center transition-colors hover:border-foreground/30 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-              @click="$emit('select', node.code)"
+    <span>下钻路径</span>
+    <ol class="flex flex-wrap items-center gap-1.5">
+      <li v-for="(code, index) in path" :key="code" class="flex items-center gap-1.5">
+        <ChevronRight v-if="index" class="size-3.5" aria-hidden="true" />
+        <span v-if="code === selected" aria-current="page" class="font-medium text-foreground">{{
+          name(code)
+        }}</span>
+        <button
+          v-else
+          type="button"
+          class="cursor-pointer rounded-sm text-blue-700 hover:underline focus-visible:outline-2"
+          @click="emit('select', code)"
+        >
+          {{ name(code) }}
+        </button>
+      </li>
+    </ol>
+  </nav>
+  <section
+    class="lineage-plot min-w-0 overflow-hidden rounded-xl border"
+    aria-label="指标下钻关系图"
+  >
+    <header class="flex flex-wrap items-center justify-between gap-3 border-b bg-card px-5 py-3">
+      <h3 class="flex items-center gap-2 text-sm font-semibold">
+        <GitBranch class="size-4 text-slate-500" />下钻关系图
+      </h3>
+      <label v-if="children.length > pageSize" class="relative w-60 max-w-full">
+        <Search
+          class="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground"
+        />
+        <input
+          v-model="search"
+          type="search"
+          aria-label="搜索下级名称、编号"
+          placeholder="搜索下级名称、编号"
+          class="form-control h-8! pl-8! text-xs!"
+        />
+      </label>
+    </header>
+    <div class="lineage-scroll">
+      <div ref="board" class="lineage-board" :data-columns="columns.length">
+        <div
+          class="lineage-groups"
+          :style="{ gridTemplateColumns: `repeat(${columns.length}, minmax(0, 1fr))` }"
+        >
+          <p v-for="column in columns" :key="`heading-${column.role}`" class="lineage-heading">
+            {{ column.label }}
+            <span v-if="column.count !== undefined" class="lineage-count"
+              ><template v-if="column.role === 'child' && search.trim()"
+                >{{ filteredChildren.length }} / </template
+              >{{ column.count }}</span
             >
-              <span class="line-clamp-2 break-words text-sm leading-5">{{ name(node.code) }}</span>
-              <span class="text-xs text-muted-foreground">{{ node.labels.join(" · ") }}</span>
-            </button></BaseTooltip
+          </p>
+          <div
+            v-for="column in columns"
+            :key="column.role"
+            class="lineage-column"
+            role="group"
+            :aria-label="column.label"
           >
-        </li>
-      </ul>
-      <p
-        v-else
-        class="row-start-2 py-5 text-center text-xs text-muted-foreground"
-        :class="column.key === 'parent' ? 'col-start-1' : 'col-start-5'"
-      >
-        暂无关联指标
-      </p>
-      <div
-        v-if="column.pages > 1"
-        class="row-start-3 flex flex-wrap items-center justify-center gap-1 text-xs text-muted-foreground"
-        :class="column.key === 'parent' ? 'col-start-1' : 'col-start-5'"
-      >
-        <BaseButton
-          size="icon"
-          variant="ghost"
-          class="size-7"
-          :disabled="column.page <= 1"
-          :aria-label="`上一组${column.label}`"
-          @click="changePage(column.key, column.page - 1)"
-          ><ChevronLeft
-        /></BaseButton>
-        <span>{{ column.page }} / {{ column.pages }} · 共 {{ column.items.length }}</span>
-        <BaseButton
-          size="icon"
-          variant="ghost"
-          class="size-7"
-          :disabled="column.page >= column.pages"
-          :aria-label="`下一组${column.label}`"
-          @click="changePage(column.key, column.page + 1)"
-          ><ChevronRight
-        /></BaseButton>
+            <template v-for="code in column.codes" :key="code">
+              <div
+                v-if="column.role === 'current'"
+                class="lineage-node lineage-current"
+                data-role="current"
+                :data-metric-node="code"
+                :class="{ 'has-parent': parents.length, 'has-child': filteredChildren.length }"
+                aria-current="true"
+              >
+                <ChartNoAxesColumnIncreasing class="lineage-icon" aria-hidden="true" />
+                <div class="lineage-copy">
+                  <strong>{{ name(code) }}</strong
+                  ><span>{{ code }}</span>
+                </div>
+              </div>
+              <button
+                v-else
+                type="button"
+                class="lineage-node lineage-link"
+                :data-role="column.role"
+                :data-metric-node="code"
+                :aria-label="`查看${column.label}指标：${name(code)}（${code}）`"
+                @click="emit('select', code)"
+              >
+                <span class="lineage-copy"
+                  ><strong>{{ name(code) }}</strong
+                  ><span>{{ code }}</span></span
+                >
+                <ChevronRight class="size-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+              </button>
+            </template>
+            <p v-if="!column.codes.length" class="text-center text-sm text-muted-foreground">
+              没有匹配的下级指标
+            </p>
+          </div>
+        </div>
+        <svg class="lineage-edges" aria-hidden="true" focusable="false">
+          <path
+            v-for="edge in wires"
+            :key="`${edge.from}:${edge.to}`"
+            :data-from="edge.from"
+            :data-to="edge.to"
+            :d="edge.d"
+          />
+        </svg>
       </div>
-    </template>
-    <div
-      v-if="neighborhood.parents.length"
-      class="col-start-2 row-start-2 h-px w-1/2 justify-self-end bg-foreground/20"
-      aria-hidden="true"
-    />
-    <BaseTooltip :content="`${name(selected)} · ${selected}`"
-      ><div
-        tabindex="0"
-        :data-metric-node="selected"
-        class="col-start-3 row-start-2 grid min-h-24 min-w-0 content-center gap-2 rounded-lg border border-foreground/25 bg-accent px-3 py-4 text-center"
-      >
-        <span class="text-xs text-muted-foreground">当前指标</span>
-        <span class="break-words text-sm font-medium">{{ name(selected) }}</span>
-      </div></BaseTooltip
+    </div>
+    <p
+      v-if="columns.length === 1"
+      class="border-t px-4 py-2 text-center text-sm text-muted-foreground"
     >
+      暂无已维护的上下级关系。
+    </p>
     <div
-      v-if="neighborhood.children.length"
-      class="col-start-4 row-start-2 h-px w-1/2 bg-foreground/20"
-      aria-hidden="true"
+      v-if="parentPages > 1"
+      aria-label="直接上级分页"
+      class="flex items-center justify-end gap-2 border-t px-3 py-2 text-xs"
+    >
+      <span>直接上级 · 第 {{ parentPage }} / {{ parentPages }} 页</span>
+      <BaseButton
+        size="icon"
+        variant="outline"
+        aria-label="上一页上级"
+        :disabled="parentPage === 1"
+        @click="parentPage--"
+        ><ChevronLeft
+      /></BaseButton>
+      <BaseButton
+        size="icon"
+        variant="outline"
+        aria-label="下一页上级"
+        :disabled="parentPage === parentPages"
+        @click="parentPage++"
+        ><ChevronRight
+      /></BaseButton>
+    </div>
+    <ListPagination
+      v-if="childPages > 1"
+      aria-label="直接下级分页"
+      :page="childPage"
+      :page-size="pageSize"
+      :total-items="filteredChildren.length"
+      :total-pages="childPages"
+      @change="childPage = $event"
     />
-  </div>
+  </section>
 </template>
 
 <style scoped>
-.relationship-graph {
-  --connection-width: 2rem;
-  --branch-width: calc(var(--connection-width) / 2);
+.lineage-plot {
+  --wire: #829dd9;
+  border-color: #dce3ed;
 }
-
-/* 连线随节点实际高度伸展，首尾止于节点中心，避免长名称换行后错位。 */
-.graph-neighbor::before,
-.graph-neighbor::after {
+.lineage-scroll {
+  overflow: auto;
+  background: radial-gradient(#d8e1f0 0.8px, transparent 1px) 8px 8px / 16px 16px #f8fafd;
+}
+.lineage-board {
+  position: relative;
+  display: grid;
+  align-items: center;
+  min-height: 245px;
+  padding: 31px clamp(21px, 4.4%, 62px) 35px;
+}
+.lineage-board[data-columns="3"] {
+  min-width: 600px;
+}
+.lineage-board[data-columns="1"] {
+  min-height: 165px;
+}
+.lineage-groups {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  align-items: center;
+  width: 100%;
+  max-width: 705px;
+  margin: auto;
+  gap: 15px clamp(52px, 10%, 132px);
+}
+.lineage-board[data-columns="3"] .lineage-groups {
+  max-width: 1050px;
+  column-gap: clamp(38px, 6%, 100px);
+}
+.lineage-board[data-columns="1"] .lineage-groups {
+  max-width: 290px;
+}
+.lineage-heading {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: #546379;
+  font-size: 12px;
+  font-weight: 600;
+}
+.lineage-count {
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: #e9eef6;
+  color: #485b79;
+  font-size: 11px;
+  line-height: 17px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.lineage-column {
+  display: grid;
+  align-content: center;
+  gap: 15px;
+  min-width: 0;
+}
+.lineage-node {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  min-height: 65px;
+  padding: 13px 15px;
+  text-align: left;
+  border: 1px solid #ccd6e4;
+  border-radius: 9px;
+  background: #fff;
+  box-shadow: 0 2px 4px #1f33540a;
+}
+.lineage-copy {
+  display: grid;
+  flex: 1;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.lineage-copy strong {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #24354a;
+}
+.lineage-copy > span {
+  font:
+    11px/1.4 var(--font-mono),
+    monospace;
+  color: #5a6980;
+}
+.lineage-current {
+  min-height: 82px;
+  border: 1.5px solid #6e8fda;
+  background: #f1f5ff;
+  box-shadow:
+    0 0 0 3px #e5ecfc,
+    0 3px 6px #294b8010;
+}
+.lineage-current strong {
+  color: #223e7e;
+  font-size: 17px;
+}
+.lineage-current .lineage-copy > span {
+  color: #4c6090;
+}
+.lineage-icon {
+  width: 33px;
+  height: 33px;
+  padding: 7px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  background: #385eb9;
+  color: #fff;
+}
+.lineage-link {
+  cursor: pointer;
+}
+.lineage-link:hover,
+.lineage-link:focus-visible {
+  background: #f4f7ff;
+  border-color: #7393da;
+}
+.lineage-link:focus-visible {
+  outline: 2px solid #385fb6;
+  outline-offset: 3px;
+}
+.lineage-node::before,
+.lineage-node::after {
   position: absolute;
-  pointer-events: none;
+  top: 50%;
+  width: 8px;
+  height: 8px;
+  transform: translate(-50%, -50%);
+  border: 1px solid var(--wire);
+  border-radius: 50%;
+  background: white;
+}
+.lineage-link[data-role="child"]::before,
+.lineage-current.has-parent::before {
   content: "";
-  border-color: color-mix(in srgb, var(--foreground) 20%, transparent);
+  left: 0;
 }
-
-.graph-neighbor::before {
-  top: 50%;
-  width: var(--branch-width);
-  border-top-width: 1px;
+.lineage-link[data-role="parent"]::after,
+.lineage-current.has-child::after {
+  content: "";
+  left: 100%;
 }
-
-.graph-neighbor::after {
-  top: 0;
-  bottom: 0;
-  border-left-width: 1px;
+.lineage-edges {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
 }
-
-.graph-parents .graph-neighbor::before,
-.graph-parents .graph-neighbor::after {
-  right: calc(-1 * var(--branch-width));
+.lineage-edges path {
+  fill: none;
+  stroke: var(--wire);
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+  stroke-linecap: round;
 }
-
-.graph-children .graph-neighbor::before,
-.graph-children .graph-neighbor::after {
-  left: calc(-1 * var(--branch-width));
-}
-
-.graph-neighbor:first-child::after {
-  top: 50%;
-}
-
-.graph-neighbor:last-child::after {
-  bottom: 50%;
+@media (max-width: 1180px) {
+  .lineage-board[data-columns="3"] .lineage-icon {
+    display: none;
+  }
+  .lineage-board[data-columns="3"] .lineage-node {
+    padding: 11px 12px;
+    gap: 6px;
+  }
 }
 </style>

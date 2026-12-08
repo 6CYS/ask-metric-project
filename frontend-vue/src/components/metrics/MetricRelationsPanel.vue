@@ -9,7 +9,7 @@ import {
   ref,
   watch,
 } from "vue"
-import { GitFork, LoaderCircle, Pencil, Plus, RefreshCw, Trash2 } from "@lucide/vue"
+import { ChevronRight, LoaderCircle, Pencil, Plus, RefreshCw, Trash2 } from "@lucide/vue"
 import ListPagination from "@/components/ListPagination.vue"
 import MetricRelationEditor from "@/components/metrics/MetricRelationEditor.vue"
 import MetricRelationshipGraph from "@/components/metrics/MetricRelationshipGraph.vue"
@@ -21,11 +21,11 @@ import BaseModal from "@/components/ui/BaseModal.vue"
 import BaseSwitch from "@/components/ui/BaseSwitch.vue"
 import { ApiError, deleteMetricRelationship, listMetricRelationships } from "@/lib/api"
 import { metricNeighborhood, relationLabels } from "@/lib/metricRelationships"
+import { baseLabel, catalogKind } from "@/lib/metricCatalog"
 import type { MetricItem } from "@/types/api"
 import type {
   MetricRelation,
   MetricRelationList,
-  MetricRelationshipIssue,
   MetricRelationWriteResult,
 } from "@/types/metricRelationships"
 
@@ -37,11 +37,10 @@ const emit = defineEmits<{
 }>()
 const items = ref<MetricRelation[]>([])
 const revision = ref("")
-const issues = ref<MetricRelationshipIssue[]>([])
 const loading = ref(false)
 const error = ref("")
 const showRetired = ref(false)
-const showGraph = ref(true)
+const maintenanceOpen = ref(false)
 const editing = ref<MetricRelation | null>(null)
 const editorOpen = ref(false)
 const editorBusy = ref(false)
@@ -70,22 +69,17 @@ const pages = computed(() => Math.max(1, Math.ceil(neighborhood.value.relations.
 const visibleRelations = computed(() =>
   neighborhood.value.relations.slice((page.value - 1) * pageSize, page.value * pageSize),
 )
-const selectedIssues = computed(() =>
-  issues.value.filter((issue) => issue.metric_codes.includes(props.selectedCode)),
-)
 const busy = computed(
   () => editorOpen.value || editorBusy.value || Boolean(deleting.value) || deletingBusy.value,
 )
-const name = (code: string) => byCode.value.get(code)?.metric_name || code
-function members(item: MetricRelation) {
-  if (item.kind === "ratio")
-    return `占比计算：${name(item.children[0] ?? "")} ÷ ${name(item.children[1] ?? "")} × 100%`
-  const label = item.kind === "composition" ? "组成分项" : "分类包含"
-  return `${label}：${item.children.map(name).join("、")}`
+function name(code: string) {
+  const metric = byCode.value.get(code)
+  return metric && catalogKind(metric) === "基础指标"
+    ? baseLabel(metric)
+    : metric?.metric_name || code
 }
-
 function choose(code: string) {
-  if (!busy.value) emit("select", code)
+  if (!busy.value && code !== props.selectedCode && byCode.value.has(code)) emit("select", code)
 }
 async function refresh() {
   if (!active || busy.value) return
@@ -97,7 +91,6 @@ async function refresh() {
     if (sequence !== loadSequence) return
     items.value = result.items
     revision.value = result.revision
-    issues.value = result.issues ?? []
     emit("loaded", result)
   } catch (cause) {
     if (sequence === loadSequence)
@@ -121,11 +114,20 @@ function confirmDelete(item: MetricRelation) {
 async function saved(result: MetricRelationWriteResult) {
   ++loadSequence
   loading.value = false
-  items.value = [...items.value.filter((item) => item.id !== result.item.id), result.item]
+  const { item } = result
+  const index = items.value.findIndex((entry) => entry.id === item.id)
+  if (index === -1) items.value.push(item)
+  else items.value.splice(index, 1, item)
   revision.value = result.revision
-  // 编辑器关闭并解除保存锁后，统一重读关系和待核对项。
+  if (item.parent === props.selectedCode || item.children.includes(props.selectedCode)) {
+    maintenanceOpen.value = true
+    if (item.status === "retired") showRetired.value = true
+  }
+  // 编辑器解除保存锁后重读完整关系集，分页定位以服务端顺序为准。
   await nextTick()
   await refresh()
+  const position = neighborhood.value.relations.findIndex((entry) => entry.id === item.id)
+  if (position >= 0) page.value = Math.floor(position / pageSize) + 1
 }
 
 async function remove() {
@@ -191,37 +193,6 @@ defineExpose({ refresh })
 
 <template>
   <section class="min-w-0 space-y-3" aria-label="当前指标关系">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <h3 class="text-sm font-semibold">
-        关联指标
-        <span
-          v-if="revision && neighborhood.relations.length"
-          class="ml-1 font-normal text-muted-foreground"
-        >
-          {{ neighborhood.relations.length }} 条关系
-        </span>
-      </h3>
-      <div class="flex flex-wrap items-center gap-2">
-        <BaseButton
-          v-if="selected && neighborhood.relations.length"
-          size="sm"
-          variant="ghost"
-          :aria-pressed="showGraph"
-          :disabled="busy"
-          @click="showGraph = !showGraph"
-        >
-          <GitFork />{{ showGraph ? "收起关系图" : "查看关系图" }}
-        </BaseButton>
-        <BaseButton
-          size="sm"
-          variant="outline"
-          :disabled="!selected?.enabled || !revision || loading || busy"
-          @click="openEditor(null)"
-        >
-          <Plus />添加关系
-        </BaseButton>
-      </div>
-    </div>
     <BaseAlert
       v-if="error"
       :title="revision ? '关系刷新失败，保留当前内容' : '关系读取失败'"
@@ -246,97 +217,132 @@ defineExpose({ refresh })
       正在读取指标关系…
     </p>
     <template v-else-if="selected && revision">
-      <div v-if="hasRetired" class="flex justify-end">
-        <BaseSwitch v-model="showRetired" label="显示已停用" :disabled="busy" />
-      </div>
-      <div
-        v-if="showGraph && neighborhood.relations.length"
-        class="space-y-2 rounded-lg border p-3"
-      >
-        <MetricRelationshipGraph
-          :selected="selectedCode"
-          :metrics="metrics"
-          :relations="items"
-          :show-retired="showRetired"
-          @select="choose"
-        />
-        <p class="text-xs text-muted-foreground">点击关联指标可继续查看。</p>
-      </div>
-      <h4 v-if="neighborhood.relations.length" class="pt-2 text-sm font-medium">关系说明与维护</h4>
-      <ul v-if="neighborhood.relations.length" class="divide-y">
-        <li
-          v-for="item in visibleRelations"
-          :key="item.id"
-          class="flex items-start justify-between gap-3 py-3 text-sm"
-        >
-          <div class="min-w-0 flex-1 space-y-1">
-            <div class="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                class="break-words text-left hover:underline"
-                :disabled="busy"
-                @click="choose(item.parent)"
-              >
-                {{ name(item.parent) }}
-              </button>
-              <BaseBadge variant="secondary">{{ relationLabels[item.kind] }}</BaseBadge>
-              <span v-if="!item.editable" class="text-xs text-muted-foreground">预置 · 只读</span>
-              <span v-else-if="item.status !== 'approved'" class="text-xs text-muted-foreground">
-                {{ item.status === "retired" ? "已停用" : "未启用" }}
-              </span>
-            </div>
-            <p class="break-words leading-6">{{ members(item) }}</p>
-            <BaseDisclosure v-if="item.source" class="break-words text-xs leading-5 text-muted-foreground">
-              <template #trigger>查看关系说明</template>
-              <p class="mt-2 whitespace-pre-line">{{ item.source }}</p>
-            </BaseDisclosure>
-          </div>
-          <div v-if="item.editable" class="flex shrink-0">
-            <BaseButton
-              size="icon"
-              variant="ghost"
-              :disabled="loading || busy"
-              :aria-label="`编辑${name(item.parent)}的${relationLabels[item.kind]}关系`"
-              @click="openEditor(item)"
-              ><Pencil
-            /></BaseButton>
-            <BaseButton
-              size="icon"
-              variant="ghost"
-              :disabled="loading || busy"
-              :aria-label="`删除${name(item.parent)}的${relationLabels[item.kind]}关系`"
-              @click="confirmDelete(item)"
-              ><Trash2
-            /></BaseButton>
-          </div>
-        </li>
-      </ul>
-      <p v-else class="py-8 text-center text-sm text-muted-foreground">
-        暂无关联指标，可通过“添加关系”补充。
-      </p>
-      <ListPagination
-        v-if="pages > 1"
-        :page="page"
-        :page-size="pageSize"
-        :total-items="neighborhood.relations.length"
-        :total-pages="pages"
-        @change="page = $event"
+      <MetricRelationshipGraph
+        :selected="selectedCode"
+        :metrics="metrics"
+        :relations="items"
+        @select="choose"
       />
-      <BaseDisclosure v-if="selectedIssues.length" class="border-t pt-3 text-xs text-muted-foreground">
-        <template #trigger>
-          当前指标有 {{ selectedIssues.length }} 项关联待完善
-        </template>
-        <ul class="mt-3 space-y-3">
-          <li
-            v-for="issue in selectedIssues"
-            :key="issue.id"
-            class="space-y-1 break-words leading-5"
+      <div class="flex flex-wrap items-center justify-between gap-3 border-t pt-4">
+        <h3>
+          <button
+            type="button"
+            class="flex cursor-pointer items-center gap-1.5 rounded-sm text-sm font-semibold focus-visible:outline-2"
+            :aria-expanded="maintenanceOpen"
+            :disabled="busy"
+            @click="maintenanceOpen = !maintenanceOpen"
           >
-            <p class="font-medium text-foreground">{{ issue.title }}</p>
-            <p>{{ issue.message }}</p>
+            <ChevronRight
+              class="size-4 transition-transform"
+              :class="{ 'rotate-90': maintenanceOpen }"
+            />维护指标关系
+          </button>
+        </h3>
+        <BaseButton
+          size="sm"
+          variant="outline"
+          :disabled="!selected.enabled || loading || busy"
+          @click="openEditor(null)"
+          ><Plus />添加指标关系</BaseButton
+        >
+      </div>
+      <div v-if="maintenanceOpen" class="space-y-3">
+        <div v-if="hasRetired" class="flex justify-end">
+          <BaseSwitch v-model="showRetired" label="显示已停用" :disabled="busy" />
+        </div>
+        <ul v-if="neighborhood.relations.length" class="divide-y">
+          <li
+            v-for="item in visibleRelations"
+            :key="item.id"
+            class="flex items-start justify-between gap-3 py-3 text-sm"
+          >
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  v-if="item.parent !== selectedCode && byCode.has(item.parent)"
+                  type="button"
+                  class="break-words text-left hover:underline"
+                  :disabled="busy"
+                  @click="choose(item.parent)"
+                >
+                  {{ name(item.parent) }}
+                </button>
+                <strong v-else class="font-medium">{{ name(item.parent) }}</strong>
+                <BaseBadge variant="secondary">{{ relationLabels[item.kind] }}</BaseBadge>
+                <span v-if="!item.editable" class="text-xs text-muted-foreground">预置 · 只读</span>
+                <span v-else class="text-xs text-muted-foreground">
+                  {{
+                    item.status === "approved"
+                      ? "已启用"
+                      : item.status === "retired"
+                        ? "已停用"
+                        : "未启用"
+                  }}
+                </span>
+              </div>
+              <p class="break-words leading-6">
+                <span
+                  >{{
+                    item.kind === "ratio"
+                      ? "占比计算"
+                      : item.kind === "composition"
+                        ? "组成分项"
+                        : "分类包含"
+                  }}：</span
+                >
+                <template v-for="(code, index) in item.children" :key="code">
+                  <span v-if="index">{{ item.kind === "ratio" ? " ÷ " : "、" }}</span>
+                  <button
+                    v-if="code !== selectedCode && byCode.has(code)"
+                    type="button"
+                    class="cursor-pointer rounded-sm text-left text-blue-700 hover:underline focus-visible:outline-2"
+                    :disabled="busy"
+                    @click="choose(code)"
+                  >
+                    {{ name(code) }}
+                  </button>
+                  <span v-else>{{ name(code) }}</span>
+                </template>
+                <span v-if="item.kind === 'ratio'"> × 100%</span>
+              </p>
+              <BaseDisclosure
+                v-if="item.source"
+                class="break-words text-xs leading-5 text-muted-foreground"
+              >
+                <template #trigger>查看关系说明</template>
+                <p class="mt-2 whitespace-pre-line">{{ item.source }}</p>
+              </BaseDisclosure>
+            </div>
+            <div v-if="item.editable" class="flex shrink-0">
+              <BaseButton
+                size="icon"
+                variant="ghost"
+                :disabled="loading || busy"
+                :aria-label="`编辑${name(item.parent)}的${relationLabels[item.kind]}关系`"
+                @click="openEditor(item)"
+                ><Pencil
+              /></BaseButton>
+              <BaseButton
+                size="icon"
+                variant="ghost"
+                :disabled="loading || busy"
+                :aria-label="`删除${name(item.parent)}的${relationLabels[item.kind]}关系`"
+                @click="confirmDelete(item)"
+                ><Trash2
+              /></BaseButton>
+            </div>
           </li>
         </ul>
-      </BaseDisclosure>
+        <p v-else class="py-8 text-center text-sm text-muted-foreground">暂无可显示的关联指标。</p>
+        <ListPagination
+          v-if="pages > 1"
+          :page="page"
+          :page-size="pageSize"
+          :total-items="neighborhood.relations.length"
+          :total-pages="pages"
+          @change="page = $event"
+        />
+      </div>
     </template>
     <p v-else-if="!selected && !loading" class="py-8 text-center text-sm text-muted-foreground">
       请先从目录选择一个指标。

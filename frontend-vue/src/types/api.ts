@@ -132,6 +132,9 @@ export type ConfigVersion = {
 export type MetricItem = {
   metric_code: string
   metric_name: string
+  source_metric_code?: string | null
+  base_name?: string | null
+  value_basis?: string | null
   metric_explanation: string
   description: string
   unit?: string | null
@@ -139,7 +142,10 @@ export type MetricItem = {
   enabled: boolean
 }
 
-export type MetricPayload = Omit<MetricItem, "unit"> & { unit?: string }
+export type MetricPayload = Omit<
+  MetricItem,
+  "unit" | "source_metric_code" | "base_name" | "value_basis"
+> & { unit?: string }
 
 /** 机构目录记录，aliases 由后端和提交前逻辑共同去重。 */
 export type OrgItem = {

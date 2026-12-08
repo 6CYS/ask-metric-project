@@ -1,165 +1,158 @@
-import { effectScope, nextTick, ref } from "vue"
+import { createSSRApp, h, nextTick, shallowRef } from "vue"
+import { renderToString } from "vue/server-renderer"
+import MetricDerivationsPanel from "../src/components/metrics/MetricDerivationsPanel.vue"
 import { describe, expect, it } from "vitest"
-
 import { useMetricDirectory } from "../src/composables/useMetricDirectory"
+import {
+  catalogKind,
+  catalogOwner,
+  definitionExcerpt,
+  highlightParts,
+  indexMetricCatalog,
+  searchAllMetrics,
+  searchBaseMetrics,
+} from "../src/lib/metricCatalog"
 import type { MetricItem } from "../src/types/api"
 
 function metric(code: string, overrides: Partial<MetricItem> = {}): MetricItem {
   return {
     metric_code: code,
-    metric_name: `指标${code}`,
-    unit: "元",
-    metric_explanation: "",
+    metric_name: "指标" + code,
+    source_metric_code: code,
+    base_name: "指标" + code,
     description: "",
+    metric_explanation: "",
     synonyms: [],
     enabled: true,
     ...overrides,
   }
 }
 
-describe("指标目录工作区", () => {
-  it("万条目录仅提供当前页，精确编码、名称及同义词均可检索", () => {
-    const scope = effectScope()
-    scope.run(() => {
-      const items = ref(Array.from({ length: 10000 }, (_, i) => metric(`M${i}`)))
-      items.value[9876] = metric("M9876", { metric_name: "个人存款余额", synonyms: ["储蓄"] })
-      const state = useMetricDirectory(items)
-      expect(state.pageItems.value).toHaveLength(15)
-      expect(state.totalPages.value).toBe(667)
-      for (const keyword of ["m9876", "个人存款余额", "储蓄"]) {
-        state.search.value = keyword
-        expect(state.filteredItems.value.map((item) => item.metric_code)).toEqual(["M9876"])
-      }
+describe("指标目录", () => {
+  it("万条指标按页展示，两种目录各自记住页码，清空搜索后返回第 1 页", () => {
+    const items = Array.from({ length: 10000 }, (_, i) => metric("M" + i))
+    items[9876] = metric("M9876", {
+      metric_name: "个人存款余额当日数",
+      base_name: "个人存款余额",
+      synonyms: ["储蓄"],
     })
-    scope.stop()
-  })
-
-  it("搜索和页码变化不会悄悄替换正在维护的指标", async () => {
-    const scope = effectScope()
-    const state = scope.run(() => useMetricDirectory(ref([metric("A"), metric("B")])))!
-    state.select("B")
-    state.search.value = "A"
-    await nextTick()
-    expect(state.selectedCode.value).toBe("B")
-    expect(state.pageItems.value.map((item) => item.metric_code)).toEqual(["A"])
-    scope.stop()
-  })
-
-  it("从外部链接定位指标时展示所在页，停用指标仍可查看", async () => {
-    const scope = effectScope()
-    const state = scope.run(() =>
-      useMetricDirectory(
-        ref(Array.from({ length: 40 }, (_, i) => metric(`M${i}`, { enabled: i !== 35 }))),
-      ),
-    )!
-    state.search.value = "M1"
-    state.select("M35")
-    await nextTick()
-    expect(state.showDisabled.value).toBe(true)
-    expect(state.search.value).toBe("")
+    const state = useMetricDirectory(shallowRef(items))
+    expect(state.visibleBases.value).toHaveLength(10)
+    expect(state.totalPages.value).toBe(1000)
+    state.page.value = 3
+    state.view.value = "all"
+    expect(state.page.value).toBe(1)
+    state.page.value = 9
+    state.view.value = "base"
     expect(state.page.value).toBe(3)
-    expect(state.pageItems.value.some((item) => item.metric_code === "M35")).toBe(true)
-    scope.stop()
-  })
-
-  it("沿关系查看搜索结果外的指标时保留目录条件，并可逐步返回", async () => {
-    const scope = effectScope()
-    const state = scope.run(() =>
-      useMetricDirectory(
-        ref([
-          ...Array.from({ length: 35 }, (_, i) => metric(`M${i}`)),
-          metric("RELATED", { enabled: false }),
-          metric("NEXT"),
-        ]),
-      ),
-    )!
-    state.search.value = "指标M"
-    state.select("M20")
-    const originalPage = state.pageItems.value.map((item) => item.metric_code)
-
-    expect(state.inspect("RELATED")).toBe(true)
-    await nextTick()
-    expect(state.selectedCode.value).toBe("RELATED")
-    expect(state.previousMetric.value?.metric_code).toBe("M20")
-    expect(state.search.value).toBe("指标M")
-    expect(state.showDisabled.value).toBe(false)
-    expect(state.page.value).toBe(2)
-    expect(state.pageItems.value.map((item) => item.metric_code)).toEqual(originalPage)
-
-    state.inspect("NEXT")
-    expect(state.returnToPrevious()).toBe(true)
-    expect(state.selectedCode.value).toBe("RELATED")
-    expect(state.returnToPrevious()).toBe(true)
-    expect(state.selectedCode.value).toBe("M20")
-    expect(state.previousMetric.value).toBeNull()
-    expect(state.returnToPrevious()).toBe(false)
-    expect(state.page.value).toBe(2)
-    scope.stop()
-  })
-
-  it("无效或重复查看不增加返回记录，重新选择目录指标结束关系浏览", () => {
-    const scope = effectScope()
-    const state = scope.run(() => useMetricDirectory(ref([metric("A"), metric("B")])))!
-    state.select("A")
-    expect(state.inspect("A")).toBe(true)
-    expect(state.inspect("missing")).toBe(false)
-    expect(state.previousMetric.value).toBeNull()
-    state.inspect("B")
-    state.inspect("B")
-    expect(state.previousMetric.value?.metric_code).toBe("A")
-    state.select("B")
-    expect(state.previousMetric.value).toBeNull()
-    scope.stop()
-  })
-
-  it("关系浏览期间刷新更新指标名称，并跳过已删除的返回目标", async () => {
-    const items = ref([metric("A"), metric("B"), metric("C")])
-    const scope = effectScope()
-    const state = scope.run(() => useMetricDirectory(items))!
-    state.select("A")
-    state.inspect("B")
-    state.inspect("C")
-    items.value = [metric("A", { metric_name: "更新名称" }), metric("C")]
-    await nextTick()
-    expect(state.previousMetric.value?.metric_name).toBe("更新名称")
-    expect(state.returnToPrevious()).toBe(true)
-    expect(state.selectedCode.value).toBe("A")
-    items.value = [metric("C")]
-    await nextTick()
-    expect(state.selectedMetric.value).toBeNull()
-    expect(state.previousMetric.value).toBeNull()
-    scope.stop()
-  })
-
-  it("刷新保留当前指标，删除后清空失效选择", async () => {
-    const items = ref([metric("A"), metric("B")])
-    const scope = effectScope()
-    const state = scope.run(() => useMetricDirectory(items))!
-    state.select("B")
-    items.value = [metric("A"), metric("B", { metric_name: "已修改" })]
-    await nextTick()
-    expect(state.selectedMetric.value?.metric_name).toBe("已修改")
-    items.value = [metric("A")]
-    await nextTick()
-    expect(state.selectedMetric.value).toBeNull()
-    expect(state.select("missing")).toBe(false)
-    scope.stop()
-  })
-
-  it("更换搜索条件从第一页开始，缩小数据后页码不越界", async () => {
-    const items = ref(Array.from({ length: 40 }, (_, i) => metric(`M${i}`)))
-    const scope = effectScope()
-    const state = scope.run(() => useMetricDirectory(items))!
-    state.page.value = 3
-    state.search.value = "M2"
-    await nextTick()
-    expect(state.page.value).toBe(1)
+    for (const q of ["m9876", "个人存款余额", "储蓄"]) {
+      state.search.value = q
+      expect(state.visibleBases.value.map((r) => r.base.metric_code)).toEqual(["M9876"])
+    }
     state.search.value = ""
-    await nextTick()
-    state.page.value = 3
-    items.value = [metric("M0")]
+    expect(state.page.value).toBe(1)
+  })
+
+  it("基础搜索同时看衍生和业务口径，精确名称、衍生、纯口径依次显示并保留原文", () => {
+    const prefix = "这里是统计部门提供的其他说明。".repeat(8)
+    const phrase = "统计对象包含个人客户，不包含个体工商户、企业客户。"
+    const negative = metric("N", { description: prefix + phrase })
+    const derived = metric("D_Y", {
+      metric_name: "个体工商户较年初",
+      source_metric_code: "D",
+      value_basis: "较年初",
+    })
+    const index = indexMetricCatalog([
+      negative,
+      derived,
+      metric("D"),
+      metric("B", { metric_name: "个体工商户" }),
+    ])
+    const rows = searchBaseMetrics(index, "个体工商户")
+    expect(rows.map((r) => r.base.metric_code)).toEqual(["B", "D", "N"])
+    expect(rows[1]?.children).toEqual([derived])
+    expect(rows[2]?.children).toHaveLength(0)
+    expect(rows[2]?.definitionMatch).toBe(true)
+    expect(definitionExcerpt(negative.description, "个体工商户")).toBe("…" + phrase)
+    const parts = highlightParts(phrase, "个体工商户")
+    expect(parts.filter((p) => p.match).map((p) => p.text)).toEqual(["个体工商户"])
+    expect(parts.map((p) => p.text).join("")).toBe(phrase)
+    expect(searchBaseMetrics(index, "D_Y")[0]?.exactChild).toBe(derived)
+  })
+
+  it("全量只查正式名称或编号，精确编号排除相同前缀，保留同名的不同记录", () => {
+    const items = [
+      metric("A", { metric_name: "净利润", synonyms: ["利润别称"] }),
+      metric("A_Y", { source_metric_code: "A", metric_name: "净利润较年初" }),
+      metric("Z", { metric_name: "净利润", description: "口径专用词" }),
+    ]
+    const index = indexMetricCatalog(items)
+    const find = (q: string) => searchAllMetrics(index, q).map((m) => m.metric_code)
+    expect(find("a")).toEqual(["A"])
+    expect(find("净利润")).toEqual(["A", "Z", "A_Y"])
+    expect(find("口径专用词")).toEqual([])
+    expect(find("利润别称")).toEqual([])
+  })
+
+  it("显示范围控制基础、衍生和跳转所有者，来源缺失的历史指标留在全部", () => {
+    const base = metric("B", { enabled: false })
+    const derived = metric("C", { source_metric_code: "B", value_basis: "当日数排名" })
+    const legacy = metric("L", { source_metric_code: null, value_basis: "当日数" })
+    const missing = metric("M", { source_metric_code: "GONE" })
+    const state = useMetricDirectory(shallowRef([base, derived, legacy, missing]))
+    expect(state.index.value.bases).toHaveLength(0)
+    expect(state.index.value.all).toHaveLength(3)
+    expect(catalogOwner(derived, state.index.value)).toBeUndefined()
+    expect(catalogOwner(missing, state.index.value)).toBeUndefined()
+    expect(catalogKind(legacy)).toBe("未标明")
+    expect(catalogKind(derived)).toBe("衍生指标")
+    state.scope.value = "all"
+    expect(catalogOwner(derived, state.index.value)).toEqual(base)
+    expect(state.index.value.groups.get("B")).toEqual([derived])
+  })
+
+  it("刷新后显示新增指标和数据变更，删除末页记录时回到有效页", async () => {
+    const items = shallowRef(Array.from({ length: 11 }, (_, i) => metric("M" + i)))
+    const state = useMetricDirectory(items)
+    state.page.value = 2
+    items.value = items.value.slice(0, 5)
     await nextTick()
     expect(state.page.value).toBe(1)
-    scope.stop()
+    items.value = [...items.value, metric("NEW", { description: "新口径" })]
+    state.search.value = "新口径"
+    expect(state.visibleBases.value.map((r) => r.base.metric_code)).toEqual(["NEW"])
+    expect(state.onlyDefinitions.value).toBe(true)
+    expect(state.stats.value).toBe("匹配 1 个基础指标 · 1 项口径含关键词")
   })
+})
+
+it("从衍生指标定义返回时恢复搜索、选中项及页码，数据缩减时裁剪到有效页", async () => {
+  const records = Array.from({ length: 20 }, (_, i) =>
+    metric("D" + String(i + 1).padStart(2, "0"), {
+      metric_name: "存款收息" + (i + 1),
+      source_metric_code: "BASE",
+      value_basis: "当日数排名",
+    }),
+  )
+  const render = (items: MetricItem[], initialPage: number) =>
+    renderToString(
+      createSSRApp({
+        render: () =>
+          h(MetricDerivationsPanel, {
+            items,
+            initialCode: "D18",
+            initialQuery: "收息",
+            initialPage,
+            busy: false,
+          }),
+      }),
+    )
+  const full = await render(records, 3)
+  expect(full).toContain('value="收息"')
+  expect(full.slice(0, full.indexOf("<table"))).toContain("D18")
+  expect(full.slice(full.indexOf("<table"))).toContain("D17")
+  expect(full.slice(full.indexOf("<table"))).not.toContain("D16")
+  const short = await render(records.slice(0, 12), 3)
+  expect(short.slice(short.indexOf("<table"))).toContain("D09")
+  expect(short.slice(short.indexOf("<table"))).not.toContain("D08")
 })
