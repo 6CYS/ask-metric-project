@@ -128,7 +128,7 @@ _SCENARIOS: dict[QueryTemplateId, _Scenario] = {
         _Shape.AVAILABLE_DATES, _TimeKind.NONE,
         frozenset({
             "metric_codes", "org_codes", "filter_metrics", "start_date", "end_date",
-            "require_all", "combination_count", "offset", "page_end",
+            "require_all", "combination_count", "minimum_count", "offset", "page_end",
         }),
     ),
     _T.METRIC_AVAILABILITY: _Scenario(
@@ -279,10 +279,12 @@ class _DialectAdapter:
     def available_dates(self, scenario: _Scenario) -> Select:
         dates = self._parse(
             "SELECT stat_date FROM pairs GROUP BY stat_date "
-            "HAVING :require_all = FALSE OR COUNT(*) = :combination_count"
+            "HAVING COUNT(*) >= :minimum_count "
+            "AND (:require_all = FALSE OR COUNT(*) = :combination_count)"
         )
         return self._parse(
-            "SELECT CASE WHEN :require_all = TRUE THEN 'common' ELSE 'any' END AS scope, "
+            "SELECT CASE WHEN :require_all = TRUE THEN 'common' "
+            "WHEN :minimum_count > 1 THEN 'partial' ELSE 'any' END AS scope, "
             "'' AS org_code, '' AS metric_code, s.date_count, s.earliest, s.latest, r.stat_date "
             "FROM stats s LEFT JOIN ranked r ON r.rn > :offset AND r.rn <= :page_end "
             "ORDER BY r.stat_date DESC"

@@ -102,6 +102,10 @@ export const inquiryTargetChangeSchema = Type.Object(
       ),
     ),
     time: Type.Optional(timeRequestSchema),
+    organization_alignment: Type.Optional(Type.Union(
+      [Type.Literal("independent"), Type.Literal("per_metric")],
+      {description: "用户改为分别查看时用independent，恢复横向对比时用per_metric。此字段仅决定机构之间如何对齐，不改用户期间。"},
+    )),
     selection: Type.Optional(
       Type.Union(
         [
@@ -114,7 +118,7 @@ export const inquiryTargetChangeSchema = Type.Object(
         ],
         {
           description:
-            "仅放在target_change.selection，不放在工具顶层。取数策略不改变time的原期间；各项分别取最新用latest；单指标在最近有数日按有效机构排名、筛选也用latest，说明未参评机构。只有要求全部机构和指标同日均有值才用latest_common，time只表示时间（如“最近”），一次metric_query提交全部指标。限定期间内取最新使用latest_in_range。未填时采用期间解析结果。",
+            "仅放在target_change.selection，不放在工具顶层。取数策略不改变time的原期间；各项分别取最新用latest；单指标在最近有数日按有效机构排名、筛选也用latest，说明未参评机构。只有用户明确要求本次全部机构、全部指标统一一个统计日才用latest_common。普通跨机构比较按指标对齐；分别查看声明organization_alignment=independent。限定期间内取最新使用latest_in_range。未填时采用期间解析结果。",
         },
       ),
     ),
@@ -199,6 +203,7 @@ const snapshotSchema = Type.Object(
       end: Type.Optional(Type.String()),
       dates: Type.Optional(Type.Array(Type.String())),
       anchor_date: Type.Optional(Type.String()),
+      organization_alignment: inquiryTargetChangeSchema.properties.organization_alignment,
     }),
   },
   { additionalProperties: false },
@@ -569,7 +574,7 @@ export async function resolveInquiryTarget(
     );
   if (
     change.mode === "continue" &&
-    (change.topic || change.date || hasTime || change.selection || change.organizations)
+    (change.topic || change.date || hasTime || change.selection || change.organization_alignment || change.organizations)
   )
     return invalid(
       "沿用目标不包含字段修改；有明确变化请使用update。",
@@ -578,6 +583,7 @@ export async function resolveInquiryTarget(
         change.date && "date",
         hasTime && "time",
         change.selection && "selection",
+        change.organization_alignment && "organization_alignment",
         change.organizations && "organizations",
       ]
         .filter(Boolean)
@@ -589,6 +595,7 @@ export async function resolveInquiryTarget(
     !change.date &&
     !hasTime &&
     !change.selection &&
+    !change.organization_alignment &&
     !change.organizations
   )
     return invalid("update须说明改变的字段；全部沿用时使用continue。", "target_update");
@@ -687,6 +694,16 @@ export async function resolveInquiryTarget(
       );
     time = { ...time, date_selection: selection };
   }
+  const alignment = change.organization_alignment ?? base?.time.organization_alignment;
+  if (change.organization_alignment && strategy === "latest_common")
+    return invalid("整组共同日与分别取值或逐指标对齐互斥，请选择本轮日期要求。", "target_time_selection");
+  if (change.organization_alignment && time.date_selection === "latest_common")
+    time = { ...time, date_selection: "latest_snapshot" };
+  if (change.organization_alignment && base && base.operationId !== context.operationId && !hasTime &&
+      !change.date && !strategy && isLatestSelection(time.date_selection))
+    time = await context.resolveTime("latest");
+  if (alignment && time.date_selection !== "latest_common")
+    time = { ...time, organization_alignment: alignment };
   const timeRequest = hasTime
     ? change.time
     : change.date

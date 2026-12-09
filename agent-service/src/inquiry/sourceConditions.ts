@@ -7,6 +7,7 @@ export interface QueryDate {
   end?: string;
   dates?: string[];
   anchor_date?: string;
+  organization_alignment?: "per_metric" | "independent" | "strict_reference";
 }
 
 export interface QuerySourceContext {

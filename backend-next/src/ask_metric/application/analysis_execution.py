@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Literal, NoReturn
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.exc import TimeoutError as DatabaseTimeout
@@ -70,6 +70,7 @@ class AnalysisRequest(BaseModel):
         default="latest_snapshot",
         pattern=r"^(latest_snapshot|latest_common|exact|available_in_range|all_in_range|latest_in_range)$",
     )
+    organization_alignment: Literal["per_metric", "independent", "strict_reference"] | None = None
     start: date | None = None
     end: date | None = None
     dates: list[date] | None = Field(default=None, max_length=100)
@@ -84,6 +85,14 @@ class AnalysisRequest(BaseModel):
             step.method not in {"observe", "ranking", "filter"} for step in self.plan.steps
         ):
             raise ValueError("最近共同统计日支持同日取值、排名和筛选")
+        if self.organization_alignment:
+            valid_dates = (
+                {"latest_common"} if self.organization_alignment == "strict_reference"
+                else {"latest_snapshot", "latest_in_range"}
+            )
+            if (self.execution_mode != "inquiry" or self.date_selection not in valid_dates
+                    or self.dates or any(step.method != "observe" for step in self.plan.steps)):
+                raise ValueError("机构日期对齐仅支持问数中的最近有效值查询")
         if not latest and (not self.start or not self.end):
             raise ValueError("明确日期或期间必须提供起止日")
         if self.start and self.end and self.start > self.end:
@@ -103,6 +112,13 @@ class AnalysisRequest(BaseModel):
         if self.execution_mode == "planned" and self.dates and len(self.dates) > 36:
             raise ValueError("分析计划最多支持36个离散日期")
         return self
+
+    @model_serializer(mode="wrap")
+    def serialize_request(self, handler):
+        data = handler(self)
+        if self.organization_alignment is None:
+            data.pop("organization_alignment", None)
+        return data
 
 
 def shift_month(day: date, months: int) -> date:
@@ -526,7 +542,7 @@ class GeneralAnalysisService:
                     spec, context["actor"], self.execution, self.execution.planner.dialect,
                     names, context["org_names"],
                 )
-                if spec.match == "all" and coverage["org_count"] != len(spec.org_codes):
+                if spec.match != "any" and coverage["org_count"] != len(spec.org_codes):
                     raise ApplicationError(
                         "ANALYSIS_FORBIDDEN", "无权读取完整共同日期范围。", status_code=403,
                     )
@@ -554,6 +570,8 @@ class GeneralAnalysisService:
     def _coverage(self, context, codes, start, end, step_result, *, match="any", retry=True):
         state = context["state"]
         selection = {"code": codes[0]} if match == "any" else {"common_codes": sorted(codes)}
+        if match == "at_least_two":
+            selection = {"partial_code": codes[0]}
         signature = digest({**selection, "orgs": context["org_codes"], "start": start, "end": end})
         if signature not in state["coverage"]:
             result = self._read_coverage(
@@ -573,22 +591,22 @@ class GeneralAnalysisService:
             self._save(context["run_id"], context["lease"], state)
         return state["coverage"][signature].get("latest")
 
-    def _query(self, context, metric, dates, *, selection="exact", start=None, end=None):
+    def _query(self, context, metric, dates, *, selection="exact", start=None, end=None,
+               metric_codes=None):
         if not dates:
             return {"facts": [], "tasks": [], "gaps": ["指定范围没有有效日期记录。"]}
         codes = context["org_codes"]
         spec = BasicQuerySpec(
-            metric_codes=[metric["code"]],
+            metric_codes=metric_codes or [metric["code"]],
             org_codes=codes,
-            time=BasicQueryTime.model_validate({
-                "start": start or min(dates),
-                "end": end or max(dates),
-                **(
-                    {"dates": sorted(set(dates))}
-                    if len(set(dates)) > 1 and selection == "exact"
-                    else {}
-                ),
-            }),
+            time=(
+                BasicQueryTime(preset="latest", as_of=end or max(dates))
+                if selection == "latest"
+                else BasicQueryTime(
+                    start=start or min(dates), end=end or max(dates),
+                    dates=sorted(set(dates)) if len(set(dates)) > 1 and selection == "exact" else None,
+                )
+            ),
             selection=selection,
         )
         signature = digest(spec.model_dump(mode="json"))
@@ -836,6 +854,133 @@ class GeneralAnalysisService:
         })
         return None
 
+    def _aligned_values(self, context, metric, start, end, result, *, minimum):
+        # 覆盖只给候选日，仍由正式数值回执确认有效机构。失败与缺数分开保留。
+        match = "all" if minimum == len(context["org_codes"]) else "at_least_two"
+        for _ in range(5):
+            latest = self._coverage(context, [metric["code"]], start, end, result, match=match)
+            if not latest:
+                return []
+            day = date.fromisoformat(latest)
+            checked = self._query(context, metric, [day])
+            result["tasks"].extend(checked["tasks"])
+            if not checked["tasks"] or any(
+                task["status"] != "succeeded" or task["truncated"] for task in checked["tasks"]
+            ):
+                result["gaps"].extend(checked["gaps"])
+                result["inquiry_issues"].append({
+                    "stage": "query", "status": "unfinished", "metric_code": metric["code"],
+                    "dates": [latest],
+                })
+                return []
+            if len({fact["org_code"] for fact in checked["facts"]}) >= minimum:
+                result["fact_conflicts"].extend(checked.get("conflicts", []))
+                return checked["facts"]
+            if day <= (start or date.min):
+                return []
+            end = date.fromordinal(day.toordinal() - 1)
+        result["gaps"].append(f"{metric['name']}未在回查预算内确认同日可比值。")
+        result["inquiry_issues"].append({
+            "stage": "coverage", "status": "unfinished", "reason": "budget",
+            "metric_code": metric["code"],
+        })
+        return []
+
+    def _observe_org_dates(self, context, step, result, *, align):
+        """先批量取得各机构的有效值，再定向查需要对齐的指标。保留已取得的数据。"""
+        payload = context["payload"]
+        end = min(payload.end or payload.anchor_date or context["today"], context["today"])
+        start = payload.start
+        metrics = {context["bindings"][ref]["code"]: context["bindings"][ref]
+                   for ref in step.metric_refs if ref in context["bindings"]}
+        references = {context["bindings"][ref]["code"]: ref
+                      for ref in step.metric_refs if ref in context["bindings"]}
+        codes = list(metrics)
+        orgs = context["org_codes"]
+        by_metric = defaultdict(dict)
+        uncertain = set()
+        row_limit = self.execution.planner.max_limit
+        for first in range(0, len(orgs), row_limit):
+            org_batch = orgs[first:first + row_limit]
+            batch_size = max(1, row_limit // len(org_batch))
+            for offset in range(0, len(codes), batch_size):
+                batch = codes[offset:offset + batch_size]
+                label = "、".join(metrics[code]["name"] for code in batch)
+                checked = self._query(
+                    {**context, "org_codes": org_batch},
+                    {**metrics[batch[0]], "name": label},
+                    [end],
+                    selection="latest_in_range" if start is not None else "latest", start=start,
+                    end=end, metric_codes=batch,
+                )
+                result["tasks"].extend(checked["tasks"])
+                result["fact_conflicts"].extend(checked.get("conflicts", []))
+                for fact in checked["facts"]:
+                    by_metric[fact["metric_code"]][fact["org_code"]] = fact
+                if not checked["tasks"] or any(
+                    task["status"] != "succeeded" or task["truncated"] for task in checked["tasks"]
+                ):
+                    uncertain.update((code, org) for code in batch for org in org_batch)
+                    result["gaps"].extend(checked["gaps"])
+                    result["inquiry_issues"].append({
+                        "stage": "query", "status": "unfinished",
+                        "metric_codes": batch, "org_codes": org_batch,
+                    })
+                for conflict in checked.get("conflicts", []):
+                    if conflict.get("metric_code"):
+                        uncertain.add((conflict["metric_code"], conflict["org_code"]))
+                    else:
+                        uncertain.update((code, conflict["org_code"]) for code in batch)
+                if checked.get("conflicts"):
+                    result["gaps"].extend(checked["gaps"])
+
+        missing = defaultdict(list)
+        for code, metric in metrics.items():
+            latest = by_metric[code]
+            selected = []
+            if align and len(latest) >= 2:
+                # 确认全组最近共同日优先；无法全组对齐时查两家及以上的最近有效日。
+                available = {**context, "org_codes": list(latest)}
+                if len({fact["date"] for fact in latest.values()}) == 1:
+                    selected = list(latest.values())
+                else:
+                    issues = len(result["inquiry_issues"])
+                    selected = self._aligned_values(
+                        available, metric, start, end, result, minimum=len(latest),
+                    )
+                    if not selected and len(latest) > 2 and len(result["inquiry_issues"]) == issues:
+                        selected = self._aligned_values(
+                            available, metric, start, end, result, minimum=2,
+                        )
+            # 同一正式源值口径允许原值比较，沿用计算服务的单位和编码契约。
+            facts = [
+                fact for fact in selected if fact.get("unit") == metric.get("unit")
+            ] if comparison_encoding_confirmed(metric) else []
+            aligned = {}
+            if len(facts) >= 2:
+                day = facts[0]["date"]
+                names = "、".join(fact["org_name"] for fact in facts)
+                result["observations"].append({
+                    "type": "organization_comparison", "metric": code, "date": day,
+                    "fact_refs": [fact["fact_id"] for fact in facts],
+                    "text": f"{day}，{names}的{metric['name']}可按同日数据比较。",
+                })
+                aligned.update((fact["org_code"], fact) for fact in facts)
+            chosen = {**latest, **aligned}
+            result["facts"].extend({
+                **fact, "binding_ref": references[code], "role": "current",
+            } for fact in chosen.values())
+            for org in orgs:
+                if org not in chosen and (code, org) not in uncertain:
+                    missing[org].append(metric["name"])
+        result["gaps"].extend(
+            f"{context['org_names'][org]}在所查期间未取得{'、'.join(names)}的有效值。"
+            for org, names in missing.items()
+        )
+        # 同一查询可能先核验再被选中，正式回执仅登记一次。
+        result["tasks"] = list({task["task_id"]: task for task in result["tasks"]}.values())
+        return result
+
     def _monthly_dates(self, context, metric, start, end, result):
         dates, absent = [], []
         consecutive_timeouts = 0
@@ -900,7 +1045,13 @@ class GeneralAnalysisService:
         if missing_common_day:
             result["gaps"].extend(context["state"]["common_selection"]["gaps"])
             result["inquiry_issues"].extend(context["state"]["common_selection"]["inquiry_issues"])
+            if payload.organization_alignment == "strict_reference":
+                return self._observe_org_dates(context, step, result, align=False)
             return result
+        if payload.organization_alignment in {"per_metric", "independent"}:
+            return self._observe_org_dates(
+                context, step, result, align=payload.organization_alignment == "per_metric",
+            )
         verified_filter_dates: dict[str, set[str]] = {}
         for reference in step.metric_refs:
             metric = context["bindings"].get(reference)
@@ -1362,6 +1513,14 @@ class GeneralAnalysisService:
                     # 名单和家数依赖整个有效比较集合，未命中机构的事实也属于依据。
                     atom.update(judgment_kind="filter", date=observation["date"])
                     filter_inputs[ref] = observation["fact_refs"]
+                if observation["type"] == "organization_comparison":
+                    atom.update(
+                        judgment_kind="organization_comparison", date=observation["date"],
+                        metric_code=observation["metric"],
+                        input_refs=[
+                            fact_atoms[fact_id]["ref"] for fact_id in observation["fact_refs"]
+                        ],
+                    )
                 if observation["type"] == "ranking":
                     compared = set(observation["comparison_fact_refs"])
                     inputs = [item["ref"] for item in atoms
@@ -1376,9 +1535,11 @@ class GeneralAnalysisService:
                 atom["input_refs"] = [fact_atoms[fact_id]["ref"]
                                       for fact_id in filter_inputs[atom["ref"]]]
         # 同一份覆盖回执同时用于交付缺口与报告复核；服务故障和预算耗尽不能证明已查空。
+        empty_match = {"any", "all"} if payload.date_selection == "latest_common" else {"any"}
         empty_coverages = [
             item for item in state.get("coverage", {}).values()
-            if item.get("request") and item.get("date_count") == 0 and not item.get("dates")
+            if item.get("request", {}).get("match") in empty_match
+            and item.get("date_count") == 0 and not item.get("dates")
             and not item.get("has_more") and not item.get("gaps")
         ]
         selection = state.get("common_selection", {})
@@ -1449,6 +1610,8 @@ class GeneralAnalysisService:
             "org_codes": context["org_codes"],
             "org_names": [context["org_names"][code] for code in context["org_codes"]],
             "date_selection": payload.date_selection,
+            **({"organization_alignment": payload.organization_alignment}
+               if payload.organization_alignment else {}),
             "requested_start": str(payload.start) if payload.start else None,
             "requested_end": str(payload.end) if payload.end else None,
             "actual_dates": actual_dates,
@@ -1514,6 +1677,8 @@ class GeneralAnalysisService:
             ),
         }
 
+        if payload.organization_alignment == "strict_reference" and not selection.get("day"):
+            evidence["common_date_status"] = "missing" if common_gap else "unverified"
         return _with_ranking_counts(_with_calculated_percent_encoding(evidence, state))
 
     def _refresh_evidence(self, actor, state, semantics, bindings):

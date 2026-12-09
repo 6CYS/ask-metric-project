@@ -15,7 +15,7 @@ class AvailabilityRequest(BaseModel):
     dimension: Literal["dates", "metrics"] = "dates"
     metric_codes: list[str] = Field(default_factory=list, max_length=100)
     org_codes: list[str] = Field(default_factory=list, max_length=100)
-    match: Literal["any", "all"] = "any"
+    match: Literal["any", "all", "at_least_two"] = "any"
     start: date | None = None
     end: date | None = None
     page: int = Field(default=1, ge=1, le=100000)
@@ -33,6 +33,10 @@ class AvailabilityRequest(BaseModel):
             raise ValueError("起始日期不能晚于结束日期")
         if self.dimension == "metrics" and self.match != "any":
             raise ValueError("指标发现仅支持范围内至少一条记录，不能使用共同日期模式")
+        if self.match == "at_least_two" and (
+            len(self.metric_codes) != 1 or len(self.org_codes) < 2
+        ):
+            raise ValueError("部分机构共同日期需明确单个指标和至少两家机构")
         if self.match == "all" and not (self.metric_codes and self.org_codes):
             raise ValueError("共同日期需明确机构和指标")
         if (self.match == "all"
@@ -70,6 +74,8 @@ def coverage_result(spec, rows, metrics, orgs):
     detailed = spec.match == "all"
     if detailed:
         groups = {("common", "", ""): empty("common")}
+    elif spec.match == "at_least_two":
+        groups = {("partial", "", ""): empty("partial")}
     for row in rows:
         key = (row["scope"], row["org_code"], row["metric_code"])
         if key not in groups:
@@ -86,7 +92,7 @@ def coverage_result(spec, rows, metrics, orgs):
     return {
         "status": "succeeded",
         "request": spec.model_dump(mode="json"),
-        "mode": "common" if detailed else "overview",
+        "mode": {"all": "common", "at_least_two": "partial", "any": "overview"}[spec.match],
         "metric_count": len(metrics),
         "org_count": len(orgs),
         "org_names": [orgs[code] for code in spec.org_codes if code in orgs],
@@ -163,6 +169,7 @@ def execute_availability(
             "start_date": spec.start,
             "end_date": spec.end,
             "require_all": spec.match == "all",
+            "minimum_count": 2 if spec.match == "at_least_two" else 1,
             "combination_count": len(spec.org_codes) * len(spec.metric_codes),
             "offset": (spec.page - 1) * spec.page_size,
             "page_end": spec.page * spec.page_size,

@@ -92,7 +92,7 @@ export function commonDateGapRefs(evidence: Row): Map<string, string> {
 /** 只改变模型读取形式；原子身份、权限、原始精度及审计记录仍由原回执维护。 */
 export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object {
   const scope = pick(evidence, ["kind", "status", "run_ref", "scope_id", "frame_id", "execution_turn_id", "actual_dates", "analysis_date",
-    "date_selection", "requested_start", "requested_end", "checked_on", "row_count", "gaps", "limitations",
+    "date_selection", "organization_alignment", "common_date_status", "requested_start", "requested_end", "checked_on", "row_count", "gaps", "limitations",
     "source_notice", "snapshot_notice", "defaults_applied", "plan"]);
   if (record(scope.plan) && Array.isArray(scope.plan.steps)) {
     const plan = scope.plan;
@@ -212,7 +212,7 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
       return {ref: aliases.get(text(atom.ref)) ?? text(atom.ref),
         ...pick(atom, ["judgment_kind", "display", "rank", "position", "org_code", "date", "step_ids",
           "higher_count", "lower_count", "equal_count"]),
-        ...(subject ? {metric_code: subject.metric_code} : {}),
+        ...(subject ? {metric_code: subject.metric_code} : pick(atom, ["metric_code"])),
         input_refs: (subject ? [text(subject.ref)] : refs).map(ref => aliases.get(ref) ?? ref)};
     });
   for (const table of tables.values()) table.rows.sort((left, right) =>
@@ -238,6 +238,10 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
   const recovery = [...new Set([...missing.values()].map(metric => unavailableRecovery(metric.reason, metric.data_status)))];
   if ([...tables.values()].some(table => table.measurement_period === "unconfirmed"))
     recovery.push("measurement_period=unconfirmed 表示只核实了报表日和指标值，是否为期间累计尚未确认。普通查值可直接回答；报表所属季度可按日期确定。回答期间发生额须有覆盖该期间的正式指标，或用起算口径一致的累计值减去该期间开始前的期末基数。缺少依据时说明所问期间的金额无法确定。");
+  if (evidence.common_date_status === "missing" || evidence.common_date_status === "unverified")
+    recovery.push("当前没有已核实的整组共同日。各自最新取值仅供参考，须使用各自实际统计日。");
+  if (evidence.organization_alignment === "per_metric" && !atoms.some(atom => atom.judgment_kind === "organization_comparison" && !inputs(atom).some(ref => unavailable.has(ref))))
+    recovery.push("当前结果没有已确认的跨机构同指标同日比较组。根据已有值分机构说明，保留各自日期。");
   if (evidence.row_count === 0 && numericAtoms.length === 0) {
     const commonGaps = commonDateGapRefs(evidence);
     if (commonGaps.size) {

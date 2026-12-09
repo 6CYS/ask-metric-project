@@ -41,12 +41,13 @@ class BasicQueryTime(BaseModel):
     start: date | None = None
     end: date | None = None
     preset: Literal["latest"] | None = None
+    as_of: date | None = None
     # 多个离散日期点（如"2月末、3月末、4月末"）；为空表示单点或连续区间。
     # start/end 始终是这些点的最早/最晚，兼容既有 {start,end} 消费方。
     # 上限与规划层 MAX_TARGET_DATES 一致，超限在契约层返回 422，不进入任务执行。
     dates: list[date] | None = Field(default=None, max_length=MAX_TARGET_DATES)
 
-    @field_validator("start", "end", mode="before")
+    @field_validator("start", "end", "as_of", mode="before")
     @classmethod
     def require_calendar_date(cls, value):
         return None if value is None else _require_calendar_date(value)
@@ -66,6 +67,8 @@ class BasicQueryTime(BaseModel):
             if self.start is not None or self.end is not None or self.dates is not None:
                 raise ValueError("latest 不能同时指定日历日期或离散日期")
             return self
+        if self.as_of is not None:
+            raise ValueError("截至日只用于取最新值")
         if self.start is None or self.end is None:
             raise ValueError("日历日期必须同时指定 start 和 end")
         if self.start > self.end:
@@ -83,6 +86,8 @@ class BasicQueryTime(BaseModel):
     def serialize_time(self, handler: SerializerFunctionWrapHandler):
         # 旧日历请求的序列化形状参与幂等指纹，不能因新增空 preset 改变已有请求身份。
         result = handler(self)
+        if self.as_of is None:
+            result.pop("as_of", None)
         if self.preset is None:
             result.pop("preset", None)
         else:
@@ -218,6 +223,8 @@ class BasicQuerySpec(BaseModel):
         elif self.operation.kind == "rank_position":
             ops = [{"type": "rank_position", "order": "desc"}]
         options: dict[str, Any] = {"query_contract_version": self.schema_version}
+        if self.time.as_of is not None:
+            options["latest_as_of"] = self.time.as_of.isoformat()
         if self.operation.kind == "rank_position":
             # 两个角色在执行入口分别授权；orgs 不能先筛成关注对象后再计算位次。
             options["rank_subject_scope"] = ComparisonScope(

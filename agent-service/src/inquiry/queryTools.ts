@@ -1186,7 +1186,7 @@ async function executeWithInquiryTarget(
         "本轮首次查询请通过target_change声明新目标、仅改变的字段或沿用目标；不要把历史来源清单当作当前目标。",
       );
     // 跨轮的“最新”是取数策略，不包含上次观测日。由本轮语义选择固定日或重新取最新。
-    if (crossTurnLatest && change.time === undefined && !change.date && !change.selection) {
+    if (crossTurnLatest && change.time === undefined && !change.date && !change.selection && !change.organization_alignment) {
       throw new InquiryTargetError("INQUIRY_TARGET_INVALID",
         "上轮按最新策略查询，本轮请用target_change.mode=update声明期间：指上次那一期时，time.expression填历史来源中与所问对象对应的实际统计日；有多个候选且指向不明时先澄清。沿用取最新的规则则在target_change.selection中填latest或latest_common。",
         "target_followup_time");
@@ -1268,7 +1268,10 @@ async function executeWithInquiryTarget(
       && target.organizations.scope?.kind === "authorized_cohort";
     const organizations =
       !sameCohort && (input.scope !== undefined || input.org_names !== undefined)
-        ? await queryOrganizations(input, request, signal)
+        ? await queryOrganizations({
+            ...input,
+            ...(input.scope === undefined && input.org_names?.length ? {scope: "named"} : {}),
+          }, request, signal)
         : defaultRankingCohort
           ? await queryOrganizations({scope: "all_banks"}, request, signal)
         : target.organizations;
@@ -2012,6 +2015,13 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
             return error("ANALYSIS_DATE_AMBIGUOUS", "当前统计期间未确定，不能改为默认最新日期。");
           // 共同日属于整个参与集合；少一项或分批取最新，都可能改变统计日。
           const commonDate = date.date_selection === "latest_common";
+          const {organization_alignment: alignment, ...originalDate} = date;
+          date = originalDate;
+          if (input.method === "observe" && orgs.codes.length > 1 && !target && queryConditions && !input.independent) {
+            if (commonDate) date = {...date, organization_alignment: "strict_reference"};
+            else if (!date.dates?.length && (date.date_selection === "latest_snapshot" || date.date_selection === "latest_in_range"))
+              date = {...date, organization_alignment: alignment ?? "per_metric"};
+          }
           if (commonDate) {
             if (excluded.length || unresolved.length || missingTargetCodes.length)
               return error("INQUIRY_TARGET_UNRESOLVED", "尚未确认全部机构或指标，无法确定共同统计日。");

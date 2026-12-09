@@ -648,6 +648,10 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         first = sources[0]
     if coverage_sources is None:
         coverage_sources = sources
+    strict_reference = any(source.get("common_date_status") for source in current or sources)
+    if strict_reference:
+        # 严格条件未满足时按实际日期交付参考值。
+        request = request.model_copy(update={"summary": "", "sections": [], "value_refs": []})
     atoms = {item["ref"]: item for source in sources for item in source["evidence_items"]}
     metrics = {item["code"]: item for source in sources for item in source["metric_descriptors"]}
     formats_by_ref: dict[str, ValueFormat | None] = {}
@@ -692,9 +696,9 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                      or match[2] == "cite" and CITED_QUANTITY.search(text, 0, match.start()))
             )
     compact_fallback = request.fallback and request.fallback_summary
-    user_display = (request.explicit_comparison_values or compact_fallback) and all(
-        source.get("execution_mode") == "inquiry" for source in sources
-    )
+    user_display = (
+        request.explicit_comparison_values or compact_fallback or strict_reference
+    ) and all(source.get("execution_mode") == "inquiry" for source in sources)
     presentations = value_presentations(
         sources, request.value_formats, formats_by_ref=formats_by_ref, fallback=request.fallback,
         default_amount_refs=default_amount_refs, user_display=user_display,
@@ -1300,7 +1304,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     has_fact_conflicts = any(source.get("has_fact_conflicts") for source in sources)
     execution_uncertain = any(source.get("inquiry_issues") for source in sources)
     empty_inquiry = (
-        (request.fallback or execution_uncertain or has_fact_conflicts)
+        (request.fallback or execution_uncertain or has_fact_conflicts or strict_reference)
         and any(source.get("execution_mode") == "inquiry" for source in sources)
         and not any(atom.get("type") in {"fact", "calculation"} for atom in atoms.values())
     )
@@ -1600,7 +1604,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             paragraphs.append(note + diagnosis_limit)
             body_evidence.append({"paragraph": len(paragraphs), "evidence_refs": sorted(aligned_refs or value_refs), "chart_refs": []})
         summary, sections = "\n\n".join(paragraphs), []
-    elif compact_fallback and not empty_inquiry:
+    elif (compact_fallback or strict_reference) and not empty_inquiry:
         # 正文只选取少量已授权事实。完整结果和原有查询覆盖仍由整组来源生成。
         latest_facts = {}
         for source in current or sources:
@@ -1624,6 +1628,9 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 label += "增幅为" if period else "为"
             groups.setdefault((atom["date"], atom["org_name"]), []).append(label + "{{" + ref + suffix + "}}")
         paragraphs = []
+        if strict_reference:
+            paragraphs.append("以下为各机构和指标的最新可用值，按各自统计日列示，仅供参考。")
+            body_evidence.append({"paragraph": 1, "evidence_refs": [], "chart_refs": []})
         if selected:
             text = "。".join(f"截至{day}，{org}的" + "、".join(parts) for (day, org), parts in groups.items())
             append_factual_paragraphs(paragraphs, [{"text": text + "。", "evidence_refs": [a["ref"] for a in selected]}])
@@ -1759,7 +1766,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             )
     dates = sorted({day for source in sources for day in source["actual_dates"]})
     # 文案先通过原事实校验，再精简共同时点；不同截至日不能相互替代。
-    summary = shared_date_text(summary, dates)
+    if not strict_reference:
+        summary = shared_date_text(summary, dates)
     if request.preview:
         # 流式前缀共用来源、引用和结构化展示校验；全题覆盖与正式展示等正文完成后再处理。
         return {
@@ -1961,7 +1969,13 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     else:
         date_label = "最新可用数据：" if first["date_selection"] == "latest_snapshot" else ""
         scope += f" · {date_label}{date_text}"
-    if separate_snapshots:
+    if strict_reference:
+        unverified = any(
+            source.get("common_date_status") == "unverified" for source in current or sources
+        )
+        status = "整组共同统计日尚未核实" if unverified else "所查范围内没有整组共同统计日"
+        scope = f"{scope} · {status}"
+    elif separate_snapshots:
         scope += "（各项数据的统计日不同）"
     # 范围由服务端统一展示；只去除完全相同且不承载事实的重复首段。
     # 不推断自然语言中的机构或日期，更不能删去与实际范围冲突的表述。

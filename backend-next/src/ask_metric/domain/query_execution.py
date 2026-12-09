@@ -332,8 +332,12 @@ def _value_plan(
             return QueryTemplateId.METRIC_VALUE_COMPARE_LATEST, {}
         if business_date is None:
             raise QueryPlanError("Latest value queries require the server business date")
-        # 业务日仅是执行上界，DSL 保留 latest 策略，不能把今天伪装为实际数据日。
-        return QueryTemplateId.METRIC_VALUE_AS_OF, {"end_date": business_date}
+        # 截至日只是执行上界，业务实际统计日仍来自查询结果。
+        raw_cutoff = dsl.options.get("latest_as_of")
+        cutoff = _option_date(raw_cutoff) if raw_cutoff is not None else business_date
+        if cutoff is None or cutoff > business_date:
+            raise QueryPlanError("Latest cutoff must be a valid date on or before the business date")
+        return QueryTemplateId.METRIC_VALUE_AS_OF, {"end_date": cutoff}
     time_windows = _time_windows(dsl.options.get("time_windows"))
     if time_windows:
         return QueryTemplateId.METRIC_VALUE_AT_PERIODS, {
