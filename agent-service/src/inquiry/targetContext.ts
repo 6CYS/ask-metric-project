@@ -4,7 +4,7 @@ import {
   type AgentMessage,
 } from "@earendil-works/pi-agent-core";
 import type { AskMetricRequestContext } from "../requestContext.js";
-import { catalogBindingView, restoreAnalysisDiscovery } from "../analysis/bindings.js";
+import { catalogBindingView, restoreAnalysisDiscovery, type AnalysisCandidate } from "../analysis/bindings.js";
 import { businessEvidences } from "../answerEvidence.js";
 import { BackendApiError } from "../backendClient.js";
 import { scopeAvailable } from "../semantic-task/contextMemory.js";
@@ -19,7 +19,9 @@ import {
   type InquiryTargetSnapshot,
 } from "./target.js";
 
-type MetricReference = { code: string; name: string; binding_ref: string };
+type MetricReference = Pick<AnalysisCandidate,
+  "code" | "name" | "binding_ref" | "unit" | "value_basis" | "value_encoding" | "source_value_encoding" | "value_policy"
+>;
 type ComparisonMetricReference = MetricReference & {
   base_metric_code: string;
   comparison_period: "yoy" | "mom" | "ytd";
@@ -29,6 +31,15 @@ type QuestionMetric = MetricReference & {
   comparisons?: Array<MetricReference & { period: "yoy" | "mom" | "ytd" }>;
 };
 const questionMetrics = new WeakMap<AskMetricRequestContext, Map<string, Promise<QuestionMetric[]>>>();
+
+/** 自动绑定没有独立回执，使用稳定编码并保留该指标自己的单位、取值口径和编码。 */
+function questionMetricReference({code, name, unit, value_basis, value_encoding, source_value_encoding, value_policy}: MetricReference): MetricReference {
+  return {code, name, binding_ref: code,
+    ...(unit !== undefined && {unit}), ...(value_basis && {value_basis}),
+    ...(value_encoding && {value_encoding}), ...(source_value_encoding && {source_value_encoding}),
+    ...(value_policy && {value_policy}),
+  };
+}
 
 /** 原文匹配只提供正式候选，是否查询仍取决于用户的要求与排除条件。 */
 function questionMetricReferences(request: AskMetricRequestContext, question: string, signal?: AbortSignal) {
@@ -64,16 +75,15 @@ function questionMetricReferences(request: AskMetricRequestContext, question: st
           && "name" in item && typeof item.name === "string"
           && "binding_ref" in item && typeof item.binding_ref === "string",
     );
-    const view = catalogBindingView(request, items) as Partial<MetricReference>[];
+    const view = catalogBindingView(request, items) as MetricReference[];
     catalogBindingView(request, comparisons);
-    return view.flatMap(({ code, name, binding_ref }) => {
-      if (!code || !name || !binding_ref) return [];
-      const text = matches.get(code);
-      const related = comparisons.filter(item => item.base_metric_code === code).map(item => ({
-        period: item.comparison_period, code: item.code, name: item.name, binding_ref: item.code,
+    return view.flatMap(metric => {
+      if (!metric.code || !metric.name || !metric.binding_ref) return [];
+      const text = matches.get(metric.code);
+      const related = comparisons.filter(item => item.base_metric_code === metric.code).map(item => ({
+        period: item.comparison_period, ...questionMetricReference(item),
       }));
-      // 自动参考资料没有独立回执，重载时用正式编码识别指标，不依赖 k 编号的登记顺序。
-      return text === undefined ? [] : [{ text, code, name, binding_ref: code,
+      return text === undefined ? [] : [{ text, ...questionMetricReference(metric),
         ...(related.length ? { comparisons: related } : {}),
       }];
     });

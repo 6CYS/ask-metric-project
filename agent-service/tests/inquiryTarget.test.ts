@@ -56,6 +56,32 @@ function fixture(prior = baseline) {
 }
 
 describe("普通问数目标变更", () => {
+  it.each([
+    {code: "ORG_PSON_DEDMDPT_BAL_CMP_SAMEPRD_INCRRNG", basis: "较同期增幅", encoding: "ratio"},
+    {code: "ORG_PSON_DEDMDPT_BAL_CMPRPVSQRT_INCRRNG", basis: "较上季增幅", encoding: null},
+  ])("切换到$basis时分别提供新旧指标及正式比较指标的单位和口径", async ({code, basis, encoding}) => {
+    const rate = {code, name: `个人活期存款余额${basis}`, binding_ref: "signed-rate", unit: "%", value_basis: basis, value_encoding: encoding};
+    const balance = {code: "BAL", name: "个人活期存款余额", binding_ref: "signed-balance", unit: "元", value_basis: "当日数"};
+    const change = {code: "CHANGE", name: "个人活期存款余额较同期", binding_ref: "signed-change", unit: "元",
+      value_basis: "较同期", base_metric_code: "BAL", comparison_period: "yoy"};
+    const request = testRequestContext({
+      resolveBusinessField: (_field: string, codes: string[]) => Promise.resolve({status: "resolved", value: {codes}}),
+      matchMetricQuestion: async (question: string) => {
+        const metric = question === baseline.sourceQuestion ? balance : rate;
+        return {mentions: [{text: metric.name, resolution: {status: "resolved", value: {codes: [metric.code]}, metadata: {match: "exact"}}}]};
+      },
+      analysisBindMetrics: async ([metricCode]: string[]) => metricCode === rate.code ? {items: [rate]} : {items: [balance], comparison_items: [change]},
+    } as unknown as BackendClient, new MemoryCommandBridge(), {
+      originalMessage: `${rate.name}呢`, inquiryTargetContext: {version: 1, baseline},
+    });
+    const reference = JSON.parse((await inquiryTargetReference(request, [])).split("\n").at(-1)!);
+    expect(reference.current_question_metrics).toMatchObject([{binding_ref: rate.code, unit: "%", value_basis: basis}]);
+    expect(reference.current_question_metrics[0].value_encoding ?? null).toBe(encoding);
+    expect(reference.previous_question_metrics).toMatchObject([{binding_ref: "BAL", unit: "元", value_basis: "当日数",
+      comparisons: [{binding_ref: "CHANGE", period: "yoy", unit: "元", value_basis: "较同期"}]}]);
+    expect(reference.previous_question_metrics[0]).not.toHaveProperty("value_encoding");
+  });
+
   it("只换机构时单独保留继承的分析要求，新主题不继承", async () => {
     const { context } = fixture();
     const next = await resolveInquiryTarget({

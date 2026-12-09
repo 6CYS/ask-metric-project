@@ -62,11 +62,9 @@ def build_calculation_facts(task_id: str, rows: list[dict], catalog: dict) -> li
                     "field": field,
                     "value": str(value),
                     "unit": metric.get("unit"),
-                    **({
-                        "value_policy": metric["value_policy"],
-                        "value_basis": metric.get("value_basis"),
-                        "source_metric_code": metric.get("source_metric_code"),
-                    } if raw else {}),
+                    **{key: metric[key] for key in ("source_metric_code", "value_basis")
+                       if key in metric},
+                    **({"value_policy": metric["value_policy"]} if raw else {}),
                     **money_reply_fields(value, metric.get("unit")),
                     "metric_code": metric["code"],
                     "metric_name": metric["name"],

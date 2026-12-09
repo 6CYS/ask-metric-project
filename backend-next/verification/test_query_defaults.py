@@ -329,8 +329,10 @@ def test_execution_plan_passes_business_date_and_preserves_authorization():
                          org_id="o1", role_code="SYSTEM_ADMIN")
     catalogs = SimpleNamespace(
         metric_catalog=SimpleNamespace(list_enabled=lambda: [
-            MetricCatalogItem(code="m1", name="测试余额", unit="元"),
-            MetricCatalogItem(code="m2", name="测试客户数", unit="户"),
+            MetricCatalogItem(code="m1", name="测试余额", unit="元",
+                              source_metric_code="base", value_basis="当日数"),
+            MetricCatalogItem(code="m2", name="测试增幅", unit="%",
+                              source_metric_code="base", value_basis="较上季增幅"),
         ]),
         organization_catalog=SimpleNamespace(list_enabled=lambda: [
             OrganizationCatalogItem(code="o1", name="甲机构"),
@@ -353,6 +355,17 @@ def test_execution_plan_passes_business_date_and_preserves_authorization():
     )
     assert plan.parameters["end_date"] == BUSINESS_DATE
     assert plan.parameters["org_codes"] == ["o1", "o2"]
+    rows = [
+        result_row(),
+        {**result_row(), "metric_code": "m2", "metric_name": "测试增幅",
+         "metric_value": Decimal("0.0123456780")},
+    ]
+    metric_facts = run_result(rows, plan=plan).facts
+    assert [(fact["metric_code"], fact.get("source_metric_code"), fact.get("value_basis"),
+             fact["unit"], fact["value"]) for fact in metric_facts] == [
+        ("m1", "base", "当日数", "元", "0"), ("m2", "base", "较上季增幅", "%", "0.0123456780"),
+    ]
+    assert "value_encoding" not in metric_facts[1]
     with pytest.raises(PermissionDeniedError):
         service._build_governed_plan(
             uow=catalogs, actor=actor.model_copy(update={"role_code": "USER"}),
