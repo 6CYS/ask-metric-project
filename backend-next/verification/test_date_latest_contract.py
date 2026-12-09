@@ -106,3 +106,31 @@ def test_invalid_calendar_cannot_be_replaced_with_model_date(expression, reason)
     assert result["status"] == "invalid"
     assert result["metadata"]["reason"] == reason
     assert "value" not in result
+
+
+@pytest.mark.parametrize("expression", ["截至2026年8月27日近6个月", "近6个月", "最近六个月"])
+def test_recent_months_keep_the_cutoff_from_the_question_on_retry(expression):
+    payload = ResolveFieldRequest(
+        entity="date", raw_values=[expression], business_date=date(2026, 12, 9),
+        source_question="截至2026年8月27日，洪泽农商行近6个月个人活期存款变化趋势是多少？",
+        model_value={"start": "2026-07-01", "end": "2026-12-09"},
+    )
+    result = resolve_field(payload, actor=object(), uow=object(), permissions=object())
+    expected = {"start": "2026-03-01", "end": "2026-08-27"}
+    assert result["value"] == expected
+    assert result["metadata"]["source_calendar"] == {"ranges": [expected], "unresolved": []}
+
+
+@pytest.mark.parametrize(("question", "expression", "start", "end"), [
+    ("截至2026-01-18的最近三个月", "近3个月", "2025-11-01", "2026-01-18"),
+    ("近两个月，截至2024年2月29日", "近2个月", "2024-01-01", "2024-02-29"),
+    ("洪泽近6个月的存款", "近6个月", "2026-07-01", "2026-12-09"),
+    ("查截至2026年8月27日的余额，另查近6个月的贷款", "近6个月", "2026-07-01", "2026-12-09"),
+    ("截至2026年8月27日，洪泽近6个月的存款", "2026年2月28日", "2026-02-28", "2026-02-28"),
+])
+def test_cutoff_months_and_independent_dates(question, expression, start, end):
+    result = resolve_field(ResolveFieldRequest(
+        entity="date", raw_values=[expression], business_date=date(2026, 12, 9),
+        source_question=question,
+    ), actor=object(), uow=object(), permissions=object())
+    assert result["value"] == {"start": start, "end": end}

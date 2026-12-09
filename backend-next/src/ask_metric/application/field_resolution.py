@@ -27,6 +27,7 @@ from ask_metric.domain.time_expression import (
     normalize_calendar_text,
     parse_discrete_dates,
     parse_time_expression,
+    recent_month_count,
 )
 
 # 机构纠错全目录竞争的最低领先幅度；机构短名只有 2-4 字，
@@ -385,6 +386,7 @@ def resolve_date_field(
     *,
     reference_year: int | None = None,
     model_value: dict | None = None,
+    source_question: str | None = None,
 ) -> dict:
     """复用现有日期规则；无界近期返回实际数据策略，不猜日历日期。
 
@@ -423,7 +425,19 @@ def resolve_date_field(
             }, "metadata": {
                 "resolution_source": "deterministic", "businessDate": today.isoformat(),
             }}
-        result = parse_time_expression(raw, today=today, reference_year=reference_year)
+        anchor_day = today
+        window = _cutoff_month_window(raw, field=True)
+        if not window and source_question and (months := recent_month_count(raw)) is not None:
+            source_window = _cutoff_month_window(source_question)
+            if source_window and recent_month_count(source_window[1]) == months:
+                window = source_window
+        if window:
+            cutoff, raw = window
+            point = parse_time_expression(cutoff, today=today, reference_year=reference_year)
+            if point.end is None or point.end != point.start:
+                raise SemanticValidationError(["time"], "A recent-month cutoff must be a calendar day")
+            anchor_day = point.end
+        result = parse_time_expression(raw, today=anchor_day, reference_year=reference_year)
         if result.preset == "latest":
             return {"status": "resolved", "value": {"preset": "latest"}, "metadata": {
                 "resolution_source": "deterministic", "businessDate": today.isoformat(),
@@ -561,6 +575,39 @@ _SOURCE_CALENDAR = re.compile(
     r"(?:近|最近|过去)\s*(?:\d+|[一二两三四五六七八九十]+)\s*个?(?:完整)?[年月天]|今天|今日|昨天"
 )
 
+
+def _cutoff_month_window(text: str, *, field: bool = False) -> tuple[str, str] | None:
+    """仅绑定成对的截止日和相对月份；独立分句或其他日期继续分别解析。"""
+    if "截" not in text:
+        return None
+    text = normalize_calendar_text(text).strip()
+    tokens = list(_SOURCE_CALENDAR.finditer(text))
+    if len(tokens) != 2:
+        return None
+    first, last = tokens
+    period_first = recent_month_count(first.group()) is not None
+    cutoff, period = (last, first) if period_first else (first, last)
+    if recent_month_count(period.group()) is None or not re.fullmatch(
+        r"(?:\d{4}-\d{1,2}-\d{1,2}|(?:\d{4}年)?\d{1,2}月\d{1,2}[日号])", cutoff.group(),
+    ):
+        return None
+    marker = re.search(r"(?:截至|截止到?)\s*$", text[:cutoff.start()])
+    if not marker:
+        return None
+    if field and (text[:min(marker.start(), period.start())].strip() or text[last.end():].strip()):
+        return None
+    if period_first:
+        if text[period.end():marker.start()].strip() not in {"", ",", "，"}:
+            return None
+    else:
+        gap = text[cutoff.end():period.start()].strip()
+        # 句首“截至某日，”可限定其后同一分句的月份，机构名可位于两者之间。
+        fronted = not field and marker.start() == 0 and re.fullmatch(r"[，,][^，,。；;！？!?\n]*", gap)
+        if gap not in {"", "的", ",", "，"} and not fronted:
+            return None
+    return cutoff.group(), period.group()
+
+
 # 区间连接符：两端须由同一段整区间命中、或两侧各自命中且无未解释日历残留共同解释。
 _SOURCE_RANGE_JOINER = re.compile(r"\s*(?:至|到|~|～)\s*")
 # 日历语素：连接符一侧的未命中片段含这些字时，视为同一日历表达的未解释残段
@@ -600,6 +647,13 @@ def source_calendar_constraints(question: str, today: date, *, reference_year: i
     if adopted is not None:
         return {"ranges": [adopted], "unresolved": []}
     text = normalize_calendar_text(question)
+    window = _cutoff_month_window(text)
+    if window:
+        expression = f"截至{window[0]}的{window[1]}"
+        parsed = resolve_date_field(expression, today, reference_year=reference_year)
+        if parsed["status"] == "resolved":
+            return {"ranges": [parsed["value"]], "unresolved": []}
+        return {"ranges": [], "unresolved": [expression]}
     matches = [(match.start(), match.end(), match.group())
                for match in _SOURCE_CALENDAR.finditer(text)]
     dropped: set[int] = set()

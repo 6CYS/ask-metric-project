@@ -654,6 +654,32 @@ describe("指标检索的分页边界与候选取数", () => {
     expect((await f.call("metric_query", query)).isError).not.toBe(true);
   });
 
+  it("首页换词重复正式候选和关联线索时提示取数，仍能翻页、升级匹配和发现新分项", async () => {
+    const f = fixture();
+    const related = {related_metrics: [secondDescriptor],
+      relations: [{id: "r1", parent: "M1", children: ["M2"]}]};
+    const first = {items: [{...descriptor, match_type: "lexical"}], page: 1, page_size: 1,
+      total: 2, has_more: true, ...related};
+    const search = (keyword: string, page = 1) => f.call("metric_search", {keywords: [keyword], page, page_size: 1});
+    f.backend.analysisCatalog.mockResolvedValue(first);
+    expect((await search("测试余额")).details.repeated_candidate_page).toBeUndefined();
+    const duplicate = await search("余额比较");
+    expect(duplicate.details.repeated_candidate_page).toBe(true);
+    expect(duplicate.details.no_new_evidence).not.toBe(true);
+    expect(JSON.parse(duplicate.content[0].text)).toMatchObject({
+      search_notice: expect.stringContaining("metric_query"),
+      results: [{next_page: 2, matches: [{binding_ref: "k1"}]}],
+    });
+    f.backend.analysisCatalog.mockResolvedValueOnce({...first, topic_hints: [{name: "新增分析方法"}]});
+    expect((await search("余额的其他口径")).details.repeated_candidate_page).toBeUndefined();
+    f.backend.analysisCatalog.mockResolvedValueOnce({...first, items: [{...descriptor, match_type: "exact"}]});
+    expect((await search("正式指标名称")).details.repeated_candidate_page).toBeUndefined();
+    f.backend.analysisCatalog.mockResolvedValueOnce({...first, page: 2, has_more: false,
+      items: [{...secondDescriptor, match_type: "lexical"}]});
+    expect((await search("余额比较", 2)).details.repeated_candidate_page).toBeUndefined();
+    expect((await f.call("metric_query", query)).isError).not.toBe(true);
+  });
+
   it("新词只看过末页或混合批仍有新候选时，不能把整批当作已展示", async () => {
     const f = fixture();
     const seen = {...descriptor, match_type:"lexical"};
@@ -1794,6 +1820,29 @@ describe("普通追问的执行目标绑定", () => {
     const baseline = readInquiryTargetSnapshot(result.details.inquiry_target_snapshot)!;
     return { ...f, baseline };
   }
+  it("截至指定日的趋势再次按相对月份取数时仍传入本轮原问", async () => {
+    const f = fixture();
+    f.request.inquiryTargetContext = { version: 1, time_contract: 3 };
+    f.request.originalMessage = "截至2026年8月27日，测试机构近6个月存款趋势如何？";
+    await f.call("metric_search", { keywords: ["余额"] });
+    const calendar = { start: "2026-03-01", end: "2026-08-27" };
+    f.resolveDate.mockResolvedValue({ status: "resolved", value: calendar });
+    const trend = { ...goalQuery, method: "trend" };
+    const first = await f.call("metric_query", { ...trend, target_change: {
+      mode: "new", topic: "存款趋势", time: { expression: "截至2026年8月27日近6个月" },
+      selection: "latest_in_range", organizations: { mode: "replace", scope: "named", names: ["3200"] },
+    } });
+    expect(first.isError).not.toBe(true);
+    const retry = await f.call("metric_query", { ...trend, date: "近6个月" });
+    expect(retry.isError).not.toBe(true);
+    expect(f.backend.resolveBusinessField.mock.calls.filter(([entity]) => entity === "date")
+      .map(([, values, , , options]) => [values[0], options?.source_question])).toEqual([
+      ["截至2026年8月27日近6个月", f.request.originalMessage], ["近6个月", f.request.originalMessage],
+    ]);
+    expect(f.backend.analysisExecute.mock.calls.map(([payload]) => payload)).toMatchObject([
+      { ...calendar, date_selection: "latest_in_range" }, { ...calendar, date_selection: "available_in_range" },
+    ]);
+  });
   it("新期间契约执行原范围，局部比较期不改主目标", async () => {
     const f = fixture();
     f.request.inquiryTargetContext = { version: 1, time_contract: 2 };

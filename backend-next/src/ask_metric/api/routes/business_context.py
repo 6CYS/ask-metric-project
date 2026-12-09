@@ -430,6 +430,7 @@ def resolve_field(
         today = payload.business_date or datetime.now(ZoneInfo("Asia/Shanghai")).date()
         result = resolve_date_field(
             payload.raw_values[0], today, reference_year=payload.reference_year,
+            source_question=payload.source_question,
             model_value=(
                 payload.model_value.model_dump(exclude_none=True)
                 if payload.model_value is not None else None

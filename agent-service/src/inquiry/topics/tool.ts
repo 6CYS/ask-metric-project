@@ -563,30 +563,7 @@ export function createTopicQueryTool(
         } : {}),
         ...reportPlan(details),
       };
-      const body = topicEvidenceView(details, `e${offset + 1}`, topic);
-      body.topic_execution = execution;
-      body.execution_notice =
-        "主题已按匹配的正式目录执行，完成标记不证明解释成立。pending_metric_codes为未绑定指标，并非必查清单。日期与机构以原事实为准；缺数、未知比例编码和未覆盖分析原因须披露。默认工具仅处理未完成部分或额外未覆盖目标，保留已有事实，勿整体重做。";
-      if (Buffer.byteLength(JSON.stringify(body)) > 64_000) {
-        // 不抛弃已取得的事实；有界投影超限时保留正式来源和执行状态，定向回读而非重新取数。
-        const bounded = {
-          kind: details.kind,
-          status: details.status,
-          tables: [],
-          run_ref: details.run_ref,
-          evidence_ref: `e${offset + 1}`,
-          topic_execution: execution,
-          organizations: record(body.organizations),
-          metric_dictionary: body.metric_dictionary,
-          notice:
-            "主题查询已完成，模型展示超过预算；用analysis_read的focus按机构编码和至多4个指标编码分页读取该run_ref，不得重新查询。",
-        };
-        return {
-          ...result,
-          content: [{ type: "text", text: JSON.stringify(bounded) }],
-          details: { ...details, topic_execution: execution },
-        };
-      }
+      const body = topicEvidenceView(details, `e${offset + 1}`, topic, execution);
       return {
         ...result,
         content: [{ type: "text", text: JSON.stringify(body) }],

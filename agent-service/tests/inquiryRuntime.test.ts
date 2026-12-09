@@ -837,6 +837,38 @@ describe("连续无进展的原生工具批次", () => {
       expect(next([...source, ...stalled], search(["民营企业数"]))[0]).toMatchObject({name: PARTIAL_ANALYSIS});
     });
   });
+  it("连续返回相同候选后只纠正重复首页一次，其他查询或具体澄清继续执行", () => {
+    const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
+    const keyword = "利润 同期 增量";
+    const search = (keywords: string[], options = {}) => ({name: "metric_search", args: {keywords, ...options}});
+    const repeated = (id: string, term: string) => batch(id, [{...search([term]), failed: false, details: {
+      kind: "analysis_catalog", status: "succeeded", execution_turn_id: request.operationId,
+      repeated_candidate_page: true, no_new_evidence: true, search_pages: [{keyword: term, page: 1, page_size: 12}],
+    }}]);
+    const messages = repeated("first", "利润 同期");
+    function propose(...calls: Parameters<typeof batch>[1]) {
+      const assistant = batch("next", calls)[0];
+      if (assistant?.role !== "assistant") throw new Error("缺少本轮工具选择");
+      return inquiryResponse({...assistant, stopReason: "toolUse"}, request, messages).content;
+    }
+    expect(propose(search(["利润 同期"]))).toMatchObject([{name: "metric_search"}]);
+    messages.push(...repeated("second", keyword));
+    for (const args of [[keyword], [keyword + " 同期"]]) {
+      expect(propose(search(args))).toMatchObject([{name: CONVERSATION_REPLY, id: conversationRouteCorrectionId(request.operationId)}]);
+      expect(request.conversationReplyRecovery?.reason).toBe("route_correction");
+    }
+    const query = {name: "metric_query", args: {metric_refs: ["k1"]}};
+    const choices = {name: CONVERSATION_REPLY, args: {reply_type: "clarification", missing: ["metric"], metric_choices: ["k1", "k2"]}};
+    for (const call of [query, choices, search([keyword], {page: 2}), search([keyword], {page_size: 24}),
+        search([keyword + " 税前"]), search(["利润 增量 同期"]), search([keyword, "营业收入"])]) {
+      expect(propose(call)).toMatchObject([{name: call.name, arguments: call.args}]);
+    }
+    expect(propose(search([keyword]), query)).toHaveLength(2);
+    messages.push({role: "toolResult", toolName: CONVERSATION_REPLY, toolCallId: conversationRouteCorrectionId(request.operationId),
+      isError: false, content: [], timestamp: 0, details: {kind: CONVERSATION_ROUTE_CORRECTION, status: "retry"}});
+    expect(propose(search([keyword + " 同期"]))).toMatchObject([{name: "metric_search"}]);
+  });
+
   it("完全相同的重复检索仅局部拦截，新成功批次解除原请求计数", () => {
     const args = {keywords: ["余额"], page: 1};
     const reused = {name: "metric_search", failed: false, args,

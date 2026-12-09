@@ -575,6 +575,34 @@ function routeCorrectionAttempted(messages: AgentMessage[], operationId: string)
     entry.toolName === CONVERSATION_REPLY && entry.toolCallId === correctionId);
 }
 
+/** 两次确实返回旧候选后，只纠正原页原词的重复动作，仍可继续检索其他口径。 */
+function repeatsCandidateSearch(
+  calls: readonly {name: string; arguments: unknown}[],
+  saved: ReturnType<typeof receipts>,
+  operationId: string,
+): boolean {
+  const call = calls[0];
+  if (calls.length !== 1 || call?.name !== "metric_search" || saved.length < 2) return false;
+  const recent = saved.slice(-2);
+  if (!recent.every(receipt => {
+    const details = inputRecord(receipt.details);
+    return receipt.toolName === "metric_search" && !receipt.isError &&
+      details.execution_turn_id === operationId && details.repeated_candidate_page === true;
+  })) return false;
+  const pages = inputRecord(recent.at(-1)?.details).search_pages;
+  const {keywords, page = 1, page_size = 12, ...extra} = inputRecord(call.arguments);
+  if (!Array.isArray(pages) || !Array.isArray(keywords) || !keywords.length ||
+      keywords.length !== pages.length || Object.keys(extra).length) return false;
+  return keywords.every((keyword, index) => {
+    const previous = inputRecord(pages[index]);
+    if (previous.page !== page || previous.page_size !== page_size ||
+        typeof previous.keyword !== "string" || typeof keyword !== "string") return false;
+    const original = previous.keyword.trim().split(/\s+/u), proposed = keyword.trim().split(/\s+/u);
+    return original.every((word, i) => proposed[i] === word) &&
+      proposed.slice(original.length).every(word => original.includes(word));
+  });
+}
+
 function settleUnverifiedText(
   message: SettledMessage,
   request: AskMetricRequestContext,
@@ -682,7 +710,9 @@ export function inquiryResponse(
       return key !== undefined && (attempts.requests.get(key)?.failures ?? 0) > MAX_ANSWER_ATTEMPTS;
     });
   }
-  if (repeatingFailure && !routeCorrectionAttempted(messages, request.operationId))
+  if (!exhausted && !investigationClosed &&
+      (repeatingFailure || repeatsCandidateSearch(calls, saved, request.operationId)) &&
+      !routeCorrectionAttempted(messages, request.operationId))
     return recoveryReply(message, request, "route_correction");
   const stalledCatalog = !exhausted && catalogSearchStalled(calls, request, messages);
   if (stalledCatalog && !hasInquiryEvidence(messages) && !hasUnresolvedReportEvidenceError(messages))

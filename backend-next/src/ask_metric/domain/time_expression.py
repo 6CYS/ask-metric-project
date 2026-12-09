@@ -30,6 +30,11 @@ class SemanticValidationError(ValueError):
 _CALENDAR_MONTH_TOKEN = r"(?:\d{1,2}|[一二三四五六七八九十]{1,3})"
 
 
+def recent_month_count(expression: str) -> int | None:
+    match = re.fullmatch(r"(?:近|最近|过去)\s*(\d+|[一二两三四五六七八九十]+)\s*个?月", expression.strip())
+    return _parse_month_count(match[1]) if match else None
+
+
 def normalize_calendar_text(text: str) -> str:
     """统一日期词内部的排版空白；不拼接数字片段，也不删除一般文本分隔。"""
     number = r"0-9零〇一二两三四五六七八九十"
@@ -301,12 +306,8 @@ def parse_time_expression(
         if days < 1 or days > 3660:
             raise SemanticValidationError(["time"], "Relative time is outside supported range")
         return LogicalTimeRange(start=today - timedelta(days=days - 1), end=today)
-    recent_month_match = re.fullmatch(
-        r"近\s*(\d+|[一二两三四五六七八九十]+)\s*个?月",
-        value,
-    )
-    if recent_month_match:
-        months = _parse_month_count(recent_month_match.group(1))
+    months = recent_month_count(value)
+    if months is not None:
         if months < 1 or months > 120:
             raise SemanticValidationError(["time"], "Relative time is outside supported range")
         month_index = today.year * 12 + today.month - months

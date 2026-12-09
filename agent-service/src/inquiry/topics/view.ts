@@ -26,6 +26,7 @@ export function topicEvidenceView(
   source: Row,
   evidenceRef: string,
   topic: KnowledgePlan,
+  execution?: Row,
 ): Row {
   const view = record(inquiryEvidenceView(source, evidenceRef)),
     tables = records(view.tables);
@@ -245,7 +246,7 @@ export function topicEvidenceView(
       }
     }
   }
-  return {
+  const body = {
     ...compact,
     // 固定机构、日期后再列同名事实，避免模型跨表错配机构或把别的费用当成管理费。
     tables: [],
@@ -295,5 +296,26 @@ export function topicEvidenceView(
     global_patterns: globalPatterns,
     interpretation:
       "change_direction是程序用原始十进制值确认的方向，解释须沿用该方向。direction_only 只用 |direction 表示升降，change_or_value 可用 |change 表示方向和幅度。同比/环比金额不是增幅或下降比例，各项排名依据对应指标的同日数值。当前值与变化额属于不同正式指标，不可交给analysis_calculate反推同比增速；本题无需增速也可回答，不为表达重算、反复尝试或重复取数。不同日期不得合并归因，规模小不等于经营差；收入、费用或减值的并列变化只能作为解释线索，不能称已证明的唯一或主要原因。",
+  };
+  if (!execution) return body;
+  const full = {...body, topic_execution: execution,
+    execution_notice: "主题已按匹配的正式目录执行，完成标记不证明解释成立。pending_metric_codes为未绑定指标，并非必查清单。日期与机构以原事实为准；缺数、未知比例编码和未覆盖分析原因须披露。默认工具仅处理未完成部分或额外未覆盖目标，保留已有事实，勿整体重做。",
+  };
+  if (Buffer.byteLength(JSON.stringify(full)) <= 64_000) return full;
+
+  // 排名来自整组正式回执；省略机构明细时，仍须让模型看到各指标的比较范围和结果。
+  const bounded = {
+    kind: source.kind, status: source.status, tables: [], run_ref: source.run_ref, evidence_ref: evidenceRef,
+    topic_execution: execution, organizations: body.organizations, metric_dictionary: body.metric_dictionary,
+    notice: "主题查询已完成，模型展示超过预算；用analysis_read的focus按机构编码和至多4个指标编码分页读取该run_ref，不得重新查询。",
+  };
+  if (!large) return bounded;
+  const firstRanks = records(view.findings)
+    .filter(f => f.judgment_kind === "ranking" && f.rank === 1 && metricCodes.has(string(f.metric_code)))
+    .map(f => ({metric_code: f.metric_code, date: f.date, position: f.position, org_code: f.org_code,
+      equal_count: f.equal_count, ref: f.ref, display: f.display}));
+  return {...bounded, projection: body.projection, distribution, first_ranks: firstRanks,
+    global_patterns: globalPatterns,
+    notice: "主题查询已完成，模型展示超过预算。跨机构结论使用同日指标的正式排名和有效家数；仅已统计的组合条件可判断家数。展示的机构是部分明细。按排名中的机构编码，用analysis_read的focus回读所需指标。各项变化是解释线索，具体归因须有分项依据。",
   };
 }

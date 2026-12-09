@@ -26,6 +26,7 @@ import type {
   TimeAlternative,
 } from "../business-context/types.js";
 import { businessDate } from "../business-context/resolvers.js";
+import { businessKey } from "../business-context/service.js";
 import { inquiryCatalogView, inquiryEvidenceView, inquiryMetadataBlockers, type InquiryMetadataBlocker } from "./view.js";
 import { formalDifferencePeriod, getPriorComparisonConclusions, type ComparisonConclusion } from "./comparisonConclusions.js";
 import { attributionMetricCodes, selectAttributionConclusions, type AttributionMetricScope } from "./attributionQuery.js";
@@ -466,33 +467,43 @@ function toolView(message: AgentMessage): Record<string, unknown> | undefined {
 
 const catalogMatchStrength = new Map([["lexical", 1], ["contains", 2], ["exact", 3]]);
 
-/** 统计本轮确实展示过的匹配，目录累计快照也可能包含本页没有返回的候选。 */
-function shownCatalogMatches(messages: AgentMessage[], operationId: string): Map<string, number> {
-  const shown = new Map<string, number>();
+function catalogLeadKeys(page: Record<string, unknown>): string[] {
+  return ["related_metrics", "relations", "topic_hints", "semantic_suggestions"].flatMap(
+    field => records(page[field]).map(item => businessKey([field, item])),
+  );
+}
+
+/** 只比较本轮实际展示过的正式匹配和目录线索，累计快照不能证明某个候选已经展示。 */
+function shownCatalogEvidence(messages: AgentMessage[], operationId: string) {
+  const matches = new Map<string, number>(), leads = new Set<string>();
   for (const receipt of currentTurnMessages(messages)) {
     if (receipt.role !== "toolResult" || receipt.toolName !== "metric_search" || receipt.isError) continue;
     const details = record(receipt.details);
     if (details.kind !== "analysis_catalog" || details.status !== "succeeded" || details.execution_turn_id !== operationId) continue;
     const bindings = record(details.binding_map);
     for (const page of records(toolView(receipt)?.results)) {
+      for (const key of catalogLeadKeys(page)) leads.add(key);
       for (const match of records(page.matches ?? page.items)) {
         const binding = bindings[String(match.binding_ref)];
         const strength = catalogMatchStrength.get(String(match.match_type));
-        if (typeof binding === "string" && strength) shown.set(binding, Math.max(strength, shown.get(binding) ?? 0));
+        if (typeof binding === "string" && strength) matches.set(binding, Math.max(strength, matches.get(binding) ?? 0));
       }
     }
   }
-  return shown;
+  return {matches, leads};
 }
 
-function candidatePageComplete(result: Record<string, unknown>, previousPages: CatalogSearchPage[]): boolean {
+function verifiedCandidatePage(result: Record<string, unknown>): CatalogSearchPage | undefined {
   const page = catalogSearchPage(result);
   const status = record(result.semantic_retrieval).status;
-  if (!page || page.has_more || result.reused || !records(result.items).length ||
-      (status !== undefined && status !== "succeeded" && status !== "disabled")) return false;
+  if (!page || result.has_more_relations || result.error_code ||
+      (status !== undefined && status !== "succeeded" && status !== "disabled")) return;
   const remaining = page.total - (page.page - 1) * page.page_size;
-  if (remaining !== records(result.items).length || result.has_more_relations ||
-      [result.related_metrics, result.relations, result.topic_hints, result.semantic_suggestions].some(value => records(value).length)) return false;
+  if (remaining > 0 && page.has_more === (remaining > page.page_size) &&
+      records(result.items).length === Math.min(remaining, page.page_size)) return page;
+}
+
+function earlierCandidatePagesSeen(page: CatalogSearchPage, previousPages: CatalogSearchPage[]): boolean {
   const seen = new Set(previousPages.filter(prior => prior.keyword === page.keyword &&
     prior.page_size === page.page_size && prior.total === page.total).map(prior => prior.page));
   for (let prior = 1; prior < page.page; prior++) if (!seen.has(prior)) return false;
@@ -1159,7 +1170,6 @@ async function executeWithInquiryTarget(
   const resolveTime = async (
     value: string,
     calendar?: DateModelValue,
-    sourceQuestion = value,
     verifyNewTargetExpression = false,
   ): Promise<QueryDate> => {
     const resolution = await request.backend.resolveBusinessField(
@@ -1169,7 +1179,7 @@ async function executeWithInquiryTarget(
       undefined,
       {
         business_date: businessDate(),
-        source_question: sourceQuestion,
+        source_question: request.originalMessage || value,
       },
       ...(calendar ? [calendar] : []),
     );
@@ -1232,7 +1242,7 @@ async function executeWithInquiryTarget(
         return resolved;
       },
       resolveTime: (value, calendar) => resolveTime(
-        value, calendar, request.originalMessage || value, change.mode === "new" && !request.timeOverride,
+        value, calendar, change.mode === "new" && !request.timeOverride,
       ),
     });
     if (request.timeOverride)
@@ -1542,18 +1552,24 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
       context.abortSignal?.throwIfAborted();
       if (boundResults.length && boundResults.every(result => result.error_code === "ANALYSIS_CATALOG_UNAVAILABLE"))
         return error("ANALYSIS_CATALOG_UNAVAILABLE", "指标检索服务暂时不可用，本次未能核实所问指标。");
-      let shown: Map<string, number> | undefined;
+      let shown: ReturnType<typeof shownCatalogEvidence> | undefined;
+      let repeatedFirstPages = 0;
       const bindings = catalogBindingState(request);
       for (const result of boundResults) {
-        if (candidatePageComplete(result, previousPages)) {
-          const matches = shown ??= shownCatalogMatches(messages, request.operationId);
-          if (records(result.items).every(item => {
+        const candidatePage = verifiedCandidatePage(result);
+        if (candidatePage) {
+          const {matches, leads} = shown ??= shownCatalogEvidence(messages, request.operationId);
+          const knownMatches = records(result.items).every(item => {
             const strength = catalogMatchStrength.get(String(item.match_type));
             const binding = bindings[String(item.binding_ref)];
             return binding && strength !== undefined && (matches.get(binding) ?? 0) >= strength;
-          })) {
-            result.no_new_evidence = true;
-            result.search_notice = "本页只返回本轮已展示的正式候选，匹配程度没有提高。这次检索不能证明业务口径等价。已有口径适用时可直接取数；口径待确认时可列出实际候选请用户澄清，其他目标仍可继续调查。";
+          });
+          if (knownMatches && catalogLeadKeys(result).every(key => leads.has(key))) {
+            if (candidatePage.page === 1) repeatedFirstPages++;
+            if (!candidatePage.has_more && earlierCandidatePagesSeen(candidatePage, previousPages)) {
+              result.no_new_evidence = true;
+              result.search_notice = "本页只返回本轮已展示的正式候选，匹配程度没有提高。已有口径适用时可直接取数；口径待确认时可列出实际候选请用户澄清。";
+            }
           }
         }
         const semantic = record(result.semantic_retrieval);
@@ -1563,6 +1579,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           "该关键词的名称和别名检索已完成，未找到正式匹配。合理替代表达可合并检索；没有新候选或可核验目录线索时，简短说明本次未找到可回答的指标，不继续穷举换词。";
       }
       const reused = boundResults.every(result => result.reused === true);
+      const repeatedCandidatePage = repeatedFirstPages > 0 && repeatedFirstPages === boundResults.length;
       const noNewEvidence = boundResults.every(result => result.no_new_evidence === true);
       const candidateCodes = new Set(boundResults.flatMap(result => records(result.items)
         .filter(item => item.match_type !== "semantic" && typeof item.binding_ref === "string" && typeof item.code === "string")
@@ -1571,6 +1588,9 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
         has_more: boundResults.some(result => result.has_more === true), reused,
         exhausted: boundResults.every(result => result.pagination_status === "exhausted") };
       const view: Record<string, unknown> = {
+        ...(repeatedCandidatePage ? {
+          search_notice: "本次首页没有新增正式指标、更强匹配或新线索。已有合适指标时，用相应引用调用 metric_query 取得数据再分析；不同口径会改变结论且确需用户选择时，在澄清的 metric_choices 中列出适用的候选引用。其他缺少的指标和未读页仍可检索。",
+        } : {}),
         results: boundResults,
         ...(reused ? { reused: true } : {}),
         ...(noNewEvidence ? { no_new_evidence: true } : {}),
@@ -1614,6 +1634,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           kind: "analysis_catalog",
           status: "succeeded",
           execution_turn_id: request.operationId,
+          ...(repeatedCandidatePage ? {repeated_candidate_page: true} : {}),
           ...(reused ? { reused: true } : {}),
           ...(noNewEvidence ? { no_new_evidence: true } : {}),
           search_summary: searchSummary,

@@ -374,6 +374,37 @@ describe("主题报告方案执行快照", () => {
     expect(snapshot.org_codes).toEqual(["A", "B"]);
   });
 
+  it("跨行结果超限时仍展示全范围正式排名和有效家数，含重点机构以外的指标", async () => {
+    const f = fixture();
+    const orgs = Array.from({length: 24}, (_, i) => `org-${i}`);
+    const items = ["P", "N"].map(code => ({...metric, code, name: code, binding_ref: `signed:${code}`}));
+    f.backend.analysisBindMetrics.mockResolvedValue({items});
+    f.backend.knowledgeAnalysisPlan.mockResolvedValue({version: f.plan.version, entry: {
+      ...f.plan.entry, metric_codes: ["P", "N"], query_policy: {
+        date_policy: "per_metric_latest", core_metric_codes: [], rank_metric_codes: ["P"], compare_pairs: [],
+      },
+    }});
+    const available = orgs.slice(0, -1), subject = available.at(-1)!;
+    const facts = items.flatMap(item => available.map((org, i) => ({
+      ...f.source.evidence_items[0], ref: `${item.code}-${org}`, metric_code: item.code, org_code: org,
+      value: String(item.code === "N" ? -i : i), display: "明细".repeat(1400),
+    })));
+    f.execute.mockResolvedValue({content: [], details: {...f.source, org_codes: orgs, org_names: orgs,
+      metric_descriptors: items, evidence_items: [...facts, {type: "observation", judgment_kind: "ranking",
+        rank: 1, position: "bottom", org_code: subject, date: "2026-07-31", ref: "rank-N",
+        display: "同日23家有数机构中后序第1位", input_refs: available.map(org => `N-${org}`)}],
+    }});
+    const result = await run(f);
+    const body = JSON.parse(result.content[0].text);
+    expect(body.notice).toContain("模型展示超过预算");
+    expect(body.projection).toMatchObject({queried_orgs: 24, displayed_orgs: 5});
+    expect(body.distribution).toEqual(expect.arrayContaining([expect.objectContaining({
+      metric_code: "N", date: "2026-07-31", valid_orgs: 23,
+    })]));
+    expect(body.first_ranks).toEqual([expect.objectContaining({metric_code: "N", org_code: subject, position: "bottom", ref: expect.any(String)})]);
+    expect(Buffer.byteLength(result.content[0].text)).toBeLessThan(64_000);
+  });
+
   it("管理方案保留后端条目版本，补查码不进入正式绑定请求", async () => {
     const f = fixture();
     const result = await run(f);
