@@ -335,6 +335,18 @@ function collectExactDayFacts(
   byDay.set(day, observed);
 }
 
+function coversTargetPeriod(requested: QueryDate, executed: Partial<QueryDate>, referenceOnly: boolean): boolean {
+  if (executed.start !== requested.start || executed.end !== requested.end) return false;
+  if (executed.date_selection !== requested.date_selection) {
+    // 单日区间只有一个候选日，正式查询按当天精确取数即可完成该期间的查询。
+    return !referenceOnly && requested.date_selection === "latest_in_range" && !requested.dates?.length &&
+      executed.date_selection === "exact" && !!requested.start && requested.start === requested.end &&
+      !executed.dates?.some(day => day !== requested.start);
+  }
+  return (!isLatestSelection(requested.date_selection) || executed.anchor_date === requested.anchor_date) &&
+    JSON.stringify([...(executed.dates ?? [])].sort()) === JSON.stringify([...(requested.dates ?? [])].sort());
+}
+
 /** 查询准入与报告收尾共用实际执行覆盖，局部查询的目标快照不代表整个目标已查完。 */
 export function inquiryTargetCoverage(
   messages: readonly AgentMessage[],
@@ -455,16 +467,7 @@ export function inquiryTargetCoverage(
           collectExactDayFacts(factsByDay, time.start, receipt, codes, metrics);
         }
       }
-      if (
-        time.date_selection !== target.time.date_selection ||
-        time.start !== target.time.start ||
-        time.end !== target.time.end ||
-        (isLatestSelection(target.time.date_selection) &&
-          time.anchor_date !== target.time.anchor_date) ||
-        JSON.stringify([...(time.dates ?? [])].sort()) !==
-          JSON.stringify([...(target.time.dates ?? [])].sort())
-      )
-        continue;
+      if (!coversTargetPeriod(target.time, time, receipt.inquiry_scope_role === "reference")) continue;
       // 正常缺数也证明请求已执行，覆盖取自请求机构而非有值行。
       for (const code of codes) covered.add(code);
     }

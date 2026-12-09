@@ -562,7 +562,8 @@ describe("明确日期集合按机构累计查询覆盖", () => {
     codes: string[],
     time: InquiryTargetSnapshot["time"],
     status = "succeeded",
-  ): AgentMessage {
+    snapshot = target,
+  ): Extract<AgentMessage, {role: "toolResult"}> {
     return {
       role: "toolResult",
       toolName: "metric_query",
@@ -574,8 +575,8 @@ describe("明确日期集合按机构累计查询覆盖", () => {
         kind: "analysis_evidence",
         status,
         run_ref: `run:${codes.join("-")}:${time.start}`,
-        execution_turn_id: target.operationId,
-        inquiry_target_snapshot: target,
+        execution_turn_id: snapshot.operationId,
+        inquiry_target_snapshot: snapshot,
         inquiry_scope: { codes, names: codes },
         inquiry_date: time,
         row_count: 0,
@@ -584,6 +585,32 @@ describe("明确日期集合按机构累计查询覆盖", () => {
   }
   const day = (value: string) => ({ date_selection: "exact", start: value, end: value });
 
+  const monthEnd = "2026-07-31";
+  const monthEndTarget = {
+    ...baseline,
+    time: { date_selection: "latest_in_range", start: monthEnd, end: monthEnd },
+  };
+  it.each([day(monthEnd), { ...day(monthEnd), dates: [monthEnd] }])(
+    "单日区间内取最新可由该机构当天的精确查询覆盖", (time) => {
+      const result = receipt(["A"], time, "succeeded", monthEndTarget);
+      expect(inquiryTargetCoverage([result], monthEndTarget)).toMatchObject({
+        complete: true, covered_org_codes: ["A"], missing_queries: [],
+      });
+    },
+  );
+  it("其他机构、其他日期、失败和仅供参考的查询不能覆盖单日目标", () => {
+    const reference = receipt(["A"], day(monthEnd), "succeeded", monthEndTarget);
+    reference.details = { ...reference.details, inquiry_scope_role: "reference" };
+    const results = [
+      reference,
+      receipt(["B"], day(monthEnd), "succeeded", monthEndTarget),
+      receipt(["A"], day("2026-07-30"), "succeeded", monthEndTarget),
+      receipt(["A"], day(monthEnd), "failed", monthEndTarget),
+    ];
+    expect(inquiryTargetCoverage(results, monthEndTarget)).toMatchObject({
+      complete: false, covered_org_codes: [], missing_org_codes: ["A"],
+    });
+  });
   it("每个机构分别查完所有目标日期，包括正常空结果即可完成", () => {
     const messages = target.organizations.codes.flatMap((code) =>
       dates.map((date) => receipt([code], day(date))),
