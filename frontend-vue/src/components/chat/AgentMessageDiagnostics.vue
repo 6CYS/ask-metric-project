@@ -75,29 +75,28 @@ const taskOptions = computed(() => props.taskIds.map((value, index) => ({ value,
 const task = ref<BackendNextTaskResult>()
 const loading = ref(false)
 const error = ref("")
-const now = ref(Date.now())
-const snapshotReceivedAt = ref(Date.now())
-watch(() => props.execution, () => { snapshotReceivedAt.value = Date.now(); now.value = Date.now() }, {immediate: true})
-let timer: ReturnType<typeof setInterval> | undefined
 let requestVersion = 0
+// 执行中只展示阶段；终态统计只读取同轮服务端最终快照，不以浏览器时间补算。
+const finalExecution = computed(() => {
+  const value = props.execution
+  return !props.pending && value && typeof value.ended_at === "number"
+    && Number.isFinite(value.ended_at) && value.ended_at >= value.started_at ? value : undefined
+})
+const reliableDuration = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0
 const elapsed = computed(() => {
-  const execution = props.execution
-  if (execution?.total_ms === undefined || execution.total_ms === null || !props.pending && execution.ended_at === null) return undefined
-  return execution.total_ms + (props.pending && execution.ended_at === null ? Math.max(0, now.value - snapshotReceivedAt.value) : 0)
+  const value = finalExecution.value?.total_ms
+  return reliableDuration(value) ? value : undefined
 })
 const modelElapsed = computed(() => {
-  const execution = props.execution
-  if (!execution || execution.model_ms === null || !props.pending && execution.ended_at === null) return undefined
-  const extra = props.pending && execution.ended_at === null && execution.model_phase
-    ? Math.max(0, now.value - snapshotReceivedAt.value) : 0
-  return Math.min(elapsed.value ?? Infinity, execution.model_ms + extra)
+  const value = finalExecution.value?.model_ms
+  return reliableDuration(value) ? value : undefined
 })
-watch(() => props.pending, (pending) => {
-  clearInterval(timer)
-  now.value = Date.now()
-  if (pending) timer = setInterval(() => { now.value = Date.now() }, 1000)
-}, { immediate: true })
-onUnmounted(() => { clearInterval(timer); requestVersion += 1 })
+const finalTiming = computed(() => [
+  elapsed.value === undefined ? "" : `本轮总耗时 ${readableDuration(elapsed.value)}`,
+  modelElapsed.value === undefined ? "" : `其中模型耗时 ${readableDuration(modelElapsed.value)}`,
+].filter(Boolean).join(" · "))
+onUnmounted(() => { requestVersion += 1 })
 watch(() => props.taskIds, (ids) => {
   if (!ids.includes(selectedId.value)) selectedId.value = ids[0] ?? ""
 }, { immediate: true })
@@ -241,7 +240,7 @@ function toggle(next: "timing" | "debug") { mode.value = mode.value === next ? n
         </li>
         <li v-if="!pending && !finishedSteps.length" class="py-1">本轮暂无可展示的执行步骤。</li>
       </ol>
-      <p class="ml-5 mt-2 break-words leading-5 tabular-nums" aria-label="本轮耗时">本轮总耗时 {{ elapsed === undefined ? '未记录' : readableDuration(elapsed) }} · 其中模型耗时 {{ modelElapsed === undefined ? '未记录' : readableDuration(modelElapsed) }}</p>
+      <p v-if="finalTiming" class="ml-5 mt-2 break-words leading-5 tabular-nums" aria-label="本轮耗时">{{ finalTiming }}</p>
     </div>
   </div>
   <div class="absolute right-1 top-1 flex items-center gap-1 opacity-0 transition-opacity group-hover/assistant:opacity-100 group-focus-within/assistant:opacity-100">
@@ -275,6 +274,7 @@ function toggle(next: "timing" | "debug") { mode.value = mode.value === next ? n
       </div>
       <p v-if="task && !loading && !timings.length">该任务暂无阶段耗时记录。</p>
       <p v-if="!pending && elapsed === undefined && !timings.length && !loading">该历史消息未记录整轮耗时。</p>
+      <p v-if="!pending && modelElapsed === undefined && !loading">本轮完整模型耗时未记录；已采集的阶段观测不能替代完整统计。</p>
     </template>
     <p v-if="loading" role="status">正在读取后端任务详情…</p>
     <p v-if="error" role="alert">{{ error }}</p>
