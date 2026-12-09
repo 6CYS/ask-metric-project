@@ -14,6 +14,7 @@ import {
   catalogBindingState,
   catalogBindingView,
   restoreAnalysisDiscovery,
+  type AnalysisCandidate,
 } from "../analysis/bindings.js";
 import type { AnalysisEvidence } from "../analysis/tools.js";
 import { canonicalFilterUnit, planFilterCriteria } from "./filterCriteria.js";
@@ -39,6 +40,7 @@ import {
   inquiryTargetChangeSchema,
   inquiryDateCalendarSchema,
   currentInquiryTarget,
+  currentInquiryAttributionRequest,
   inquiryTargetCoverage,
   inquirySourceContext,
   inquiryTargetHasAncestor,
@@ -155,9 +157,12 @@ const queryParameters = Type.Object(
         minItems: 1,
         maxItems: 3,
         uniqueItems: true,
-        description: "按本轮用户要求选取期间：mom环比、yoy同比、ytd较年初。compare用于两期取值；observe直接读取正式差额或增幅时，也用此字段选择期间。目录提供的其他期间只是候选。",
+        description: "compare按两期观测值计算：mom取上月同日、yoy取上年同日、ytd取上年末。用observe读取已发布的正式比较指标时，此字段选择本轮用户要求的期间，其基期按指标定义。",
       }),
     ),
+    comparison_basis: Type.Optional(Type.Literal("period_values", {
+      description: "归因同时查询当日值及对应的正式差额时，仅在用户还要求比较这两项指标各自的两期观测值时填写，配合compare和comparisons。仅解释已发布的变动额时使用observe。",
+    })),
     top_n: Type.Optional(
       Type.Integer({
         minimum: 1,
@@ -210,6 +215,20 @@ function selectReportedComparisons(input: QueryInput, request: AskMetricRequestC
     return error("ANALYSIS_BINDING_INVALID", "所选期间缺少对应的正式比较指标，请补齐metric_refs或使用compare查询基础指标。", undefined, ["comparisons","metric_refs"]);
   const {comparisons, ...observation} = input;
   return {...observation, metric_refs:entries.filter(({period}) => !period || comparisons.includes(period)).map(({ref}) => ref)};
+}
+
+/** 识别同批的正式差额与基础指标，以区分读取已发布差额和重新比较两期观测值。 */
+function hasPairedCatalogDifferences(metrics: AnalysisCandidate[], period: "mom" | "yoy" | "ytd"): boolean {
+  const basis = { mom: "较上月", yoy: "较同期", ytd: "较年初" }[period];
+  const balances = metrics.filter(metric => metric.value_basis === "当日数");
+  const differences = metrics.filter(metric => metric.value_basis === basis);
+  if (!balances.length || balances.length !== differences.length || metrics.length !== balances.length * 2) return false;
+  const family = (metric: AnalysisCandidate) => metric.source_metric_code && metric.base_name
+    ? JSON.stringify([metric.source_metric_code, metric.base_name]) : undefined;
+  const baseFamilies = new Set(balances.map(family));
+  const differenceFamilies = new Set(differences.map(family));
+  return !baseFamilies.has(undefined) && baseFamilies.size === balances.length &&
+    differenceFamilies.size === baseFamilies.size && [...baseFamilies].every(key => differenceFamilies.has(key));
 }
 const availabilityParameters = Type.Object(
   {
@@ -1328,9 +1347,16 @@ async function executeWithInquiryTarget(
   }
   // 与历史结论矛盾的机构或日期尚未成为本轮有效目标，允许模型纠正选择。
   if (record(result.details).code === "INQUIRY_ATTRIBUTION_SCOPE") return result;
-  const attribution = inquiryAttributionSource(input.target_change?.attribution_request, request.originalMessage);
+  const declaration = input.target_change?.attribution_request;
+  const attribution = inquiryAttributionSource(declaration, request.originalMessage);
+  const ungroundedLegacyRequest = typeof declaration === "string" && !attribution;
   return {
-    ...result, details: {
+    ...result,
+    ...(ungroundedLegacyRequest && record(result.details).status === "succeeded" ? {content: [...result.content, {
+      type: "text" as const,
+      text: "本次取数已保留。旧式归因摘录未对应本轮原话；若用户确实追问变化原因，请在后续查询的target_change中声明attribution_request=true。只问数值时直接回答。",
+    }]} : {}),
+    details: {
       ...record(result.details), inquiry_target_snapshot: target,
       ...(attribution ? { inquiry_attribution_request: attribution } : {}),
       ...(input.target_change?.chart_preference ? { inquiry_chart_preference: input.target_change.chart_preference } : {}),
@@ -1824,14 +1850,11 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               "ANALYSIS_METHOD_BATCH_UNSUPPORTED",
               "结构分析需要完整审核关系，不能拆分关系中的指标执行。请明确可独立执行的查询目标。",
             );
-          const metricCodes = new Set(
-            analysisCandidates(request)
-              .filter((item) => {
-                const signed = bindings[item.binding_ref];
-                return signed !== undefined && refs.includes(signed);
-              })
-              .map((item) => item.code),
-          );
+          const catalogMetrics = analysisCandidates(request).filter(item => {
+            const signed = bindings[item.binding_ref];
+            return signed !== undefined && refs.includes(signed);
+          });
+          const metricCodes = new Set(catalogMetrics.map(item => item.code));
           const selectedMetrics = input.metric_refs.map((ref, index) => ({
             ref,
             code:
@@ -2013,6 +2036,19 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           }
           if (!date)
             return error("ANALYSIS_DATE_AMBIGUOUS", "当前统计期间未确定，不能改为默认最新日期。");
+          if (input.method === "compare" && input.comparisons?.length === 1 && !input.comparison_basis && !input.independent) {
+            const declaration = input.target_change?.attribution_request;
+            const attribution = declaration === undefined ? currentInquiryAttributionRequest(messages, request.operationId)
+              : inquiryAttributionSource(declaration, request.originalMessage);
+            const snapshot = date.date_selection === "latest_snapshot" || date.date_selection === "latest_common" ||
+              date.date_selection === "exact" && date.start === date.end && (date.dates?.length ?? 0) <= 1;
+            if (attribution && snapshot && catalogMetrics.length === refs.length &&
+                hasPairedCatalogDifferences(catalogMetrics, input.comparisons[0]!)) {
+              return error("ANALYSIS_COMPARISON_BASIS_REQUIRED",
+                "所选指标同时包含当日值和同期间的正式差额。解释正式变动时用observe并省略comparisons；若用户还要求比较两项指标各自的两期观测值，保留compare和comparisons，补充comparison_basis=period_values。",
+                undefined, ["method", "comparisons", "comparison_basis", "metric_refs"]);
+            }
+          }
           // 共同日属于整个参与集合；少一项或分批取最新，都可能改变统计日。
           const commonDate = date.date_selection === "latest_common";
           const {organization_alignment: alignment, ...originalDate} = date;

@@ -321,8 +321,10 @@ class MetricSemantics:
             self.secret, f"analysis-binding-v1:{self.actor_id}:{body}".encode(), hashlib.sha256
         ).hexdigest()
 
-    def bind_comparisons(self, codes: list[str]) -> list[dict]:
-        """按目录口径绑定正式差额；原值金额沿用已核实的差额与基础指标关系。"""
+    def bind_comparisons(
+        self, codes: list[str], *, allow_raw_observations: bool = False,
+    ) -> list[dict]:
+        """匹配唯一正式差额。下钻可展示原值，金额计算仍要求已核实的单位关系。"""
         def family(item: MetricCatalogItem):
             if not (item.source_metric_code or "").strip() or not (item.base_name or "").strip():
                 return None
@@ -357,8 +359,13 @@ class MetricSemantics:
                     continue
                 code = candidates[0]
                 descriptor = self.descriptor(code)
-                if (descriptor.get("value_policy") == "source_raw_v1"
-                        and raw_amount_difference_base(descriptor, ()) != base_code):
+                if allow_raw_observations:
+                    hint = descriptor.get("analysis_hint") or {}
+                    if (hint.get("comparison_role", "difference") != "difference"
+                            or hint.get("comparison", period) != period):
+                        continue
+                elif (descriptor.get("value_policy") == "source_raw_v1"
+                      and raw_amount_difference_base(descriptor, ()) != base_code):
                     continue
                 hints.append({
                     **descriptor, "binding_ref": self.binding(descriptor, code),

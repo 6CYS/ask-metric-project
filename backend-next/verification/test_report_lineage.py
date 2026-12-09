@@ -178,6 +178,42 @@ def test_graph_reuses_report_amount_format_without_promoting_unit_for_calculatio
     assert all("contribution_pct" not in child for child in graph["children"])
 
 
+@pytest.mark.parametrize("metadata", [
+    {"value_encoding": "ratio"}, {"quantity_kind": "ranking"}, {"quantity_kind": "ratio"},
+])
+def test_raw_difference_of_percentage_or_ranking_base_is_not_a_monetary_component(metadata):
+    semantics, source, ref = evidence(raw=True)
+    semantics.extensions["metrics"]["retail"] = {
+        "status": "approved", "source": "测试目录", **metadata,
+    }
+    source["metric_descriptors"] = [semantics.descriptor(code) for code in semantics.items]
+    graph = render(semantics, source, ref)
+    assert [child["metric_code"] for child in graph["children"]] == ["company"]
+    assert "contribution_pct" not in graph["children"][0]
+
+
+def test_formal_raw_changes_without_monetary_proof_show_only_source_values():
+    semantics, source, ref = evidence(raw=True)
+    catalog = [item.model_copy(update={"base_name": item.base_name + "原值"})
+               for item in semantics.items.values()]
+    semantics = MetricSemantics(catalog, actor_id="user", secret="unit-test-secret", topics={},
+                                extensions_document=semantics.extensions)
+    source["metric_descriptors"] = [semantics.descriptor(item.code) for item in catalog]
+    assert semantics.bind_comparisons(["total"]) == []
+    graph = render(semantics, source, ref)
+    assert graph["parent"]["change_raw"] == "-100"
+    assert "元" not in graph["parent"]["change_display"]
+    assert all("contribution_pct" not in child for child in graph["children"])
+
+
+@pytest.mark.parametrize("hint", [{"comparison_role": "rate"}, {"comparison": "yoy"}])
+def test_declared_rate_or_other_period_is_not_formal_change(hint):
+    semantics, source, ref = evidence(raw=True)
+    semantics.topic_attributes["retail-mom"] = {"analysis_hint": hint}
+    source["metric_descriptors"] = [semantics.descriptor(code) for code in semantics.items]
+    assert [node["metric_code"] for node in render(semantics, source, ref)["children"]] == ["company"]
+
+
 @pytest.mark.parametrize("case", ["correct", "wrong_day", "wrong_org", "history_anchor"])
 def test_reference_run_supplies_only_target_baseline_balances(case):
     from copy import deepcopy
@@ -259,6 +295,46 @@ def test_observation_summary_distinguishes_business_cause_from_amount_contributi
     assert all("contribution_pct" in c for c in result["lineage"]["children"]) == (
         kind == "composition"
     )
+
+
+@pytest.mark.parametrize("show_graph", [False, True])
+def test_classification_explains_selected_changes_without_balances_or_a_chart(show_graph):
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    source, service, request = report_source("classification")
+    changes = [a for a in source["evidence_items"] if a["metric_code"].endswith("-mom")]
+    source["evidence_items"] = changes
+    source["metric_descriptors"] = [
+        m for m in source["metric_descriptors"] if m["code"].endswith("-mom")
+    ]
+    request.lineage_ref = changes[0]["ref"] if show_graph else None
+    request.summary = "。".join("{{" + a["ref"] + "}}" for a in changes)
+    result = compose_analysis_report(service, object(), request)["report"]
+    assert ("lineage" in result) == show_graph
+    assert "各项存款余额较上月减少" in result["summary"]
+    assert "从已查分项看" in result["summary"]
+    note = next(p for p in result["summary"].split("\n\n") if "从已查分项看" in p)
+    assert "对公存款余额也减少，个人存款余额则增加" in note
+    assert set(result["body_evidence"][-1]["evidence_refs"]) == {a["ref"] for a in changes}
+    assert "贡献" not in note and "导致" not in note
+
+
+@pytest.mark.parametrize("case", ["other_day", "other_org", "other_period", "ratio", "unrelated"])
+def test_classification_conclusion_requires_a_shared_scope_and_direct_relation(case):
+    from ask_metric.application.analysis_lineage import classified_change_note
+
+    semantics, source, _ = evidence("ratio" if case == "ratio" else "classification")
+    facts = [a for a in source["evidence_items"] if a["metric_code"].endswith("-mom")]
+    metrics = {m["code"]: m for m in source["metric_descriptors"]}
+    if case == "other_day":
+        facts[1]["date"] = "2026-07-31"
+    elif case == "other_org":
+        facts[1]["org_code"] = "O2"
+    elif case == "other_period":
+        metrics[facts[1]["metric_code"]]["value_basis"] = "较同期"
+    elif case == "unrelated":
+        facts = facts[1:]
+    assert classified_change_note(semantics, facts, metrics) is None
 
 
 def test_legacy_difference_cannot_count_twice_for_two_indistinguishable_children():

@@ -6,7 +6,7 @@ from decimal import ROUND_HALF_UP, Decimal, localcontext
 
 from ask_metric.application.business_overview import month_end
 from ask_metric.application.metric_semantics import MetricSemantics
-from ask_metric.application.verified_findings import PERIODS
+from ask_metric.application.verified_findings import PERIODS, comparison_direction
 from ask_metric.domain.value_formatting import ValueFormat, format_value
 from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
 
@@ -30,6 +30,59 @@ def _base_code(semantics: MetricSemantics, difference: dict) -> str | None:
     identity = difference.get("source_metric_code") or "", difference.get("base_name") or ""
     bases = semantics.source_bases.get(identity, [])
     return bases[0] if len(bases) == 1 else None
+
+
+def _can_show_change(metric: dict) -> bool:
+    unit = metric.get("unit")
+    raw = not unit and metric.get("value_policy") == "source_raw_v1"
+    return (metric.get("quantity_kind") not in {"ratio", "ranking"}
+            and not (metric.get("source_value_encoding") or metric.get("value_encoding"))
+            and (unit in MONEY_UNIT_SCALES or raw))
+
+
+def classified_change_note(
+    semantics: MetricSemantics, facts: list[dict], metrics: dict[str, dict],
+) -> tuple[str, set[str]] | None:
+    """仅概括同一比较下实际引用的直接分项；分类关系不能证明金额构成。"""
+    scopes = {(a["org_code"], a["date"], metrics[a["metric_code"]]["value_basis"]) for a in facts}
+    if len(facts) < 2 or len(scopes) != 1:
+        return None
+    by_base = {}
+    for fact in facts:
+        base = _base_code(semantics, metrics[fact["metric_code"]])
+        if base:
+            if base in by_base:
+                return None
+            by_base[base] = fact
+    if len(by_base) < 2:
+        return None
+    groups: dict[str, set[str]] = {}
+    for relation in semantics.discovery_relations():
+        parent = relation["parent"]
+        if parent not in by_base or relation.get("kind", "classification") not in {"classification", "composition"}:
+            continue
+        children = by_base.keys() & (set(relation["children"]) - {parent})
+        if children:
+            groups.setdefault(parent, set()).update(children)
+    if len(groups) != 1:
+        return None
+    parent, children = next(iter(groups.items()))
+    total = by_base[parent]
+    total_metric = metrics[total["metric_code"]]
+    total_direction = comparison_direction(Decimal(str(total["value"])))
+    aligned, other = [], []
+    refs = {total["ref"]}
+    for code, fact in by_base.items():
+        if code in children:
+            name = metrics[fact["metric_code"]]["base_name"]
+            direction = comparison_direction(Decimal(str(fact["value"])))
+            if direction == total_direction:
+                aligned.append(name + "也" + direction)
+            else:
+                other.append(name + "则" + direction)
+            refs.add(fact["ref"])
+    text = f'{total_metric["base_name"]}{total_metric["value_basis"]}{total_direction}。'
+    return text + "从已查分项看，" + "，".join([*aligned, *other]) + "。", refs
 
 
 def _display(atom, descriptor, unit, presentations, *, signed: bool) -> str:
@@ -125,7 +178,9 @@ def report_lineage_evidence(
         return None
     # 同一正式基础指标和比较口径只有唯一目录绑定才可取数。快照、增幅不会混入。
     bindings = {
-        item["base_metric_code"]: item for item in semantics.bind_comparisons([parent, *children])
+        item["base_metric_code"]: item for item in semantics.bind_comparisons(
+            [parent, *children], allow_raw_observations=True,
+        )
         if item["value_basis"] == basis and _base_code(semantics, item) == item["base_metric_code"]
     }
     if bindings.get(parent, {}).get("code") != metric["code"]:
@@ -145,14 +200,11 @@ def report_lineage_evidence(
                         and fact["org_code"] == anchor["org_code"] and fact["date"] == actual_date
                         and fact["metric_code"] in child_changes):
                     facts_by_key.setdefault((fact["metric_code"], actual_date), fact)
-    candidates = [code for code, item in bindings.items() if (item["code"], actual_date)
-                  in facts_by_key and item.get("quantity_kind") not in {"ratio", "ranking"}
-                  and not (item.get("source_value_encoding") or item.get("value_encoding"))
-                  and (item.get("value_policy") == "source_raw_v1"
-                       or item.get("unit") in MONEY_UNIT_SCALES)]
+    base_metrics = {code: semantics.descriptor(code) for code, item in bindings.items()
+                    if (item["code"], actual_date) in facts_by_key and _can_show_change(item)}
+    candidates = [code for code, base in base_metrics.items() if _can_show_change(base)]
     if parent not in candidates or len(candidates) < 2:
         return None
-    base_metrics = {code: semantics.descriptor(code) for code in candidates}
     composition_groups = {
         frozenset(r["children"]) for r in relations if r.get("kind") == "composition"
         and r.get("status") == "approved" and r.get("usage") != "navigation_only"

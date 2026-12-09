@@ -14,6 +14,7 @@ import {
 import { businessEvidences, currentTurnEvidence } from "../src/answerEvidence.js";
 import type { AnalysisPlan } from "../src/analysis/contracts.js";
 import { loadTurnBusinessKnowledge } from "../src/businessKnowledgeContext.js";
+import { executeInquiryReport } from "../src/inquiry/reportTool.js";
 import { createInquiryKnowledgeTool } from "../src/inquiry/knowledgeTool.js";
 import type { FieldResolution } from "../src/business-context/types.js";
 import { createInquiryQueryTools, type InquiryEvidence } from "../src/inquiry/queryTools.js";
@@ -180,6 +181,59 @@ const query = {
   org_names: ["3200"],
   method: "observe",
 };
+
+describe("归因时读取正式变动额", () => {
+  const base = { ...descriptor, source_metric_code: "D", base_name: "测试余额", value_basis: "当日数" };
+  const difference = { ...base, code: "M2", name: "测试余额较上月", binding_ref: "signed:M2", value_basis: "较上月" };
+  const unrelated = { ...base, code: "M3", name: "测试收入", binding_ref: "signed:M3", source_metric_code: "R", base_name: "测试收入" };
+
+  it.each([
+    { title: "解释正式差额时直接查已发布值", attribution: true, choose: "published", codes: ["M1", "M2"], periods: ["mom"], expected: "observe" },
+    { title: "本轮先确认覆盖再取正式差额", attribution: true, choose: "published", availabilityFirst: true, codes: ["M1", "M2"], periods: ["mom"], expected: "observe" },
+    { title: "单一统计日也允许明确比较余额及其差额各自的两期观测值", attribution: true, choose: "observations", codes: ["M1", "M2"], periods: ["mom"], expected: "compare" },
+    { title: "普通的两期比较", attribution: false, codes: ["M1", "M2"], periods: ["mom"], expected: "compare" },
+    { title: "明确比较差额本身", attribution: true, codes: ["M2"], periods: ["mom"], expected: "compare" },
+    { title: "多期比较仍需全部基期", attribution: true, codes: ["M1", "M2"], periods: ["mom", "yoy"], expected: "compare" },
+    { title: "另一个指标仍需要基期", attribution: true, codes: ["M3", "M2"], periods: ["mom"], expected: "compare" },
+    { title: "保留指定多个统计日的比较", attribution: true, codes: ["M1", "M2"], periods: ["mom"], dates: ["2026-07-27", "2026-08-27"], expected: "compare" },
+  ])("$title", async ({ attribution, choose, availabilityFirst, codes, periods, dates, expected }) => {
+    const f = fixture();
+    f.request.originalMessage = choose === "observations" ? "请解释变化，也比较余额和已发布差额各自与上月的观测值"
+      : attribution ? "请解释这次变动" : "比较上月和本期的取值";
+    f.request.inquiryTargetContext = { version: 1 };
+    f.backend.analysisCatalog.mockResolvedValue({ items: [base, difference, unrelated], total: 3, page: 1, page_size: 12 });
+    if (dates) f.resolveDate.mockResolvedValue({ status: "resolved", value: {
+      start: dates[0]!, end: dates[1]!, dates, record_selection: "exact",
+    } });
+    await f.call("metric_search", { keywords: ["测试余额"] });
+    const targetChange = { mode: "new", topic: "测试余额变化",
+      organizations: { mode: "replace", scope: "named", names: ["3200"] },
+      time: { expression: dates ? dates.join("、") : "2026-08-27" },
+      ...(attribution ? { attribution_request: true } : {}),
+    };
+    if (availabilityFirst) {
+      const coverage = await f.call("metric_availability", { metric_refs: codes, target_change: targetChange });
+      expect(coverage.isError, JSON.stringify(coverage.content)).not.toBe(true);
+    }
+    const args = {
+      ...query, metric_refs: codes, method: "compare", comparisons: periods,
+      ...(availabilityFirst ? {} : { target_change: targetChange }),
+    };
+    let result = await f.call("metric_query", args);
+    if (choose) {
+      expect(result.details).toMatchObject({ code: "ANALYSIS_COMPARISON_BASIS_REQUIRED" });
+      expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+      result = await f.call("metric_query", choose === "published"
+        ? { ...query, metric_refs: codes, method: "observe" }
+        : { ...args, comparison_basis: "period_values" });
+    }
+    expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+    const plan = f.backend.analysisExecute.mock.calls[0]![0].plan as AnalysisPlan;
+    expect(plan.steps[0]!.method).toBe(expected);
+    expect(plan.steps[0]!.comparisons).toEqual(expected === "compare" ? periods : undefined);
+    expect(plan.steps[0]!.metric_refs).toEqual(codes.map(code => "signed:" + code).sort());
+  });
+});
 const secondDescriptor = { ...descriptor, code: "M2", name: "测试收入", binding_ref: "signed:M2" };
 
 describe("失败回执按实际纠正条件保留调查", () => {
@@ -1549,11 +1603,15 @@ describe("普通追问的执行目标绑定", () => {
     expect(plan.steps[0]).not.toHaveProperty("comparisons");
   });
   it.each([
+    { question: "为什么啊", request: true, expected: "为什么啊" },
+    { question: "这些变化主要来自哪些分项？", request: true, expected: "这些变化主要来自哪些分项？" },
+    { question: "两家余额较上月变化的原因是什么？", request: true, expected: "两家余额较上月变化的原因是什么？" },
+    { question: "只看本期余额，不用分析原因", request: false, expected: undefined },
     { question: "为什么啊？", request: true, expected: "为什么啊？" },
     { question: "同比环比如何，是什么原因导致的？", request: "是什么原因导致的", expected: "是什么原因导致的" },
     { question: "同比环比如何？", request: "是什么原因导致的", expected: undefined },
     { question: "同比环比如何？", request: undefined, expected: undefined },
-  ])("只记录本轮规划中有原文依据的归因要求：$question / $request", async ({question, request, expected}) => {
+  ])("归因声明仅绑定本轮用户输入：$question / $request", async ({question, request, expected}) => {
     const { baseline } = await declared();
     const f = fixture();
     f.request.originalMessage = question;
@@ -1563,7 +1621,7 @@ describe("普通追问的执行目标绑定", () => {
     const result = await f.call("metric_query", { ...goalQuery, target_change: {
       mode: "continue", base_ref: baseline.ref,
       chart_preference: "none",
-      ...(request ? { attribution_request: request } : {}),
+      ...(request !== undefined ? { attribution_request: request } : {}),
     } });
     expect(result.isError).not.toBe(true);
     const target = readInquiryTargetSnapshot(result.details.inquiry_target_snapshot)!;
@@ -1587,6 +1645,40 @@ describe("普通追问的执行目标绑定", () => {
     expect(followup.details).not.toHaveProperty("inquiry_chart_preference");
     expect(currentInquiryAnswerIntent(next.messages, next.request.operationId).chartPreference).toBeUndefined();
   });
+  it("先查数再问为什么啊，正式取数回执将本轮主项引用送入归因图", async () => {
+    const first = await declared();
+    const question = "为什么啊";
+    const f = fixture([...first.messages, {role: "user", content: question, timestamp: 2}]);
+    f.request.originalMessage = question;
+    f.request.operationId = "op-followup";
+    f.request.inquiryTargetContext = {version: 1, baseline: first.baseline};
+    const day = "2026-07-31";
+    const metric = {...descriptor, name: "测试余额较上月", value_basis: "较上月"};
+    const ref = "run-followup.f1";
+    f.backend.analysisCatalog.mockResolvedValue({items: [metric]});
+    f.backend.analysisExecute.mockResolvedValue(evidence({
+      run_ref: "run-followup", scope_id: f.request.operationId, analysis_date: day,
+      date_selection: "exact", requested_start: day, requested_end: day,
+      metric_descriptors: [metric], evidence_items: [{...evidence().evidence_items[0], ref,
+        date: day, metric_name: metric.name, org_name: "测试机构", value: "-100", display: "-100元"}],
+    }));
+    const analysisReport = vi.fn<BackendClient["analysisReport"]>().mockResolvedValue({
+      kind: "business_report", status: "succeeded", public_answer: "余额较上月减少100元。",
+      report: {summary: "余额较上月减少100元。", body_evidence: [{paragraph: 1, evidence_refs: [ref]}]},
+    });
+    f.request.backend.analysisReport = analysisReport;
+    await f.call("metric_search", {keywords: [metric.name]});
+    const query = await f.call("metric_query", {...goalQuery, target_change: {
+      mode: "continue", base_ref: first.baseline.ref, attribution_request: true,
+    }});
+    expect(query.isError, JSON.stringify(query.content)).not.toBe(true);
+    await executeInquiryReport({diagnosis: "余额较上月{{e1.v1|change}}。",
+      charts: [{type: "lineage", evidence_refs: ["e1.v1"]}]}, f.request);
+    expect(analysisReport.mock.calls[0]?.[0]).toMatchObject({
+      presentation: {profile: "diagnostic"}, lineage_ref: ref,
+    });
+  });
+
   it.each([
     { selection: "latest_common", expected: "latest_common", subsetNeedsQuery: true },
     { selection: "latest", expected: "latest_snapshot", subsetNeedsQuery: false },

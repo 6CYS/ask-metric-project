@@ -18,7 +18,7 @@ from ask_metric.application.analysis_filter_report import (
     filter_report_sources,
     ranking_filter_steps,
 )
-from ask_metric.application.analysis_lineage import build_report_lineage, report_lineage_evidence
+from ask_metric.application.analysis_lineage import build_report_lineage, classified_change_note, report_lineage_evidence
 from ask_metric.application.analysis_report_view import (
     NarrativeCoverage,
     NarrativeParagraph,
@@ -1672,6 +1672,12 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         if not request.preview and observation_diagnosis:
             note = (f"{first_group[1]}，{'、'.join(aligned_names)}在相同基期的同向变化可作为核查线索。"
                     if not covered_changes and first_group and aligned_refs else "")
+            if not covered_changes and selected_differences and not request.fallback:
+                selected_facts = [a for source in (sources if reuse_view else current)
+                                  if source.get("execution_mode") == "inquiry"
+                                  for a in source["evidence_items"] if a["ref"] in selected_differences]
+                if classification := classified_change_note(semantics, selected_facts, metrics):
+                    note, aligned_refs = classification
             paragraphs.append(note + diagnosis_limit)
             body_evidence.append({"paragraph": len(paragraphs), "evidence_refs": sorted(aligned_refs or value_refs), "chart_refs": []})
         summary, sections = "\n\n".join(paragraphs), []
