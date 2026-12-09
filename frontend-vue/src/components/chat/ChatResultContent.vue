@@ -159,11 +159,8 @@ const hasDataToolbar = computed(() => props.showDataDetails && answerStreamCompl
   && Boolean(response.value.result?.table) && hasResultRows.value)
 // 版本化报告按语义区块展示；旧消息与普通查数仍沿用原来的正文路径。
 const analysisReport = computed(() => answerStreamComplete.value ? response.value.analysis_report : undefined)
-const downloadableReport = computed(() => {
-  const report = analysisReport.value
-  if (!props.reportExportEnabled || !report || report.partial) return undefined
-  return report.document_kind === "report" || report.document_kind === "operating_report" ? report : undefined
-})
+const canDownloadAnswer = computed(() => props.reportExportEnabled && !props.pending && answerStreamComplete.value
+  && showAnswer.value && Boolean(displayAnswer.value.trim() || analysisReport.value || response.value.result || response.value.download))
 const reportContent = computed(() => props.pending && props.provisionalText
   ? layoutReportCharts({ summary: props.provisionalText, sections: [], charts: props.provisionalCharts })
   : analysisReport.value ? layoutReportCharts(analysisReport.value) : undefined)
@@ -296,14 +293,14 @@ async function copyAnswer() {
 </script>
 
 <template>
-  <div class="flex min-w-0 flex-col gap-3">
+  <div data-answer-content class="flex min-w-0 flex-col gap-3">
     <!-- 正文始终位于同一父节点；预览、普通回答和自然报告只切换来源及现有样式。 -->
     <section v-show="showBody" :style="reportBlockStyle(analysisReport ? 'summary' : 'analysis')" :class="bodyClass" :aria-label="analysisReport ? '经营分析结论' : undefined" :aria-live="!pending && response.answer && !analysisReport ? 'polite' : undefined" :data-provisional-answer="pending && provisionalText ? '' : undefined">
-      <h3 v-if="analysisReport && !narrativeReport" data-report-block="h3" class="font-semibold">{{ reportLabel('summary', '主要结论') }}</h3>
-      <p v-if="analysisReport" data-report-block="p" class="break-words text-xs leading-6 text-muted-foreground">{{ analysisReport.scope }}</p>
+      <h3 data-answer-pdf v-if="analysisReport && !narrativeReport" data-report-block="h3" class="font-semibold">{{ reportLabel('summary', '主要结论') }}</h3>
+      <p v-if="analysisReport" data-answer-pdf data-report-block="p" class="break-words text-xs leading-6 text-muted-foreground">{{ analysisReport.scope }}</p>
       <BaseDisclosure v-if="!analysisReport && response.analysis_plan?.length" class="mb-3 rounded-md border bg-muted/30 px-3 py-2 text-sm" trigger-class="font-medium">
-        <template #trigger>分析思路</template>
-        <ul class="mt-2 list-disc space-y-1 pl-5"><li v-for="question in [...new Set(response.analysis_plan)]" :key="question">{{ question }}</li></ul>
+        <template #trigger="{ open }"><span :data-answer-pdf="open ? 'heading' : undefined">分析思路</span></template>
+        <ul class="mt-2 list-disc space-y-1 pl-5"><li data-answer-pdf v-for="question in [...new Set(response.analysis_plan)]" :key="question">{{ question }}</li></ul>
       </BaseDisclosure>
       <template v-if="reportContent">
         <template v-for="part in summaryParts" :key="part.key">
@@ -316,13 +313,13 @@ async function copyAnswer() {
       <span v-if="pending && provisionalText || !answerStreamComplete" class="inline-block h-4 w-0.5 animate-pulse rounded-full bg-[#52789C] align-middle" aria-hidden="true" />
       <BaseTooltip v-if="!pending && props.response && !analysisReport && answerStreamComplete && answerMarkdown" :content="isAnswerCopied ? '已复制' : '复制回答'"><button type="button" class="absolute -top-1 right-0 flex size-7 items-center justify-center rounded-md text-muted-foreground opacity-40 transition-all hover:bg-muted hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30" :aria-label="isAnswerCopied ? '回答已复制' : '复制回答'" @click="copyAnswer"><Check v-if="isAnswerCopied" class="size-3.5 text-emerald-600" /><Copy v-else class="size-3.5" /></button></BaseTooltip>
     </section>
-    <div v-if="answerStreamComplete && response.metric_definition" class="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-border/70 pt-2 text-xs text-muted-foreground">
+    <div data-answer-pdf v-if="answerStreamComplete && response.metric_definition" class="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-border/70 pt-2 text-xs text-muted-foreground">
       <span>指标依据：{{ response.metric_definition.metric_name }}</span>
       <span v-if="response.metric_definition.unit">· {{ response.metric_definition.unit }}</span>
     </div>
 
     <div v-if="showDataDetails && answerStreamComplete && response.result?.table" :style="reportBlockStyle('data')" class="flex min-w-0 flex-col gap-2">
-      <h3 v-if="analysisReport && !narrativeReport && hasResultRows" class="font-semibold">{{ reportLabel('data', '关键数据') }}</h3>
+      <h3 data-answer-pdf v-if="analysisReport && !narrativeReport && hasResultRows" class="font-semibold">{{ reportLabel('data', '关键数据') }}</h3>
       <div v-if="hasChartView" class="flex flex-wrap justify-end gap-1" role="group" aria-label="结果展示方式">
         <BaseButton size="sm" :variant="resultMode === 'table' ? 'secondary' : 'ghost'" class="h-7" @click="selectResultView('table')"><Table2 />表格</BaseButton>
         <BaseButton v-for="view in chartViews" :key="view" size="sm" :variant="resultMode === view ? 'secondary' : 'ghost'" class="h-7" @click="selectResultView(view)"><ChartColumn />{{ resultViewLabel(view) }}</BaseButton>
@@ -330,20 +327,20 @@ async function copyAnswer() {
       <ChatResultChart v-if="activeChartView" :decision="visualization" :view="activeChartView" />
       <div v-if="hasResultRows" class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground" role="group" aria-label="数据明细操作">
         <button type="button" class="inline-flex items-center gap-1 rounded-sm text-muted-foreground/75 underline-offset-4 transition-colors hover:text-muted-foreground hover:underline focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30" :aria-expanded="isDataDetailsOpen" :aria-controls="dataDetailsId" @click="isDataDetailsOpen = !isDataDetailsOpen">
-          <Table2 class="size-3.5" />{{ isDataDetailsOpen ? "收起数据明细" : `查看 ${resultRowCount} 条数据明细` }}
+          <Table2 class="size-3.5" /><span v-if="isDataDetailsOpen">收起<span data-answer-pdf="heading">数据明细</span></span><template v-else>查看 {{ resultRowCount }} 条数据明细</template>
         </button>
         <slot name="actions" />
-        <ReportDownloadButton v-if="downloadableReport" :report="downloadableReport" />
+        <ReportDownloadButton v-if="canDownloadAnswer" :title="analysisReport?.document_title || question" :scope="analysisReport?.scope" />
         <BaseTooltip v-if="copyInDataToolbar && answerMarkdown" :content="isAnswerCopied ? '已复制' : '复制回答'"><button type="button" class="ml-auto flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-40 transition-all hover:bg-muted hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30" :aria-label="isAnswerCopied ? '回答已复制' : '复制回答'" @click="copyAnswer"><Check v-if="isAnswerCopied" class="size-3.5 text-emerald-600" /><Copy v-else class="size-3.5" /></button></BaseTooltip>
       </div>
       <div v-else class="flex items-start gap-2 border-y border-[#DCE3EF] py-2.5 text-xs text-[#66759B]" role="status">
         <Search class="mt-0.5 size-3.5 shrink-0" />
-        <span><strong class="font-medium text-[#52638F]">当前条件下暂未查询到数据。</strong>{{ response.time_variants?.length ? "可以切换下方备选口径重新查询。" : "可以确认统计日期或机构名称，也可以扩大时间范围重新查询。" }}</span>
+        <span data-answer-pdf><strong class="font-medium text-[#52638F]">当前条件下暂未查询到数据。</strong>{{ response.time_variants?.length ? "可以切换下方备选口径重新查询。" : "可以确认统计日期或机构名称，也可以扩大时间范围重新查询。" }}</span>
       </div>
       <div v-if="isDataDetailsOpen" :id="dataDetailsId" class="w-full min-w-0 max-w-full overflow-hidden border-y border-border/70">
         <div class="min-w-0 max-w-full">
           <div class="max-h-[30rem] w-full min-w-0 max-w-full overflow-auto overscroll-x-contain">
-            <table class="w-full min-w-max text-sm"><thead><tr class="border-b bg-muted/50"><th v-for="column in resultColumns" :key="column" class="sticky top-0 z-10 h-9 bg-muted/95 px-3 font-medium whitespace-nowrap backdrop-blur-sm" :class="[getResultColumnClass(column), getResultColumnAlignClass(column)]">{{ getResultColumnLabel(column) }}</th></tr></thead><tbody><tr v-for="(row, rowIndex) in paginatedResultRows" :key="(resultPage - 1) * resultPageSize + rowIndex" class="border-b last:border-b-0 hover:bg-muted/40"><td v-for="column in resultColumns" :key="column" class="px-3 py-2.5 align-top whitespace-nowrap" :class="[getResultColumnClass(column), getResultColumnAlignClass(column)]"><BaseTooltip :content="cellTooltip(column, row)"><span tabindex="0" class="block" :class="shouldTruncateCell(column, row) ? 'truncate' : 'whitespace-normal break-words [overflow-wrap:anywhere]'">{{ formatCell(getResultCellValue(row, column), column, row) }}</span></BaseTooltip></td></tr></tbody></table>
+            <table data-answer-pdf class="w-full min-w-max text-sm"><thead><tr class="border-b bg-muted/50"><th v-for="column in resultColumns" :key="column" class="sticky top-0 z-10 h-9 bg-muted/95 px-3 font-medium whitespace-nowrap backdrop-blur-sm" :class="[getResultColumnClass(column), getResultColumnAlignClass(column)]">{{ getResultColumnLabel(column) }}</th></tr></thead><tbody><tr v-for="(row, rowIndex) in paginatedResultRows" :key="(resultPage - 1) * resultPageSize + rowIndex" class="border-b last:border-b-0 hover:bg-muted/40"><td v-for="column in resultColumns" :key="column" class="px-3 py-2.5 align-top whitespace-nowrap" :class="[getResultColumnClass(column), getResultColumnAlignClass(column)]"><BaseTooltip :content="cellTooltip(column, row)"><span tabindex="0" class="block" :class="shouldTruncateCell(column, row) ? 'truncate' : 'whitespace-normal break-words [overflow-wrap:anywhere]'">{{ formatCell(getResultCellValue(row, column), column, row) }}</span></BaseTooltip></td></tr></tbody></table>
           </div>
           <div v-if="resultRowCount > RESULT_PAGE_SIZE_OPTIONS[0]" class="border-t border-border/70">
             <div class="flex justify-end px-3 pt-2">
@@ -351,21 +348,21 @@ async function copyAnswer() {
                 <BaseSelect v-model="resultPageSize" :options="resultPageSizeOptions" class="h-8 w-auto min-w-20 px-2 text-foreground" aria-label="每页显示条数" />
               </label>
             </div>
-            <ListPagination :page="resultPage" :page-size="resultPageSize" :total-items="resultRowCount" :total-pages="resultPageCount" @change="resultPage = $event" />
+            <ListPagination data-answer-pdf :page="resultPage" :page-size="resultPageSize" :total-items="resultRowCount" :total-pages="resultPageCount" @change="resultPage = $event" />
           </div>
-          <p v-if="chartWasLimited" class="border-t border-border/70 px-3 py-2 text-xs text-muted-foreground">数据量超出图表核实范围，本次仅展示分页表格。</p>
+          <p data-answer-pdf v-if="chartWasLimited" class="border-t border-border/70 px-3 py-2 text-xs text-muted-foreground">数据量超出图表核实范围，本次仅展示分页表格。</p>
         </div>
       </div>
-      <p v-if="statusNotices.length" role="status" class="text-xs text-muted-foreground">{{ statusNotices.join('；') }}</p>
+      <p data-answer-pdf v-if="statusNotices.length" role="status" class="text-xs text-muted-foreground">{{ statusNotices.join('；') }}</p>
       <BaseDisclosure v-if="statusDefinitions.length" class="border-t border-border/70 pt-2 text-xs text-muted-foreground" trigger-class="select-none hover:text-foreground">
-        <template #trigger>查看状态说明</template>
-        <ul class="mt-1.5 space-y-1"><li v-for="item in statusDefinitions" :key="item.value"><code class="rounded bg-muted px-1 py-0.5 text-foreground">{{ item.value }}</code>：{{ item.label }}</li></ul>
+        <template #trigger="{ open }">查看<span :data-answer-pdf="open ? 'heading' : undefined">状态说明</span></template>
+        <ul class="mt-1.5 space-y-1"><li data-answer-pdf v-for="item in statusDefinitions" :key="item.value"><code class="rounded bg-muted px-1 py-0.5 text-foreground">{{ item.value }}</code>：{{ item.label }}</li></ul>
       </BaseDisclosure>
     </div>
 
     <div v-else-if="answerStreamComplete && response.download" class="border-y border-border/70 py-3">
-      <p class="font-medium">查询结果共 {{ response.download.row_count }} 条</p>
-      <p class="mt-1 text-sm text-muted-foreground">数据量较大，完整明细请下载 Excel 查看。</p>
+      <p data-answer-pdf class="font-medium">查询结果共 {{ response.download.row_count }} 条</p>
+      <p data-answer-pdf class="mt-1 text-sm text-muted-foreground">数据量较大，完整明细请下载 Excel 查看。</p>
       <BaseButton class="mt-2" variant="ghost" size="sm" :disabled="isDownloading" @click="downloadResult"><LoaderCircle v-if="isDownloading" class="animate-spin" /><Download v-else />{{ isDownloading ? "正在生成..." : "下载 Excel" }}</BaseButton>
       <p v-if="downloadError" class="mt-2 text-sm text-destructive">{{ downloadError }}</p>
     </div>
@@ -374,7 +371,7 @@ async function copyAnswer() {
     <div v-if="showAnswer && analysisReport && (!copyInDataToolbar || analysisReport.sections.length || trailingReportCharts.length)" :style="reportBlockStyle('analysis')" class="report-flow group/answer relative break-words leading-7" :class="!copyInDataToolbar && 'pr-9'" aria-live="polite">
       <template v-if="analysisReport">
         <section v-for="(section, index) in analysisReport.sections" :key="index" class="report-flow" data-report-block="section" :aria-label="section.title">
-          <h3 class="font-semibold" data-report-block="h3">{{ section.title }}</h3>
+          <h3 data-answer-pdf class="font-semibold" data-report-block="h3">{{ section.title }}</h3>
           <template v-for="part in reportContent?.sections[index] ?? []" :key="part.key">
             <ChatMarkdown v-if="part.kind === 'markdown'" :tokens="part.tokens" :data-report-block="part.block" />
             <ChatResultChart v-else :report="part.chart" data-report-block="chart" />
@@ -387,9 +384,9 @@ async function copyAnswer() {
       <BaseTooltip v-if="answerStreamComplete && answerMarkdown && !copyInDataToolbar" :content="isAnswerCopied ? '已复制' : '复制回答'"><button type="button" class="absolute -top-1 right-0 flex size-7 items-center justify-center rounded-md text-muted-foreground opacity-40 transition-all hover:bg-muted hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30" :aria-label="isAnswerCopied ? '回答已复制' : '复制回答'" @click="copyAnswer"><Check v-if="isAnswerCopied" class="size-3.5 text-emerald-600" /><Copy v-else class="size-3.5" /></button></BaseTooltip>
     </div>
     <p v-if="answerCopyError" class="text-xs text-[#78663E]">{{ answerCopyError }}</p>
-    <div v-if="!pending && answerStreamComplete && !hasDataToolbar && ($slots.actions || downloadableReport)" class="order-last flex flex-wrap items-center gap-3 text-xs">
+    <div v-if="!pending && answerStreamComplete && !hasDataToolbar && ($slots.actions || canDownloadAnswer)" class="order-last flex flex-wrap items-center gap-3 text-xs">
       <slot name="actions" />
-      <ReportDownloadButton v-if="downloadableReport" :report="downloadableReport" />
+      <ReportDownloadButton v-if="canDownloadAnswer" :title="analysisReport?.document_title || question" :scope="analysisReport?.scope" />
     </div>
 
     <div v-if="showDebugButton && response.debug"><BaseButton variant="outline" size="sm" @click="emit('debug')"><Bug />详细调试信息</BaseButton></div>

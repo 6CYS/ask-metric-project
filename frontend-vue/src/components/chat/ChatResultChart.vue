@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vAnswerPdf, type AnswerPdfPart } from "@/lib/answerPdfContent"
 import { Maximize2 } from "@lucide/vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseModal from "@/components/ui/BaseModal.vue"
@@ -327,6 +328,24 @@ async function restoreExpandFocus(event: Event) {
   if (element instanceof HTMLElement) element.focus({ preventScroll: true })
 }
 
+function readPdfChart(): AnswerPdfPart {
+  const title = chartHeading.value ?? chartTitle.value
+  const date = chartDateLabel.value
+  const note = activeViewNote.value
+  if (renderError.value)
+    return { kind: "text", text: [title, date, note, "图表暂时无法显示。"].filter(Boolean).join("\n") }
+  if (!chart) throw new Error("图表正在加载，请稍后再试。")
+  return {
+    kind: "chart",
+    title,
+    date,
+    note,
+    image: chart.getDataURL({
+      type: "png", pixelRatio: 2, backgroundColor: "#fff", excludeComponents: ["toolbox", "tooltip"],
+    }),
+  }
+}
+
 function retryRender() {
   chart?.dispose()
   chart = null
@@ -354,6 +373,7 @@ onBeforeUnmount(() => {
 <template>
   <div
     v-if="chartOption"
+    v-answer-pdf="readPdfChart"
     class="w-full min-w-0 rounded-md border border-[#e2e8f0] bg-white p-3"
     :style="{ maxWidth: `${reportDimensions?.maxWidth ?? 860}px` }"
   >
@@ -425,5 +445,5 @@ onBeforeUnmount(() => {
       <div ref="expandedHost" class="min-h-80 w-full" />
     </BaseModal>
   </div>
-  <p v-else class="py-10 text-center text-sm text-muted-foreground">当前结果无法生成图表。</p>
+  <p v-else data-answer-pdf class="py-10 text-center text-sm text-muted-foreground">当前结果无法生成图表。</p>
 </template>

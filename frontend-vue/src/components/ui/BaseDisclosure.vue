@@ -36,7 +36,7 @@ const emit = defineEmits<{ "update:open": [value: boolean] }>()
         :class="{ 'rotate-90': isOpen }"
         aria-hidden="true"
       />
-      <span class="min-w-0 [overflow-wrap:anywhere]"><slot name="trigger" /></span>
+      <span class="min-w-0 [overflow-wrap:anywhere]"><slot name="trigger" :open="isOpen" /></span>
     </CollapsibleTrigger>
     <CollapsibleContent :class="contentClass"><slot /></CollapsibleContent>
   </CollapsibleRoot>

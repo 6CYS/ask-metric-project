@@ -19,7 +19,7 @@ describe("计算来源展示", () => {
         display_value: "20元", unit: "元", variables: ["current", "base"] }],
       inputs: { current: { metric_name: "贷款余额", org_name: "甲行", date: "2026-08-27", value: "120", unit: "元" } } }
     const html = await renderToString(createSSRApp(CalculationResult as Component, { calculation }))
-    expect(html).toContain("查看计算口径和数据来源")
+    expect(html.replace(/<[^>]+>/g, "")).toContain("查看计算口径和数据来源")
     expect(html).toMatch(/<button\b[^>]*aria-expanded="false"[^>]*>/)
     expect(html).not.toContain("<details")
     expect(html).not.toContain("current - base")

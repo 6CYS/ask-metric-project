@@ -5,6 +5,7 @@ import { CircleQuestionMark, GitFork } from "@lucide/vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
 import BaseTooltip from "@/components/ui/BaseTooltip.vue"
+import { vAnswerPdf, type AnswerPdfPart } from "@/lib/answerPdfContent"
 import { groupThousands } from "@/lib/resultColumns"
 import type { InquiryLineage, InquiryLineageNode } from "@/types/api"
 
@@ -43,6 +44,19 @@ function formatAmount(display: string) {
   )
 }
 
+function readPdfLineage(): AnswerPdfPart {
+  const parent = props.lineage.parent
+  return {
+    kind: "lineage",
+    parent: { label: parent.metric_name, change: formatAmount(parent.change_display) },
+    children: visibleChildren.value.map(node => ({
+      label: node.metric_name,
+      change: formatAmount(node.change_display),
+      contribution: node.contribution_pct === undefined ? undefined : `${contributionLabel.value} ${node.contribution_pct}%`,
+    })),
+  }
+}
+
 function select(node: InquiryLineageNode) {
   selectedCode.value = selectedCode.value === node.metric_code ? "" : node.metric_code
 }
@@ -57,16 +71,16 @@ function select(node: InquiryLineageNode) {
     <template #trigger>
       <span class="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
         <GitFork class="size-4 text-muted-foreground" aria-hidden="true" />
-        <strong class="font-semibold">指标下钻</strong>
-        <span class="text-xs text-muted-foreground">{{ comparisonLabel }}变动 · {{ lineage.children.length }} 个分项</span>
+        <strong data-answer-pdf="heading" class="font-semibold">指标下钻</strong>
+        <span data-answer-pdf class="text-xs text-muted-foreground">{{ comparisonLabel }}变动 · {{ lineage.children.length }} 个分项</span>
       </span>
     </template>
     <div class="space-y-3 border-t bg-slate-50/80 px-4 py-3 dark:bg-slate-900/40">
-      <div class="flex flex-wrap justify-between gap-x-4 gap-y-1 text-xs text-muted-foreground">
+      <div data-answer-pdf class="flex flex-wrap justify-between gap-x-4 gap-y-1 text-xs text-muted-foreground">
         <span>{{ lineage.org_name }}</span
         ><span>{{ lineage.date }} · {{ lineage.comparison }}</span>
       </div>
-      <div class="lineage-tree" role="group" aria-label="本次查询的指标下钻关系">
+      <div v-answer-pdf="readPdfLineage" class="lineage-tree" role="group" aria-label="本次查询的指标下钻关系">
         <button
           class="lineage-node lineage-parent text-[#244b7e] dark:text-blue-200"
           type="button"
@@ -107,7 +121,7 @@ function select(node: InquiryLineageNode) {
       >
         {{ expanded ? "收起其余指标" : `展开其余 ${lineage.children.length - previewLimit} 项` }}
       </BaseButton>
-      <div :id="detailId" aria-live="polite" :hidden="!selected">
+      <div data-answer-pdf :id="detailId" aria-live="polite" :hidden="!selected">
         <template v-if="selected">
           <div class="border-t pt-2 font-medium">{{ selected.metric_name }} · 取数依据</div>
           <dl class="lineage-facts">

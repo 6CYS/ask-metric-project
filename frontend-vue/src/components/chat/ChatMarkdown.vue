@@ -3,11 +3,17 @@ import { computed, h, type FunctionalComponent, type VNodeChild } from "vue"
 import type { Token } from "markdown-it"
 
 import BaseTooltip from "@/components/ui/BaseTooltip.vue"
+import { vAnswerPdf, type AnswerPdfPart } from "@/lib/answerPdfContent"
 import { parseAssistantMarkdown } from "@/lib/assistantMarkdown"
+import { readMarkdownPdfAppearance } from "@/lib/markdownPdfAppearance"
 import type { ReportTextPart } from "@/lib/reportChanges"
 
 const props = defineProps<{ source?: string; tokens?: Token[] }>()
 const tokens = computed(() => props.tokens ?? parseAssistantMarkdown(props.source ?? ""))
+
+function readPdfPart(element: HTMLElement): AnswerPdfPart {
+  return { kind: "markdown", tokens: tokens.value, appearance: readMarkdownPdfAppearance(element) }
+}
 
 function renderElement(token: Token, children: VNodeChild[]): VNodeChild {
   if (token.hidden) return children
@@ -73,7 +79,7 @@ const MarkdownContent: FunctionalComponent<{ tokens: Token[] }> = (input) =>
 </script>
 
 <template>
-  <div class="chat-markdown min-w-0 break-words leading-7">
+  <div v-answer-pdf="readPdfPart" class="chat-markdown min-w-0 break-words leading-7">
     <MarkdownContent :tokens="tokens" />
   </div>
 </template>

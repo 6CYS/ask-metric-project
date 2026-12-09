@@ -7,7 +7,7 @@ const emit = defineEmits<{ choose: [variant: TimeVariant] }>()
 </script>
 
 <template>
-  <div class="mt-3 space-y-2" role="group" aria-label="切换时间口径">
+  <div data-answer-pdf class="mt-3 space-y-2" role="group" aria-label="切换时间口径">
     <p class="text-sm text-muted-foreground">切换为：</p>
     <div class="flex flex-wrap gap-2">
       <button

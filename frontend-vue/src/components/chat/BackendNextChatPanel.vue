@@ -1557,7 +1557,7 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
                 </div>
               </template>
               <template v-else>
-                <div class="group/assistant relative min-w-0 px-1 text-sm">
+                <div data-chat-answer class="group/assistant relative min-w-0 px-1 text-sm">
                 <div class="mb-2 flex min-h-9 items-center gap-2 pr-20" role="status" aria-live="polite">
                   <span class="flex size-9 items-center justify-center rounded-xl bg-muted/40 text-foreground" aria-label="智能问数助手"><Bot class="size-4.5" /></span>
                   <time v-if="formatMessageTime(chatMessage.createdAt)" :datetime="chatMessage.createdAt" class="text-xs text-muted-foreground">{{ formatMessageTime(chatMessage.createdAt) }}</time>
@@ -1587,10 +1587,10 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
                   <ChatResultContent v-for="result in chatMessage.queryResults" :key="result.task_id" :response="{ ...responseFromMetricAsk(result, ''), answer: '', answer_blocks: undefined }" :question="questionForMessage(chatMessage)" />
                 </template>
                 <div v-if="chatMessage.answerReceipts?.length" class="mt-3 space-y-1" aria-live="polite">
-                  <p v-for="(receipt, index) in chatMessage.answerReceipts" :key="`${receipt.question_id}:${receipt.version}:${index}`" class="text-sm text-muted-foreground">{{ receipt.notice }}</p>
+                  <p data-answer-pdf v-for="(receipt, index) in chatMessage.answerReceipts" :key="`${receipt.question_id}:${receipt.version}:${index}`" class="text-sm text-muted-foreground">{{ receipt.notice }}</p>
                 </div>
                 <TimeVariantChoices v-if="isActiveTimeVariant(chatMessage) && chatMessage.response?.time_variants" :variants="chatMessage.response.time_variants" :active="true" @choose="(variant) => chooseTimeVariant(chatMessage, variant)" />
-                <p v-if="chatMessage.availability?.length && chatMessage.availabilityError" class="text-sm text-muted-foreground">{{ chatMessage.availabilityError }}</p>
+                <p data-answer-pdf v-if="chatMessage.availability?.length && chatMessage.availabilityError" class="text-sm text-muted-foreground">{{ chatMessage.availabilityError }}</p>
                 <div v-if="chatMessage.clarification?.fields?.length" class="mt-1">
                   <StructuredClarificationForm :clarification="chatMessage.clarification" />
                 </div>

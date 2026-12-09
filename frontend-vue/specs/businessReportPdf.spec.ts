@@ -1,126 +1,108 @@
-import { describe, expect, it, vi } from "vitest"
-import type { AnalysisReportView, BusinessReportChart } from "../src/types/api"
-import { buildBusinessReportPdfDefinition, reportPdfFilename } from "../src/lib/businessReportPdf"
-import { businessReportPresentation } from "../src/lib/businessReportPresentation"
+import { describe, expect, it } from "vitest"
+import { buildAnswerPdfDefinition, reportPdfFilename } from "../src/lib/businessReportPdf"
+import { parseAssistantMarkdown } from "../src/lib/assistantMarkdown"
+import { annotateReportChanges } from "../src/lib/reportChanges"
+import type { AnswerPdfPart } from "../src/lib/answerPdfContent"
 
-const base: AnalysisReportView = {
-  scope: "测试范围",
-  summary: "",
-  sections: [],
-  gaps: [],
-  limitations: [],
-  source_notices: [],
-  partial: false,
-}
-const chart: BusinessReportChart = {
-  type: "bar",
-  title: "指标比较",
-  dates: ["2026-08-27"],
-  unit: "万元",
-  points: [],
-  source_refs: ["a", "b"],
-  placement: { after_paragraph: 2 },
-}
-const png = "data:image/png;base64,test"
+const markdownPart = (source: string): AnswerPdfPart => ({
+  kind: "markdown",
+  tokens: parseAssistantMarkdown(source),
+})
 
-describe("经营报告 PDF 排版", () => {
-  it.each([
-    ["## 结构\n\n材料。", "存款专题分析", "存款专题分析"],
-    ["## 存款专题分析\n\n材料。", "存款专题分析", "存款专题分析"],
-    ["存款专题分析\n\n材料。", "存款专题分析", "存款专题分析"],
-    ["# **授信结构分析**\n\n材料。", "授信结构专题", "授信结构分析"],
-    ["仅正文。", undefined, "分析报告"],
-  ])("专题标题来自正文 H1 或已签发标题，首页只出现一次", async (summary, document_title, expected) => {
-    const report = businessReportPresentation({
-      kind: "business_report", status: "succeeded",
-      report: { summary, plans: [], sections: [],
-        presentation: { version: 1, scope: "测试银行 · 2026年", source_notices: [], limitations: [],
-          document_kind: "report", document_title } },
-    })!
-    const doc = await buildBusinessReportPdfDefinition(report, "", () => Promise.resolve(png))
-    expect(doc.info?.title).toBe(expected)
-    expect(JSON.stringify(doc.content).split(expected)).toHaveLength(2)
-    expect(reportPdfFilename(report.scope, expected)).toBe(`测试银行 ${expected}.pdf`)
-  })
-
-  it("旧经营报告缺少一级标题时保留原机构与经营报告名称", async () => {
-    const doc = await buildBusinessReportPdfDefinition(
-      { ...base, scope: "测试银行 · 2026年", document_kind: "operating_report", summary: "正文。" },
-      "", () => Promise.resolve(png),
-    )
-    expect(doc.info?.title).toBe("测试银行 经营分析报告")
-  })
-
-  it("附注跳过正文已列出的同文限制和完整句，保留局部相同或范围不同的来源", async () => {
-    const doc = await buildBusinessReportPdfDefinition({
-      ...base,
-      summary: "# 专题报告\n\n- **统计频率**未审核。\n- 上游批次需核实。",
-      sections: [{ title: "明细", text: "本期数据可查。三月明细尚缺。" }],
-      gaps: ["三月明细尚缺。", "明细尚缺。"],
-      limitations: ["统计频率未审核。", "上游批次需核实。", "部分支行统计频率未审核。"],
-      source_notices: ["数据来自正式查询库。上游批次需核实。"],
-    }, "", () => Promise.resolve(png))
-    expect(doc.content).toEqual(expect.arrayContaining([
-      { style: "notes", ul: ["明细尚缺。"] },
-      { style: "notes", ul: ["部分支行统计频率未审核。", "数据来自正式查询库。上游批次需核实。"] },
+describe("聊天回答 PDF", () => {
+  it("保留聊天正文的嵌套强调、链接、代码和已确认的涨跌标记", () => {
+    const source = "**收入增长 8%，费用下降 2%**，见 [依据](https://example.org)。\n\n*margin* 与 `金额`。"
+    const tokens = parseAssistantMarkdown(source)
+    annotateReportChanges(source, tokens, [
+      { start: source.indexOf("增长"), text: "增长 8%", direction: "up" },
+      { start: source.indexOf("下降"), text: "下降 2%", direction: "down" },
+    ])
+    const definition = buildAnswerPdfDefinition([{ kind: "markdown", tokens }], "查询")
+    const runs = (definition.content as { text: unknown[] }[]).flatMap(block => block.text)
+    expect(runs).toEqual(expect.arrayContaining([
+      { text: "收入", bold: true },
+      { text: "↑增长 8%", bold: true, color: "#a43732" },
+      { text: "↓下降 2%", bold: true, color: "#216447" },
+      { text: "依据", color: "#52789c", decoration: "underline" },
+      { text: "margin", italics: true, font: "ReportLatinItalic" },
+      { text: "金额", background: "#f1f1f1" },
     ]))
+    expect(JSON.stringify(runs)).not.toContain("https://")
   })
 
-  it("文件名保留专题标题，处理重复机构、非法符号与系统保留名", () => {
-    expect(reportPdfFilename("测试银行 · 2026年", "测试银行存款/贷款:专题")).toBe("测试银行存款 贷款 专题.pdf")
-    expect(reportPdfFilename("", "CON")).toBe("_CON.pdf")
+  it("导出完整答案中出现的段落、图表和当前明细，按原有次序排布", () => {
+    const doc = buildAnswerPdfDefinition(
+      [
+        markdownPart("# 原回答标题\n\n本期增长 **12%**。"),
+        { kind: "chart", image: "data:image/png;base64,test", title: "图表期末", date: "本期统计日" },
+        {
+          kind: "table",
+          rows: [
+            ["指标", "余额"],
+            ["存款", "140.00万元"],
+          ],
+        },
+        markdownPart("## 结论\n\n请核对同一统计期。"),
+      ],
+      "问句只用于文件名",
+    )
+    expect(doc.info?.title).toBe("问句只用于文件名")
+    const body = JSON.stringify(doc.content)
+    expect(body).not.toContain("问句只用于文件名")
+    let last = -1
+    for (const item of [
+      "原回答标题",
+      "12%",
+      "图表期末",
+      "本期统计日",
+      "data:image/png",
+      "140.00万元",
+      "请核对同一统计期",
+    ]) {
+      const index = body.indexOf(item)
+      expect(index).toBeGreaterThan(last)
+      last = index
+    }
   })
-  it("保留正式标题、统计范围、锚点图、完整表格与章节顺序", async () => {
-    const render = vi.fn(() => Promise.resolve(png))
-    const doc = await buildBusinessReportPdfDefinition(
-      {
-        ...base,
-        summary:
-          "# 经营分析报告\n\n数据摘要。\n\n| 指标 | 金额 |\n| --- | ---: |\n| 余额 | -2.50万元 |",
-        sections: [{ title: "后续判断", text: "继续观察。" }],
-        charts: [chart, chart],
-        gaps: ["部分数据待确认"],
-        limitations: ["统计口径限制"],
-        source_notices: ["数据来自正式目录"],
-      },
-      "经营分析报告",
-      render,
+
+  it("用可跨页的父节点和分支线表示下钻关系，保留各子项的贡献值", () => {
+    const doc = buildAnswerPdfDefinition(
+      [
+        {
+          kind: "lineage",
+          parent: { label: "各项存款", change: "+100 万元" },
+          children: [
+            { label: "个人存款", change: "+70 万元", contribution: "净变动贡献 70%" },
+            { label: "对公存款", change: "+30 万元" },
+          ],
+        },
+      ],
+      "回答",
     )
     const body = JSON.stringify(doc.content)
-    let previous = -1
-    for (const value of [
-      "经营分析报告",
-      "测试范围",
-      "数据摘要。",
-      "指标比较",
-      "2026-08-27",
-      png,
-      "指标",
-      "-2.50万元",
-      "后续判断",
-      "继续观察。",
-      "部分数据待确认",
-      "统计口径限制",
-      "数据来自正式目录",
-    ]) {
-      const pos = body.indexOf(value, previous + 1)
-      expect(pos, value).toBeGreaterThan(previous)
-      previous = pos
-    }
-    expect(body.match(/经营分析报告/g)).toHaveLength(1)
     expect(body).toContain('"headerRows":1')
-    expect(render).toHaveBeenCalledTimes(1)
+    expect(body).toContain("各项存款　+100 万元")
+    expect(body).toContain("个人存款　+70 万元")
+    expect(body).toContain("净变动贡献 70%")
+    expect(body).toContain("对公存款　+30 万元")
+    expect(body.match(/"canvas":/g)).toHaveLength(2)
+    expect(body).toContain('"x1":0,"y1":0,"x2":0,"y2":8')
   })
 
-  it("保留嵌套列表、链接显示名和图片替代文字，不从 Markdown 加载外部资源", async () => {
-    const doc = await buildBusinessReportPdfDefinition(
-      {
-        ...base,
-        summary:
+  it("空白导出失败，可安全生成文件名", () => {
+    expect(() => buildAnswerPdfDefinition([], "回答")).toThrow("没有可导出的内容")
+    expect(reportPdfFilename("", "测试银行存款/贷款:专题")).toBe("测试银行存款 贷款 专题.pdf")
+    expect(reportPdfFilename("", "CON")).toBe("_CON.pdf")
+  })
+
+  it("保留嵌套列表、链接显示名和图片替代文字，不加载外部资源", () => {
+    const doc = buildAnswerPdfDefinition(
+      [
+        markdownPart(
           "7. [查询依据](https://example.com/data)\n   - ![来源说明](https://example.com/chart.png)\n\n> 口径文字",
-      },
-      "报告",
-      () => Promise.resolve(png),
+        ),
+      ],
+      "回答",
     )
     const body = JSON.stringify(doc.content)
     for (const value of ["查询依据", "来源说明", "口径文字", '"start":7', '"ul"'])
@@ -129,7 +111,7 @@ describe("经营报告 PDF 排版", () => {
     expect(body).not.toContain("image")
   })
 
-  it.each([3, 10, 20])("%i 家机构的每笔金额都与同组机构、指标和日期对应", async (count) => {
+  it.each([3, 10, 20])("%i 家机构的每笔金额都与同组机构、指标和日期对应", (count) => {
     const institutions = Array.from(
       { length: count },
       (_, index) => `样例机构${String(index + 1).padStart(2, "0")}`,
@@ -142,11 +124,7 @@ describe("经营报告 PDF 排版", () => {
     ]
       .map((row) => `| ${row.join(" | ")} |`)
       .join("\n")
-    const doc = await buildBusinessReportPdfDefinition(
-      { ...base, summary: markdown },
-      "机构比较",
-      () => Promise.resolve(png),
-    )
+    const doc = buildAnswerPdfDefinition([markdownPart(markdown)], "机构比较")
     const body = JSON.stringify(doc.content)
     const expectedTables = Math.ceil(count / 3)
     expect(body.match(/"text":"净利润金额较同期"/g)).toHaveLength(expectedTables)
@@ -162,12 +140,32 @@ describe("经营报告 PDF 排版", () => {
     }
   })
 
-  it("正式图生成失败时返回失败，以便重试完整导出", async () => {
-    const error = new Error("图表生成失败")
-    await expect(
-      buildBusinessReportPdfDefinition({ ...base, summary: "报告", charts: [chart] }, "报告", () =>
-        Promise.reject(error),
-      ),
-    ).rejects.toBe(error)
+  it("正文短表按内容宽度排版，超出纸宽的单元格按比例换行", () => {
+    const short = markdownPart("| 类别 | 客户数 | 占比 |\n|---|---:|---:|\n|存量|32|8.1%|")
+    const long = markdownPart(`| 机构 | 说明 |\n|---|---|\n|甲行|${"本行经营情况说明".repeat(50)}|`)
+    const { content } = buildAnswerPdfDefinition([short, long], "对照")
+    expect(content).toMatchObject([
+      { table: { widths: ["auto", "auto", "auto"] } },
+      { table: { widths: [expect.stringMatching(/%$/), expect.stringMatching(/%$/)] } },
+    ])
+  })
+
+  it("在一张表保留可以排开的六个短列，明细沿用金额列的页面对齐", () => {
+    const doc = buildAnswerPdfDefinition([{
+      kind: "table",
+      rows: [["机构", "日期", "指标", "单位", "金额", "备注"], ["甲行", "期末", "净利", "元", "10.00", "已核"]],
+      columnAlignments: ["left", "left", "left", "left", "right", "left"],
+    }], "查询明细")
+    expect(doc.content).toMatchObject([{
+      table: {
+        headerRows: 1,
+        body: [
+          expect.arrayContaining([expect.objectContaining({
+            text: "金额", alignment: "right", bold: true, fillColor: "#f7f7f7",
+          })]),
+          expect.arrayContaining([expect.objectContaining({ text: "10.00", alignment: "right" })]),
+        ],
+      },
+    }])
   })
 })

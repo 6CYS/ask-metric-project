@@ -66,29 +66,21 @@ describe("报告下载入口", () => {
     })
     const html = await renderToString(app)
     expect(html).toContain("存款结构说明。")
-    expect(html.match(/下载 PDF/g) ?? []).toHaveLength(failed ? 0 : 1)
+    expect(html.match(/导出查询结果/g) ?? []).toHaveLength(failed ? 0 : 1)
   })
-  it("正式专题报告只在完成后提供一次下载，普通与部分回答保持原呈现", async () => {
+  it.each(["answer", "report", "operating_report", undefined] as const)("已完成的回答可以下载，%s", async kind => {
     const summary = "## 存款结构\n\n本期重心为活期存款。"
-    expect((await show(summary, "report", { withRows: true })).match(/下载 PDF/g)).toHaveLength(1)
-    expect(await show(summary, "report", { partial: true })).not.toContain("下载 PDF")
-    expect(await show(summary, "report", { pending: true })).not.toContain("下载 PDF")
-    expect(await show(summary, "report", { ready: false })).not.toContain("下载 PDF")
-    expect(await show(summary, "answer")).not.toContain("下载 PDF")
-    expect(await show(summary)).not.toContain("下载 PDF")
+    for (const options of [{}, { withRows: true }, { partial: true }]) {
+      expect((await show(summary, kind, options)).match(/导出查询结果/g)).toHaveLength(1)
+    }
+    expect(await show(summary, kind, { pending: true })).not.toContain("导出查询结果")
+    expect(await show(summary, kind, { ready: false })).not.toContain("导出查询结果")
   })
-  it("已签发的完整报告不依赖模板标题，旧报告按正文结构兼容", async () => {
-    expect(await show("# 年度回顾\n\n经营概况。", "operating_report")).toContain("下载 PDF")
-    expect(await show(legacy)).toContain("下载 PDF")
-    expect((await show(legacy, undefined, { withRows: true })).match(/下载 PDF/g)).toHaveLength(1)
-  })
-  it("普通查数、未交付和部分结果不显示下载", async () => {
-    expect(await show("已查询经营分析报告的指标。")).not.toContain("下载 PDF")
-    expect(await show("# 经营分析报告\n\n## 存款")).not.toContain("下载 PDF")
-    expect(await show(legacy, "answer")).not.toContain("下载 PDF")
-    expect(await show(legacy, "operating_report", { partial: true })).not.toContain("下载 PDF")
-    expect(await show(legacy, "operating_report", { pending: true })).not.toContain("下载 PDF")
-    expect(await show(legacy, "operating_report", { ready: false })).not.toContain("下载 PDF")
-    expect(await show(legacy, undefined, { repaired: true })).not.toContain("下载 PDF")
+  it("普通文字回答与历史报告均可下载", async () => {
+    const text = await renderToString(createSSRApp(ChatResultContent as Component, {
+      fallbackText: "这是一条普通文字回答。", reportExportEnabled: true,
+    }))
+    expect(text.match(/导出查询结果/g)).toHaveLength(1)
+    expect((await show(legacy)).match(/导出查询结果/g)).toHaveLength(1)
   })
 })

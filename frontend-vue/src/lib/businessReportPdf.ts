@@ -1,20 +1,72 @@
 import type { Token } from "markdown-it"
-import type { Alignment, Content, ContentText, TDocumentDefinitions } from "pdfmake/interfaces"
-import type { AnalysisReportView, BusinessReportChart } from "@/types/api"
-import { layoutReportCharts } from "./reportChartLayout"
+import type {
+  Alignment,
+  Content,
+  ContentText,
+  TableCell,
+  TDocumentDefinitions,
+} from "pdfmake/interfaces"
+import type { AnswerPdfPart } from "./answerPdfContent"
+import type { MarkdownPdfAppearance } from "./markdownPdfAppearance"
+import type { ReportTextPart } from "./reportChanges"
+import latinItalicAsset from "pdfmake/fonts/Roboto/Roboto-Italic.ttf?url"
+import latinBoldItalicAsset from "pdfmake/fonts/Roboto/Roboto-MediumItalic.ttf?url"
 
-type ReportPart = ReturnType<typeof layoutReportCharts>["summary"][number]
-type ChartRenderer = (chart: BusinessReportChart) => Promise<string>
 const bodyWidth = 595.28 - 2 * 44
 
-// 使用 Markdown 已解析的文字与替代文字。链接目标、图片地址始终不进入 PDF 资源字典。
-function inlineText(token?: Token): string {
-  return (token?.children ?? [])
-    .map((child) => {
-      if (child.type === "hardbreak" || child.type === "softbreak") return "\n"
-      return child.content
-    })
-    .join("")
+type InlineStyle = Pick<ContentText, "bold" | "italics" | "fontSize" | "color" | "decoration" | "background">
+type InlineRun = InlineStyle & { text: string; font?: string }
+
+// 保留屏幕已经签发的变化标记和嵌套样式。链接只导出显示名，图片只导出替代文字。
+function inlineText(token?: Token, appearance?: MarkdownPdfAppearance): string | InlineRun[] {
+  const runs: InlineRun[] = []
+  const stack: InlineStyle[] = [{}]
+  for (const child of token?.children ?? []) {
+    const current = stack[stack.length - 1]!
+    if (child.nesting === 1) {
+      const style = { ...current }
+      if (child.tag === "strong") style.bold = appearance?.strong ?? true
+      if (child.tag === "em") style.italics = true
+      if (child.tag === "s") style.decoration = "lineThrough"
+      if (child.tag === "a") {
+        style.color = appearance?.link ?? "#52789c"
+        style.decoration = "underline"
+      }
+      stack.push(style)
+    } else if (child.nesting === -1) {
+      stack.pop()
+    } else if (Array.isArray(child.meta?.reportTextParts)) {
+      for (const part of child.meta.reportTextParts as ReportTextPart[]) {
+        if (typeof part === "string") {
+          if (part) runs.push({ ...current, text: part })
+        } else {
+          const isUp = part.direction === "up"
+          const seen = appearance?.[part.direction]
+          runs.push({
+            ...current,
+            text: (seen?.arrow ?? (isUp ? "↑" : "↓")) + part.text,
+            bold: seen?.bold ?? true,
+            color: seen?.color ?? (isUp ? "#a43732" : "#216447"),
+          })
+        }
+      }
+    } else {
+      const text = child.type === "hardbreak" || child.type === "softbreak" ? "\n" : child.content
+      if (!text) continue
+      if (child.type === "code_inline") {
+        runs.push({ ...current, fontSize: appearance?.codeSize, background: appearance?.codeBackground ?? "#f1f1f1", text })
+      } else {
+        runs.push({ ...current, text })
+      }
+    }
+  }
+  if (runs.every(run => Object.keys(run).length === 1)) return runs.map(run => run.text).join("")
+  // 西文使用真正的斜体字面。中文沿用完整中文字库，避免缺字或用拉丁字体替代。
+  return runs.flatMap(run => {
+    if (!run.italics) return [run]
+    return (run.text.match(/[\u0020-\u007e\u00a0-\u00ff]+|[^\u0020-\u007e\u00a0-\u00ff]+/gu) ?? [])
+      .map(text => /^[\u0020-\u007e\u00a0-\u00ff]/u.test(text) ? { ...run, text, font: "ReportLatinItalic" } : { ...run, text })
+  })
 }
 
 function childBlocks(tokens: Token[]): Token[][] {
@@ -31,81 +83,90 @@ function childBlocks(tokens: Token[]): Token[][] {
   return blocks
 }
 
-type Cell = ContentText & { text: string }
+type Cell = Omit<ContentText, "text"> & { text: ReturnType<typeof inlineText> }
+type TableKind = "markdown" | "detail"
 
-function tableContent(tokens: Token[]): Content {
+function tableContent(tokens: Token[], appearance?: MarkdownPdfAppearance): Content {
   const rows: Cell[][] = []
   let row: Cell[] = []
-  let header = false
   let alignment: Alignment = "left"
   for (const token of tokens) {
     if (token.type === "tr_open") row = []
     if (token.type === "th_open" || token.type === "td_open") {
-      header = token.type === "th_open"
       const align = token.attrGet("style")
       alignment =
         align === "text-align:right" ? "right" : align === "text-align:center" ? "center" : "left"
     }
     if (token.type === "inline")
       row.push({
-        text: inlineText(token),
+        text: inlineText(token, appearance),
         alignment,
-        ...(header ? { fillColor: "#eaf0f6", color: "#233c56" } : {}),
       })
     if (token.type === "tr_close") rows.push(row)
   }
-  const columns = rows[0]?.length ?? 0
-  if (columns <= 5) return pdfTable(rows)
-  // 正式机构对照表的前两列是指标和统计日期。A4 每组留三列放机构金额，保留原始对应次序。
-  const bands: Content[] = []
-  for (let first = 2; first < columns; first += 3) {
-    const band = rows.map((row) => [
-      ...row.slice(0, 2).map((cell) => ({ ...cell })),
-      ...row.slice(first, first + 3),
-    ])
-    bands.push(pdfTable(band))
-  }
-  return bands
+  return tableBands(rows, "markdown", appearance?.table)
 }
 
-function pdfTable(rows: Cell[][]): Content {
-  // 按中文与半角字符所占宽度分配列宽，限制长说明对金额、日期列的挤占。
-  const weights = (rows[0] ?? []).map((_cell, index) => {
+function tableBands(rows: Cell[][], kind: TableKind, screen?: MarkdownPdfAppearance["table"]): Content {
+  const lengths = (rows[0] ?? []).map((_, index) => {
     let longest = 0
     for (const cells of rows) {
-      const text = cells[index]?.text ?? ""
+      const value = cells[index]?.text ?? ""
+      const text = typeof value === "string" ? value : value.map((run) => run.text).join("")
       let size = 0
       for (const char of text) size += char.charCodeAt(0) < 128 ? 0.55 : 1
       longest = Math.max(longest, size)
     }
-    return Math.max(4, Math.min(24, longest))
+    return longest
   })
+  // 正文表格按内容收紧，明细表铺满。超出纸宽的机构对照表分组重复前两列。
+  const size = screen?.fontSize ?? (kind === "markdown" ? 10.5 : 9.2)
+  const padding = screen?.paddingX ?? (kind === "markdown" ? 9 : 4)
+  const width = lengths.reduce((total, len) => total + len * size + 2 * padding + 0.75, 0)
+  const weights = lengths.map((len) => Math.max(4, Math.min(24, len)))
+  if (kind === "markdown" && width <= bodyWidth)
+    return pdfTable(rows, weights, kind, { fontSize: size, paddingX: padding })
+  if (weights.length <= 5 || width <= bodyWidth) return pdfTable(rows, weights, kind)
+  const bands: Content[] = []
+  for (let first = 2; first < weights.length; first += 3) {
+    const band = rows.map((row) => [...row.slice(0, 2), ...row.slice(first, first + 3)])
+    bands.push(pdfTable(band, [...weights.slice(0, 2), ...weights.slice(first, first + 3)], kind))
+  }
+  return bands
+}
+
+function pdfTable(rows: Cell[][], weights: number[], kind: TableKind, compact?: MarkdownPdfAppearance["table"]): Content {
   const sum = weights.reduce((total, weight) => total + weight, 0)
   return {
     table: {
       headerRows: 1,
       keepWithHeaderRows: 1,
       dontBreakRows: true,
-      widths: weights.map((weight) => `${(100 * weight) / sum}%`),
-      body: rows,
+      widths: weights.map((weight) => compact ? "auto" : `${(100 * weight) / sum}%`),
+      body: rows.map((row, index) =>
+        row.map((cell) => (index === 0 ? { ...cell, bold: true, fillColor: "#f7f7f7" } : { ...cell })),
+      ),
     },
     layout: {
       hLineWidth: () => 0.4,
-      hLineColor: () => "#cbd5df",
-      vLineWidth: () => 0,
-      paddingLeft: () => 4,
-      paddingRight: () => 4,
+      hLineColor: () => "#e5e5e5",
+      vLineWidth: () => (kind === "markdown" ? 0.4 : 0),
+      vLineColor: () => "#e5e5e5",
+      paddingLeft: () => compact?.paddingX ?? 4,
+      paddingRight: () => compact?.paddingX ?? 4,
       paddingTop: () => 3,
       paddingBottom: () => 3,
     },
     style: "table",
+    ...(compact && { fontSize: compact.fontSize }),
   }
 }
 
-function heading(text: string, level = 2): ContentText {
+function heading(text: ContentText["text"], level = 2, appearance?: MarkdownPdfAppearance): ContentText {
   return {
     text,
     style: level === 1 ? "title" : level === 2 ? "heading" : "subheading",
+    ...appearance?.headings[level - 1],
     headlineLevel: level,
   }
 }
@@ -118,36 +179,51 @@ function scopedReportTitle(scope: string, title: string): string {
 export function reportPdfFilename(scope: string, title: string): string {
   const name = [...scopedReportTitle(scope, title).replace(/[<>:"/\\|?*]/g, " ")]
     .filter((char) => char.charCodeAt(0) >= 32)
-    .slice(0, 60).join("").replace(/\s+/g, " ").trim().replace(/[. ]+$/, "")
+    .slice(0, 60)
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[. ]+$/, "")
   const reserved = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)
-  return `${reserved ? "_" : ""}${name || "分析报告"}.pdf`
+  return `${reserved ? "_" : ""}${name || "问数回答"}.pdf`
 }
 
-function markdownBlock(tokens: Token[], bodyStatements: Set<string>): Content {
+function markdownBlock(tokens: Token[], appearance?: MarkdownPdfAppearance): Content {
   const token = tokens[0]
   if (!token) return ""
-  if (token.type === "table_open") return tableContent(tokens)
+  if (token.type === "table_open") return tableContent(tokens, appearance)
   if (token.type === "heading_open")
-    return heading(inlineText(tokens[1]), Number(token.tag.slice(1)))
+    return heading(inlineText(tokens[1], appearance), Number(token.tag.slice(1)), appearance)
   if (token.type === "paragraph_open") {
-    const text = inlineText(tokens[1])
-    bodyStatements.add(text.trim())
-    for (const sentence of text.split(/(?<=[。！？])|(?<=[.!?])(?=\s)/u))
-      bodyStatements.add(sentence.trim())
-    return { text, style: "paragraph" }
+    const text = inlineText(tokens[1], appearance)
+    return { text, style: "paragraph", ...appearance?.paragraphSpacing }
   }
-  if (token.type === "fence" || token.type === "code_block")
-    return { text: token.content.trimEnd(), style: "paragraph" }
+  if (token.type === "fence" || token.type === "code_block") {
+    return {
+      table: { widths: ["*"], body: [[{ text: token.content.replace(/\n$/, ""), ...appearance?.preText, preserveLeadingSpaces: true, fillColor: appearance?.preBackground ?? "#f1f1f1", margin: [6, 5, 6, 5] }]] },
+      layout: "noBorders",
+      margin: [0, 0, 0, 6],
+    }
+  }
   if (token.type === "bullet_list_open" || token.type === "ordered_list_open") {
     const items = childBlocks(tokens).map((item) => ({
-      stack: childBlocks(item).map((block) => markdownBlock(block, bodyStatements)),
+      stack: childBlocks(item).map((block) => markdownBlock(block, appearance)),
     }))
     return token.type === "bullet_list_open"
       ? { ul: items }
       : { ol: items, start: Number(token.attrGet("start") ?? 1) }
   }
   if (token.type === "blockquote_open")
-    return { stack: childBlocks(tokens).map((block) => markdownBlock(block, bodyStatements)), margin: [10, 0, 0, 4] }
+    return {
+      table: { widths: ["*"], body: [[{
+        stack: childBlocks(tokens).map((block) => markdownBlock(block, appearance)),
+        color: appearance?.quoteColor ?? "#646a70",
+        border: [true, false, false, false],
+        margin: [5, 0, 0, 0],
+      }]] },
+      layout: { vLineWidth: () => 2, vLineColor: () => appearance?.quoteBorder ?? "#d6d9dc", hLineWidth: () => 0 },
+      margin: [0, 0, 0, 5],
+    }
   if (token.type === "hr")
     return {
       canvas: [
@@ -158,74 +234,125 @@ function markdownBlock(tokens: Token[], bodyStatements: Set<string>): Content {
   return token.content
 }
 
-export async function buildBusinessReportPdfDefinition(
-  report: AnalysisReportView,
-  fallbackTitle: string,
-  renderChart: ChartRenderer,
-): Promise<TDocumentDefinitions> {
-  const layout = layoutReportCharts(report)
-  const lead = layout.summary[0]
-  const leadText = lead?.kind === "markdown" &&
-    (lead.tokens[0]?.type === "heading_open" || lead.block === "p")
-    ? inlineText(lead.tokens[1]).trim() : ""
-  const title =
-    (lead?.kind === "markdown" && lead.block === "h1" && leadText) ||
-    report.document_title?.trim() ||
-    fallbackTitle.trim() ||
-    (report.document_kind === "operating_report" ? scopedReportTitle(report.scope, "经营分析报告") : "分析报告")
-  const content: Content[] = [heading(title, 1)]
-  const bodyStatements = new Set<string>()
-  if (report.scope) content.push({ text: report.scope, style: "scope" })
-  async function appendChart(chart: BusinessReportChart) {
-    const dates = chart.type === "pie" ? [chart.date] : chart.dates
-    const period = dates.length > 1 ? `${dates[0]} 至 ${dates[dates.length - 1]}` : (dates[0] ?? "")
-    const image = await renderChart(chart)
-    content.push({
-      unbreakable: true,
-      margin: [0, 6, 0, 10],
-      stack: [
-        { text: chart.title, style: "caption" },
-        { text: period, style: "date" },
-        { image, fit: [bodyWidth, 620], alignment: "center" },
+// 父节点随表头跨页重复，子节点各占一行；竖线贯穿到最后一个可见分支。
+function lineageTree(part: Extract<AnswerPdfPart, { kind: "lineage" }>): Content {
+  const lineColor = "#7193ad"
+  const line = (x1: number, y1: number, x2: number, y2: number) => ({
+    type: "line" as const,
+    x1,
+    y1,
+    x2,
+    y2,
+    lineWidth: 0.8,
+    lineColor,
+  })
+  return {
+    margin: [5, 4, 0, 8],
+    table: {
+      widths: [14, "*"],
+      headerRows: 1,
+      dontBreakRows: true,
+      body: [
+        [
+          {
+            colSpan: 2,
+            text: `${part.parent.label}\u3000${part.parent.change}`,
+            color: "#244b7e",
+            fillColor: "#e8eff6",
+            margin: [5, 3, 5, 3],
+            border: [false, false, false, false],
+          },
+          {},
+        ],
+        ...part.children.map((child, index) => {
+          const last = index === part.children.length - 1
+          return [
+            {
+              border: [!last, false, false, false],
+              canvas: [...(last ? [line(0, 0, 0, 8)] : []), line(0, 8, 12, 8)],
+            },
+            {
+              border: [false, false, false, false],
+              margin: [2, 2, 0, 4],
+              stack: [
+                { text: `${child.label}\u3000${child.change}` },
+                ...(child.contribution
+                  ? [{ text: child.contribution, color: "#526477", fontSize: 9 }]
+                  : []),
+              ],
+            },
+          ] satisfies TableCell[]
+        }),
       ],
-    })
+    },
+    layout: {
+      defaultBorder: false,
+      vLineColor: () => lineColor,
+      vLineWidth: () => 0.8,
+      hLineWidth: () => 0,
+      paddingLeft: () => 0,
+      paddingRight: () => 0,
+      paddingTop: () => 0,
+      paddingBottom: () => 0,
+    },
   }
-  async function appendParts(parts: ReportPart[]) {
-    for (const part of parts) {
-      if (part.kind === "chart") await appendChart(part.chart)
-      else content.push(markdownBlock(part.tokens, bodyStatements))
+}
+
+export function buildAnswerPdfDefinition(
+  parts: AnswerPdfPart[],
+  title: string,
+): TDocumentDefinitions {
+  const content: Content[] = []
+  for (const part of parts) {
+    if (part.kind === "chart") {
+      // 图题、统计日期和图像归在同一框内，换页时一起移动。
+      const chart: Content[] = []
+      if (part.title) chart.push({ text: part.title, bold: true, color: "#334155", margin: [0, 0, 0, 2] })
+      if (part.date) chart.push({ text: part.date, fontSize: 9, color: "#666666", margin: [0, 0, 0, 4] })
+      if (part.note) chart.push({ text: part.note, fontSize: 9, color: "#666666", margin: [0, 0, 0, 4] })
+      chart.push({ image: part.image, fit: [bodyWidth - 20, 580], alignment: "center" })
+      content.push({
+        table: { widths: ["*"], dontBreakRows: true, body: [[{ stack: chart }]] },
+        layout: {
+          hLineColor: () => "#e2e8f0", vLineColor: () => "#e2e8f0",
+          hLineWidth: () => 0.6, vLineWidth: () => 0.6,
+          paddingLeft: () => 8, paddingRight: () => 8, paddingTop: () => 7, paddingBottom: () => 7,
+        },
+        margin: [0, 5, 0, 8],
+      })
+    } else if (part.kind === "lineage") {
+      content.push(lineageTree(part))
+    } else if (part.kind === "table") {
+      content.push(tableBands(part.rows.map((row) =>
+        row.map((text, index) => ({ text, alignment: part.columnAlignments?.[index] ?? "left" })),
+      ), "detail"))
+    } else if (part.kind === "text") {
+      content.push(
+        part.level ? heading(part.text, part.level) : { text: part.text, style: "paragraph" },
+      )
+    } else {
+      let start = 0
+      part.tokens.forEach((token, index, tokens) => {
+        if (token.level === 0 && token.nesting !== 1) {
+          const block = markdownBlock(tokens.slice(start, index + 1), part.appearance)
+          content.push(part.appearance ? { ...part.appearance.body, stack: [block] } : block)
+          start = index + 1
+        }
+      })
     }
   }
-  await appendParts(leadText === title ? layout.summary.slice(1) : layout.summary)
-  for (const [index, section] of report.sections.entries()) {
-    if (section.title) content.push(heading(section.title))
-    await appendParts(layout.sections[index] ?? [])
-  }
-  for (const chart of layout.trailingCharts) await appendChart(chart)
-  function appendNotes(label: string, notes: string[]) {
-    const available = [...new Set(notes.map((note) => note.trim()).filter((note) => note && !bodyStatements.has(note)))]
-    if (available.length) content.push(heading(label), { ul: available, style: "notes" })
-  }
-  appendNotes(report.labels?.gaps || "待跟进事项", report.gaps)
-  appendNotes(report.labels?.sources || "数据来源与口径", [
-    ...report.limitations,
-    ...report.source_notices,
-  ])
+  if (!content.length) throw new Error("当前回答没有可导出的内容。")
   return {
     info: { title },
     pageSize: "A4",
     pageMargins: [44, 38, 44, 40],
-    defaultStyle: { font: "ReportChinese", fontSize: 10.5, lineHeight: 1.35, color: "#263648" },
+    defaultStyle: { font: "ReportChinese", fontSize: 10.5, lineHeight: 1.25, color: "#202124" },
     styles: {
-      title: { fontSize: 21, color: "#183754", margin: [0, 0, 0, 7] },
-      scope: { fontSize: 9.5, color: "#586e81", margin: [0, 0, 0, 9] },
-      heading: { fontSize: 15, color: "#183754", margin: [0, 11, 0, 5] },
-      subheading: { fontSize: 12, color: "#264b68", margin: [0, 8, 0, 4] },
+      title: { fontSize: 13, bold: true, margin: [0, 0, 0, 7] },
+      heading: { fontSize: 13, bold: true, margin: [0, 10, 0, 5] },
+      subheading: { fontSize: 11, bold: true, margin: [0, 8, 0, 4] },
       paragraph: { margin: [0, 0, 0, 5] },
       table: { fontSize: 9.2, lineHeight: 1.14, margin: [0, 3, 0, 6] },
-      caption: { fontSize: 11, color: "#264b68" },
-      date: { fontSize: 8.5, color: "#586e81", margin: [0, 0, 0, 3] },
-      notes: { fontSize: 9.5, color: "#475d70", margin: [0, 0, 0, 4] },
     },
     footer: (page, count) => ({
       text: `${page} / ${count}`,
@@ -243,29 +370,26 @@ export async function buildBusinessReportPdfDefinition(
   }
 }
 
-export async function createBusinessReportPdf(
-  report: AnalysisReportView,
-  title = "",
+export async function createAnswerPdf(
+  parts: AnswerPdfPart[],
+  title: string,
+  scope = "",
 ): Promise<File> {
-  const [{ default: pdfMake }, { renderBusinessReportChartImage }] = await Promise.all([
-    import("pdfmake/build/pdfmake"),
-    import("./businessReportChartImage"),
-  ])
+  const { default: pdfMake } = await import("pdfmake/build/pdfmake")
   const fontUrl = new URL(
     `${import.meta.env.BASE_URL}fonts/noto-sans-sc/NotoSansSC-Regular.ttf`,
     window.location.href,
   ).href
-  pdfMake.setUrlAccessPolicy((url) => url === fontUrl)
+  const boldUrl = new URL("NotoSansCJKsc-Bold.woff", fontUrl).href
+  const latinItalic = new URL(latinItalicAsset, window.location.href).href
+  const latinBoldItalic = new URL(latinBoldItalicAsset, window.location.href).href
+  const fonts = new Set([fontUrl, boldUrl, latinItalic, latinBoldItalic])
+  pdfMake.setUrlAccessPolicy((url) => fonts.has(url))
   pdfMake.setFonts({
-    ReportChinese: { normal: fontUrl, bold: fontUrl, italics: fontUrl, bolditalics: fontUrl },
+    ReportChinese: { normal: fontUrl, bold: boldUrl, italics: fontUrl, bolditalics: boldUrl },
+    ReportLatinItalic: { normal: latinItalic, bold: latinBoldItalic, italics: latinItalic, bolditalics: latinBoldItalic },
   })
-  const definition = await buildBusinessReportPdfDefinition(
-    report,
-    title,
-    renderBusinessReportChartImage,
-  )
+  const definition = buildAnswerPdfDefinition(parts, title)
   const blob = await pdfMake.createPdf(definition).getBlob()
-  return new File([blob], reportPdfFilename(report.scope, definition.info?.title ?? ""), {
-    type: "application/pdf",
-  })
+  return new File([blob], reportPdfFilename(scope, title), { type: "application/pdf" })
 }
