@@ -37,13 +37,54 @@ function metric(code: string, overrides: Partial<MetricItem> = {}): MetricItem {
 }
 
 describe("指标目录", () => {
-  it("基础目录即使为空也不提供通用新增", async () => {
+  it.each(["base", "all"] as const)("在 %s 目录显示指标自身的单位", async (initialView) => {
+    const items = [
+      metric("B", { unit: "元" }),
+      metric("D", { source_metric_code: "B", unit: "%" }),
+      metric("N", { source_metric_code: "B", unit: null }),
+    ]
+    const html = await renderToString(
+      createSSRApp(MetricCatalogDirectory as Component, { items, initialView }),
+    )
+    expect(html).toContain(">指标单位</th>")
+    expect(html).toContain(">元</td>")
+    if (initialView === "all") {
+      expect(html).toContain(">%</td>")
+      expect(html).toContain(">未维护</td>")
+    }
+  })
+
+  it("基础目录为空时管理员仍可新增指标", async () => {
     const html = await renderToString(
       createSSRApp(MetricCatalogDirectory as Component, { items: [], canManage: true }),
     )
     expect(html).toContain("暂无基础指标")
-    expect(html).not.toContain("新增")
+    expect(html).toContain("新增指标")
   })
+
+  it.each(["base", "all"] as const)(
+    "在 %s 列表按权限提供新增和每行编辑入口",
+    async (initialView) => {
+      const items = [
+        metric("B", { base_name: "同名指标", metric_name: "同名指标" }),
+        metric("D", { source_metric_code: "B", metric_name: "同名指标" }),
+      ]
+      for (const canManage of [true, false]) {
+        const html = await renderToString(
+          createSSRApp(MetricCatalogDirectory as Component, { items, initialView, canManage }),
+        )
+        expect(html.includes("新增指标")).toBe(canManage)
+        const editButtons = [...html.matchAll(/<button\b[^>]*aria-label="编辑同名指标"[^>]*>/g)]
+        const expected = initialView === "base" ? ["edit-base-B"] : ["edit-flat-B", "edit-flat-D"]
+        expect(editButtons).toHaveLength(canManage ? expected.length : 0)
+        if (canManage) {
+          for (const key of expected) {
+            expect(editButtons.some(([tag]) => tag.includes(`data-focus="${key}"`))).toBe(true)
+          }
+        }
+      }
+    },
+  )
 
   it("全量详情刷新后从全量目录恢复", async () => {
     const html = await renderToString(

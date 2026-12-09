@@ -318,11 +318,24 @@ def test_management_api_preserves_source_fields_in_list_and_writes(catalog_datab
         assert sorted(rows[0]["synonyms"]) == ["a-alias", "b-alias", "c-alias", "c-alias"]
         assert rows[0]["synonyms"][0] == "c-alias"
         assert rows[0]["description"] == "人工维护口径"
+        assert rows[0]["unit"] == "元"
         assert rows[2]["enabled"] is False
         assert {key: rows[0][key] for key in expected} == structured
         assert {key: rows[1][key] for key in expected} == expected
-        created = client.post(route, json={"metric_code": "m", "metric_name": "手工指标"})
+        aliases_query = text("SELECT id, synonym, weight, enabled, updated_at FROM metric_synonyms "
+                             "WHERE metric_code = 'a' ORDER BY id")
+        with engine.connect() as connection:
+            original_aliases = connection.execute(aliases_query).all()
+        full_payload = {**rows[0], "unit": "万元",
+                        "synonyms": [" b-alias ", "a-alias", "", "c-alias", "c-alias"]}
+        unit_update = client.put(route + "/a", json=full_payload)
+        assert unit_update.status_code == 200
+        assert unit_update.json()["synonyms"] == ["b-alias", "a-alias", "c-alias"]
+        with engine.connect() as connection:
+            assert connection.execute(aliases_query).all() == original_aliases
+        created = client.post(route, json={"metric_code": "m", "metric_name": "手工指标", "unit": " 件 "})
         assert created.status_code == 201
+        assert created.json()["unit"] == "件"
         assert {key: created.json()[key] for key in expected} == expected
         updated = client.put(route + "/a", json={
             "metric_code": "a", "metric_name": "甲余额", "description": "新口径",
@@ -332,6 +345,17 @@ def test_management_api_preserves_source_fields_in_list_and_writes(catalog_datab
         item = updated.json()
         assert {key: item[key] for key in expected} == structured
         assert item["description"] == "新口径"
+        assert item["unit"] == "万元"
         assert item["synonyms"] == ["甲别名"]
         assert item["enabled"] is False
         assert client.get(route).json()["items"][0] == item
+        cleared = client.put(route + "/a", json={**item, "synonyms": []})
+        assert cleared.status_code == 200
+        assert cleared.json()["synonyms"] == []
+        assert client.get(route).json()["items"][0]["synonyms"] == []
+        for supplied, expected_unit in [(" 万元 ", "万元"), (None, None)]:
+            response = client.put(route + "/m", json={
+                "metric_code": "m", "metric_name": "手工指标", "unit": supplied,
+            })
+            assert response.status_code == 200
+            assert response.json()["unit"] == expected_unit

@@ -19,6 +19,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   open: [code: string, derivedCode?: string, query?: string]
   create: []
+  edit: [metric: MetricItem]
 }>()
 const {
   view,
@@ -48,9 +49,12 @@ const nameQuery = computed(() =>
     : query.value,
 )
 
-function open(event: MouseEvent, code: string, child?: string, filter?: string) {
+function rememberAction(event: MouseEvent) {
+  const button = event.target instanceof Element && event.target.closest("button[data-focus]")
+  if (button instanceof HTMLButtonElement) lastFocus = button.dataset.focus || ""
+}
+function open(code: string, child?: string, filter?: string) {
   if (props.busy) return
-  lastFocus = (event.currentTarget as HTMLButtonElement).dataset.focus || ""
   emit("open", code, child, filter)
 }
 function ownerLabel(metric: MetricItem) {
@@ -81,7 +85,12 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
 </script>
 
 <template>
-  <section ref="root" aria-label="指标目录" class="overflow-hidden rounded-xl border bg-card">
+  <section
+    ref="root"
+    aria-label="指标目录"
+    class="overflow-hidden rounded-xl border bg-card"
+    @click.capture="rememberAction"
+  >
     <TabsRoot v-model="view">
       <header class="space-y-4 p-5">
         <div class="flex flex-wrap items-start justify-between gap-4">
@@ -108,11 +117,11 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
               :disabled="busy"
             />
             <BaseButton
-              v-if="canManage && view === 'all'"
-              variant="ghost"
+              v-if="canManage"
+              data-focus="create"
               :disabled="busy"
               @click="emit('create')"
-              ><Plus />新增</BaseButton
+              ><Plus />新增指标</BaseButton
             >
           </div>
         </div>
@@ -143,15 +152,17 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
       <TabsContent value="base" class="catalog-panel">
         <table v-if="visibleBases.length" class="catalog-table">
           <colgroup>
-            <col class="w-[22%]" />
-            <col class="w-[25%]" />
-            <col class="w-[40%]" />
-            <col class="w-[13%]" />
+            <col class="w-[21%]" />
+            <col class="w-[23%]" />
+            <col class="w-24" />
+            <col />
+            <col :class="canManage ? 'w-44' : 'w-[13%]'" />
           </colgroup>
           <thead>
             <tr>
               <th scope="col">基础指标名称</th>
               <th scope="col">指标编号</th>
+              <th scope="col">指标单位</th>
               <th scope="col">
                 {{ !query ? "业务口径" : onlyDefinitions ? "匹配的业务口径" : "匹配内容" }}
               </th>
@@ -166,7 +177,7 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
                   class="catalog-name"
                   :data-focus="'base-' + row.base.metric_code"
                   :disabled="busy"
-                  @click="open($event, row.base.metric_code)"
+                  @click="open(row.base.metric_code)"
                 >
                   <MetricCatalogText :text="baseLabel(row.base)" :query="nameQuery" /></button
                 ><small v-if="!row.base.enabled" class="catalog-note">已停用</small>
@@ -174,6 +185,7 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
               <td class="catalog-code">
                 <MetricCatalogText :text="row.base.metric_code" :query="nameQuery" />
               </td>
+              <td>{{ row.base.unit?.trim() || "未维护" }}</td>
               <td>
                 <p v-if="!query" class="line-clamp-2 text-muted-foreground">
                   {{ row.base.description || "暂未维护业务口径" }}
@@ -201,7 +213,7 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
                       class="catalog-child"
                       :data-focus="'child-' + child.metric_code"
                       :disabled="busy"
-                      @click="open($event, row.base.metric_code, child.metric_code, nameQuery)"
+                      @click="open(row.base.metric_code, child.metric_code, nameQuery)"
                     >
                       <MetricCatalogText :text="child.metric_name" :query="nameQuery" />
                     </button>
@@ -220,7 +232,7 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
                   type="button"
                   :data-focus="'detail-' + row.base.metric_code"
                   :disabled="busy"
-                  @click="open($event, row.base.metric_code)"
+                  @click="open(row.base.metric_code)"
                 >
                   {{ query ? "查看定义" : "查看详情" }}<ChevronRight />
                 </button>
@@ -230,13 +242,22 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
                   type="button"
                   :data-focus="'matched-' + row.base.metric_code"
                   :disabled="busy"
-                  @click="
-                    open($event, row.base.metric_code, row.exactChild?.metric_code, nameQuery)
-                  "
+                  @click="open(row.base.metric_code, row.exactChild?.metric_code, nameQuery)"
                 >
                   {{ row.exactChild ? "查看衍生指标" : "查看 " + row.children.length + " 项"
                   }}<ChevronRight />
                 </button>
+                <BaseButton
+                  v-if="canManage"
+                  variant="outline"
+                  size="sm"
+                  class="ml-2"
+                  :aria-label="'编辑' + baseLabel(row.base)"
+                  :data-focus="'edit-base-' + row.base.metric_code"
+                  :disabled="busy"
+                  @click="emit('edit', row.base)"
+                  >编辑</BaseButton
+                >
               </td>
             </tr>
           </tbody>
@@ -245,19 +266,23 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
       <TabsContent value="all" class="catalog-panel">
         <table v-if="visibleAll.length" class="catalog-table">
           <colgroup>
+            <col class="w-[24%]" />
             <col class="w-[26%]" />
-            <col class="w-[31%]" />
+            <col class="w-24" />
             <col class="w-[10%]" />
-            <col class="w-[20%]" />
+            <col />
             <col class="w-[13%]" />
+            <col v-if="canManage" class="w-20" />
           </colgroup>
           <thead>
             <tr>
               <th scope="col">指标名称</th>
               <th scope="col">指标编号</th>
+              <th scope="col">指标单位</th>
               <th scope="col">指标类型</th>
               <th scope="col">所属基础指标</th>
               <th scope="col">取值方式</th>
+              <th v-if="canManage" scope="col" class="text-right!">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -268,7 +293,7 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
                   class="catalog-name"
                   :data-focus="'flat-' + metric.metric_code"
                   :disabled="busy"
-                  @click="open($event, metric.metric_code)"
+                  @click="open(metric.metric_code)"
                 >
                   <MetricCatalogText
                     :text="metric.metric_name || '未维护名称'"
@@ -279,9 +304,21 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
               <td class="catalog-code">
                 <MetricCatalogText :text="metric.metric_code" :query="query" />
               </td>
+              <td>{{ metric.unit?.trim() || "未维护" }}</td>
               <td>{{ catalogKind(metric) }}</td>
               <td>{{ ownerLabel(metric) }}</td>
               <td>{{ metric.value_basis || "—" }}</td>
+              <td v-if="canManage" class="text-right!">
+                <BaseButton
+                  variant="outline"
+                  size="sm"
+                  :aria-label="'编辑' + (metric.metric_name || metric.metric_code)"
+                  :data-focus="'edit-flat-' + metric.metric_code"
+                  :disabled="busy"
+                  @click="emit('edit', metric)"
+                  >编辑</BaseButton
+                >
+              </td>
             </tr>
           </tbody>
         </table>

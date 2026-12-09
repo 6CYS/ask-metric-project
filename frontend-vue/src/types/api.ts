@@ -145,7 +145,7 @@ export type MetricItem = {
 export type MetricPayload = Omit<
   MetricItem,
   "unit" | "source_metric_code" | "base_name" | "value_basis"
-> & { unit?: string }
+> & { unit?: string | null }
 
 /** 机构目录记录，aliases 由后端和提交前逻辑共同去重。 */
 export type OrgItem = {

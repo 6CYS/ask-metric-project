@@ -13,6 +13,7 @@ const base: MetricItem = {
   source_metric_code: "DEP",
   metric_name: "个人存款余额当日数",
   base_name: "个人存款余额",
+  unit: "元",
   value_basis: "当日数",
   description: "基础指标专属口径",
   metric_explanation: "",
@@ -22,6 +23,7 @@ const base: MetricItem = {
 const growth: MetricItem = {
   ...base,
   metric_code: "DEP_YOY",
+  unit: "%",
   metric_name: "个人存款余额较同期增幅",
   value_basis: "较同期增幅",
   description: "",
@@ -34,9 +36,8 @@ type Workspace = {
   selectedMetric: MetricItem
   inspectMetric(code: string, tab: string): Promise<void>
   returnToMetric(): Promise<void>
-  openCreateDialog(): void
   openEditDialog(metric: MetricItem): void
-  form: { metricCode: string; metricName: string; description: string }
+  form: { metricCode: string; metricName: string; description: string; unit: string }
   submitForm(): Promise<void>
 }
 
@@ -49,6 +50,7 @@ async function renderWorkspace(query: LocationQueryRaw, items = [base, growth]) 
   await router.push({ path: "/metrics", query })
   const app = createSSRApp(MetricsView as Component).use(router)
   let workspace: Workspace | undefined
+  let emitDirectory: ComponentPublicInstance["$emit"] | undefined
   app.mixin({
     created(this: ComponentPublicInstance) {
       if (
@@ -58,6 +60,7 @@ async function renderWorkspace(query: LocationQueryRaw, items = [base, growth]) 
       ) {
         // SSR 不挂载模板 ref，接入目录组件实际 expose 的实例。
         workspace.directory = proxyRefs(this.$.exposed) as Directory
+        emitDirectory = this.$emit
       }
     },
     async serverPrefetch(this: ComponentPublicInstance) {
@@ -69,8 +72,8 @@ async function renderWorkspace(query: LocationQueryRaw, items = [base, growth]) 
     },
   })
   const html = await renderToString(app)
-  if (!workspace) throw new Error("指标管理未渲染")
-  return { html, workspace, router }
+  if (!workspace || !emitDirectory) throw new Error("指标管理未渲染")
+  return { html, workspace, router, emitDirectory }
 }
 
 async function renderDetail(query: LocationQueryRaw, items = [base, growth]) {
@@ -118,6 +121,7 @@ it("衍生详情读取本条编号、取值方式及口径，并提供所属基�
   const detail = await renderDetail({ metric: "DEP_YOY" })
   expect(detail.title).toBe("个人存款余额较同期增幅")
   expect(detail.body).toContain("DEP_YOY")
+  expect(detail.body).toContain("指标单位 %")
   expect(detail.body).toContain("取值方式")
   expect(detail.buttons).toContain("个人存款余额")
   expect(detail.body).not.toContain(base.description)
@@ -144,22 +148,60 @@ it("从全量衍生详情访问所属基础定义，再返回原正式记录", a
   expect(router.currentRoute.value.query).toEqual({ metric: "DEP_YOY", record: "1" })
 })
 
-it("新增后仍在全量目录，搜索已保存编号", async () => {
+it.each(["base", "all"])("从 %s 列表新增后，在全量目录定位已保存编号", async (view) => {
   await loginAdmin()
   const items = [base, growth]
   vi.spyOn(api, "createMetric").mockImplementation((payload) => {
     items.push(payload)
     return Promise.resolve(payload)
   })
-  const { workspace, router } = await renderWorkspace({}, items)
-  workspace.directory.view = "all"
+  const { workspace, router, emitDirectory } = await renderWorkspace({}, items)
+  workspace.directory.view = view
   workspace.directory.search = "上一轮搜索"
-  workspace.openCreateDialog()
-  Object.assign(workspace.form, { metricCode: "NEW", metricName: "新增指标" })
+  emitDirectory("create")
+  Object.assign(workspace.form, { metricCode: "NEW", metricName: "新增指标", unit: " 万元 " })
   await workspace.submitForm()
   expect(router.currentRoute.value.query.metric).toBeUndefined()
   expect(workspace.directory.view).toBe("all")
   expect(workspace.directory.search).toBe("NEW")
+  expect(items.find((item) => item.metric_code === "NEW")?.unit).toBe("万元")
+})
+
+it.each([
+  ["base", base, "万元"],
+  ["all", growth, "百分比"],
+] as const)("从 %s 列表编辑选中行并保留当前搜索", async (view, selected, unit) => {
+  await loginAdmin()
+  const update = vi.spyOn(api, "updateMetric").mockResolvedValue(selected)
+  const { workspace, router, emitDirectory } = await renderWorkspace({})
+  workspace.directory.view = view
+  workspace.directory.search = "个人存款"
+  emitDirectory("edit", selected)
+  expect(workspace.form.metricCode).toBe(selected.metric_code)
+  expect(workspace.form.unit).toBe(selected.unit)
+  workspace.form.unit = ` ${unit} `
+  await workspace.submitForm()
+  expect(update).toHaveBeenCalledExactlyOnceWith(
+    selected.metric_code,
+    expect.objectContaining({ metric_code: selected.metric_code, unit }),
+  )
+  expect(router.currentRoute.value.query.metric).toBeUndefined()
+  expect(workspace.directory.view).toBe(view)
+  expect(workspace.directory.search).toBe("个人存款")
+})
+
+it("只改单位时保留含逗号的完整同义词", async () => {
+  await loginAdmin()
+  const metric = { ...base, synonyms: ["余额,含本金", "余额，含应计利息"] }
+  const update = vi.spyOn(api, "updateMetric").mockResolvedValue(metric)
+  const { workspace, emitDirectory } = await renderWorkspace({}, [metric])
+  emitDirectory("edit", metric)
+  workspace.form.unit = "万元"
+  await workspace.submitForm()
+  expect(update).toHaveBeenCalledExactlyOnceWith(
+    metric.metric_code,
+    expect.objectContaining({ unit: "万元", synonyms: metric.synonyms }),
+  )
 })
 
 it("编辑衍生记录只提交本条编号和口径", async () => {
@@ -168,6 +210,8 @@ it("编辑衍生记录只提交本条编号和口径", async () => {
   const { workspace, router } = await renderWorkspace({ metric: "DEP_YOY", record: "1" })
   workspace.openEditDialog(workspace.selectedMetric)
   expect(workspace.form.metricName).toBe(growth.metric_name)
+  expect(workspace.form.unit).toBe("%")
+  workspace.form.unit = ""
   expect(workspace.form.description).toBe("")
   workspace.form.description = "修订的增长口径"
   await workspace.submitForm()
@@ -177,6 +221,7 @@ it("编辑衍生记录只提交本条编号和口径", async () => {
       metric_code: "DEP_YOY",
       metric_name: growth.metric_name,
       description: "修订的增长口径",
+      unit: null,
     }),
   )
   expect(router.currentRoute.value.query.metric).toBe("DEP_YOY")

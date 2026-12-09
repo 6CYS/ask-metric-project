@@ -1,4 +1,5 @@
 import re
+from collections.abc import Iterable
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -60,10 +61,7 @@ class MetricPayload(BaseModel):
     metric_name: str = Field(min_length=1, max_length=300)
     metric_explanation: str = ""
     description: str = ""
-    unit: str | None = Field(
-        default=None, max_length=64, deprecated=True,
-        description="兼容旧客户端接收，不再读取或写入指标单位；新查询由模型按指标名称表达单位。",
-    )
+    unit: Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)] | None = None
     synonyms: list[str] = Field(default_factory=list)
     enabled: bool = True
 
@@ -163,7 +161,7 @@ def catalog_overview(
 def _management_metric_query(uow: SqlAlchemyUnitOfWork) -> Select:
     query = select(
         MetricTerm.metric_code, MetricTerm.metric_name, MetricTerm.metric_explanation,
-        MetricTerm.description, MetricTerm.enabled,
+        MetricTerm.description, MetricTerm.unit, MetricTerm.enabled,
     )
     if uow.metric_catalog.has_source_structure():
         query = query.add_columns(
@@ -174,7 +172,7 @@ def _management_metric_query(uow: SqlAlchemyUnitOfWork) -> Select:
 
 def _metric_response(term: RowMapping, synonyms: list[str]) -> dict[str, object]:
     return {
-        **term, "unit": None, "synonyms": synonyms,
+        **term, "synonyms": synonyms,
         "source_metric_code": term.get("source_metric_code"),
         "base_name": term.get("base_name"),
         "value_basis": term.get("value_basis"),
@@ -292,7 +290,7 @@ def _require_system_admin(actor: ActorContext) -> None:
         raise HTTPException(status_code=403, detail="系统管理员权限是必需的")
 
 
-def _normalized_synonyms(values: list[str]) -> list[str]:
+def _normalized_synonyms(values: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(value.strip() for value in values if value.strip()))
 
 
@@ -327,6 +325,7 @@ def create_metric(
             metric_name=payload.metric_name,
             metric_explanation=payload.metric_explanation,
             description=payload.description,
+            unit=payload.unit or None,
             enabled=payload.enabled,
         ))
         for value in synonyms:
@@ -352,10 +351,19 @@ def update_metric(
         term.metric_name = payload.metric_name
         term.metric_explanation = payload.metric_explanation
         term.description = payload.description
+        if "unit" in payload.model_fields_set:
+            term.unit = payload.unit or None
         term.enabled = payload.enabled
-        uow.session.execute(delete(MetricSynonym).where(MetricSynonym.metric_code == metric_code))
-        for value in synonyms:
-            uow.session.add(MetricSynonym(metric_code=metric_code, synonym=value))
+        active_synonyms = uow.session.scalars(
+            select(MetricSynonym.synonym).where(
+                MetricSynonym.metric_code == metric_code, MetricSynonym.enabled.is_(True),
+            )
+        )
+        # 表单只回传启用词的文本。仅改单位等字段时，保留原来的权重和停用记录。
+        if set(synonyms) != set(_normalized_synonyms(active_synonyms)):
+            uow.session.execute(delete(MetricSynonym).where(MetricSynonym.metric_code == metric_code))
+            for value in synonyms:
+                uow.session.add(MetricSynonym(metric_code=metric_code, synonym=value))
         return _commit_metric(uow, metric_code, synonyms)
 
 

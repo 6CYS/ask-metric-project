@@ -114,6 +114,7 @@ const refreshingWorkspace = ref(false)
 const form = reactive({
   metricCode: "",
   metricName: "",
+  unit: "",
   metricExplanation: "",
   description: "",
   synonyms: "",
@@ -227,6 +228,7 @@ function openCreateDialog() {
   Object.assign(form, {
     metricCode: "",
     metricName: "",
+    unit: "",
     metricExplanation: "",
     description: "",
     synonyms: "",
@@ -242,6 +244,7 @@ function openEditDialog(metric: MetricItem) {
   Object.assign(form, {
     metricCode: metric.metric_code,
     metricName: metric.metric_name,
+    unit: metric.unit ?? "",
     metricExplanation: metric.metric_explanation,
     description: metric.description,
     synonyms: metric.synonyms.join("，"),
@@ -251,21 +254,33 @@ function openEditDialog(metric: MetricItem) {
   isDialogOpen.value = true
 }
 
-function buildPayload(enabled: boolean): MetricPayload {
+async function restoreDirectoryFocus(event: Event) {
+  if (!selectedMetric.value && directory.value) {
+    event.preventDefault()
+    await directory.value.restoreFocus()
+  }
+}
+
+function buildPayload(current: MetricItem | null): MetricPayload {
+  const synonyms =
+    current && form.synonyms === current.synonyms.join("，")
+      ? current.synonyms
+      : [
+          ...new Set(
+            form.synonyms
+              .split(/[,，]/)
+              .map((item) => item.trim())
+              .filter(Boolean),
+          ),
+        ]
   return {
     metric_code: form.metricCode.trim(),
     metric_name: form.metricName.trim(),
+    unit: form.unit.trim() || null,
     metric_explanation: form.metricExplanation.trim(),
     description: form.description.trim(),
-    synonyms: [
-      ...new Set(
-        form.synonyms
-          .split(/[,，]/)
-          .map((item) => item.trim())
-          .filter(Boolean),
-      ),
-    ],
-    enabled,
+    synonyms,
+    enabled: current?.enabled ?? true,
   }
 }
 
@@ -277,7 +292,7 @@ async function submitForm() {
     return
   }
   const current = editingMetric.value
-  const payload = buildPayload(current?.enabled ?? true)
+  const payload = buildPayload(current)
   const ok = await resource.mutate(() =>
     current ? updateMetric(current.metric_code, payload) : createMetric(payload),
   )
@@ -394,6 +409,7 @@ onActivated(async () => {
         :busy="workspaceBusy"
         @open="openDirectoryMetric"
         @create="openCreateDialog"
+        @edit="openEditDialog"
       />
     </div>
     <article
@@ -424,6 +440,7 @@ onActivated(async () => {
           </h2>
           <div class="mt-2 flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
             <span class="break-all font-mono text-xs select-all">{{ selectedCode }}</span>
+            <span>指标单位 {{ selectedMetric.unit?.trim() || "未维护" }}</span>
             <BaseBadge variant="secondary">{{
               selectedMetric.enabled ? "已启用" : "已停用"
             }}</BaseBadge>
@@ -619,6 +636,7 @@ onActivated(async () => {
           : '新增指标'
       "
       description="维护指标定义和常用叫法。同义词可使用中文或英文逗号分隔。"
+      @close-auto-focus="restoreDirectoryFocus"
     >
       <form id="metric-form" class="grid gap-4" novalidate @submit.prevent="submitForm">
         <label class="form-field"
@@ -636,6 +654,14 @@ onActivated(async () => {
             class="form-control"
             placeholder="填写业务使用的指标名称"
             required
+            :disabled="resource.isMutating.value"
+        /></label>
+        <label class="form-field"
+          >指标单位<input
+            v-model="form.unit"
+            class="form-control"
+            maxlength="64"
+            placeholder="填写源数据的单位，如元、万元或户"
             :disabled="resource.isMutating.value"
         /></label>
         <label class="form-field"

@@ -113,15 +113,17 @@ function changeSearch(input: Event) {
     <div v-if="rows.length" class="overflow-hidden rounded-md border">
       <table class="w-full table-fixed text-left text-sm">
         <colgroup>
-          <col class="w-[22%]" />
-          <col class="w-[38%]" />
-          <col class="w-[40%]" />
+          <col class="w-[20%]" />
+          <col />
+          <col class="w-[34%]" />
+          <col class="w-24" />
         </colgroup>
         <thead class="bg-muted text-xs text-muted-foreground">
           <tr>
             <th scope="col">取值方式</th>
             <th scope="col">衍生指标名称</th>
             <th scope="col">指标编号</th>
+            <th scope="col">指标单位</th>
           </tr>
         </thead>
         <tbody>
@@ -142,6 +144,7 @@ function changeSearch(input: Event) {
             <td class="break-all font-mono text-xs text-muted-foreground">
               <MetricCatalogText :text="item.metric_code" :query="keyword" />
             </td>
+            <td>{{ item.unit?.trim() || "未维护" }}</td>
           </tr>
         </tbody>
       </table>
