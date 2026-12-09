@@ -4,6 +4,7 @@ import type { AskMetricRequestContext } from "./requestContext.js";
 import {errorFields, technicalCode, type DiagnosticFields} from "./inquiryDiagnostics.js";
 import {businessEvidences} from "./answerEvidence.js";
 import { diagnosticSafeValue } from "./diagnosticEvidence.js";
+import { queryResultStatus } from "./queryResultStatus.js";
 
 const object = (input: unknown): Record<string, unknown> =>
   input && typeof input === "object" && !Array.isArray(input) ? input as Record<string, unknown> : {};
@@ -72,13 +73,22 @@ export function recordToolResult(request: AskMetricRequestContext, tool: string,
     && ["result", "explanation", "incomplete"].includes(String(root.outcome));
   const delivery = runtimeDelivery || ["business_report", "business_overview"].includes(String(root.kind)) && root.status === "succeeded";
   if (delivery) {
+    const execution = queryResultStatus(root);
+    const incompleteReason = ["tool_budget","action_incomplete","corrections_exhausted","model_failure","model_timeout"].includes(String(root.fallback_reason))
+      ? String(root.fallback_reason) : null;
+    failed = Math.max(failed,execution.failed);
+    unfinished = Math.max(unfinished,execution.unfinished);
     const state = runtimeDelivery ? root.outcome === "incomplete" ? "no_answer" : "complete"
-      : rows === 0 && (failed > 0 || unfinished > 0) ? "no_answer"
+      : rows === 0 && (failed > 0 || unfinished > 0 || incompleteReason && execution.status !== "completed") ? "no_answer"
         : rows === 0 ? "no_data" : root.partial_analysis === true ? "partial" : "complete";
     request.diagnostics?.record("delivery.result", {tool, tool_call_id: toolCallId, row_count: rows,
       failed_queries: failed, unfinished_queries: unfinished, delivery_result: state,
+      query_execution_status: execution.status, data_status:execution.data_status,
+      truncated:execution.truncated,
+      incomplete_reason:incompleteReason,
       error_code: technicalCode(root.error_code)},
-      ["partial", "no_answer"].includes(state) ? "warning" : "success");
+      state === "no_answer" || failed > 0 || unfinished > 0 || execution.truncated || incompleteReason
+        || ["failed","partial","not_executed"].includes(execution.status) ? "warning" : "success");
   }
   return {rows, failed, unfinished};
 }

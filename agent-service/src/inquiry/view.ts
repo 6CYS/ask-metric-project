@@ -1,6 +1,7 @@
 import {isDeepStrictEqual} from "node:util";
 import type {AgentMessage} from "@earendil-works/pi-agent-core";
 import {analysisEvidenceAliases} from "../analysis/verifiedFindings.js";
+import {queryResultStatus} from "../queryResultStatus.js";
 
 type Row = Record<string, unknown>;
 const record = (value: unknown): value is Row => !!value && typeof value === "object" && !Array.isArray(value);
@@ -225,7 +226,8 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
   for (const table of tables.values()) table.rows.sort((left, right) =>
     (rankingOrder.get(left[0] ?? "") ?? Number.MAX_SAFE_INTEGER) - (rankingOrder.get(right[0] ?? "") ?? Number.MAX_SAFE_INTEGER));
   // 执行完成只属于这次查询，不能将局部取数成功表述为整道业务问题已得到证明。
-  const queryExecution = {scope: "current_batch", ...pick(evidence, ["complete", "requirement_dispositions"])} as Row;
+  const queryExecution = {scope: "current_batch", ...queryResultStatus(evidence),
+    ...pick(evidence, ["requirement_dispositions"])} as Row;
   if (evidence.execution_mode === "inquiry" && Array.isArray(evidence.requirement_dispositions)) {
     queryExecution.requirement_dispositions = rows(evidence.requirement_dispositions).map(item =>
       item.status === "completed" ? {...pick(item, ["id", "step_ids"]), status: "steps_completed"} : item);
@@ -236,6 +238,8 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
   })));
   if (Array.isArray(evidence.tasks)) queryExecution.tasks = executionTables(rows(evidence.tasks).map(task => ({
     ...pick(task, ["task_id", "status", "truncated", "error_code", "request"]),
+    ...(record(task.data_availability) ? {data_status:task.data_availability.status,
+      ...pick(task.data_availability,["row_count","value_count","null_value_count"])} : {}),
     ...(record(task.request) ? {request: pick(task.request, ["metric_codes", "org_codes", "time", "selection", "operation"])} : {}),
   })));
   const boundary = record(evidence.verified_findings) ? text(evidence.verified_findings.boundary) : "";
@@ -249,7 +253,7 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
     recovery.push("当前没有已核实的整组共同日。各自最新取值仅供参考，须使用各自实际统计日。");
   if (evidence.organization_alignment === "per_metric" && !atoms.some(atom => atom.judgment_kind === "organization_comparison" && !inputs(atom).some(ref => unavailable.has(ref))))
     recovery.push("当前结果没有已确认的跨机构同指标同日比较组。根据已有值分机构说明，保留各自日期。");
-  if (evidence.row_count === 0 && numericAtoms.length === 0) {
+  if (evidence.row_count === 0 && numericAtoms.length === 0 && (queryExecution.status === "completed" || commonDateGapRefs(evidence).size)) {
     const commonGaps = commonDateGapRefs(evidence);
     if (commonGaps.size) {
       queryExecution.requirement_dispositions = rows(evidence.requirement_dispositions).map(item => {
@@ -261,7 +265,13 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
       recovery.push("查询已执行，本次已查范围没有数值；据实说明机构、指标和期间的缺口，不把缺数当服务失败重试，不更换用户指定的期间。其他尚未查询的必要部分仍可继续取数。");
     }
   }
-  return {...scope, query_execution: queryExecution, ...(boundary ? {finding_boundary: boundary} : {}),
+  const availability = record(evidence.data_availability) ? evidence.data_availability : undefined;
+  const missingScopes = rows(availability?.queries).flatMap(query=>rows(query.missing));
+  // 原始缺数范围仍在回执；模型仅接收有界摘要，避免缺数名单挤占上下文。
+  return {...scope, ...(availability ? {data_availability:{status:availability.status,
+      missing_scope:missingScopes.slice(0,12),missing_scope_truncated:missingScopes.length>12 || rows(availability.queries).some(q=>q.missing_scope_truncated===true)}} : {}),
+    result_completeness:evidence.result_completeness ?? (evidence.complete === true ? "complete" : evidence.complete === false ? "partial" : "unknown"),
+    query_execution: queryExecution, ...(boundary ? {finding_boundary: boundary} : {}),
     ...(recovery.length ? {recovery} : {}),
     evidence_ref: evidenceRef, organizations, tables: [...tables.values()], unavailable_metrics: [...missing.values()],
     findings, calculations,

@@ -11,6 +11,7 @@ import {composePartialBusinessReport, type OverviewEvidence} from "./businessRep
 import {reportSelection} from "../analysis/reportSelection.js";
 import {currentTurnMessages} from "./turnContract.js";
 import {businessEvidences, isCurrentAnalysisEvidence} from "../answerEvidence.js";
+import {queryResultStatus} from "../queryResultStatus.js";
 
 export const PARTIAL_ANALYSIS = "analysis_partial_present";
 export const REPORT_VALIDATION_FAILURE = "已查询的数据暂未能完成交付校验，本轮分析未完成；为避免展示未经核验的数据，本次不输出数值。原查询条件已保留。";
@@ -33,7 +34,7 @@ export function inquiryBatchGaps(messages: readonly AgentMessage[], operationId:
         failed.set(result.query_key, new Map(codes.map((code, i) => [
           result.batch_metric_keys?.[code] ?? code, result.requested_metric_names?.[i] ?? code,
         ])));
-      } else if (result.status === "succeeded" && result.complete !== false) {
+      } else if (result.status === "succeeded" && (result.complete !== false || queryResultStatus(result).status === "completed")) {
         // 旧回执只认可完全相同的批次，新回执可逐项核销跨批重查。
         failed.delete(result.query_key);
         for (const key of Object.values(result.batch_metric_keys ?? {}))

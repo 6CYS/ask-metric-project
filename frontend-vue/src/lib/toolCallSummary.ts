@@ -136,6 +136,9 @@ type Details = {
   repeated_failure?: unknown
   gaps?: unknown
   topic_execution?: unknown
+  query_execution?: unknown
+  coverage_checks?: unknown
+  inquiry_issues?: unknown
   search_summary?: unknown
   search_pages?: unknown
 }
@@ -317,7 +320,7 @@ function resultNote(details: Details) {
   if (status === "succeeded") {
     const rows = typeof details.row_count === "number" ? details.row_count : undefined
     if (rows === undefined) return "查询完成"
-    if (rows === 0) return "未查到符合条件的数据"
+    if (rows === 0) return "查询完成"
     return `取得 ${rows} 行数据${details.truncated === true ? "（结果较多，已截断）" : ""}`
   }
   if (status === "clarification_required") return "条件不完整，需要补充"
@@ -337,20 +340,31 @@ function analysisResultNote(details: Details, count: number | undefined) {
   }
   if (details.status !== "succeeded") return "查询未完成"
   const reused = details.result_reused === true
-  if (count === 0 && details.complete === false && (details.topic_execution as { completed?: unknown } | undefined)?.completed !== true) return "本次未取得可用数据，部分查询尚未完成"
-  let note = reused ? "已读取已有查询结果" : "查询完成"
-  if (count === 0) note = "未查到符合条件的数据"
+  let note = reused ? "已读取已有查询结果" : queryExecuted(details) ? "查询完成" : "已整理查询回执"
+  if (count === 0) note = queryExecuted(details) ? "查询完成" : "已整理查询回执"
   else if (count !== undefined) note = reused ? `已读取 ${count} 条已有数据` : `已取得 ${count} 条数据`
-  if ((details.topic_execution as { completed?: unknown } | undefined)?.completed === true)
-    return details.complete === false ? `${note}，批量处理已结束，部分指标未取得可用结果` : `${note}，批量处理已完成`
   return note
 }
 
+/** 旧 complete 记录数据缺口；只有真实执行回执才能证明本批已经执行。 */
+function queryExecuted(details: Details): boolean {
+  const execution = asDetails(details.query_execution)
+  if (execution.status === "completed") return true
+  if (typeof execution.status === "string") return false
+  if (Array.isArray(details.inquiry_issues) && details.inquiry_issues.length) return false
+  if (Array.isArray(details.coverage_checks) && details.coverage_checks.some(check=>
+    Array.isArray(asDetails(check).gaps) && (asDetails(check).gaps as unknown[]).length)) return false
+  if (Array.isArray(details.tasks) && details.tasks.length)
+    return details.tasks.every(task => asDetails(task).status === "succeeded" && asDetails(task).truncated !== true)
+  return (details.topic_execution as {completed?: unknown} | undefined)?.completed === true
+    || Array.isArray(details.coverage_checks) && details.coverage_checks.length > 0
+    || details.complete === true
+}
+
 function batchResultNote(details: Details) {
-  if (details.status === "partial") return "部分查询已完成，其余查询未完成"
+  if (details.status === "partial") return "已保留可用查询结果"
   if (details.status !== "succeeded") return "查询未完成"
-  if (Array.isArray(details.results) && details.results.some(result => asDetails(result).complete === false)) return "已取得查询结果，部分查询尚未完成"
-  return details.reused === true ? "已读取已有查询结果" : "本次查询已完成"
+  return details.reused === true ? "已读取已有查询结果" : "查询完成"
 }
 
 function businessContextNote(details: Details) {
@@ -395,7 +409,7 @@ export function toolCallSummary(details: unknown, isError = false): ToolCallSumm
     if (kind === "business_report" && value.status === "succeeded" && value.partial_analysis === true) {
       // 报告 gaps 已经由服务端转换为可见业务说明，与正式正文使用相同来源。
       const gaps = stringsOf(value.gaps)
-      if (gaps.length) conditions = [...(conditions ?? []), { label: "未完成项", value: gaps.join("\n"), wrap: true }]
+      if (gaps.length) conditions = [...(conditions ?? []), { label: "数据范围与说明", value: gaps.join("\n"), wrap: true }]
     }
   }
   else if (kind === "semantic_results") note = batchResultNote(value)

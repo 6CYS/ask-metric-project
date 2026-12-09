@@ -36,6 +36,7 @@ from ask_metric.application.analysis_report_view import (
 )
 from ask_metric.application.data_availability import AvailabilityRequest, execute_availability
 from ask_metric.application.ports import PermissionDeniedError
+from ask_metric.application.query_result_status import combined_query_execution
 from ask_metric.application.report_quantities import (
     QUANTITY_PATTERN,
     QUANTITY_UNIT_PATTERN,
@@ -394,7 +395,7 @@ def _empty_inquiry_narrative(service, actor, sources, coverages):
                 else:
                     paragraphs.append(f"{scope}的{names}{period}没有查到各项均有记录的共同统计日。")
             else:
-                paragraphs.append(f"{scope}的{names}{period}没有查到记录，暂时无法提供该期间的结果。")
+                paragraphs.append(f"{scope}的{names}{period}未查到可用数据（没有查到记录）。")
         for task in source["tasks"]:
             if task["status"] != "succeeded":
                 if has_issues:
@@ -412,12 +413,24 @@ def _empty_inquiry_narrative(service, actor, sources, coverages):
                 ) from exc
             if has_issues and task.get("truncated") and result.truncated:
                 continue
+            # 空字段与零行不同。分页样本不能证明整份结果全空，必要时重读完整小快照。
+            if (task.get("data_availability", {}).get("status") == "null_values"
+                    and len(result.rows) < result.row_count <= 1000):
+                try:
+                    result = service.tasks.get_task_result(task["task_id"], actor,
+                                                           limit=result.row_count)
+                except PermissionDeniedError as exc:
+                    raise ApplicationError("ANALYSIS_FORBIDDEN", "无权读取查询结果。",
+                                           status_code=403) from exc
+            null_values = (result.row_count > 0 and len(result.rows) == result.row_count
+                           and len(result.facts) == result.row_count
+                           and all("value" in fact and fact["value"] is None
+                                   for fact in result.facts))
+            no_records = result.row_count == 0 and not result.rows and not result.facts
             if (
                 result.status != "succeeded"
                 or result.truncated
-                or result.row_count != 0
-                or result.rows
-                or result.facts
+                or not (no_records or null_values)
             ):
                 reject()
             dsl = result.evidence.get("logical_dsl") or {}
@@ -445,14 +458,16 @@ def _empty_inquiry_narrative(service, actor, sources, coverages):
                 if len(orgs) <= 5
                 else f"所查{len(orgs)}家机构"
             )
-            paragraphs.append(f"{scope}的{names}在{dates}没有查到记录，暂时无法提供该期间的结果。")
+            result_note = ("有记录，但指标字段为空，没有可用数值" if null_values
+                           else "未查到可用数据（没有查到记录）")
+            paragraphs.append(f"{scope}的{names}在{dates}{result_note}。")
             read_tasks.add(task["task_id"])
     for coverage in coverages:
         for group in coverage["groups"]:
             if group.get("latest"):
                 names = "、".join(coverage["metric_names"])
                 paragraphs.append(
-                    f"在所查机构与日期范围内，{names}有记录的最新日期为{group['latest']}。"
+                    f"独立参考：在所查机构与日期范围内，{names}有记录的最新日期为{group['latest']}。"
                     "这仅表示该日有记录，不能代替原统计期的数据。"
                 )
     return "\n\n".join(dict.fromkeys(paragraphs))
@@ -2126,7 +2141,12 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         # 无数值的问数由已核验正文解释，覆盖计数留在回执中；部分有值的缺口仍照常披露。
         visible_gaps = [gap for gap in visible_gaps if gap in request.planning_gaps]
     missing_gaps = [gap for gap in dict.fromkeys(visible_gaps) if gap not in visible_body]
-    if missing_gaps:
+    if missing_gaps and compact_fallback:
+        scope_note = "数据范围与说明：" + "；".join(missing_gaps[:6])
+        if len(missing_gaps) > 6:
+            scope_note += "；其余范围见数据详情。"
+        summary = "\n\n".join(filter(None, [summary, scope_note]))
+    elif missing_gaps:
         summary = "\n\n".join(
             filter(
                 None,
@@ -2182,12 +2202,24 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             *[f"**{item['title']}**\n\n{item['text']}" for item in sections],
         ]
     )
-    return {
+    result = {
         "kind": "business_report",
         "status": "succeeded",
         "delivery": "business_evidence_v1",
         "answer_policy": "verified_report_v1",
         "analysis_protocol": "general-analysis-v1",
+        "query_execution": combined_query_execution(coverage_sources),
+        "data_availability": {
+            "status": "partial" if rows and any(source.get("data_availability", {}).get("status")
+                in {"partial", "no_records", "null_values"} for source in coverage_sources)
+            else "available" if rows
+            else "null_values" if any(source.get("data_availability", {}).get("status")
+                                      == "null_values" for source in coverage_sources)
+            else "no_records" if empty_inquiry and not execution_uncertain else "unknown",
+            "sources": [{"run_ref": source["run_ref"],
+                         **source.get("data_availability", {"status": "unknown"})}
+                        for source in coverage_sources],
+        },
         "public_answer": answer,
         "partial_analysis": bool(request.fallback and current and context_refs)
         or execution_uncertain
@@ -2250,3 +2282,11 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         **({"value_presentations": presentations} if presentations else {}),
         "source_notice": first["source_notice"],
     }
+    result["result_completeness"] = (
+        "partial" if rows and (result["partial_analysis"]
+                               or result["query_execution"]["status"] != "completed")
+        else "complete" if rows
+        else "empty" if result["query_execution"]["status"] == "completed"
+        and result["data_availability"]["status"] in {"no_records", "null_values"} else "unknown"
+    )
+    return result

@@ -33,6 +33,7 @@ import { MAX_QUERY_METRICS, PLAN_METRIC_LIMIT } from "./limits.js";
 import { isCalendarDate } from "../tools/shared.js";
 import { hasInputEvidence } from "../business-context/inputEvidence.js";
 import { currentTurnMessages } from "../tools/turnContract.js";
+import {queryResultStatus} from "../queryResultStatus.js";
 import type { InquiryAcceptedTarget } from "./admission.js";
 import { availabilityScopeKey, reusableAvailability } from "./availabilityReuse.js";
 import {
@@ -700,7 +701,7 @@ function reusableObserveSubset(
     const steps = evidence.plan?.steps;
     if (
       evidence.execution_turn_id !== request.operationId ||
-      record(evidence).complete !== true ||
+      (record(evidence).complete !== true && queryResultStatus(evidence).status !== "completed") ||
       !Array.isArray(steps) ||
       !steps.length ||
       steps.some((step) => record(step).method !== "observe")

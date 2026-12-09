@@ -35,6 +35,12 @@ from ask_metric.application.metric_semantics import (
 )
 from ask_metric.application.organization_query_scope import resolve_query_scope
 from ask_metric.application.ports import PermissionDeniedError
+from ask_metric.application.query_result_status import (
+    analysis_data_status,
+    query_data_status,
+    query_execution_status,
+    result_completeness,
+)
 from ask_metric.application.requests import IncomingRequest
 from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.analysis_methods import AnalysisPlan
@@ -647,10 +653,12 @@ class GeneralAnalysisService:
         valid = query.status == "succeeded"
         facts = [fact for fact in query.facts if fact.get("value") is not None] if valid else []
         conflicts = query.evidence.get("fact_conflicts", []) if valid else []
+        data = query_data_status(query, spec.model_dump(mode="json"))
         result = {
             "facts": facts,
             "tasks": [{"task_id": query.task_id, "status": query.status,
                        "request": spec.model_dump(mode="json"),
+                       "data_availability": data,
                        "truncated": query.truncated, "error_code": query.error_code,
                        **({"diagnostic": query.debug["error"]}
                           if not valid and isinstance(query.debug.get("error"), dict) else {})}],
@@ -664,7 +672,17 @@ class GeneralAnalysisService:
                 f"{metric['name']}在{period}的查询达到行数上限，只交付已返回并核验的记录，其余记录未查完。"
             )
         if valid and not query.truncated and not facts and not conflicts:
-            result["gaps"].append(f"{metric['name']}在{period}没有可用数据。")
+            reason = "有记录但指标字段为空" if data["status"] == "null_values" else "没有可用数据"
+            result["gaps"].append(f"{metric['name']}在{period}{reason}。")
+        elif valid and facts and not conflicts:
+            names = {item["code"]: item["name"] for item in context.get("bindings", {}).values()}
+            names.setdefault(metric["code"], metric["name"])
+            for missing in data.get("missing", [])[:10]:
+                org = context.get("org_names", {}).get(missing["org_code"], missing["org_code"])
+                name = names.get(missing["metric_code"], missing["metric_code"])
+                when = missing["date"] or period
+                reason = "指标字段为空" if missing["reason"] == "null_value" else "未查到记录"
+                result["gaps"].append(f"{org}的{name}在{when}{reason}。")
         state["query_results"][signature] = result
         self._save(context["run_id"], context["lease"], state)
         return result
@@ -1657,6 +1675,11 @@ class GeneralAnalysisService:
 
         if payload.organization_alignment == "strict_reference" and not selection.get("day"):
             evidence["common_date_status"] = "missing" if common_gap else "unverified"
+        evidence["query_execution"] = query_execution_status(evidence, steps_complete=all(
+            step.id in state["completed_steps"] for step in payload.plan.steps
+        ))
+        evidence["data_availability"] = analysis_data_status(evidence)
+        evidence["result_completeness"] = result_completeness(evidence)
         return _with_ranking_counts(_with_calculated_percent_encoding(evidence, state))
 
     def _refresh_evidence(self, actor, state, semantics, bindings):
