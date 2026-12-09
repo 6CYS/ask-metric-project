@@ -81,11 +81,7 @@ def missing_metric_codes(codes: set[str]) -> set[str]:
 
 
 def validate_metric_links(fields: KnowledgeFields) -> None:
-    codes = set(fields.metric_codes)
-    if fields.report_layout is not None:
-        for section in fields.report_layout.sections:
-            codes.update(section.metric_codes)
-    missing = missing_metric_codes(codes)
+    missing = missing_metric_codes(set(fields.metric_codes))
     if missing:
         raise ApplicationError(
             "BUSINESS_KNOWLEDGE_METRIC_NOT_FOUND",
@@ -131,11 +127,7 @@ def import_workbook(
     revision: Annotated[str | None, Query(pattern=r"^[a-f0-9]{64}$")] = None,
 ) -> dict:
     rows = decode_workbook(kind, data)
-    codes = set()
-    for row in rows:
-        codes.update(row.fields["metric_codes"])
-        for section in (row.fields.get("report_layout") or {}).get("sections", []):
-            codes.update(section["metric_codes"])
+    codes = {code for row in rows for code in row.fields["metric_codes"]}
     return knowledge_store(request, actor).import_rows(
         kind, rows, revision=revision, missing_codes=missing_metric_codes(codes),
     )

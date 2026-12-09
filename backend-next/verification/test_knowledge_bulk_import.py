@@ -222,3 +222,98 @@ def test_parallel_confirmations_publish_one_complete_batch(store):
     winner = next(label for label in results if isinstance(label, str))
     items = store.read()["items"]
     assert len(items) == 4 and items[0]["text"] == items[-1]["id"] == winner
+
+
+def test_legacy_plan_excel_edits_only_query_fields_and_keeps_conflict_protection(store):
+    import hashlib
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    from ask_metric.application.knowledge_workbook import decode_workbook, encode_workbook
+
+    snapshot = store.read()
+    plan = next(item for item in snapshot["items"] if item["id"] == "p1")
+    # 模拟从旧环境导出的工作簿；目标库可已去掉章节或根本没有其中的旧指标。
+    source_fields = {key: value for key, value in plan.items() if key not in {"id", "updated_at"}}
+    source_fields["report_layout"] = {"title": "历史标题", "sections": [
+        {"id": "section", "title": "历史章节", "metric_codes": ["RETIRED"], "table": True},
+    ]}
+    previous_digest = hashlib.sha256(
+        json.dumps(source_fields, sort_keys=True, separators=(",", ":")).encode("ascii")
+    ).hexdigest()
+    wb = load_workbook(BytesIO(encode_workbook("plan", [plan])))
+    sheet = wb.active
+    old_names = {
+        "适用场景与回答说明": "适用场景与查询说明", "用于确定共同统计日的指标编码": "核心指标编码",
+        "多机构比较时优先展示最低值的指标编码": "重点指标编码",
+    }
+    for cell in sheet[1]:
+        if cell.value in old_names:
+            cell.value = old_names[cell.value]
+    columns = {cell.value: cell.column for cell in sheet[1]}
+    sheet.cell(2, columns["导出内容摘要"], previous_digest)
+    sheet.cell(1, sheet.max_column + 1, "报告标题")
+    sheet.cell(2, sheet.max_column, "历史标题")
+    old = wb.create_sheet("报告章节")
+    old.append(["方案编号", "方案名称", "章节编号", "章节名称", "章节指标编码", "展示表格"])
+    old.append(["p1", "旧方案", "section", "历史章节", "RETIRED", "是"])
+
+    def rows():
+        output = BytesIO()
+        wb.save(output)
+        return decode_workbook("plan", output.getvalue())
+
+    sheet.cell(2, columns["适用场景与查询说明"]).value = "本次修改方案说明"
+    result = store.import_rows("plan", rows(), snapshot["revision"], missing_codes={"RETIRED"})
+    assert result["counts"]["update"] == 1
+    actual = store.analysis_plan("p1")["entry"]
+    assert actual["text"] == "本次修改方案说明" and "report_layout" not in actual
+
+    # 文件未修改时保留现场更新；双方分别修改同一条目时仍提示冲突。
+    sheet.cell(2, columns["适用场景与查询说明"]).value = plan["text"]
+    assert store.import_rows("plan", rows())["counts"]["unchanged"] == 1
+    sheet.cell(2, columns["适用场景与查询说明"]).value = "异地的另一版说明"
+    assert store.import_rows("plan", rows())["counts"]["error"] == 1
+
+
+@pytest.mark.parametrize("included_rules", ["none", "one", "all"])
+def test_plan_import_preserves_absent_rules_and_clears_explicit_cells(store, included_rules):
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    from ask_metric.application.knowledge_workbook import decode_workbook, encode_workbook
+
+    original = store.read()
+    plan = next(item for item in original["items"] if item["id"] == "p1")
+    wb = load_workbook(BytesIO(encode_workbook("plan", [plan])))
+    sheet = wb.active
+    core = "用于确定共同统计日的指标编码"
+    rank = "多机构比较时优先展示最低值的指标编码"
+    included = {"方案名称", "适用场景与回答说明", "关联指标编码", "条目编号", "导出内容摘要"}
+    for col in reversed(sheet[1]):
+        if col.value not in included and included_rules != "all":
+            if included_rules != "one" or col.value != rank:
+                sheet.delete_cols(col.column)
+    columns = {cell.value: cell.column for cell in sheet[1]}
+    sheet.cell(2, columns["适用场景与回答说明"]).value = "突出净利润表现"
+    if included_rules == "one":
+        sheet.cell(2, columns[rank]).value = "M1"
+    if included_rules == "all":
+        for key in ("默认取数日期", core):
+            sheet.cell(2, columns[key]).value = None
+    output = BytesIO()
+    wb.save(output)
+    rows = decode_workbook("plan", output.getvalue())
+    assert store.import_rows("plan", rows, original["revision"])["counts"]["update"] == 1
+    saved = store.analysis_plan("p1")["entry"]
+    assert saved["text"] == "突出净利润表现"
+    if included_rules == "all":
+        assert "query_policy" not in saved
+    else:
+        expected = dict(plan["query_policy"])
+        if included_rules == "one":
+            expected["rank_metric_codes"] = ["M1"]
+        assert saved["query_policy"] == expected
+    assert store.import_rows("plan", rows)["counts"]["unchanged"] == 1

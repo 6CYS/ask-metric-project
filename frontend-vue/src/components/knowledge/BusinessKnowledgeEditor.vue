@@ -114,7 +114,7 @@ function updateField<K extends keyof BusinessKnowledgeForm>(
     "
     :description="
       isPlan
-        ? '说明方案适用的问题，并选择需要查询的正式指标。'
+        ? '填写方案适用的问题、回答时要说明的内容，并选择关联指标。'
         : '填写业务含义、分析方法和需要注意的口径。'
     "
     @update:open="requestClose"
@@ -142,7 +142,7 @@ function updateField<K extends keyof BusinessKnowledgeForm>(
         />
       </label>
       <label class="form-field">
-        {{ isPlan ? "适用场景与查询说明" : "知识内容" }} <span class="sr-only">必填</span>
+        {{ isPlan ? "适用场景与回答说明" : "知识内容" }} <span class="sr-only">必填</span>
         <textarea
           :value="modelValue.text"
           class="form-control min-h-40 resize-y"
@@ -171,7 +171,7 @@ function updateField<K extends keyof BusinessKnowledgeForm>(
         @update:open="toggleMetrics"
       >
         <template #trigger>
-          {{ isPlan ? "查询指标（必选，1～24 个）" : "相关指标（选填）"
+          {{ isPlan ? "关联指标（必选，1～24 个）" : "相关指标（选填）"
           }}<span
             v-if="isPlan || modelValue.metric_codes.length"
             class="ml-2 text-muted-foreground"
@@ -202,24 +202,22 @@ function updateField<K extends keyof BusinessKnowledgeForm>(
           />
         </template>
       </BaseDisclosure>
-      <p v-if="isPlan" class="text-xs leading-5 text-muted-foreground">
+      <p
+        v-if="isPlan && (!modelValue.metric_codes.length || modelValue.metric_codes.length >= 24)"
+        class="text-xs leading-5 text-muted-foreground"
+      >
         <template v-if="!modelValue.metric_codes.length">请至少选择 1 个查询指标后保存。</template>
         <template v-else-if="modelValue.metric_codes.length > 24"
           >当前已选 {{ modelValue.metric_codes.length }} 个指标，请移除至 24
           个以内后保存。</template
         >
-        <template v-else-if="modelValue.metric_codes.length === 24"
-          >已选满 24 个指标，如需更换请先移除已选项。</template
-        >
-        <template v-else
-          >已选 {{ modelValue.metric_codes.length }}/24 个指标，可继续添加或移除。</template
-        >
+        <template v-else>已选满 24 个指标，如需更换请先移除已选项。</template>
       </p>
       <p
         v-if="modelValue.metric_codes.length"
         class="break-words text-xs leading-5 text-muted-foreground"
       >
-        {{ isPlan ? "查询指标：" : "已关联：" }}{{ linkedNames
+        已关联：{{ linkedNames
         }}<template v-if="modelValue.metric_codes.length > 3"
           >等 {{ modelValue.metric_codes.length }} 个指标</template
         >。

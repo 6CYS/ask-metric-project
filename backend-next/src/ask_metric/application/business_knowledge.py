@@ -38,37 +38,6 @@ _LOCK = RLock()
 _HTTP_URL = TypeAdapter(AnyHttpUrl)
 
 
-class ReportLayoutSection(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-
-    id: str = Field(min_length=1, max_length=64)
-    title: str = Field(min_length=1, max_length=100)
-    metric_codes: list[Annotated[str, Field(min_length=1, max_length=150)]] = Field(
-        default_factory=list, max_length=100,
-    )
-    table: StrictBool
-
-    @field_validator("metric_codes")
-    @classmethod
-    def distinct_metric_codes(cls, values: list[str]) -> list[str]:
-        return list(dict.fromkeys(values))
-
-
-class ReportLayout(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-
-    title: str = Field(min_length=1, max_length=200)
-    sections: list[ReportLayoutSection] = Field(min_length=1, max_length=12)
-
-    @model_validator(mode="after")
-    def bounded_layout(self):
-        if len({section.id for section in self.sections}) != len(self.sections):
-            raise ValueError("报告章节 ID 不能重复。")
-        if len({code for section in self.sections for code in section.metric_codes}) > 100:
-            raise ValueError("报告布局最多关联 100 个不同的正式指标。")
-        return self
-
-
 PlanDatePolicy = Literal["per_metric_latest", "common_core_snapshot"]
 PlanMetricCode = Annotated[str, Field(min_length=1, max_length=150)]
 
@@ -118,7 +87,6 @@ class KnowledgeFields(BaseModel):
     metric_codes: list[Annotated[str, Field(min_length=1, max_length=150)]] = Field(
         default_factory=list, max_length=100,
     )
-    report_layout: ReportLayout | None = None
     query_policy: QueryPolicy | None = None
 
     @field_validator("metric_codes")
@@ -162,12 +130,15 @@ class KnowledgeFields(BaseModel):
 class KnowledgeEntry(KnowledgeFields):
     id: str = Field(min_length=1, max_length=128)
     updated_at: datetime | None = None
+    # 历史配置原样随版本保存，对外读写及执行只使用现行方案字段。
+    report_layout: dict | None = None
+
+    def public_data(self) -> dict:
+        return self.model_dump(mode="json", exclude={"report_layout"})
 
     @model_validator(mode="after")
     def validate_plan_configuration(self):
-        # 在合并后的条目校验，兼容旧表单只修改正文或布局而省略批量取数字段。
-        if self.report_layout is not None and not self.batch_query_enabled:
-            raise ValueError("报告布局仅适用于已开启批量取数的方案。")
+        # 更新表单允许只提交正文，规则必须按合并后的完整条目校验。
         policy = self.query_policy
         if policy is not None:
             if not self.batch_query_enabled:
@@ -242,7 +213,7 @@ class BusinessKnowledgeStore:
     ) -> dict:
         with _LOCK:
             document, revision = self._load()
-            return {"items": [entry.model_dump(mode="json") for entry in document.entries
+            return {"items": [entry.public_data() for entry in document.entries
                               if (topic is None or entry.topic == topic)
                               and (not enabled_only or entry.enabled)
                               and (metric_code is None or metric_code in entry.metric_codes)],
@@ -294,8 +265,6 @@ class BusinessKnowledgeStore:
                 "id", "title", "text", "role", "metric_codes",
                 "batch_query_enabled",
             )}
-            if "report_layout" in entry:
-                selected["report_layout"] = entry["report_layout"]
             entries.append(selected)
             remaining -= len(entry["text"])
             batch_selected = batch_selected or entry["batch_query_enabled"]
@@ -351,7 +320,7 @@ class BusinessKnowledgeStore:
                 self._conflict()
             item = change(document.entries)
             new_revision = self._persist(document, revision)
-            return {"item": item.model_dump(mode="json"), "revision": new_revision}
+            return {"item": item.public_data(), "revision": new_revision}
 
     @staticmethod
     def _conflict() -> None:

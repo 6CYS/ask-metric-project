@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from ask_metric.application.business_knowledge import KnowledgeEntry
+from ask_metric.application.business_knowledge import KnowledgeEntry, QueryPolicy
 from ask_metric.core.errors import ApplicationError
 
 _FIELD_NAMES = {
@@ -24,7 +24,6 @@ _FIELD_NAMES = {
     "topic": "业务主题",
     "metric_codes": "关联指标编码",
     "query_policy": "取数规则",
-    "report_layout": "报告布局",
 }
 
 
@@ -34,11 +33,25 @@ class ImportRow:
     fields: dict
     exported_digest: str | None = None
     overwrite_target: bool = False
+    legacy_layout: dict | None = None
+
+    def matches_baseline(self, entry: KnowledgeEntry) -> bool:
+        if not self.exported_digest:
+            return False
+        if self.exported_digest == content_digest(entry):
+            return True
+        # 老工作簿的基线包含章节；只用于识别原版本，不导入布局。
+        return any(
+            layout is not None and self.exported_digest == content_digest(entry, layout)
+            for layout in (entry.report_layout, self.legacy_layout)
+        )
 
 
-def content_digest(entry: KnowledgeEntry) -> str:
+def content_digest(entry: KnowledgeEntry, legacy_layout: dict | None = None) -> str:
     # 按业务内容比较，编号和各环境独立维护的更新时间不参与摘要。
-    fields = entry.model_dump(mode="json", exclude={"id", "updated_at"})
+    fields = entry.model_dump(mode="json", exclude={"id", "updated_at", "report_layout"})
+    if legacy_layout is not None:
+        fields["report_layout"] = legacy_layout
     data = json.dumps(fields, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(data.encode("ascii")).hexdigest()
 
@@ -107,6 +120,13 @@ def prepare_import(
             if "updated_at" in fields:
                 raise ValueError("更新时间由系统维护，请核对导入字段。")
             values = existing.model_dump() if existing else {}
+            policy = fields.get("query_policy")
+            if isinstance(policy, dict) and policy.keys() < QueryPolicy.model_fields.keys():
+                # 简表可能仅保留部分规则列。缺列沿用目标值，保留但清空的列按默认值处理。
+                prior = values.get("query_policy")
+                merged = QueryPolicy.model_validate({**(prior or {}), **policy})
+                keep_policy = prior is not None or merged != QueryPolicy()
+                fields = {**fields, "query_policy": merged if keep_policy else None}
             item = KnowledgeEntry.model_validate(
                 {
                     **values,
@@ -121,9 +141,9 @@ def prepare_import(
             if (
                 existing
                 and not row.overwrite_target
-                and row.exported_digest != content_digest(existing)
+                and not row.matches_baseline(existing)
             ):
-                if row.exported_digest == content_digest(item):
+                if row.matches_baseline(item):
                     result.update(action="unchanged", message="Excel 未改动此行，保留目标内容。")
                     continue
                 raise ValueError(
@@ -134,11 +154,7 @@ def prepare_import(
                 ambiguous_title = titles[item.title] > 1 and (not entry_id or existing is not None)
                 if item.title in existing_titles or ambiguous_title:
                     raise ValueError("同类型中已有同名条目，请核对编号和名称。")
-            referenced = set(item.metric_codes)
-            if item.report_layout:
-                for section in item.report_layout.sections:
-                    referenced.update(section.metric_codes)
-            missing = sorted(referenced & missing_codes)
+            missing = sorted(set(item.metric_codes) & missing_codes)
             if missing:
                 raise ValueError(f"目标指标目录中没有这些编码：{'、'.join(missing)}。")
         except ValidationError as error:

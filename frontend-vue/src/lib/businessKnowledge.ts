@@ -6,7 +6,7 @@ export type BusinessKnowledgeForm = Omit<BusinessKnowledgePayload, "revision" | 
 
 export const queryDateLabels: Record<QueryPlanDatePolicy, string> = {
   per_metric_latest: "各指标分别取最新日期",
-  common_core_snapshot: "按核心指标取最近共同日期",
+  common_core_snapshot: "取最近共同统计日",
 }
 
 export const MAX_COMPARISON_PAIRS = 7
@@ -21,6 +21,16 @@ export function copyQueryPolicy(policy?: QueryPlanPolicy | null): QueryPlanPolic
   }
 }
 
+export function hasCustomQueryPolicy(policy: QueryPlanPolicy): boolean {
+  return (
+    policy.date_policy !== "per_metric_latest" ||
+    Boolean(policy.single_org_date_policy) ||
+    policy.core_metric_codes.length > 0 ||
+    policy.rank_metric_codes.length > 0 ||
+    policy.compare_pairs.length > 0
+  )
+}
+
 export function knowledgePayload(
   form: Omit<BusinessKnowledgePayload, "revision">,
   revision: string,
@@ -33,7 +43,7 @@ export function knowledgePayload(
   }
   const isPlan = form.batch_query_enabled === true
   const title = text(form.title, isPlan ? "方案名称" : "标题", 200)
-  const content = text(form.text, isPlan ? "适用场景与查询说明" : "知识内容", 8000)
+  const content = text(form.text, isPlan ? "适用场景与回答说明" : "知识内容", 8000)
   if (!revision)
     throw new Error(isPlan ? "请先重新读取查询方案，再保存。" : "请先重新读取业务知识，再保存。")
   const codes = [...new Set((form.metric_codes ?? []).map((code) => code.trim()).filter(Boolean))]

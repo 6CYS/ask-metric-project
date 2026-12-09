@@ -86,7 +86,7 @@ def test_cross_environment_plan_checks_codes_and_preserves_original(metric_catal
     plan_url = "/api/v1/business-knowledge/a-plan-from-another-site/analysis-plan"
     plan = client.get(plan_url).json()["entry"]
     assert plan["query_policy"]["core_metric_codes"] == ["ORG_A"]
-    assert plan["report_layout"] == seed["report_layout"]
+    assert "report_layout" not in plan
 
 
 def test_legacy_template_guards_existing_edits(environment):  # noqa: F811

@@ -3,8 +3,9 @@ import { computed } from "vue"
 import { RouterLink } from "vue-router"
 import BaseBadge from "@/components/ui/BaseBadge.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
+import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
 import BaseModal from "@/components/ui/BaseModal.vue"
-import { copyQueryPolicy, queryDateLabels } from "@/lib/businessKnowledge"
+import { copyQueryPolicy, hasCustomQueryPolicy, queryDateLabels } from "@/lib/businessKnowledge"
 import type { BusinessKnowledgeItem, MetricItem } from "@/types/api"
 
 const props = withDefaults(
@@ -31,7 +32,9 @@ const metricName = (code: string) => metricByCode.value.get(code)?.metric_name |
     :busy="busy"
     size="lg"
     :title="isPlan ? '查询方案详情' : '业务知识详情'"
-    :description="isPlan ? '查看方案适用范围与查询指标。' : '查看业务含义、分析方法和适用边界。'"
+    :description="
+      isPlan ? '查看适用场景、回答要点和关联指标。' : '查看业务含义、分析方法和适用边界。'
+    "
     @update:open="
       (value) => {
         if (!value) emit('close')
@@ -45,60 +48,12 @@ const metricName = (code: string) => metricByCode.value.get(code)?.metric_name |
           item.enabled ? "已启用" : "已停用"
         }}</BaseBadge>
       </div>
-      <div v-if="isPlan" class="space-y-2">
-        <h4 class="text-sm font-medium">取数与比较规则</h4>
-        <dl
-          class="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 break-words text-sm leading-6"
-        >
-          <dt class="text-muted-foreground">方案默认日期</dt>
-          <dd>{{ queryDateLabels[policy.date_policy] }}</dd>
-          <dt class="text-muted-foreground">只查一家机构时</dt>
-          <dd>
-            {{
-              policy.single_org_date_policy
-                ? queryDateLabels[policy.single_org_date_policy]
-                : "沿用方案默认日期"
-            }}
-          </dd>
-          <dt class="text-muted-foreground">核心指标</dt>
-          <dd>{{ policy.core_metric_codes.map(metricName).join("、") || "全部查询指标" }}</dd>
-          <dt class="text-muted-foreground">重点指标</dt>
-          <dd>
-            {{ policy.rank_metric_codes.map(metricName).join("、") || "查询指标中的前 4 项" }}
-          </dd>
-          <dt class="text-muted-foreground">成对比较指标</dt>
-          <dd>
-            <ul v-if="policy.compare_pairs.length">
-              <li
-                v-for="[left, right] in policy.compare_pairs"
-                :key="JSON.stringify([left, right])"
-              >
-                {{ metricName(left) }} 与 {{ metricName(right) }}
-              </li>
-            </ul>
-            <template v-else>未设置</template>
-          </dd>
-        </dl>
-      </div>
-      <div v-if="isPlan && item.report_layout" class="space-y-2">
-        <h4 class="text-sm font-medium">报告输出结构</h4>
-        <p class="break-words text-sm leading-6">报告标题：{{ item.report_layout.title }}</p>
-        <ol class="space-y-1 text-sm leading-6">
-          <li>经营摘要</li>
-          <li v-for="section in item.report_layout.sections" :key="section.id" class="break-words">
-            {{ section.title }}（{{ section.table ? "包含事实对照表" : "不含事实对照表" }}）
-          </li>
-        </ol>
-        <p class="text-xs leading-5 text-muted-foreground">
-          章节顺序与数据表由输出配置生成；说明文字提供分析指导。数据表只展示本次已取得的可用数据。
-        </p>
-      </div>
       <div class="space-y-2">
-        <h4 class="text-sm font-medium">{{ isPlan ? "适用场景与查询说明" : "知识内容" }}</h4>
+        <h4 class="text-sm font-medium">{{ isPlan ? "适用场景与回答说明" : "知识内容" }}</h4>
         <p class="whitespace-pre-wrap break-words text-sm leading-6">{{ item.text }}</p>
       </div>
       <div class="space-y-2">
-        <h4 class="text-sm font-medium">{{ isPlan ? "查询指标" : "相关指标（选填）" }}</h4>
+        <h4 class="text-sm font-medium">{{ isPlan ? "关联指标" : "相关指标（选填）" }}</h4>
         <p class="text-xs leading-5 text-muted-foreground">
           {{
             isPlan
@@ -118,10 +73,53 @@ const metricName = (code: string) => metricByCode.value.get(code)?.metric_name |
             </RouterLink>
           </li>
         </ul>
-        <p v-else class="text-sm text-muted-foreground">
-          {{ isPlan ? "尚未配置查询指标。" : "未关联指标。" }}
-        </p>
+        <p v-else class="text-sm text-muted-foreground">未关联指标。</p>
       </div>
+      <BaseDisclosure
+        v-if="isPlan"
+        class="rounded-lg border p-3"
+        trigger-class="text-sm font-medium"
+        content-class="mt-3"
+      >
+        <template #trigger>
+          取数与比较规则
+          <BaseBadge v-if="hasCustomQueryPolicy(policy)" variant="secondary" class="ml-1"
+            >已配置</BaseBadge
+          >
+        </template>
+        <dl
+          class="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 break-words text-sm leading-6"
+        >
+          <dt class="text-muted-foreground">默认取数日期</dt>
+          <dd>{{ queryDateLabels[policy.date_policy] }}</dd>
+          <dt class="text-muted-foreground">单机构取数日期</dt>
+          <dd>
+            {{
+              policy.single_org_date_policy
+                ? queryDateLabels[policy.single_org_date_policy]
+                : "沿用默认取数日期"
+            }}
+          </dd>
+          <dt class="text-muted-foreground">用于确定共同统计日</dt>
+          <dd>{{ policy.core_metric_codes.map(metricName).join("、") || "全部关联指标" }}</dd>
+          <dt class="text-muted-foreground">用于展示最低值机构</dt>
+          <dd>
+            {{ policy.rank_metric_codes.map(metricName).join("、") || "前 4 个关联指标" }}
+          </dd>
+          <dt class="text-muted-foreground">成对比较指标</dt>
+          <dd>
+            <ul v-if="policy.compare_pairs.length">
+              <li
+                v-for="[left, right] in policy.compare_pairs"
+                :key="JSON.stringify([left, right])"
+              >
+                {{ metricName(left) }} 与 {{ metricName(right) }}
+              </li>
+            </ul>
+            <template v-else>未设置</template>
+          </dd>
+        </dl>
+      </BaseDisclosure>
     </div>
     <template #footer>
       <BaseButton variant="outline" :disabled="busy" @click="emit('close')">关闭</BaseButton>

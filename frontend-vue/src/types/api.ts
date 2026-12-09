@@ -551,10 +551,6 @@ export type BusinessKnowledgePayload = {
 export type BusinessKnowledgeItem = Omit<BusinessKnowledgePayload, "revision"> & {
   id: string
   updated_at: string | null
-  report_layout?: {
-    title: string
-    sections: Array<{ id: string; title: string; metric_codes: string[]; table: boolean }>
-  }
 }
 
 export type BusinessKnowledgeList = {

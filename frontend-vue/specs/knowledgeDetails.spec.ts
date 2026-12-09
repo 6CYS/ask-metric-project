@@ -69,7 +69,7 @@ describe("知识与查询方案只读详情", () => {
       metric_codes: ["A", "UNKNOWN"],
     })
     expect(html).toContain("已停用")
-    expect(html).toContain("查询指标")
+    expect(html).toContain("关联指标")
     expect(html).toContain("贷款余额")
     expect(html).toContain("UNKNOWN")
     expect(html).toContain('href="/metrics?metric=A"')
@@ -78,5 +78,19 @@ describe("知识与查询方案只读详情", () => {
   })
   it("无条目时不呈现详情", async () => {
     expect(await render(null)).not.toContain("编辑知识")
+  })
+  it("旧方案只展示当前查询说明和指标", async () => {
+    const oldPlan = {
+      ...knowledge,
+      batch_query_enabled: true,
+      metric_codes: ["A"],
+      report_layout: { title: "旧报告标题", sections: [{ id: "a", title: "旧固定章节" }] },
+    }
+    const html = await render(oldPlan)
+    expect(html).toContain("贷款余额")
+    expect(html).toContain("适用场景与回答说明")
+    expect(html).not.toContain("报告输出结构")
+    expect(html).not.toContain("旧报告标题")
+    expect(html).not.toContain("旧固定章节")
   })
 })

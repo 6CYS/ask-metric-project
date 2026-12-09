@@ -4,7 +4,7 @@ import { renderToString } from "vue/server-renderer"
 
 import BusinessKnowledgeEditor from "../src/components/knowledge/BusinessKnowledgeEditor.vue"
 import { ApiError } from "../src/lib/api"
-import { knowledgePayload } from "../src/lib/businessKnowledge"
+import { copyQueryPolicy, knowledgePayload } from "../src/lib/businessKnowledge"
 import { useKnowledgeManagement } from "../src/composables/useKnowledgeManagement"
 import type {
   BusinessKnowledgeItem,
@@ -473,6 +473,32 @@ describe("查询方案分类与编辑", () => {
     expect(state.form.value).toEqual({ title: "", text: "", enabled: true, metric_codes: [] })
   })
 
+  it.each<[Partial<QueryPlanPolicy>, boolean]>([
+    [{}, false],
+    [{ date_policy: "common_core_snapshot" }, true],
+    [{ single_org_date_policy: "per_metric_latest" }, true],
+    [{ core_metric_codes: ["A"] }, true],
+    [{ rank_metric_codes: ["B"] }, true],
+    [{ compare_pairs: [["A", "B"]] }, true],
+  ])("编辑时默认收起取数与比较规则，按实际配置显示标记 %j", async (overrides, configured) => {
+    const html = await renderToString(
+      createSSRApp(knowledgeEditor, {
+        open: true,
+        editing: true,
+        modelValue: {
+          ...form(),
+          batch_query_enabled: true,
+          metric_codes: ["A", "B"],
+          query_policy: { ...copyQueryPolicy(), ...overrides },
+        },
+        metrics: [],
+      }),
+    )
+    expect(html).toContain("取数与比较规则")
+    expect(html).not.toContain("用于展示最低值机构")
+    expect(html.includes("已配置")).toBe(configured)
+  })
+
   it("读取并保存已有方案的取数规则，取消编辑保留列表原值", async () => {
     const gateway = api()
     const policy: QueryPlanPolicy = {
@@ -605,7 +631,7 @@ describe("查询方案分类与编辑", () => {
       }),
     )
     for (const label of plan
-      ? ["方案名称", "适用场景与查询说明", "查询指标（必选，1～24 个）", "启用这个方案", "保存方案"]
+      ? ["方案名称", "适用场景与回答说明", "关联指标（必选，1～24 个）", "启用这个方案", "保存方案"]
       : ["知识标题", "知识内容", "相关指标（选填）", "启用这条知识", "保存知识"])
       expect(html).toContain(label)
     expect(html).not.toContain("支持批量取数")

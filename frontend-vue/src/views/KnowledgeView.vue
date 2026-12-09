@@ -83,7 +83,7 @@ const entryName = computed(() => (isPlanTab.value ? "方案" : "知识"))
 const sectionName = computed(() => (isPlanTab.value ? "查询方案" : "业务知识"))
 const sectionDescription = computed(() =>
   isPlanTab.value
-    ? "维护常用查询的适用场景和指标组合，机构与期间以用户的问题为准。"
+    ? "维护常用问题对应的指标和回答要点。"
     : "维护业务口径、分析方法和使用边界，为问数提供参考。",
 )
 const tabItems = computed(() =>
@@ -412,8 +412,8 @@ onDeactivated(() => {
                 <thead>
                   <tr class="border-b bg-muted/45">
                     <th class="table-head w-64">{{ isPlanTab ? "方案名称" : "标题" }}</th>
-                    <th class="table-head">{{ isPlanTab ? "适用场景与查询说明" : "知识内容" }}</th>
-                    <th class="table-head w-56">{{ isPlanTab ? "查询指标" : "关联指标" }}</th>
+                    <th class="table-head">{{ isPlanTab ? "适用场景与回答说明" : "知识内容" }}</th>
+                    <th class="table-head w-56">关联指标</th>
                     <th class="table-head w-24">状态</th>
                     <th class="table-head w-24 text-right">操作</th>
                   </tr>
@@ -438,7 +438,7 @@ onDeactivated(() => {
                     </td>
                     <td class="table-cell">
                       <BaseTextPreview
-                        :label="isPlanTab ? '适用场景与查询说明' : '知识内容'"
+                        :label="isPlanTab ? '适用场景与回答说明' : '知识内容'"
                         :text="item.text"
                       />
                     </td>
@@ -537,7 +537,7 @@ onDeactivated(() => {
     />
     <BaseModal
       :open="Boolean(viewingMetrics)"
-      :title="viewingMetrics?.batch_query_enabled ? '查询指标' : '关联指标'"
+      title="关联指标"
       :description="viewingMetrics?.title"
       @update:open="!$event && (viewingMetrics = null)"
     >
