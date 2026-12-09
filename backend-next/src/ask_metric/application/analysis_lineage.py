@@ -1,11 +1,9 @@
 """从本轮已核验的正式差额及下钻关系编排归因图。"""
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 
-from ask_metric.application.analysis_filter import confirmed_yuan_codes
 from ask_metric.application.business_overview import month_end
 from ask_metric.application.metric_semantics import MetricSemantics
 from ask_metric.application.verified_findings import PERIODS
@@ -26,12 +24,6 @@ def _baseline(day: date, period: str, topic: bool) -> date | None:
         return (prior_end if day == month_end(day)
                 else prior_end.replace(day=min(day.day, prior_end.day)))
     return None
-
-
-def _unit(metric: dict, confirmed_yuan: set[str]) -> str | None:
-    if metric.get("value_policy") == "source_raw_v1":
-        return "元" if metric["code"] in confirmed_yuan else None
-    return metric.get("unit")
 
 
 def _base_code(semantics: MetricSemantics, difference: dict) -> str | None:
@@ -109,7 +101,7 @@ class LineageEvidence:
 
 
 def report_lineage_evidence(
-    semantics: MetricSemantics, sources: list[dict], parent_ref: str, registry: Callable[[], dict],
+    semantics: MetricSemantics, sources: list[dict], parent_ref: str,
     *, reference_sources: list[dict] | None = None, presentations: dict | None = None,
     include_same_scope_children: bool = False,
 ) -> LineageEvidence | None:
@@ -165,11 +157,6 @@ def report_lineage_evidence(
         frozenset(r["children"]) for r in relations if r.get("kind") == "composition"
         and r.get("status") == "approved" and r.get("usage") != "navigation_only"
     }
-    bound = [*base_metrics.values(), *(bindings[code] for code in candidates)]
-    confirmed = confirmed_yuan_codes(registry(), bound, semantics.topic_units) if (
-        (composition_groups or not presentations)
-        and any(item.get("value_policy") == "source_raw_v1" for item in bound)
-    ) else set()
     period = bindings[parent]["comparison_period"]
     baseline = _baseline(date.fromisoformat(actual_date), period, bool(metric.get("analysis_hint")))
     prior_facts = {code: fact for (code, day), fact in facts_by_key.items() if day == str(baseline)}
@@ -187,7 +174,7 @@ def report_lineage_evidence(
     for code in candidates:
         base_metric, binding = base_metrics[code], bindings[code]
         difference = facts_by_key[binding["code"], actual_date]
-        change_unit, base_unit = _unit(binding, confirmed), _unit(base_metric, confirmed)
+        change_unit, base_unit = binding.get("unit"), base_metric.get("unit")
         changes[code] = difference["ref"]
         if change_unit in MONEY_UNIT_SCALES:
             amounts[code] = _yuan(difference, change_unit)
@@ -235,11 +222,11 @@ def report_lineage_evidence(
 
 
 def build_report_lineage(
-    semantics: MetricSemantics, sources: list[dict], parent_ref: str, registry: Callable[[], dict],
+    semantics: MetricSemantics, sources: list[dict], parent_ref: str,
     *, reference_sources: list[dict] | None = None, presentations: dict | None = None,
 ) -> dict | None:
     evidence = report_lineage_evidence(
-        semantics, sources, parent_ref, registry, reference_sources=reference_sources,
+        semantics, sources, parent_ref, reference_sources=reference_sources,
         presentations=presentations,
     )
     return evidence.graph if evidence else None

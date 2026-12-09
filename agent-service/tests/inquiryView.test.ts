@@ -1,7 +1,7 @@
 import {describe, expect, it} from "vitest";
 import type {AgentMessage} from "@earendil-works/pi-agent-core";
 import {inquiryCatalogView, inquiryEvidenceView, projectInquiryMessages} from "../src/inquiry/view.js";
-import {loadTopicRegistry} from "../src/inquiry/topics/registry.js";
+import {readKnowledgePlan} from "../src/inquiry/topics/knowledge.js";
 import {topicEvidenceView} from "../src/inquiry/topics/view.js";
 
 const fact = (ref: string, metric: string, org: string, display: string) => ({ref, type: "fact", fact_id: `fact:${ref}`,
@@ -45,9 +45,56 @@ function executionRows(tables: ExecutionProjection | undefined): Record<string, 
 const tool = (body: unknown, details: unknown, toolName = "resolve_business_turn"): AgentMessage => ({role: "toolResult",
   toolName, toolCallId: "call-1", timestamp: 0, isError: false, content: [{type: "text", text: JSON.stringify(body)}], details});
 
+const loanTopic = readKnowledgePlan({
+  version: "b".repeat(64),
+  entry: { id: "loan", title: "贷款质量", text: "分析贷款质量", enabled: true, batch_query_enabled: true,
+    metric_codes: ["ORG_PRVSN_CVR_RT", "ORG_PRVSN_CVR_RT_CMP_SAMEPRD", "ORG_BAD_RT_CMP_SAMEPRD", "ORG_BAD_LOAN_BAL_CMP_SAMEPRD"] },
+}, "loan");
+
 describe("调查模型紧凑证据视图", () => {
+  it("接收管理员保存的七组有向比较，并拒绝同向重复与超额", () => {
+    const pairs = [["B","A"],["C","D"],["D","C"],["C","B"],["D","A"],["A","D"],["A","B"]];
+    const read = (selected: string[][]) => readKnowledgePlan({version: "a".repeat(64), entry: {
+      id: "plan", title: "比较组", text: "组合分析", enabled: true, batch_query_enabled: true,
+      metric_codes: ["A", "B", "C", "D"], query_policy: {date_policy: "per_metric_latest",
+        core_metric_codes: [], rank_metric_codes: [], compare_pairs: selected},
+    }}, "plan");
+    expect(read(pairs).compare_pairs).toEqual(pairs);
+    expect(() => read([pairs[0]!, pairs[0]!])).toThrow();
+    expect(() => read([...pairs, ["A","C"]])).toThrow();
+  });
+
+  it("同日反向变动按方案首项与次项统计完整机构范围，更换或移除比较组立即生效", () => {
+    const orgs = Array.from({length: 23}, (_, i) => String(i));
+    const codes = ["LEFT", "RIGHT", "SPOT", "OTHER_PERIOD", "OTHER_DATE"];
+    const metrics = codes.map(code => ({code, name: code + "指标", unit: "元",
+      value_basis: code === "SPOT" ? "当日数" : code === "OTHER_PERIOD" ? "较上月" : "较同期"}));
+    const facts = metrics.flatMap(({code, name}, i) => orgs.map((org, j) => {
+      const negative = i === 0 ? j === 22 : j !== 22;
+      const value = negative ? "-1" : "1";
+      return {...fact(code + org, code, org, value), metric_name: name, unit: "元", value,
+        date: code === "OTHER_DATE" ? "2026-08-27" : "2026-07-31"};
+    }));
+    const produce = (pairs: [string, string][], rows = facts) => topicEvidenceView({
+      ...evidence(), org_codes: orgs, metric_descriptors: metrics, evidence_items: rows,
+    }, "e1", {...loanTopic, metric_codes: codes, rank_metric_codes: ["LEFT"], compare_pairs: pairs});
+    for (const pairs of [[], [["LEFT", "SPOT"]], [["LEFT", "OTHER_DATE"]], [["LEFT", "OTHER_PERIOD"]]] as [string, string][][])
+      expect(produce(pairs).global_patterns).toEqual([]);
+    const current = produce([["LEFT", "RIGHT"]]);
+    expect(current.global_patterns).toMatchObject([{date: "2026-07-31", period: "同比", left_metric_code: "LEFT",
+      right_metric_code: "RIGHT", covered_orgs: 23, matching_orgs: 1, complete_scope: true,
+      condition: expect.stringContaining("LEFT指标")}]);
+    expect(current.global_patterns).toMatchObject([{condition: expect.stringContaining("RIGHT指标")}]);
+    const duplicate = {...facts[22]!, ref: "repeat-left-22"};
+    expect(produce([["LEFT", "RIGHT"]], [...facts, duplicate]).global_patterns)
+      .toMatchObject([{covered_orgs: 23, matching_orgs: 1, complete_scope: true}]);
+    expect(produce([["LEFT", "RIGHT"]], [...facts, {...duplicate, value: "1"}]).global_patterns)
+      .toMatchObject([{covered_orgs: 22, matching_orgs: 0, complete_scope: false}]);
+    expect(produce([["RIGHT", "LEFT"]]).global_patterns).toMatchObject([{matching_orgs: 22}]);
+    expect(produce([["LEFT", "SPOT"]]).comparisons).toEqual([]);
+  });
+
   it.each([false, true])("比例编码未知时正式差额仍保留方向，增幅和当期原值不能充当差额（历史=%s）", legacy => {
-    const registry = loadTopicRegistry(), topic = registry.topics.find(item => item.id === "loan_quality")!;
     const policy = legacy ? {value_policy: "source_raw_v1", unit: null} : {unit: "%"};
     const metrics = [
       {code: "ORG_PRVSN_CVR_RT", value_basis: "当日数", ...(legacy ? {source_value_encoding: "ratio"} : {value_encoding: "ratio"})},
@@ -64,17 +111,17 @@ describe("调查模型紧凑证据视图", () => {
     }));
     const source = {...evidence(), org_codes: ["A"], actual_dates: ["2026-07-31", "2026-08-27"],
       metric_descriptors: metrics, evidence_items: [...facts, ...findings]};
-    const direct = view(source), projected = topicEvidenceView(source, "e1", topic, registry);
+    const direct = view(source), projected = topicEvidenceView(source, "e1", loanTopic);
     expect(direct.findings.map(f => f.ref)).toEqual(["e1.j1"]);
     expect(projected).toMatchObject({findings: [{ref: "e1.j1", display: "拨备覆盖比率较同期减少。"}]});
     if (legacy) {
       expect(direct.tables[1]).toMatchObject({reference_usage: "direction_only", rows: [["e1.v2", "A", "-0.0994000000"]]});
       expect(projected).toMatchObject({profiles: [{periods: [
-        {date: "2026-07-31", facts: {provision_coverage_yoy: {direction: "减少", expression: "较同期{{e1.v2|direction}}"}}},
-        {date: "2026-08-27", facts: {npl_ratio_yoy: {value: "-0.03"}, npl_balance_yoy: {value: "-0.2"}}},
+        {date: "2026-07-31", facts: {ORG_PRVSN_CVR_RT_CMP_SAMEPRD: {direction: "减少", expression: "较同期{{e1.v2|direction}}"}}},
+        {date: "2026-08-27", facts: {ORG_BAD_RT_CMP_SAMEPRD: {value: "-0.03"}, ORG_BAD_LOAN_BAL_CMP_SAMEPRD: {value: "-0.2"}}},
       ]}]});
-      expect(projected).not.toHaveProperty("profiles.0.periods.1.facts.npl_ratio_yoy.direction");
-      expect(projected).not.toHaveProperty("profiles.0.periods.1.facts.npl_balance_yoy.direction");
+      expect(projected).not.toHaveProperty("profiles.0.periods.1.facts.ORG_BAD_RT_CMP_SAMEPRD.direction");
+      expect(projected).not.toHaveProperty("profiles.0.periods.1.facts.ORG_BAD_LOAN_BAL_CMP_SAMEPRD.direction");
     } else {
       expect(direct.unavailable_metrics[0]).toMatchObject({reference_usage: "direction_only", date: "2026-07-31",
         reason: "unknown_percentage_encoding", direction_refs: [{ref: "e1.v2", org_code: "A"}]});
@@ -83,7 +130,6 @@ describe("调查模型紧凑证据视图", () => {
   });
 
   it("旧目录把较同期用作基期时，正式增幅指标仍须单独核实编码", () => {
-    const registry = loadTopicRegistry(), topic = registry.topics.find(item => item.id === "loan_quality")!;
     const code = "ORG_PRVSN_CVR_RT_CMP_SAMEPRD";
     const metric = {code, name: "拨备覆盖比率较同期增幅", value_basis: "较同期", value_policy: "source_raw_v1"};
     const source = {...evidence(), org_codes: ["A"], metric_descriptors: [metric], evidence_items: [
@@ -91,15 +137,14 @@ describe("调查模型紧凑证据视图", () => {
       {ref: "r.j1", type: "observation", judgment_kind: "comparison_direction", input_refs: ["r.f1"]},
     ]};
     expect(view(source)).toMatchObject({tables: [{reference_usage: "value_only"}], findings: []});
-    const projected = topicEvidenceView(source, "e1", topic, registry);
-    expect(projected).not.toHaveProperty("profiles.0.periods.0.facts.provision_coverage_yoy.direction");
+    const projected = topicEvidenceView(source, "e1", loanTopic);
+    expect(projected).not.toHaveProperty("profiles.0.periods.0.facts.ORG_PRVSN_CVR_RT_CMP_SAMEPRD.direction");
     const current = {...source, metric_descriptors: [{code, value_basis: "当日数", unit: "%", value_encoding: "ratio"}],
       evidence_items: [{...fact("r.f1", code, "A", "1.2%"), value: "0.012"}]};
-    expect(topicEvidenceView(current, "e1", topic, registry)).not.toHaveProperty("profiles.0.periods.0.facts.provision_coverage_yoy.direction");
+    expect(topicEvidenceView(current, "e1", loanTopic)).not.toHaveProperty("profiles.0.periods.0.facts.ORG_PRVSN_CVR_RT_CMP_SAMEPRD.direction");
   });
 
   it.each(["ratio", "percent"])("有正式基础比例（%s）仍须单独核实比较值的编码", encoding => {
-    const registry = loadTopicRegistry(), topic = registry.topics.find(item => item.id === "loan_quality")!;
     const metrics = [
       {code: "ORG_PRVSN_CVR_RT", value_basis: "当日数", source_value_encoding: encoding},
       {code: "ORG_PRVSN_CVR_RT_CMP_SAMEPRD", value_basis: "较同期", source_metric_code: "ORG_PRVSN_CVR_RT"},
@@ -121,30 +166,29 @@ describe("调查模型紧凑证据视图", () => {
       rows: [["e1.v2", "A", "-0.0994000000"]]});
     expect(result.tables.slice(2)).toMatchObject([{reference_usage: "change_or_value"}, {reference_usage: "change_or_value"}]);
     expect(result.findings.map(item => item.ref)).toEqual(["e1.j1", "e1.j2", "e1.j3", "e1.j4"]);
-    const projected = topicEvidenceView(source, "e1", topic, registry);
+    const projected = topicEvidenceView(source, "e1", loanTopic);
     expect(projected).toHaveProperty("findings.2.display", "不良贷款比率较同期增加。");
     expect(projected).toMatchObject({profiles: [{periods: [{facts: {
-      provision_coverage_yoy: {ref: "e1.v2", value: "-0.0994000000", direction: "减少", expression: "较同期{{e1.v2|direction}}"},
-      npl_ratio_yoy: {ref: "e1.v3", direction: "增加"},
-      npl_balance_yoy: {ref: "e1.v4", direction: "增加", expression: "较同期{{e1.v4|change}}"},
+      ORG_PRVSN_CVR_RT_CMP_SAMEPRD: {ref: "e1.v2", value: "-0.0994000000", direction: "减少", expression: "较同期{{e1.v2|direction}}"},
+      ORG_BAD_RT_CMP_SAMEPRD: {ref: "e1.v3", direction: "增加"},
+      ORG_BAD_LOAN_BAL_CMP_SAMEPRD: {ref: "e1.v4", direction: "增加", expression: "较同期{{e1.v4|change}}"},
     }}]}], metric_dictionary: {
-      provision_coverage_yoy: {reference_usage: "direction_only", interpretation: expect.stringContaining("编码")},
-      npl_balance_yoy: {reference_usage: "change_or_value"},
+      ORG_PRVSN_CVR_RT_CMP_SAMEPRD: {reference_usage: "direction_only", interpretation: expect.stringContaining("编码")},
+      ORG_BAD_LOAN_BAL_CMP_SAMEPRD: {reference_usage: "change_or_value"},
     }});
   });
 
-  it("旧专题仍可依据已配置的金额比较展示方向，编码未明的原值比例只展示源值", () => {
-    const registry = loadTopicRegistry(), topic = registry.topics.find(item => item.id === "loan_quality")!;
-    const amount = {code: "ORG_BAD_LOAN_BAL_CMP_SAMEPRD", unit: "元"};
+  it("金额差额依据正式口径展示方向，编码未明的原值比例只展示源值", () => {
+    const amount = {code: "ORG_BAD_LOAN_BAL_CMP_SAMEPRD", unit: "元", value_basis: "较同期"};
     const rate = {code: "ORG_PRVSN_CVR_RT_CMP_SAMEPRD", value_basis: "较同期增幅", value_policy: "source_raw_v1",
       analysis_hint: {comparison: "yoy", comparison_role: "rate"}};
     const source = {...evidence(), org_codes: ["A"], metric_descriptors: [amount, rate], evidence_items: [
       {...fact("r.f1", amount.code, "A", "10元"), value: "10", unit: "元"},
       {...fact("r.f2", rate.code, "A", "-0.06"), value: "-0.06", unit: null, value_policy: "source_raw_v1"},
     ]};
-    const projected = topicEvidenceView(source, "e1", topic, registry);
-    expect(projected).toHaveProperty("profiles.0.periods.0.facts.npl_balance_yoy.direction", "增加");
-    expect(projected).not.toHaveProperty("profiles.0.periods.0.facts.provision_coverage_yoy.direction");
+    const projected = topicEvidenceView(source, "e1", loanTopic);
+    expect(projected).toHaveProperty("profiles.0.periods.0.facts.ORG_BAD_LOAN_BAL_CMP_SAMEPRD.direction", "增加");
+    expect(projected).not.toHaveProperty("profiles.0.periods.0.facts.ORG_PRVSN_CVR_RT_CMP_SAMEPRD.direction");
   });
 
   it("执行事实保留原请求集合、分页和失败，不由日期并集推断逐机构完整", () => {

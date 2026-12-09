@@ -46,7 +46,6 @@ import {
 } from "./businessKnowledgeContext.js";
 import { createBusinessSkillReadTool, inquiryBusinessSkills, projectBusinessSkillContext } from "./businessSkills.js";
 import type { BusinessSkillSnapshot } from "./databaseBusinessSkills.js";
-import type { InquiryTopicSnapshot } from "./databaseInquiryTopics.js";
 import type { AgentServiceConfig } from "./config.js";
 import { historySources, resolveHistoryOrganizationScopes } from "./historySources.js";
 import { inquiryPermissionDenied, withInquiryAuthorization } from "./inquiry/authorization.js";
@@ -145,7 +144,6 @@ export interface RequestAssociation {
   execution?: RoundExecutionSnapshot;
   /** 已接纳操作的不可变 Skill 版本，跨节点恢复也复用它。 */
   businessSkillVersion?: string;
-  inquiryTopicVersion?: string;
   agentRuntimeVersion?: string;
 }
 
@@ -318,14 +316,13 @@ export class HarnessHost {
       skills?: Skill[];
       getSkills?: () => readonly Skill[];
       getSkillSnapshot?: (backend: BackendClient, versionId?: string) => Promise<BusinessSkillSnapshot>;
-      getTopicSnapshot?: (backend: BackendClient, versionId?: string) => Promise<InquiryTopicSnapshot>;
       getRuntimeSnapshot?: (backend: BackendClient, versionId?: string) => Promise<AgentRuntimeSnapshot>;
       residency?: Partial<typeof DEFAULT_RESIDENCY>;
     } = {},
   ) {
     if (config.businessConfigurationStorage === "database" &&
-      (!options.getRuntimeSnapshot || !options.getSkillSnapshot || !options.getTopicSnapshot))
-      throw new Error("数据库模式缺少运行配置、Skill 或主题读取入口");
+      (!options.getRuntimeSnapshot || !options.getSkillSnapshot))
+      throw new Error("数据库模式缺少运行配置或 Skill 读取入口");
     this.residency = { ...DEFAULT_RESIDENCY,
       ...(store.cluster ? { idleMs: 1_000, sweepIntervalMs: 1_000 } : {}), ...options.residency };
     store.cluster?.onCancellation(async (id, kind, target) => {
@@ -1153,20 +1150,7 @@ export class HarnessHost {
       ? { businessSkillUnavailable: true } : {}) };
   }
 
-  private async requestTopicSnapshot(backend: BackendClient, versionId?: string) {
-    if (!this.options.getTopicSnapshot) return {};
-    try {
-      const snapshot = await this.options.getTopicSnapshot(backend, versionId);
-      return { inquiryTopicVersion: snapshot.version_id, inquiryTopics: structuredClone(snapshot.registry) };
-    } catch (error) {
-      if (!(error instanceof BackendApiError) ||
-          !(error.status >= 500 || error.code === "CONFIG_VERSION_NOT_FOUND")) throw error;
-      console.warn(JSON.stringify({event: "inquiry_topic_unavailable", code: error.code, status: error.status}));
-      return {};
-    }
-  }
-
-  private async requestConfigurationSnapshot(backend: BackendClient, association?: Pick<RequestAssociation, "agentRuntimeVersion" | "businessSkillVersion" | "inquiryTopicVersion">) {
+  private async requestConfigurationSnapshot(backend: BackendClient, association?: Pick<RequestAssociation, "agentRuntimeVersion" | "businessSkillVersion">) {
     if (this.options.getRuntimeSnapshot && association && !association.agentRuntimeVersion)
       throw new Error("AGENT_RUNTIME_VERSION_MISSING: 原操作未记录配置版本，请停止后重新提问。");
     const [skills, runtime] = await Promise.all([
@@ -1175,17 +1159,12 @@ export class HarnessHost {
         : this.requestSkillSnapshot(backend, association?.businessSkillVersion),
       this.options.getRuntimeSnapshot?.(backend, association?.agentRuntimeVersion),
     ]);
-    const topics = (!runtime || runtime.document.topicQueryEnabled) &&
-        (!association || association.inquiryTopicVersion)
-      ? await this.requestTopicSnapshot(backend, association?.inquiryTopicVersion) : {};
-    return { ...skills, ...topics, ...(runtime ? { agentRuntime: runtime.document,
+    return { ...skills, ...(runtime ? { agentRuntime: runtime.document,
       agentRuntimeVersion: runtime.version_id } : {}) };
   }
 
   private runtimeConfig(request: AskMetricRequestContext): AgentServiceConfig {
-    const runtime = request.agentRuntime ? materializeAgentRuntime(this.config, request.agentRuntime) : this.config;
-    return this.options.getTopicSnapshot && !request.inquiryTopics
-      ? { ...runtime, topicQueryEnabled: false } : runtime;
+    return request.agentRuntime ? materializeAgentRuntime(this.config, request.agentRuntime) : this.config;
   }
 
   private async applyRuntime(hosted: HostedSession, request: AskMetricRequestContext, context: Context) {
@@ -1421,8 +1400,6 @@ export class HarnessHost {
       executionFlow,
       ...(requestContext.businessSkillVersion
         ? { businessSkillVersion: requestContext.businessSkillVersion } : {}),
-      ...(requestContext.inquiryTopicVersion
-        ? { inquiryTopicVersion: requestContext.inquiryTopicVersion } : {}),
       ...(requestContext.agentRuntimeVersion
         ? { agentRuntimeVersion: requestContext.agentRuntimeVersion } : {}),
       ...(requestContext.inquiryAdmission
@@ -1509,7 +1486,7 @@ export class HarnessHost {
       const diagnostics = RoundDiagnostics.create({ session_id:request.sessionId,request_id:request.requestId,operation_id:request.operationId,lane:"main",
         model_name:config.model.name.slice(0,128),model_context_window:config.model.contextWindow,model_max_tokens:config.model.maxTokens,
         first_response_timeout_ms:config.modelFirstResponseTimeoutMs??null,stream_idle_timeout_ms:config.modelStreamIdleTimeoutMs??null,max_retries:config.modelRetry.enabled?config.modelRetry.maxRetries:0,
-        config_version:request.agentRuntimeVersion??null,skill_version:request.businessSkillVersion??null,topic_version:request.inquiryTopicVersion??null,app_version:applicationVersion },
+        config_version:request.agentRuntimeVersion??null,skill_version:request.businessSkillVersion??null,topic_version:null,app_version:applicationVersion },
         record => hosted.session.setValue(diagnosticAddress(request.requestId),record,BACKGROUND_CONTEXT),
         {retentionDays:this.config.diagnosticsRetentionDays??30,...(prior ? {previous:prior.value} : {})});
       if (!diagnostics) diagnosticWarning(request.sessionId,request.requestId,"BUFFER_LIMIT");

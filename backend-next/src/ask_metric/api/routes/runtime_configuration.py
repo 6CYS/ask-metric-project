@@ -16,7 +16,6 @@ from ask_metric.application.configuration_setup import (
     initialize_management_configuration,
     missing_resources,
 )
-from ask_metric.application.database_runtime_configuration import INQUIRY_TOPICS_RESOURCE
 from ask_metric.application.requests import ActorContext
 from ask_metric.core.config import PROJECT_DIR
 from ask_metric.core.errors import ApplicationError
@@ -82,23 +81,6 @@ def initialize_configuration(
         "created_resources": created,
         "missing_resources": missing_resources(repository, models_in_database=models_in_database),
     }
-
-
-@router.get("/inquiry-topics")
-@router.get("/inquiry-topics/{version_id}")
-def inquiry_topics(request: Request, response: Response, version_id: str | None = None) -> dict:
-    response.headers["Cache-Control"] = "no-store"
-    if request.app.state.settings.business_configuration_storage != "database":
-        raise ApplicationError(
-            "CONFIG_DATABASE_DISABLED", "配置数据库来源尚未启用", status_code=503
-        )
-    repository = shared_configuration(request)
-    snapshot = (
-        repository.version(INQUIRY_TOPICS_RESOURCE, version_id)
-        if version_id
-        else repository.read(INQUIRY_TOPICS_RESOURCE)
-    )
-    return {"version_id": snapshot.id, "document": snapshot.document()}
 
 
 @router.get("/agent-runtime")

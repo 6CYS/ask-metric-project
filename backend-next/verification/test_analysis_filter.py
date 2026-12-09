@@ -20,7 +20,7 @@ RISK = {"metric_ref": "rate", "operator": "lt", "value": "1.8", "unit": "%"}
 METRICS = {
     "cash": {"code": "M", "name": "正式余额当日数", "base_name": "正式余额",
              "value_basis": "当日数",
-             "value_policy": "source_raw_v1", "unit": None},
+             "value_policy": "catalog_units_v1", "unit": "元"},
     "rate": {"code": "R", "name": "质量比率", "source_value_encoding": "ratio",
              "value_policy": "source_raw_v1", "unit": None},
 }
@@ -94,9 +94,9 @@ def test_missing_one_metric_is_unknown_and_zero_coverage_never_becomes_zero_matc
 
 @pytest.mark.parametrize(("criterion", "overrides"), [
     (RISK, {"source_value_encoding": None}),
-    (MONEY, {"code": "UNMAPPED_COUNT", "base_name": "客户数"}),
-    (MONEY, {"code": "UNMAPPED_RATE", "value_basis": "同比增幅"}),
-    (MONEY, {"source_value_encoding": "percent"}),
+    (MONEY, {"code": "UNMAPPED_COUNT", "base_name": "客户数", "unit": None}),
+    (MONEY, {"code": "UNMAPPED_RATE", "value_basis": "同比增幅", "unit": "%"}),
+    (MONEY, {"value_encoding": "percent"}),
     (MONEY, {"value_policy": "catalog_units_v1", "unit": "户"}),
 ])
 def test_unknown_or_incompatible_units_do_not_generate_matches(criterion, overrides):
@@ -107,21 +107,12 @@ def test_unknown_or_incompatible_units_do_not_generate_matches(criterion, overri
     assert not rows and gaps
 
 
-@pytest.mark.parametrize(("base_source", "difference_metadata", "expected"), [
-    ("profit", {}, ["A"]),
-    ("foreign", {}, None),
-    ("profit", {"source_metric_code": None}, None),
-    ("profit", {"value_basis": "较同期增幅"}, None),
-    ("profit", {"base_name": "另一个金额"}, None),
-    ("profit", {"analysis_hint": {"comparison_role": "rate"}}, None),
-])
-def test_filter_uses_same_source_amount_basis_for_reported_difference(
-    base_source, difference_metadata, expected,
-):
+@pytest.mark.parametrize("delta_unit,expected", [("元", ["A"]), (None, None), ("%", None)])
+def test_difference_filter_uses_the_maintained_unit_of_the_difference_metric(delta_unit, expected):
     cash = {**METRICS["cash"], "name": "营业利润金额当日数", "base_name": "营业利润金额",
-            "source_metric_code": base_source}
+            "source_metric_code": "profit"}
     delta = {**cash, "code": "D", "name": "营业利润金额较同期", "value_basis": "较同期",
-             "source_metric_code": "profit", **difference_metadata}
+             "unit": delta_unit}
     criteria = [{**MONEY, "value": "1"},
                 {"metric_ref": "delta", "value": "-1", "unit": "万元", "operator": "lt"}]
     rows, gaps = execute(criteria, {"M": [("A", "100000001"), ("B", "90000000"),
@@ -245,7 +236,7 @@ def test_incomplete_org_batch_retains_rows_and_never_issues_a_partial_count(meth
         delivered_codes = codes[:2] if truncated else codes
         facts = [{"fact_id": f"{day}/{code}", "metric_code": metric["code"], "org_code": code,
                   "org_name": ctx["org_names"][code], "date": str(day), "value": "40000000000",
-                  "unit": None} for day in dates for code in delivered_codes]
+                  "unit": metric.get("unit")} for day in dates for code in delivered_codes]
         return {"facts": facts, "gaps": ["本批数据未查完。"] if truncated else [],
                 "tasks": [{"task_id": f"{dates}/{codes}", "status": "succeeded",
                            "truncated": truncated}]}
@@ -293,74 +284,20 @@ def test_filter_with_partial_scope_or_binding_retains_facts_without_issuing_coun
     assert not any(row["type"] == "filter" for row in result["observations"])
 
 
-@pytest.mark.parametrize(("metric", "expected"), [
-    ({"code": "ORG_VRS_DEPT_BAL_CMPRLATMO", "name": "各项存款余额较上月",
-      "value_basis": "较上月"}, True),
-    ({"code": "ORG_NETPRFT_AMT", "name": "净利润金额当日数", "value_basis": "当日数"}, True),
-    ({"code": "unregistered", "name": "未核准余额", "value_basis": "当日数"}, False),
-    ({"code": "ORG_NETPRFT_AMT", "name": "其他当日数", "value_basis": "当日数"}, False),
+@pytest.mark.parametrize(("unit", "value", "matches"), [
+    ("元", "30000000001", True), ("万元", "3000000.1", True), ("亿元", "299.99", False),
 ])
-def test_filter_uses_formal_code_and_unit_for_raw_currency(metric, expected):
-    metrics = {"cash": {**metric, "unit": None, "value_policy": "source_raw_v1"}}
-    observations, gaps = execute([MONEY], {metric["code"]: [("A", "30000000001")]},
-                                 metrics=metrics, org_codes=["A"])
-    if expected:
-        assert not gaps and observations[0]["matched_org_codes"] == ["A"]
-        assert observations[0]["source_units"] == {"cash": "元"}
-    else:
-        assert gaps and not observations
+def test_filter_uses_the_catalog_unit_for_each_metric(unit, value, matches):
+    metric = {"code": "custom", "name": "测试指标", "unit": unit, "value_policy": "catalog_units_v1"}
+    rows, gaps = execute([MONEY], {"custom": [("A", value)]}, metrics={"cash": metric}, org_codes=["A"])
+    assert not gaps and rows[0]["matched_org_codes"] == (["A"] if matches else [])
 
 
-@pytest.mark.parametrize(("options", "declared_unit", "expected"), [
-    ({"万元", "亿元"}, None, False),
-    ({"元", "万元"}, None, False),
-    ({"元"}, None, True),
-    ({"元"}, "%", False),
-    ({"%"}, "元", False),
-    ({"元", "万元"}, "元", True),
-])
-def test_raw_filter_amount_requires_a_declared_yuan_scale(options, declared_unit, expected):
-    service = GeneralAnalysisService(None, None, None, secret="test", filter_registry=lambda: {
-        "metrics": {"x": {"code": "M", "key": "x", "name": "正式指标", "unit": declared_unit,
-                          "change": "value"}} if declared_unit else {},
-    })
-    metric = {"code": "M", "name": "正式指标", "value_policy": "source_raw_v1"}
-    context = {"bindings": {"cash": metric},
-               "semantics": SimpleNamespace(topic_units={"M": options}),
-               "state": {}}
-    assert bool(service._filter_units(filter_step([MONEY]), context)) == expected
-
-
-def test_database_filter_units_do_not_load_file_values(monkeypatch):
-    from ask_metric.api.configuration import filter_registry_document
-
-    repo = Mock()
-    repo.read.side_effect = ApplicationError("CONFIG_NOT_INITIALIZED", "尚未初始化",
-                                            status_code=503)
-    fake_request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
-        settings=SimpleNamespace(business_configuration_storage="database"),
-        shared_configuration_repository=repo,
-    )))
-    monkeypatch.setattr("ask_metric.application.analysis_filter.file_filter_registry",
-                        Mock(side_effect=AssertionError("数据库模式越过当前来源读取了文件")))
-    assert filter_registry_document(fake_request) == {}
-    repo.read.side_effect = None
-    repo.read.return_value.document.return_value = {"metrics": {}}
-    assert filter_registry_document(fake_request) == {"metrics": {}}
-    repo.read.return_value.document.side_effect = ValueError("invalid config")
-    assert filter_registry_document(fake_request) == {}
-
-
-def test_raw_filter_reads_units_once_and_only_for_money():
-    registry = Mock(return_value={"metrics": {}})
-    service = GeneralAnalysisService(None, None, None, secret="test", filter_registry=registry)
-    context = {"bindings": METRICS, "semantics": SimpleNamespace(topic_units={"M": {"元"}}),
-               "state": {}}
-    assert service._filter_units(filter_step([RISK]), context) == {}
-    registry.assert_not_called()
-    assert service._filter_units(filter_step([MONEY]), context) == {"cash": "元"}
-    assert service._filter_units(filter_step([MONEY, RISK]), context) == {"cash": "元"}
-    registry.assert_called_once()
+@pytest.mark.parametrize("code", ["M", "ORG_NETPRFT_AMT"])
+def test_unmaintained_amount_unit_has_no_filter_even_for_previously_registered_metric(code):
+    metric = {"code": code, "name": "净利润金额当日数", "unit": None, "value_policy": "source_raw_v1"}
+    rows, gaps = execute([MONEY], {code: [("A", "30000000001")]}, metrics={"cash": metric}, org_codes=["A"])
+    assert not rows and gaps
 
 
 def ranked_source(*, rank_status="succeeded", truncated=False, rank_limit=3, use_members=True,

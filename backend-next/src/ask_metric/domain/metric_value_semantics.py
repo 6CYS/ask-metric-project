@@ -20,8 +20,7 @@ def is_raw_amount_base(metric: dict) -> bool:
             and metric.get("value_basis") in {None, "", "当日数"})
 
 
-def raw_amount_difference_base(metric: dict, bindings: Collection[dict], *,
-                               verified_amount_codes: Collection[str] = ()) -> str | None:
+def raw_amount_difference_base(metric: dict, bindings: Collection[dict]) -> str | None:
     period = AMOUNT_DIFFERENCE_PERIODS.get(metric.get("value_basis") or "")
     source, base_name = metric.get("source_metric_code"), metric.get("base_name")
     hint = metric.get("analysis_hint") or {}
@@ -43,8 +42,7 @@ def raw_amount_difference_base(metric: dict, bindings: Collection[dict], *,
              and item.get("value_basis") == "当日数"}
     if len(bases) == 1:
         base = next(iter(bases.values()))
-        if (raw and base["code"] in verified_amount_codes
-                or not raw and is_raw_amount_base(base) and base.get("unit") == metric.get("unit")):
+        if not raw and is_raw_amount_base(base) and base.get("unit") == metric.get("unit"):
             return base["code"]
     return None
 

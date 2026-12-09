@@ -41,7 +41,7 @@ def evidence(kind="composition", *, raw=False, status="approved"):
 
 
 def render(semantics, source, parent_ref):
-    return build_report_lineage(semantics, [source], parent_ref, lambda: {})
+    return build_report_lineage(semantics, [source], parent_ref)
 
 
 def test_approved_reconciled_decline_has_signed_offsetting_contributions():
@@ -122,7 +122,7 @@ def report_source(kind="composition"):
     source["plan"]["steps"][0]["metric_refs"] = [m["binding_ref"] for m in descriptors]
     service = SimpleNamespace(
         authorized_evidence=lambda actor, source_ref: source,
-        semantics=lambda actor: semantics, filter_registry=lambda: {},
+        semantics=lambda actor: semantics,
         tasks=SimpleNamespace(uow_factory=lambda: nullcontext(SimpleNamespace(
             organization_catalog=SimpleNamespace(list_enabled=lambda: []),
         ))),
@@ -171,8 +171,9 @@ def test_graph_reuses_report_amount_format_without_promoting_unit_for_calculatio
 
     semantics, data, ref = evidence(raw=True)
     presentations = value_presentations([data], [], user_display=True)
-    graph = build_report_lineage(semantics, [data], ref, lambda: {}, presentations=presentations)
-    assert graph["parent"]["change_display"] == presentations[ref]["display"] == "-100（单位未维护）"
+    graph = build_report_lineage(semantics, [data], ref, presentations=presentations)
+    assert presentations[ref]["display"] == "-100（单位未维护）"
+    assert graph["parent"]["change_display"] == presentations[ref]["display"]
     assert graph["parent"]["change_raw"] == "-100"
     assert all("contribution_pct" not in child for child in graph["children"])
 
@@ -343,13 +344,13 @@ def test_ambiguous_magnitude_or_units_do_not_rank_the_classified_children():
     from ask_metric.application.analysis_lineage import report_lineage_evidence
 
     semantics, source, ref = evidence("classification", raw=True)
-    found = report_lineage_evidence(semantics, [source], ref, lambda: {})
+    found = report_lineage_evidence(semantics, [source], ref)
     assert found is not None and not found.comparison_note
     semantics, source, ref = evidence("classification")
     for atom in source["evidence_items"]:
         if atom["metric_code"] in {"retail-mom", "company-mom"}:
             atom["value"] = "-67"
-    found = report_lineage_evidence(semantics, [source], ref, lambda: {})
+    found = report_lineage_evidence(semantics, [source], ref)
     assert found is not None and not found.comparison_note
 
 @pytest.mark.parametrize("signed_amount", [True, False])
@@ -371,7 +372,7 @@ def test_only_verified_unrounded_amounts_can_rank_children(signed_amount):
                                     "value": wan, "unit": "万元", "display": display}
     if not signed_amount:
         amounts["company-mom:2026-08-31"].pop("verified_amount")
-    group = report_lineage_evidence(semantics, [source], ref, lambda: {}, presentations=amounts)
+    group = report_lineage_evidence(semantics, [source], ref, presentations=amounts)
     assert group is not None
     assert ("对公存款余额减少金额最大" in group.comparison_note) == signed_amount
     assert all("contribution_pct" not in item for item in group.graph["children"])

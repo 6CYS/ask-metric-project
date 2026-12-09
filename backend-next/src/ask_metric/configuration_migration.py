@@ -131,7 +131,12 @@ def import_bundle(repository, bundle: dict, actor: str) -> None:
     from ask_metric.infrastructure.model.configuration import ConfigVersion
 
     documents, agent = bundle["documents"], bundle["agent"]
-    import_knowledge(repository, documents["business-knowledge"], actor=actor)
+    knowledge = documents["business-knowledge"]
+    if "topics" in agent:
+        from ask_metric.query_policy_migration import migrate_document
+
+        knowledge = encoded(migrate_document(json.loads(knowledge), agent["topics"]))
+    import_knowledge(repository, knowledge, actor=actor)
     import_metric_semantics(repository, documents["analysis-semantics"], actor=actor)
     import_model_configuration(repository, documents["backend-models"], actor=actor)
     import_prompt_configuration(
@@ -146,12 +151,6 @@ def import_bundle(repository, bundle: dict, actor: str) -> None:
     import_skills(repository, agent["skills"], actor=actor, overrides=agent["overrides"])
     for key in ("business-topics", "semantic-runtime"):
         import_runtime_configuration(repository, key, documents[key], actor=actor)
-    import_runtime_configuration(
-        repository,
-        "inquiry-topics",
-        json.dumps(agent["topics"], ensure_ascii=False),
-        actor=actor,
-    )
     import_agent_runtime(repository, json.dumps(agent["runtime"], ensure_ascii=False), actor=actor)
 
 

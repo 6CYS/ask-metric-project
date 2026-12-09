@@ -10,6 +10,7 @@ import type {
   BusinessKnowledgeItem,
   BusinessKnowledgeList,
   BusinessKnowledgePayload,
+  QueryPlanPolicy,
 } from "../src/types/api"
 
 // 单独验证表单正文；弹层 Portal 依赖浏览器，焦点与遮罩由共享弹层负责。
@@ -470,6 +471,100 @@ describe("查询方案分类与编辑", () => {
     )
     state.openCreate()
     expect(state.form.value).toEqual({ title: "", text: "", enabled: true, metric_codes: [] })
+  })
+
+  it("读取并保存已有方案的取数规则，取消编辑保留列表原值", async () => {
+    const gateway = api()
+    const policy: QueryPlanPolicy = {
+      date_policy: "common_core_snapshot",
+      single_org_date_policy: "per_metric_latest",
+      core_metric_codes: ["A"],
+      rank_metric_codes: ["B"],
+      compare_pairs: [["A", "B"]],
+    }
+    const plan = {
+      ...item,
+      batch_query_enabled: true,
+      metric_codes: ["A", "B"],
+      query_policy: policy,
+    }
+    gateway.list.mockResolvedValue({ items: [plan], revision: "r1" })
+    const state = useKnowledgeManagement(gateway)
+    await state.load()
+    state.openEdit(plan)
+    expect(state.form.value.query_policy).toEqual(policy)
+    state.form.value.query_policy!.rank_metric_codes.push("A")
+    expect(plan.query_policy.rank_metric_codes).toEqual(["B"])
+    expect(await state.save()).toBe(true)
+    expect(gateway.update).toHaveBeenCalledWith(
+      plan.id,
+      expect.objectContaining({
+        query_policy: { ...policy, rank_metric_codes: ["B", "A"] },
+      }),
+    )
+  })
+
+  it("按顺序保留七个比较组，超出上限时提示修改", () => {
+    const pairs: QueryPlanPolicy["compare_pairs"] = [
+      ["B", "A"],
+      ["C", "D"],
+      ["D", "C"],
+      ["C", "B"],
+      ["D", "A"],
+      ["A", "D"],
+      ["A", "B"],
+    ]
+    const plan = {
+      ...form(),
+      batch_query_enabled: true,
+      metric_codes: ["A", "B", "C", "D"],
+      query_policy: {
+        date_policy: "per_metric_latest",
+        core_metric_codes: [],
+        rank_metric_codes: [],
+        compare_pairs: pairs,
+      } satisfies QueryPlanPolicy,
+    }
+    expect(knowledgePayload(plan, "r1").query_policy?.compare_pairs).toEqual(pairs)
+    expect(() =>
+      knowledgePayload(
+        { ...plan, query_policy: { ...plan.query_policy, compare_pairs: [...pairs, ["A", "C"]] } },
+        "r1",
+      ),
+    ).toThrow("7 组")
+  })
+
+  it("查询方案拒绝未完成的比较组，普通知识没有查询规则", () => {
+    const input = {
+      ...form(),
+      batch_query_enabled: true,
+      metric_codes: ["A", "B"],
+      query_policy: {
+        date_policy: "per_metric_latest",
+        core_metric_codes: [],
+        rank_metric_codes: [],
+        compare_pairs: [["A", ""]],
+      } satisfies QueryPlanPolicy,
+    }
+    expect(() => knowledgePayload(input, "r1")).toThrow("比较")
+    expect(() =>
+      knowledgePayload(
+        {
+          ...input,
+          query_policy: {
+            ...input.query_policy,
+            compare_pairs: [
+              ["A", "B"],
+              ["A", "B"],
+            ],
+          },
+        },
+        "r1",
+      ),
+    ).toThrow("只需配置一次")
+    expect(knowledgePayload({ ...input, batch_query_enabled: false }, "r1")).not.toHaveProperty(
+      "query_policy",
+    )
   })
 
   it("方案要求1至24个去重指标，普通知识仍可不关联", () => {

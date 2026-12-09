@@ -565,3 +565,96 @@ def test_deploy_initialization_preserves_runtime_knowledge_and_custom_path(tmp_p
     assert target.read_text() == '{"admin": true}'
     assert env.read_text().count("BUSINESS_KNOWLEDGE_PATH=") == 1
     assert "/custom/knowledge.json" in env.read_text()
+
+
+@pytest.mark.parametrize("storage", ["file", "database"])
+def test_plan_policy_roundtrip_through_management_and_runtime(metric_catalog, tmp_path, storage):
+    from sqlalchemy import create_engine, select
+
+    from ask_metric.application.database_business_knowledge import import_knowledge
+    from ask_metric.infrastructure.configuration_repository import DatabaseConfigRepository
+    from ask_metric.infrastructure.db.business_knowledge import TABLES as KNOWLEDGE_TABLES
+    from ask_metric.infrastructure.db.business_knowledge import knowledge_entries, knowledge_metrics
+    from ask_metric.infrastructure.db.configuration import TABLES
+
+    client, path, app = metric_catalog
+    if storage == "database":
+        engine = create_engine(f"sqlite:///{tmp_path / 'configuration.db'}")
+        for table in (*TABLES, *KNOWLEDGE_TABLES):
+            table.create(engine)
+        repo = DatabaseConfigRepository(engine)
+        import_knowledge(repo, path.read_text(), actor="fixture")
+        app.state.shared_configuration_repository = repo
+        app.state.settings.business_configuration_storage = "database"
+
+    policy = {"date_policy": "common_core_snapshot", "single_org_date_policy": "per_metric_latest",
+              "core_metric_codes": ["ORG_A"], "rank_metric_codes": ["ORG_B"],
+              "compare_pairs": [["ORG_A", "ORG_B"]]}
+    revision = client.get(URL).json()["revision"]
+    created = client.post(URL, json={"title": "指标分析", "text": "同日对照。", "revision": revision,
+                                     "batch_query_enabled": True, "metric_codes": ["ORG_A", "ORG_B"],
+                                     "query_policy": policy})
+    assert created.status_code == 201, created.text
+    item = created.json()["item"]
+    runtime_url = f"/api/v1/business-knowledge/{item['id']}/analysis-plan"
+    before = client.get(runtime_url).json()
+    assert before["entry"]["query_policy"] == policy
+    response = client.put(f"{URL}/{item['id']}", json={
+        "revision": created.json()["revision"], "title": item["title"], "text": "修改说明。",
+    })
+    assert response.status_code == 200
+    assert response.json()["item"]["query_policy"] == policy
+    if storage == "database":
+        current = repo.read("business-knowledge")
+        with engine.connect() as connection:
+            content = connection.execute(select(knowledge_entries.c.content_json).where(
+                knowledge_entries.c.entry_id == item["id"], knowledge_entries.c.version_id == current.id,
+            )).scalar_one()
+            assert json.loads(content)["query_policy"] == policy
+            assert list(connection.scalars(select(knowledge_metrics.c.metric_code).where(
+                knowledge_metrics.c.entry_id == item["id"],
+            ).order_by(knowledge_metrics.c.sort_order))) == ["ORG_A", "ORG_B"]
+    runtime_revision = client.get(runtime_url).json()["version"]
+    revised_policy = {**policy, "date_policy": "per_metric_latest"}
+    edited = client.put(f"{URL}/{item['id']}", json={
+        "revision": response.json()["revision"], "title": item["title"], "text": "修改说明。",
+        "query_policy": revised_policy,
+    })
+    assert edited.status_code == 200
+    after = client.get(runtime_url).json()
+    assert after["version"] != runtime_revision
+    assert after["entry"]["query_policy"] == revised_policy
+    changed = client.put(f"{URL}/{item['id']}", json={
+        "revision": edited.json()["revision"], "title": item["title"], "text": "修改说明。",
+        "metric_codes": ["ORG_A"],
+    })
+    assert changed.status_code == 422
+    assert client.get(URL).json()["revision"] == edited.json()["revision"]
+    cleared = client.put(f"{URL}/{item['id']}", json={
+        "revision": edited.json()["revision"], "title": item["title"], "text": "修改说明。",
+        "query_policy": None, "metric_codes": ["ORG_A"],
+    })
+    assert cleared.status_code == 200
+    assert "query_policy" not in client.get(runtime_url).json()["entry"]
+    if storage == "database":
+        engine.dispose()
+
+
+@pytest.mark.parametrize("changes", [
+    {"date_policy": "unrecognized"},
+    {"core_metric_codes": ["UNLINKED"]},
+    {"rank_metric_codes": ["ORG_A", "ORG_A"]},
+    {"compare_pairs": [["ORG_A", "ORG_A"]]},
+    {"compare_pairs": [["ORG_A", "ORG_B"], ["ORG_A", "ORG_B"]]},
+    {"compare_pairs": [["ORG_A"]]},
+])
+def test_invalid_query_policy_does_not_publish_a_new_version(metric_catalog, changes):
+    client, path, _ = metric_catalog
+    before = path.read_bytes()
+    response = client.post(URL, json={
+        "title": "比较方案", "text": "按关联指标比较。", "batch_query_enabled": True,
+        "metric_codes": ["ORG_A", "ORG_B"], "query_policy": changes,
+        "revision": client.get(URL).json()["revision"],
+    })
+    assert response.status_code == 422
+    assert path.read_bytes() == before

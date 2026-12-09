@@ -13,13 +13,12 @@ import { createInquiryCalculationTool } from "../inquiry/calculationTool.js";
 import { createTopicQueryTool } from "../inquiry/topics/tool.js";
 
 export function createAskMetricTools(
-  options: { topicsEnabled?: boolean; databaseConfiguration?: boolean } = {},
+  options: { topicsEnabled?: boolean } = {},
 ): AgentHarnessTool<AskMetricRequestContext>[] {
   const queries = createInquiryQueryTools();
   return [
     ...(options.topicsEnabled
-      ? [createTopicQueryTool(queries.find((tool) => tool.name === "metric_query")!, undefined,
-          options.databaseConfiguration)]
+      ? [createTopicQueryTool(queries.find((tool) => tool.name === "metric_query")!)]
       : []),
     ...queries,
     createSessionHistoryReadTool(),

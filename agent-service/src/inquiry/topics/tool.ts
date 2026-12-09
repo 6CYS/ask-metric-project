@@ -15,12 +15,12 @@ import { currentTurnMessages } from "../../tools/turnContract.js";
 import type { SelectedReportPlan } from "../reportFormat.js";
 import {
   attributionRequestSchema,
+  inquiryAttributionSource,
   currentInquiryTarget,
   inquiryDateCalendarSchema,
   readInquiryTargetSnapshot,
 } from "../target.js";
-import { loadTopicRegistry, type TopicRegistry } from "./registry.js";
-import { knowledgeTopicRegistry, readKnowledgePlan } from "./knowledge.js";
+import { readKnowledgePlan, type KnowledgePlan } from "./knowledge.js";
 import { record, records, string, topicEvidenceView } from "./view.js";
 
 function declined(
@@ -83,29 +83,13 @@ async function latestCommonDate(
 /** 新入口只编排既有受治理查询。原有工具、目标继承和证据存储仍是唯一事实来源。 */
 export function createTopicQueryTool(
   query: AgentHarnessTool<AskMetricRequestContext>,
-  configuredRegistry?: TopicRegistry,
-  databaseConfiguration = false,
 ): AgentHarnessTool<AskMetricRequestContext> {
-  let localTemplates = configuredRegistry;
-  if (!localTemplates && !databaseConfiguration) {
-    try {
-      localTemplates = loadTopicRegistry();
-    } catch (cause) {
-      console.warn(JSON.stringify({
-        event: "inquiry_topic_unavailable", error: cause instanceof Error ? cause.name : "UnknownError",
-      }));
-    }
-  }
   const parameters = Type.Object(
     {
-      topic_id: configuredRegistry
-        ? Type.Union(configuredRegistry.topics.map((topic) => Type.Literal(topic.id)))
-        : Type.String({
-            minLength: 1,
-            maxLength: 128,
-            description:
-              "本轮业务知识中batch_query_enabled=true的条目ID；按标题和内容判断适用性，不编造ID。",
-          }),
+      topic_id: Type.String({
+        minLength: 1, maxLength: 128,
+        description: "本轮业务知识中batch_query_enabled=true的条目ID；按标题和内容判断适用性，不编造ID。",
+      }),
       scope: Type.Optional(
         Type.Union([Type.Literal("named"), Type.Literal("all_banks"), Type.Literal("inherit")], {
           description:
@@ -147,9 +131,7 @@ export function createTopicQueryTool(
     parameters,
     description:
       "业务分析主题批量取数，一次执行完整指标方案；方案与所需分析范围一致时优先使用，无需先逐项metric_search。明确限定指标或口径时用metric_query批量查询所需指标，不扩大范围。可用主题：" +
-      (configuredRegistry
-        ? configuredRegistry.topics.map((t) => `${t.id}（${t.name}）：${t.description}`).join("；")
-        : "以本轮业务知识中batch_query_enabled=true的条目为可执行方案，topic_id填写其id。根据标题、内容及关联指标判断是否适用；资料不足先business_knowledge_search。未开启的知识仅供参考，不能借内置主题绕过管理员开关。") +
+      "以本轮业务知识中batch_query_enabled=true的条目为可执行方案，topic_id填写其id。根据标题、内容及关联指标判断是否适用；资料不足先business_knowledge_search" +
       "。主题不替换原问题确定的具体分析范围、机构和期间。输出正式引用、同日排名、完整范围分布、实际日期、缺口及执行完成标记；正常缺数不重试。完成仅表示批量取数结束，不证明解释成立；依据已有事实回答，不因缺少理想指标重新跑整题。",
     execute: async (id, raw, update, request, invocation, context) => {
       if (request.agentRuntime && !request.agentRuntime.topicQueryEnabled)
@@ -162,7 +144,7 @@ export function createTopicQueryTool(
         date: string;
         date_calendar?: DateModelValue;
         selection?: "latest_common";
-        attribution_request?: string;
+        attribution_request?: boolean | string;
       };
       if (request.inquiryAdmission)
         return declined(
@@ -207,50 +189,31 @@ export function createTopicQueryTool(
       const selection = allBanks
         ? { scope: "all_banks" as const }
         : { scope: "named" as const, names: orgNames };
-      let registry = configuredRegistry;
-      const templates = request.inquiryTopics ?? localTemplates;
-      if (!templates)
-        return declined("TOPIC_CONFIG_UNAVAILABLE", "主题方案暂不可用，请按原问题使用正式指标自主取数。");
-      let binding: Record<string, unknown> | undefined;
-      let managedMissing: string[] = [];
-      let planVersion: string | undefined;
-      if (!registry) {
-        try {
-          // 每次执行重验管理员开关，历史候选或旧复用回执不能恢复已停用的方案。
-          const plan = readKnowledgePlan(
-            await request.backend.knowledgeAnalysisPlan(input.topic_id, {
-              signal: context.abortSignal,
-            }),
-            input.topic_id,
-          );
-          binding = await request.backend.analysisBindMetrics(plan.entry.metric_codes, {
-            signal: context.abortSignal,
-          });
-          const compiled = knowledgeTopicRegistry(plan, binding, templates);
-          planVersion = plan.version;
-          registry = compiled.registry;
-          managedMissing = compiled.missing;
-          if (!registry)
-            return declined(
-              "TOPIC_BINDING_UNAVAILABLE",
-              "关联指标当前不可查询，请按原目标核对正式目录。",
-              managedMissing,
-            );
-        } catch (cause) {
-          if (
-            !(cause instanceof BackendApiError) ||
-            (cause.status !== 404 && cause.status < 500) ||
-            context.abortSignal?.aborted
-          )
-            throw cause;
-          return declined(
-            "TOPIC_NOT_AVAILABLE",
-            "该分析方案当前不可用，请保留原目标并按正式指标自主取数。",
-          );
-        }
+      let topic: KnowledgePlan;
+      let binding: Record<string, unknown>;
+      try {
+        // 每次执行按条目重新核对版本、启用状态和本次正式指标绑定。
+        topic = readKnowledgePlan(await request.backend.knowledgeAnalysisPlan(input.topic_id, {
+          signal: context.abortSignal,
+        }), input.topic_id);
+        binding = await request.backend.analysisBindMetrics(topic.metric_codes, { signal: context.abortSignal });
+      } catch (cause) {
+        if (!(cause instanceof BackendApiError) || (cause.status !== 404 && cause.status < 500)
+          || context.abortSignal?.aborted) throw cause;
+        return declined("TOPIC_NOT_AVAILABLE", "该分析方案当前不可用，请保留原目标并按正式指标自主取数。");
       }
-      const topic = registry.topics.find((item) => item.id === input.topic_id);
-      if (!topic) return declined("TOPIC_NOT_FOUND", "主题不存在，使用默认能力处理该目标。");
+      const items = records(binding.items);
+      const matched = topic.metric_codes.flatMap(code => {
+        const item = items.find(item => item.code === code && string(item.name).trim() && string(item.binding_ref).trim());
+        return item ? [item] : [];
+      });
+      const selected = new Set(matched.map(item => item.code));
+      const missing = topic.metric_codes.filter(code => !selected.has(code));
+      if (!matched.length)
+        return declined("TOPIC_BINDING_UNAVAILABLE", "关联指标当前不可查询，请按原目标核对正式目录。", missing);
+      const version = createHash("sha256").update(JSON.stringify([
+        topic.version, matched.map(item => [item.code, item.name, item.unit, item.metadata_version]),
+      ])).digest("hex");
       let verifiedCohort: FieldResolution | undefined;
       if (topic.report_layout && input.scope === "all_banks" && !currentCohort) {
         const source = input.scope_source;
@@ -311,8 +274,8 @@ export function createTopicQueryTool(
         // 固定本次执行所选布局与真实机构，后续配置或补查不能改写已产生的快照。
         const snapshot: SelectedReportPlan = structuredClone({
           id: topic.id,
-          version: planVersion ?? registry.version,
-          text: topic.description,
+          version: topic.version,
+          text: topic.text,
           report_layout: topic.report_layout,
           org_codes: orgCodes,
         });
@@ -351,7 +314,7 @@ export function createTopicQueryTool(
             date_policy: datePolicy,
             ...(input.date_calendar ? { date_calendar: input.date_calendar } : {}),
             ...(input.date === "inherit" ? { inherited_time: baseline?.time } : {}),
-            version: registry.version,
+            version,
           }),
         )
         .digest("hex");
@@ -395,55 +358,19 @@ export function createTopicQueryTool(
           notice:
             "完整主题已执行，本次未取数或重复注入证据；使用原事实引用组织回答。缺数是已完成查询的结果，不是重试理由。",
         };
-        return { content: [{ type: "text", text: JSON.stringify(body) }], details: body };
+        const attribution = current && inquiryAttributionSource(input.attribution_request, request.originalMessage);
+        return {
+          content: [{ type: "text", text: JSON.stringify(body) }],
+          details: attribution ? {...body, inquiry_target_snapshot: current, inquiry_attribution_request: attribution} : body,
+        };
       }
-      try {
-        binding ??= await request.backend.analysisBindMetrics(
-          topic.metric_keys.map((key) => registry.metrics[key]!.code),
-          { signal: context.abortSignal },
-        );
-      } catch (cause) {
-        if (
-          !(cause instanceof BackendApiError) ||
-          (cause.status !== 404 && cause.status < 500) ||
-          context.abortSignal?.aborted
-        )
-          throw cause;
-        return declined(
-          "TOPIC_BACKEND_NOT_SUPPORTED",
-          "当前后端不支持主题批量目录绑定，使用原查询能力；启用主题前须先升级后端。",
-        );
-      }
-      const items = records(binding.items),
-        missing: string[] = [...managedMissing];
-      const matched = topic.metric_keys.flatMap((key) => {
-        const metric = registry.metrics[key]!;
-        const item = items.find(
-          (item) =>
-            item.code === metric.code &&
-            item.name === metric.name &&
-            typeof item.binding_ref === "string" &&
-            item.binding_ref,
-        );
-        if (!item) {
-          missing.push(metric.code);
-          return [];
-        }
-        return [item];
-      });
-      if (!matched.length)
-        return declined(
-          "TOPIC_BINDING_UNAVAILABLE",
-          "主题配置未匹配当前正式目录；默认路径核对未覆盖指标，不替换为相似指标。",
-          missing,
-        );
       catalogBindingView(request, { items: matched });
       let selectedDate: string | undefined;
-      let latest = input.date === "latest" && !((topic.single_org_date_policy || input.selection) && input.date_calendar);
+      let latest = input.date === "latest" && !input.date_calendar && !request.timeOverride;
       // 先保留原文的日历范围，再决定是否按无界最近一期查找共同日。
       if (
-        (input.selection || topic.single_org_date_policy && datePolicy === "common_core_snapshot") &&
-        input.date !== "inherit" && !input.date_calendar &&
+        (input.selection || datePolicy === "common_core_snapshot") &&
+        input.date !== "latest" && input.date !== "inherit" && !input.date_calendar && !request.timeOverride &&
         !/^\d{4}-\d{2}-\d{2}$/u.test(input.date)
       ) {
         const period = await request.backend.resolveBusinessField(
@@ -462,6 +389,11 @@ export function createTopicQueryTool(
       if (input.selection && missing.length)
         return declined("TOPIC_BINDING_UNAVAILABLE", "部分所需指标尚未绑定，无法核实全部指标的最近共同日。", missing);
       if (latest && (datePolicy === "common_core_snapshot" || input.selection && !useTargetCommon)) {
+        const commonCodes = input.selection
+          ? matched.map(item => string(item.code))
+          : topic.core_metric_codes;
+        if (commonCodes.some(code => !selected.has(code)))
+          return declined("TOPIC_BINDING_UNAVAILABLE", "共同统计日所需的核心指标未全部绑定，请核对正式目录。", missing);
         const resolved =
           verifiedCohort ?? namedScope ??
           (allBanks
@@ -496,17 +428,13 @@ export function createTopicQueryTool(
             "TOPIC_SCOPE_UNRESOLVED",
             "机构尚未唯一确定，请用原目录能力核对当前目标。",
           );
-        const commonCodes = input.selection
-          ? matched.map(item => string(item.code))
-          : topic.core_keys.map(key => registry.metrics[key]!.code)
-              .filter(code => matched.some(item => item.code === code));
         try {
           if (commonCodes.length)
             selectedDate = await latestCommonDate(
               request,
               { codes: organizations.codes, names: organizations.names },
               commonCodes,
-              registry.limits.availability_pages,
+              20,
               context.abortSignal,
             );
         } catch (cause) {
@@ -527,7 +455,6 @@ export function createTopicQueryTool(
               "当前核心指标没有覆盖所选全部机构的共同统计日，主题不能静默混合日期。默认能力可保留原目标并分日期定向查询。",
           );
       }
-      const selected = new Set(matched.map((item) => item.code));
       const metricRefs = analysisCandidates(request)
         .filter((item) => selected.has(item.code))
         .map((item) => item.binding_ref);
@@ -553,7 +480,7 @@ export function createTopicQueryTool(
             : {}
           : dateInput;
       const queryInput = {
-        purpose: topic.name,
+        purpose: topic.title,
         metric_refs: metricRefs,
         ...(inheritOrgs
           ? {}
@@ -574,12 +501,14 @@ export function createTopicQueryTool(
                       mode: "new",
                       organizations: { mode: "replace", ...selection },
                     }),
-                topic: topic.name,
+                topic: topic.title,
                 ...targetTime,
                 ...(input.attribution_request ? { attribution_request: input.attribution_request } : {}),
               },
             }
-          : {}),
+          : current && input.attribution_request
+            ? {target_change: {mode: "continue", base_ref: current.ref, attribution_request: input.attribution_request}}
+            : {}),
       };
       const result = await query.execute(id, queryInput, update, request, invocation, context);
       const details = record(result.details);
@@ -593,8 +522,8 @@ export function createTopicQueryTool(
           topic_execution: {
             key,
             topic_id: topic.id,
-            topic_name: topic.name,
-            version: registry.version,
+            topic_name: topic.title,
+            version,
             completed: true,
             ...reportPlan(record(source?.evidence), details.inquiry_target_snapshot),
           },
@@ -607,23 +536,19 @@ export function createTopicQueryTool(
         };
       }
       if (details.kind !== "analysis_evidence" || details.status !== "succeeded") return result;
-      const metricKeys = new Map(
-        Object.values(registry.metrics).map((metric) => [metric.code, metric.key]),
+      details.evidence_items = records(details.evidence_items).map((atom) =>
+        atom.type === "fact" && selected.has(atom.metric_code) && atom.org_code && atom.date
+          ? { ...atom, topic_alias: `${string(atom.org_code)}.${string(atom.metric_code)}.${string(atom.date)}` }
+          : atom,
       );
-      details.evidence_items = records(details.evidence_items).map((atom) => {
-        const metric = metricKeys.get(string(atom.metric_code));
-        return atom.type === "fact" && metric && atom.org_code && atom.date
-          ? { ...atom, topic_alias: `${string(atom.org_code)}.${metric}.${string(atom.date)}` }
-          : atom;
-      });
       const offset = ((await request.answerEvidence?.()) ?? []).length;
       const execution = {
         key,
         topic_id: topic.id,
-        topic_name: topic.name,
-        source: configuredRegistry ? "configured_registry" : "business_knowledge",
+        topic_name: topic.title,
+        source: "business_knowledge",
         date_policy: datePolicy,
-        version: registry.version,
+        version,
         completed: true,
         requested_date: input.date,
         selected_date: selectedDate ?? null,
@@ -638,11 +563,11 @@ export function createTopicQueryTool(
         } : {}),
         ...reportPlan(details),
       };
-      const body = topicEvidenceView(details, `e${offset + 1}`, topic, registry);
+      const body = topicEvidenceView(details, `e${offset + 1}`, topic);
       body.topic_execution = execution;
       body.execution_notice =
         "主题已按匹配的正式目录执行，完成标记不证明解释成立。pending_metric_codes为未绑定指标，并非必查清单。日期与机构以原事实为准；缺数、未知比例编码和未覆盖分析原因须披露。默认工具仅处理未完成部分或额外未覆盖目标，保留已有事实，勿整体重做。";
-      if (Buffer.byteLength(JSON.stringify(body)) > registry.limits.max_model_bytes) {
+      if (Buffer.byteLength(JSON.stringify(body)) > 64_000) {
         // 不抛弃已取得的事实；有界投影超限时保留正式来源和执行状态，定向回读而非重新取数。
         const bounded = {
           kind: details.kind,

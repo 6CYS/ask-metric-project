@@ -12,7 +12,6 @@ from ask_metric.application.database_model_configuration import (
     DatabasePromptConfigRepository,
 )
 from ask_metric.application.database_runtime_configuration import (
-    INQUIRY_TOPICS_RESOURCE,
     DatabaseSemanticConfigRepository,
     read_business_topics,
 )
@@ -27,9 +26,6 @@ def validate_database_configuration(repository: DatabaseConfigRepository) -> Non
     DatabaseSemanticConfigRepository(repository).load()
     DatabaseModelConfigRepository(repository).load()
     DatabasePromptConfigRepository(repository).load()
-    runtime = AgentRuntimeDocument.model_validate(
+    AgentRuntimeDocument.model_validate(
         repository.read(AGENT_RUNTIME_RESOURCE).document()
     )
-    if runtime.topicQueryEnabled:
-        # 引用、布局和预算的完整校验仍由 Agent 原校验器完成，不建立第二套规则。
-        repository.read(INQUIRY_TOPICS_RESOURCE).document()

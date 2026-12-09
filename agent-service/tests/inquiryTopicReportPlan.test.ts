@@ -5,8 +5,7 @@ import { currentTurnEvidence } from "../src/answerEvidence.js";
 import type { BackendClient } from "../src/backendClient.js";
 import type { AskMetricRequestContext } from "../src/requestContext.js";
 import { selectedReportPlan, type SelectedReportPlan } from "../src/inquiry/reportFormat.js";
-import { knowledgeTopicRegistry, readKnowledgePlan } from "../src/inquiry/topics/knowledge.js";
-import { loadTopicRegistry, validateTopicRegistry } from "../src/inquiry/topics/registry.js";
+import { readKnowledgePlan } from "../src/inquiry/topics/knowledge.js";
 import { createTopicQueryTool } from "../src/inquiry/topics/tool.js";
 import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
 
@@ -51,31 +50,14 @@ async function run(setup: ReturnType<typeof fixture>, input: object = args) {
 }
 
 function fixture(
-  options: { managed?: boolean; bounded?: boolean; reuse?: boolean; layout?: boolean } = {},
+  options: { bounded?: boolean; reuse?: boolean; layout?: boolean } = {},
 ) {
-  const definition = {
-    id: "finance",
-    name: "报告",
-    description: "按方案逐节分析。",
-    ...(options.layout === false ? {} : { report_layout: layout() }),
-    metric_keys: ["balance"],
-    core_keys: ["balance"],
-    rank_keys: ["balance"],
-    date_policy: "per_metric_latest",
-  };
-  const registry = validateTopicRegistry({
-    ...loadTopicRegistry(),
-    version: "registry-v1",
-    limits: { ...loadTopicRegistry().limits, max_model_bytes: options.bounded ? 4000 : 64000 },
-    metrics: { balance: { key: "balance", ...metric, change: "value" } },
-    topics: [definition],
-  });
   const plan = {
     version: "a".repeat(64),
     entry: {
-      id: definition.id,
-      title: definition.name,
-      text: definition.description,
+      id: "finance",
+      title: "报告",
+      text: "按方案逐节分析。",
       enabled: true,
       batch_query_enabled: true,
       metric_codes: ["P"],
@@ -87,7 +69,7 @@ function fixture(
     status: "succeeded",
     run_ref: "run:finance",
     org_codes: ["A", "B"],
-    org_names: [options.bounded ? "甲行".repeat(3000) : "甲行", "乙行"],
+    org_names: [options.bounded ? "甲行".repeat(12000) : "甲行", "乙行"],
     analysis_date: "2026-07-31",
     rows: [],
     facts: [],
@@ -149,8 +131,8 @@ function fixture(
     parameters: Type.Object({}),
     execute,
   };
-  const tool = createTopicQueryTool(query, options.managed ? undefined : registry);
-  return { registry, plan, source, messages, backend, request, execute, tool };
+  const tool = createTopicQueryTool(query);
+  return { plan, source, messages, backend, request, execute, tool };
 }
 
 describe("主题报告方案执行快照", () => {
@@ -186,13 +168,13 @@ describe("主题报告方案执行快照", () => {
     });
   });
 
-  it("按方案查询同样传递本轮明确提出的归因子问", async () => {
+  it.each([true, "增长从哪里来"])("按方案查询同样传递本轮归因声明 %s", async declaration => {
     const f = fixture({layout: false});
     f.request.originalMessage = "规模有什么变化，增长从哪里来？";
     f.request.inquiryTargetContext = { version: 1 };
-    await run(f, { ...args, attribution_request: "增长从哪里来" });
+    await run(f, { ...args, attribution_request: declaration });
     expect(f.execute.mock.calls[0]?.[1]).toMatchObject({
-      target_change: { mode: "new", attribution_request: "增长从哪里来" },
+      target_change: { mode: "new", attribution_request: declaration },
     });
   });
 
@@ -361,11 +343,10 @@ describe("主题报告方案执行快照", () => {
   });
 
   it("正式方案读取布局但不扩展基础指标，并拒绝非法章节身份", () => {
-    const f = fixture({ managed: true });
+    const f = fixture();
     const plan = readKnowledgePlan(f.plan, "finance");
-    const compiled = knowledgeTopicRegistry(plan, { items: [metric] }, loadTopicRegistry());
-    expect(compiled.registry?.topics[0]?.report_layout).toEqual(layout());
-    expect(Object.values(compiled.registry!.metrics).map((item) => item.code)).toEqual(["P"]);
+    expect(plan.report_layout).toEqual(layout());
+    expect(plan.metric_codes).toEqual(["P"]);
     const invalid = structuredClone(f.plan);
     invalid.entry.report_layout!.sections[1]!.id = "balance";
     expect(() => readKnowledgePlan(invalid, "finance")).toThrow("INVALID_KNOWLEDGE_ANALYSIS_PLAN");
@@ -378,7 +359,7 @@ describe("主题报告方案执行快照", () => {
     const snapshot = result.details.topic_execution.report_plan!;
     expect(snapshot).toEqual({
       id: "finance",
-      version: "registry-v1",
+      version: f.plan.version,
       text: "按方案逐节分析。",
       report_layout: layout(),
       org_codes: ["A", "B"],
@@ -387,14 +368,14 @@ describe("主题报告方案执行快照", () => {
     expect(body.topic_execution.report_delivery).toContain("analysis_answer.report");
     expect(body.topic_execution.report_delivery).toContain("section_id");
     if (bounded) expect(body.notice).toContain("模型展示超过预算");
-    f.registry.topics[0]!.report_layout!.sections[0]!.title = "后续配置";
+    f.plan.entry.report_layout!.sections[0]!.title = "后续配置";
     f.source.org_codes.push("C");
     expect(snapshot.report_layout.sections[0]?.title).toBe("规模");
     expect(snapshot.org_codes).toEqual(["A", "B"]);
   });
 
   it("管理方案保留后端条目版本，补查码不进入正式绑定请求", async () => {
-    const f = fixture({ managed: true });
+    const f = fixture();
     const result = await run(f);
     expect(result.details.topic_execution.report_plan?.version).toBe(f.plan.version);
     expect(f.backend.analysisBindMetrics.mock.calls[0]?.[0]).toEqual(["P"]);
@@ -413,6 +394,21 @@ describe("主题报告方案执行快照", () => {
       "A",
       "B",
     ]);
+    expect(f.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it("同轮复用已有主题取数时可声明归因，保留本轮实际目标和原问题", async () => {
+    const f = fixture({layout: false});
+    f.request.originalMessage = "为什么啊";
+    f.request.inquiryTargetContext = {version: 1};
+    const target = {...previous, operationId: f.request.operationId, sourceQuestion: f.request.originalMessage};
+    f.execute.mockResolvedValueOnce({content: [], details: {...f.source, inquiry_target_snapshot: target}});
+    const first = await run(f);
+    f.messages.push(message(first.details));
+    const repeated = await run(f, {...args, attribution_request: true});
+    expect(repeated.details).toMatchObject({
+      kind: "inquiry_query_reuse", inquiry_attribution_request: "为什么啊", inquiry_target_snapshot: target,
+    });
     expect(f.execute).toHaveBeenCalledTimes(1);
   });
 
@@ -454,5 +450,62 @@ describe("主题报告方案执行快照", () => {
     expect(selectedReportPlan([user(), message(first.details), message(second.details)])).toEqual(
       first.details.topic_execution.report_plan,
     );
+  });
+});
+
+describe("运行中的查询方案", () => {
+  it("同名方案按各自保存的核心指标取共同日，核心未绑定时不能缩小范围", async () => {
+    const f = fixture({layout: false});
+    const { id, title, text } = f.plan.entry;
+    const entry = { id, title, text, enabled: true, batch_query_enabled: true, metric_codes: ["P", "N"] };
+    const policy = { date_policy: "common_core_snapshot", single_org_date_policy: null,
+      core_metric_codes: ["N"], rank_metric_codes: [], compare_pairs: [] };
+    const resolveOrg = vi.fn().mockResolvedValue({status: "resolved", value: {codes: ["A", "B"], names: ["甲行", "乙行"]}});
+    const availability = vi.fn().mockResolvedValue({groups: [{dates: ["2026-07-31"]}], has_more: false});
+    Object.assign(f.backend, {resolveBusinessField: resolveOrg, dataAvailability: availability});
+    f.backend.knowledgeAnalysisPlan.mockResolvedValueOnce({version: f.plan.version, entry});
+    await run(f, {...args, date: "latest"});
+    expect(availability).not.toHaveBeenCalled();
+    expect(f.execute.mock.calls[0]?.[1]).toMatchObject({date: "latest"});
+    const other = {...entry, id: "other-id", query_policy: policy};
+    f.backend.knowledgeAnalysisPlan.mockResolvedValue({version: "b".repeat(64), entry: other});
+    const invalid = await run(f, {...args, topic_id: other.id, date: "latest"});
+    expect(invalid.details.code).toBe("TOPIC_BINDING_UNAVAILABLE");
+    expect(availability).not.toHaveBeenCalled();
+    expect(f.execute).toHaveBeenCalledTimes(1);
+    f.backend.analysisBindMetrics.mockResolvedValue({items: [metric, {...metric, code: "N", binding_ref: "signed:N"}]});
+    await run(f, {...args, topic_id: other.id, date: "latest"});
+    expect(availability.mock.calls[0]?.[0]).toMatchObject({metric_codes: ["N"], org_codes: ["A", "B"]});
+    expect(f.execute.mock.calls[1]?.[1]).toMatchObject({date: "2026-07-31"});
+  });
+
+  it("改动方案重点指标和比较组后，查询得到的展示机构和比较随之变化", async () => {
+    const f = fixture({layout: false});
+    const codes = ["P", "N"], orgs = Array.from({length: 24}, (_, index) => `org-${index}`);
+    const items = codes.map(code => ({code, name: code, unit: "元", binding_ref: `signed:${code}`}));
+    f.backend.analysisBindMetrics.mockResolvedValue({items});
+    f.execute.mockResolvedValue({content: [], details: {
+      ...f.source, org_codes: orgs, org_names: orgs, metric_descriptors: items,
+      evidence_items: items.flatMap(item => orgs.map((org, index) => {
+        const value = String(item.code === "P" ? index : orgs.length - index);
+        return {...f.source.evidence_items[0], ref: `${item.code}-${org}`, metric_code: item.code, org_code: org,
+          unit: "元", value, display: value + "元"};
+      })),
+    }});
+    for (const ranked of codes) {
+      const selectedPairs = ranked === "N" ? [["P", "N"]] : [];
+      f.backend.knowledgeAnalysisPlan.mockResolvedValue({version: f.plan.version, entry: {
+        ...f.plan.entry, metric_codes: codes, query_policy: {date_policy: "per_metric_latest",
+          core_metric_codes: [], rank_metric_codes: [ranked], compare_pairs: selectedPairs},
+      }});
+      const result = await run(f);
+      const body = JSON.parse(result.content[0].text) as {
+        profiles: {org_code: string}[]; rankings: {metric_code: string}[]; comparisons: unknown[];
+      };
+      const expectedOrgs = ranked === "P" ? orgs.slice(0, 5) : orgs.slice(-5).reverse();
+      expect(body.profiles.map(profile => profile.org_code)).toEqual(expectedOrgs);
+      expect(body.rankings.map(ranking => ranking.metric_code)).toEqual([ranked]);
+      expect(body.comparisons).toHaveLength(selectedPairs.length * 5);
+    }
   });
 });

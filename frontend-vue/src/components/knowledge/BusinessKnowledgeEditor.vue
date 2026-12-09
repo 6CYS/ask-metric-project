@@ -2,6 +2,7 @@
 import { computed, useId } from "vue"
 import { LoaderCircle, RefreshCw } from "@lucide/vue"
 
+import QueryPlanPolicyEditor from "./QueryPlanPolicyEditor.vue"
 import MetricPicker from "@/components/metrics/MetricPicker.vue"
 import BaseAlert from "@/components/ui/BaseAlert.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
@@ -63,6 +64,31 @@ const linkedNames = computed(() =>
     .map((code) => metricByCode.value.get(code)?.metric_name || code)
     .join("、"),
 )
+
+const policyMetrics = computed(() =>
+  props.modelValue.metric_codes.map((code) => ({
+    value: code,
+    label: metricByCode.value.get(code)?.metric_name || code,
+  })),
+)
+
+function updateMetrics(codes: string[]) {
+  const policy = props.modelValue.query_policy
+  if (!policy) return updateField("metric_codes", codes)
+  const removed = new Set(props.modelValue.metric_codes.filter((code) => !codes.includes(code)))
+  emit("update:modelValue", {
+    ...props.modelValue,
+    metric_codes: codes,
+    query_policy: {
+      ...policy,
+      core_metric_codes: policy.core_metric_codes.filter((code) => !removed.has(code)),
+      rank_metric_codes: policy.rank_metric_codes.filter((code) => !removed.has(code)),
+      compare_pairs: policy.compare_pairs.filter((pair) =>
+        pair.every((code) => !removed.has(code)),
+      ),
+    },
+  })
+}
 
 function updateField<K extends keyof BusinessKnowledgeForm>(
   field: K,
@@ -171,7 +197,7 @@ function updateField<K extends keyof BusinessKnowledgeForm>(
             :error="metricsError"
             :disabled="busy"
             :max-selections="isPlan ? 24 : undefined"
-            @update:model-value="updateField('metric_codes', $event)"
+            @update:model-value="updateMetrics"
             @retry="emit('loadMetrics')"
           />
         </template>
@@ -211,6 +237,14 @@ function updateField<K extends keyof BusinessKnowledgeForm>(
             : "保存后不会在当前指标的知识列表中显示。"
         }}
       </p>
+      <QueryPlanPolicyEditor
+        v-if="isPlan"
+        :model-value="modelValue.query_policy"
+        :metrics="policyMetrics"
+        :disabled="busy"
+        @load-metrics="emit('loadMetrics')"
+        @update:model-value="updateField('query_policy', $event)"
+      />
       <BaseAlert v-if="error" :id="errorId" title="保存未完成" variant="destructive">
         {{ error }}
         <BaseButton

@@ -2,5 +2,4 @@
 export interface ConfigurationVersions {
   agentRuntimeVersion: string;
   businessSkillVersion: string;
-  inquiryTopicVersion?: string;
 }

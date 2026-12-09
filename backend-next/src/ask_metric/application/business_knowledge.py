@@ -66,6 +66,40 @@ class ReportLayout(BaseModel):
         return self
 
 
+PlanDatePolicy = Literal["per_metric_latest", "common_core_snapshot"]
+PlanMetricCode = Annotated[str, Field(min_length=1, max_length=150)]
+
+
+class QueryPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    date_policy: PlanDatePolicy = "per_metric_latest"
+    single_org_date_policy: PlanDatePolicy | None = None
+    core_metric_codes: list[PlanMetricCode] = Field(default_factory=list, max_length=24)
+    rank_metric_codes: list[PlanMetricCode] = Field(default_factory=list, max_length=4)
+    compare_pairs: list[tuple[PlanMetricCode, PlanMetricCode]] = Field(
+        default_factory=list, max_length=7,
+    )
+
+    @field_validator("core_metric_codes", "rank_metric_codes")
+    @classmethod
+    def unique_codes(cls, codes: list[str]) -> list[str]:
+        if len(set(codes)) != len(codes):
+            raise ValueError("同一组选项不能重复选择指标。")
+        return codes
+
+    @field_validator("compare_pairs")
+    @classmethod
+    def unique_pairs(cls, pairs):
+        seen = set()
+        for left, right in pairs:
+            key = (left, right)
+            if left == right or key in seen:
+                raise ValueError("比较组须选择两个不同指标，相同顺序的比较组不得重复。")
+            seen.add(key)
+        return pairs
+
+
 class KnowledgeFields(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -82,6 +116,7 @@ class KnowledgeFields(BaseModel):
         default_factory=list, max_length=100,
     )
     report_layout: ReportLayout | None = None
+    query_policy: QueryPolicy | None = None
 
     @field_validator("metric_codes")
     @classmethod
@@ -126,10 +161,18 @@ class KnowledgeEntry(KnowledgeFields):
     updated_at: datetime | None = None
 
     @model_validator(mode="after")
-    def report_layout_requires_batch_plan(self):
+    def validate_plan_configuration(self):
         # 在合并后的条目校验，兼容旧表单只修改正文或布局而省略批量取数字段。
         if self.report_layout is not None and not self.batch_query_enabled:
             raise ValueError("报告布局仅适用于已开启批量取数的方案。")
+        policy = self.query_policy
+        if policy is not None:
+            if not self.batch_query_enabled:
+                raise ValueError("查询规则仅适用于已开启批量取数的方案。")
+            referenced = set(policy.core_metric_codes) | set(policy.rank_metric_codes)
+            referenced.update(code for pair in policy.compare_pairs for code in pair)
+            if referenced.difference(self.metric_codes):
+                raise ValueError("查询规则所选指标必须包含在本方案的查询指标中。")
         return self
 
     @model_serializer(mode="wrap")
@@ -137,6 +180,8 @@ class KnowledgeEntry(KnowledgeFields):
         data = handler(self)
         if self.report_layout is None:
             data.pop("report_layout", None)
+        if self.query_policy is None:
+            data.pop("query_policy", None)
         return data
 
 
@@ -314,7 +359,7 @@ class BusinessKnowledgeStore:
             except ValidationError as error:
                 raise ApplicationError(
                     "BUSINESS_KNOWLEDGE_PLAN_INVALID",
-                    "报告布局仅适用于已开启批量取数且关联 1 至 24 个正式指标的方案。",
+                    str(error.errors()[0].get("ctx", {}).get("error", "查询方案配置无效。")),
                     status_code=422,
                 ) from error
             entries.append(item)
@@ -333,7 +378,7 @@ class BusinessKnowledgeStore:
             except ValidationError as error:
                 raise ApplicationError(
                     "BUSINESS_KNOWLEDGE_PLAN_INVALID",
-                    "批量取数须关联 1 至 24 个正式指标；关闭批量取数前须清除报告布局。",
+                    str(error.errors()[0].get("ctx", {}).get("error", "查询方案配置无效。")),
                     status_code=422,
                 ) from error
             entries[index] = item

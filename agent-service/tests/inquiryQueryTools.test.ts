@@ -18,7 +18,7 @@ import { createInquiryKnowledgeTool } from "../src/inquiry/knowledgeTool.js";
 import type { FieldResolution } from "../src/business-context/types.js";
 import { createInquiryQueryTools, type InquiryEvidence } from "../src/inquiry/queryTools.js";
 import { createTopicQueryTool } from "../src/inquiry/topics/tool.js";
-import { loadTopicRegistry } from "../src/inquiry/topics/registry.js";
+import { testLoanPlan, testPlanMetrics } from "./topicPlanFixture.js";
 import { inquiryPayload, inquiryResponse, inquiryToolAdmission } from "../src/inquiry/runtime.js";
 import { CONVERSATION_REPLY } from "../src/tools/turnContract.js";
 import { projectInquiryMessages } from "../src/inquiry/view.js";
@@ -2016,13 +2016,10 @@ describe("普通追问的执行目标绑定", () => {
     const f = fixture();
     f.request.inquiryTargetContext = { version: 1 };
     if (timeContract) f.request.inquiryTargetContext.time_contract = timeContract;
-    const registry = loadTopicRegistry();
-    const definition = registry.topics[0]!;
-    const items = Object.values(registry.metrics).map((metric) => ({
-      ...metric,
-      binding_ref: `signed:${metric.code}`,
-    }));
+    const entry = testLoanPlan();
+    const items = testPlanMetrics;
     Object.assign(f.backend, {
+      knowledgeAnalysisPlan: async () => ({ version: "a".repeat(64), entry }),
       analysisBindMetrics: vi
         .fn<BackendClient["analysisBindMetrics"]>()
         .mockResolvedValue({ items, missing_codes: [] }),
@@ -2041,10 +2038,10 @@ describe("普通追问的执行目标绑定", () => {
         ),
     );
     const queryTool = createInquiryQueryTools().find((tool) => tool.name === "metric_query")!;
-    const topic = createTopicQueryTool(queryTool, registry);
+    const topic = createTopicQueryTool(queryTool);
     const calendar = { start: "2026-01-01", end: "2026-10-31" };
     const args = {
-      topic_id: definition.id,
+      topic_id: entry.id,
       scope: "named",
       org_names: ["3200"],
       date: "今年以来",
@@ -2081,26 +2078,10 @@ describe("普通追问的执行目标绑定", () => {
     "贷款质量方案以实际机构范围选择统计日：$scope $orgs $date $selection",
     async ({ scope, orgs, date, selection, common, legacy, noCommonDay }) => {
       const f = fixture();
-      const registry = loadTopicRegistry();
-      const topic = registry.topics.find((item) => item.id === "loan_quality")!;
-      const items = topic.metric_keys
-        .map((key) => registry.metrics[key]!)
-        .map((item) => ({
-          ...item,
-          binding_ref: `signed:${item.code}`,
-        }));
+      const entry = testLoanPlan();
+      const items = testPlanMetrics;
       Object.assign(f.backend, {
-        knowledgeAnalysisPlan: async () => ({
-          version: "a".repeat(64),
-          entry: {
-            id: topic.id,
-            title: topic.name,
-            text: topic.description,
-            enabled: true,
-            batch_query_enabled: true,
-            metric_codes: items.map((item) => item.code),
-          },
-        }),
+        knowledgeAnalysisPlan: async () => ({ version: "a".repeat(64), entry }),
         analysisBindMetrics: async () => ({ items, missing_codes: [] }),
       });
       f.backend.dataAvailability.mockImplementation(async (spec) => ({
@@ -2142,14 +2123,13 @@ describe("普通追问的执行目标绑定", () => {
       f.backend.analysisExecute.mockResolvedValue(
         evidence({ metric_descriptors: items, evidence_items: [] }),
       );
-      f.request.inquiryTopics = registry;
       if (!legacy) f.request.inquiryTargetContext = {version: 1, time_contract: 3};
       f.request.originalMessage = `${orgs.join("和") || "各家银行"}${date === "latest" ? "近期" : date}贷款质量`;
       const queryTool = createInquiryQueryTools().find((tool) => tool.name === "metric_query")!;
       const result = (await runTool(
         createTopicQueryTool(queryTool),
         {
-          topic_id: topic.id,
+          topic_id: entry.id,
           scope,
           org_names: orgs,
           date,

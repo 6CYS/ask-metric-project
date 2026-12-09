@@ -14,7 +14,6 @@ from ask_metric.infrastructure.semantic.configuration import (
 )
 
 TOPICS_RESOURCE = "business-topics"
-INQUIRY_TOPICS_RESOURCE = "inquiry-topics"
 SEMANTIC_RESOURCE = "semantic-runtime"
 
 
@@ -35,11 +34,6 @@ def import_runtime_configuration(
         validate_business_topics(document)
     elif key == SEMANTIC_RESOURCE:
         SemanticConfig.model_validate(document)
-    elif key == INQUIRY_TOPICS_RESOURCE:
-        # 完整的引用、布局及执行预算校验复用 Agent 的 validateTopicRegistry；
-        # 导入材料应先通过该校验，运行读取仍再次执行同一校验。
-        if not isinstance(document, dict) or not isinstance(document.get("topics"), list):
-            raise ValueError("Agent 主题导入格式无效")
     else:
         raise ValueError("不支持的业务配置资源")
     return repository.initialize(key, key, content, actor=actor)

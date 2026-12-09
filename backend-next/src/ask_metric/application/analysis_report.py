@@ -1551,7 +1551,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             inquiries = [s for s in current if s.get("execution_mode") == "inquiry"]
             history = [s for s in sources if s["run_ref"] in context_refs and s.get("execution_mode") == "inquiry"]
             for ref in dict.fromkeys(request.attribution_refs):
-                evidence = report_lineage_evidence(semantics, inquiries, ref, service.filter_registry,
+                evidence = report_lineage_evidence(semantics, inquiries, ref,
                                                    reference_sources=history, presentations=presentations,
                                                    include_same_scope_children=True)
                 if evidence:
@@ -2141,7 +2141,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         lineage = build_report_lineage(
             semantics, [source for source in inquiries if reuse_view or
                         source["run_ref"] not in context_refs],
-            request.lineage_ref, service.filter_registry,
+            request.lineage_ref,
             reference_sources=[source for source in inquiries if source["run_ref"] in context_refs
                                and not reuse_view], presentations=presentations,
         )

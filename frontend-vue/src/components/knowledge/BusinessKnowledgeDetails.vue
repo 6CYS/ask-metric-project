@@ -4,6 +4,7 @@ import { RouterLink } from "vue-router"
 import BaseBadge from "@/components/ui/BaseBadge.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseModal from "@/components/ui/BaseModal.vue"
+import { copyQueryPolicy, queryDateLabels } from "@/lib/businessKnowledge"
 import type { BusinessKnowledgeItem, MetricItem } from "@/types/api"
 
 const props = withDefaults(
@@ -19,6 +20,8 @@ const isPlan = computed(() => props.item?.batch_query_enabled === true)
 const metricByCode = computed(
   () => new Map(props.metrics.map((metric) => [metric.metric_code, metric])),
 )
+const policy = computed(() => props.item?.query_policy ?? copyQueryPolicy())
+const metricName = (code: string) => metricByCode.value.get(code)?.metric_name || code
 </script>
 
 <template>
@@ -41,6 +44,41 @@ const metricByCode = computed(
         <BaseBadge :variant="item.enabled ? 'success' : 'secondary'">{{
           item.enabled ? "已启用" : "已停用"
         }}</BaseBadge>
+      </div>
+      <div v-if="isPlan" class="space-y-2">
+        <h4 class="text-sm font-medium">取数与比较规则</h4>
+        <dl
+          class="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 break-words text-sm leading-6"
+        >
+          <dt class="text-muted-foreground">方案默认日期</dt>
+          <dd>{{ queryDateLabels[policy.date_policy] }}</dd>
+          <dt class="text-muted-foreground">只查一家机构时</dt>
+          <dd>
+            {{
+              policy.single_org_date_policy
+                ? queryDateLabels[policy.single_org_date_policy]
+                : "沿用方案默认日期"
+            }}
+          </dd>
+          <dt class="text-muted-foreground">核心指标</dt>
+          <dd>{{ policy.core_metric_codes.map(metricName).join("、") || "全部查询指标" }}</dd>
+          <dt class="text-muted-foreground">重点指标</dt>
+          <dd>
+            {{ policy.rank_metric_codes.map(metricName).join("、") || "查询指标中的前 4 项" }}
+          </dd>
+          <dt class="text-muted-foreground">成对比较指标</dt>
+          <dd>
+            <ul v-if="policy.compare_pairs.length">
+              <li
+                v-for="[left, right] in policy.compare_pairs"
+                :key="JSON.stringify([left, right])"
+              >
+                {{ metricName(left) }} 与 {{ metricName(right) }}
+              </li>
+            </ul>
+            <template v-else>未设置</template>
+          </dd>
+        </dl>
       </div>
       <div v-if="isPlan && item.report_layout" class="space-y-2">
         <h4 class="text-sm font-medium">报告输出结构</h4>

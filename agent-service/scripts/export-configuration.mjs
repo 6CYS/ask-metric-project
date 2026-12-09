@@ -6,7 +6,6 @@ import { loadRuntimeConfig } from "../dist/nacosConfig.js";
 import { loadBusinessSkills } from "../dist/businessSkills.js";
 import { BusinessSkillStore } from "../dist/businessSkillStore.js";
 import { agentRuntimeImportDocument } from "../dist/databaseAgentRuntime.js";
-import { validateTopicRegistry } from "../dist/inquiry/topics/registry.js";
 
 try {
   const { values } = parseArgs({
@@ -39,9 +38,6 @@ try {
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
-  const topics = validateTopicRegistry(
-    JSON.parse(await readFile(join(root, "config/inquiry-topics.json"), "utf8")),
-  );
   const document = {
     runtime: agentRuntimeImportDocument(config),
     skills: skills.map((skill) => ({
@@ -51,7 +47,6 @@ try {
       disable_model_invocation: skill.disableModelInvocation ?? false,
     })),
     overrides,
-    topics,
   };
   await writeFile(resolve(values.output), JSON.stringify(document, null, 2) + "\n", {
     flag: "wx",

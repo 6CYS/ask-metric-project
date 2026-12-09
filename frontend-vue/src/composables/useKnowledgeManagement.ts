@@ -7,7 +7,11 @@ import {
   setBusinessKnowledgeEnabled,
   updateBusinessKnowledge,
 } from "@/lib/api"
-import { knowledgePayload, type BusinessKnowledgeForm } from "@/lib/businessKnowledge"
+import {
+  copyQueryPolicy,
+  knowledgePayload,
+  type BusinessKnowledgeForm,
+} from "@/lib/businessKnowledge"
 import type {
   BusinessKnowledgeItem,
   BusinessKnowledgeList,
@@ -102,6 +106,9 @@ export function useKnowledgeManagement(api: KnowledgeApi = defaultApi) {
           text: item.text,
           enabled: item.enabled,
           metric_codes: [...(item.metric_codes ?? [])],
+          ...(item.batch_query_enabled && item.query_policy
+            ? { query_policy: copyQueryPolicy(item.query_policy) }
+            : {}),
           ...(item.batch_query_enabled !== undefined
             ? { batch_query_enabled: item.batch_query_enabled }
             : {}),

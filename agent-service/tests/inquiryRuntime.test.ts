@@ -4,7 +4,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { BackendApiError, BackendClient } from "../src/backendClient.js";
 import { createInquiryQueryTools } from "../src/inquiry/queryTools.js";
 import { createTopicQueryTool } from "../src/inquiry/topics/tool.js";
-import { loadTopicRegistry } from "../src/inquiry/topics/registry.js";
+import { testLoanPlan, testPlanMetrics } from "./topicPlanFixture.js";
 import {
   inquiryAnswerAttempts,
   inquiryBudgetExhausted,
@@ -1499,25 +1499,21 @@ describe("连续无进展的原生工具批次", () => {
   });
 
   it("主题真实绑定失败只限制已重复的实际请求，允许日期换算和其他主题重验", async () => {
-    const registry = loadTopicRegistry(),
-      [firstTopic, secondTopic] = registry.topics;
-    const query = createInquiryQueryTools().find((tool) => tool.name === "metric_query");
-    if (!firstTopic || !secondTopic || !query) throw new Error("缺少主题或工具");
+    const firstTopic = testLoanPlan(), secondTopic = testLoanPlan("second-plan");
+    const query = createInquiryQueryTools().find((tool) => tool.name === "metric_query")!;
     const backend = new BackendClient("https://backend.test.invalid", "test-token", 100);
     const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("禁止实际网络访问"));
-    const binding = vi.spyOn(backend, "analysisBindMetrics").mockImplementation((codes) =>
-      Promise.resolve({
-        items: Object.values(registry.metrics)
-          .filter((metric) => codes.includes(metric.code))
-          .map((metric) => ({ ...metric, binding_ref: "duplicate-binding" })),
-        missing_codes: [],
-      }),
-    );
+    vi.spyOn(backend, "knowledgeAnalysisPlan").mockResolvedValue({
+      version: "a".repeat(64), entry: { ...firstTopic, query_policy: null },
+    });
+    const binding = vi.spyOn(backend, "analysisBindMetrics").mockResolvedValue({
+      items: testPlanMetrics.map(metric => ({ ...metric, binding_ref: "duplicate-binding" })), missing_codes: [],
+    });
     const messages: AgentMessage[] = [];
     const request = testRequestContext(backend, new MemoryCommandBridge(), {
       turnMessages: () => Promise.resolve(messages),
     });
-    const topic = createTopicQueryTool(query, registry);
+    const topic = createTopicQueryTool(query);
     const args = { topic_id: firstTopic.id, scope: "named", org_names: ["org-1"], date: "这半年" };
     try {
       for (const id of ["first", "second"]) {

@@ -360,10 +360,6 @@ export class BackendClient {
     return this.request(`/api/v1/business-skills/runtime${versionId ? `/${encodeURIComponent(versionId)}` : ""}`);
   }
 
-  inquiryTopicSnapshot(versionId?: string): Promise<unknown> {
-    return this.request(`/api/v1/runtime-config/inquiry-topics${versionId ? `/${encodeURIComponent(versionId)}` : ""}`);
-  }
-
   agentRuntimeSnapshot(versionId?: string, options?: CallOptions): Promise<unknown> {
     return this.request(`/api/v1/runtime-config/agent-runtime${versionId ? `/${encodeURIComponent(versionId)}` : ""}`, {}, options);
   }

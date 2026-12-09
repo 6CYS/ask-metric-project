@@ -24,7 +24,6 @@ MANAGED_RESOURCES = (
     "analysis-semantics",
     "business-topics",
     "semantic-runtime",
-    "inquiry-topics",
 )
 MODEL_RESOURCES = {"backend-models", "agent-runtime"}
 

@@ -504,7 +504,26 @@
         "ORG_INCMTAX_FEE_AMT_CMP_SAMEPRD"
       ],
       "id": "profitability",
-      "updated_at": null
+      "updated_at": null,
+      "query_policy": {
+        "date_policy": "common_core_snapshot",
+        "core_metric_codes": [
+          "ORG_NETPRFT_AMT",
+          "ORG_PRFT_TOTAMT"
+        ],
+        "rank_metric_codes": [
+          "ORG_NETPRFT_AMT",
+          "ORG_PRFT_TOTAMT",
+          "ORG_NETPRFT_AMT_CMP_SAMEPRD",
+          "ORG_PRFT_TOTAMT_CMP_SAMEPRD"
+        ],
+        "compare_pairs": [
+          [
+            "ORG_OPRTG_INCM_AMT_CMP_SAMEPRD",
+            "ORG_BUSI_MGMTFEE_AMT_CMP_SAMEPRD"
+          ]
+        ]
+      }
     },
     {
       "topic": null,
@@ -527,7 +546,20 @@
         "ORG_PRVSN_CVR_RT_CMP_SAMEPRD"
       ],
       "id": "loan_quality",
-      "updated_at": null
+      "updated_at": null,
+      "query_policy": {
+        "date_policy": "common_core_snapshot",
+        "core_metric_codes": [
+          "ORG_VRS_LOAN_BAL",
+          "ORG_BAD_LOAN_BAL"
+        ],
+        "rank_metric_codes": [
+          "ORG_VRS_LOAN_BAL",
+          "ORG_BAD_LOAN_BAL"
+        ],
+        "compare_pairs": [],
+        "single_org_date_policy": "per_metric_latest"
+      }
     },
     {
       "topic": null,
@@ -560,7 +592,24 @@
         "ORG_CRDT_IMPRMT_RPTLOSS_AMT_CMP_SAMEPRD"
       ],
       "id": "operations",
-      "updated_at": "2026-11-06T00:43:18.757876Z"
+      "updated_at": "2026-11-06T00:43:18.757876Z",
+      "query_policy": {
+        "date_policy": "per_metric_latest",
+        "core_metric_codes": [
+          "ORG_NETPRFT_AMT",
+          "ORG_OPRTG_INCM_AMT"
+        ],
+        "rank_metric_codes": [
+          "ORG_NETPRFT_AMT",
+          "ORG_OPRTG_INCM_AMT"
+        ],
+        "compare_pairs": [
+          [
+            "ORG_OPRTG_INCM_AMT_CMP_SAMEPRD",
+            "ORG_BUSI_MGMTFEE_AMT_CMP_SAMEPRD"
+          ]
+        ]
+      }
     },
     {
       "topic": null,
@@ -584,7 +633,34 @@
         "ORG_CORP_DEPT_BAL_CMPRLATMO"
       ],
       "id": "deposit",
-      "updated_at": null
+      "updated_at": null,
+      "query_policy": {
+        "date_policy": "common_core_snapshot",
+        "core_metric_codes": [
+          "ORG_VRS_DEPT_BAL",
+          "ORG_PSON_DEPT_BAL",
+          "ORG_CORP_DEPT_BAL"
+        ],
+        "rank_metric_codes": [
+          "ORG_VRS_DEPT_BAL",
+          "ORG_PSON_DEPT_BAL",
+          "ORG_CORP_DEPT_BAL"
+        ],
+        "compare_pairs": [
+          [
+            "ORG_PSON_DEPT_BAL",
+            "ORG_CORP_DEPT_BAL"
+          ],
+          [
+            "ORG_PSON_DEPT_BAL_CMP_SAMEPRD",
+            "ORG_CORP_DEPT_BAL_CMP_SAMEPRD"
+          ],
+          [
+            "ORG_PSON_DEPT_BAL_CMPRLATMO",
+            "ORG_CORP_DEPT_BAL_CMPRLATMO"
+          ]
+        ]
+      }
     },
     {
       "topic": null,
@@ -609,7 +685,24 @@
         "ORG_AST_IMPRMT_RPTLOSS_AMT_CMP_SAMEPRD"
       ],
       "id": "expense_control",
-      "updated_at": null
+      "updated_at": null,
+      "query_policy": {
+        "date_policy": "common_core_snapshot",
+        "core_metric_codes": [
+          "ORG_OPRTG_INCM_AMT",
+          "ORG_BUSI_MGMTFEE_AMT"
+        ],
+        "rank_metric_codes": [
+          "ORG_OPRTG_INCM_AMT",
+          "ORG_BUSI_MGMTFEE_AMT"
+        ],
+        "compare_pairs": [
+          [
+            "ORG_OPRTG_INCM_AMT_CMP_SAMEPRD",
+            "ORG_BUSI_MGMTFEE_AMT_CMP_SAMEPRD"
+          ]
+        ]
+      }
     },
     {
       "topic": null,
@@ -718,7 +811,18 @@
         ]
       },
       "id": "48c750ca-823e-4024-803f-61bf2df97c64",
-      "updated_at": "2026-11-06T00:43:08.428396Z"
+      "updated_at": "2026-11-06T00:43:08.428396Z",
+      "query_policy": {
+        "date_policy": "per_metric_latest",
+        "core_metric_codes": [],
+        "rank_metric_codes": [],
+        "compare_pairs": [
+          [
+            "ORG_OPRTG_INCM_AMT_CMP_SAMEPRD",
+            "ORG_BUSI_MGMTFEE_AMT_CMP_SAMEPRD"
+          ]
+        ]
+      }
     },
     {
       "topic": null,

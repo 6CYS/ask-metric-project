@@ -194,15 +194,13 @@ def test_empty_topic_snapshot_is_not_reloaded_during_scoped_construction(scoped_
 
 
 @pytest.mark.parametrize("basis", ["较同期", "较上季"])
-def test_single_difference_filter_uses_its_unique_catalog_base_in_query_and_details(
+def test_single_difference_filter_uses_its_own_catalog_unit_in_query_and_details(
     scoped_service, basis,
 ):
     service, actor, engine, _config, _topics = scoped_service
-    with engine.begin() as connection:
-        connection.exec_driver_sql("ALTER TABLE metric_terms DROP COLUMN unit")
     base = {"metric_code": "formal-base", "metric_name": "营业利润金额当日数",
             "source_metric_code": "profit-source", "base_name": "营业利润金额",
-            "value_basis": "当日数"}
+            "value_basis": "当日数", "unit": "元"}
     delta = {**base, "metric_code": "formal-diff", "metric_name": f"营业利润金额{basis}",
              "value_basis": basis}
     with engine.begin() as connection:
@@ -214,36 +212,23 @@ def test_single_difference_filter_uses_its_unique_catalog_base_in_query_and_deta
     only_delta = service.semantics(actor, metric_codes={"formal-diff"})
     descriptor = only_delta.resolve(ref)
     assert "unrelated" not in only_delta.items
-    old = {key: value for key, value in previous.items()
-           if key not in {"source_amount_base_code", "metadata_version"}}
-    old["metadata_version"] = full._metadata_version(old)
-    old_ref = full.binding(old, "历史")
-    assert only_delta.refresh_snapshot_descriptor({**old, "binding_ref": old_ref})[
-        "metadata_version"
-    ] == old["metadata_version"]
     criterion = FilterCriterion(metric_ref=ref, operator="lt", value="0", unit="元")
     step = AnalysisStep(id="s", method="filter", metric_refs=[ref], criteria=[criterion],
                         answers=["q"], rationale="按同日已报告的差额判断减少")
-    registration = {"key": "base", "code": "formal-base", "name": base["metric_name"],
-                    "unit": "元", "change": "value"}
-    service.filter_registry = lambda: {"metrics": {"base": registration}}
-    context = {"bindings": {ref: descriptor}, "semantics": only_delta, "state": {}}
-    units = service._filter_units(step, context)
-    assert units == {ref: "元"}
-    confirmed = {**descriptor, "source_unit": units[ref]}
-    assert source_threshold(criterion, confirmed) == 0
-    assert source_threshold(criterion.model_copy(update={"unit": "%"}), confirmed) is None
+    assert descriptor["unit"] == "元"
+    assert source_threshold(criterion, descriptor) == 0
+    assert source_threshold(criterion.model_copy(update={"unit": "%"}), descriptor) is None
     day = "2026-07-31"
     facts = [{"date": day, "org_code": code, "org_name": code, "metric_code": "formal-diff",
               "binding_ref": ref, "role": "current", "fact_id": code, "type": "fact",
               "ref": code, "value": value, "display": value,
-              "value_policy": "source_raw_v1", "unit": None}
+              "unit": "元"}
              for code, value in [("A", "-100.01"), ("B", "0"), ("C", "20")]]
     result = {"facts": facts, "gaps": [], "observations": []}
     orgs = ["A", "B", "C"]
     filter_organizations(step, {"bindings": {ref: descriptor}, "org_codes": orgs,
                                 "org_names": {code: code for code in orgs}},
-                         result, {ref: {day}}, units)
+                         result, {ref: {day}})
     observation, = result["observations"]
     assert observation["matched_org_codes"] == ["A"]
     paragraphs, rows = filter_narrative({
@@ -253,22 +238,11 @@ def test_single_difference_filter_uses_its_unique_catalog_base_in_query_and_deta
     assert [(row["org_name"], row["metric_value"]) for row in rows] == [("A", "-100.01")]
     assert "| A | -100.01元 |" in paragraphs[-1]["text"]
 
-    # 缺少基础单位、差额自身的单位冲突或重复登记，均不能通过继承变成元。
-    bad_delta = {"key": "delta", "code": "formal-diff", "name": delta["metric_name"],
-                 "change": "yoy_amount", "unit": "%"}
-    for rows in ({}, {"base": registration, "delta": bad_delta},
-                 {"base": registration, "copy": {**registration, "key": "copy"}}):
-        service.filter_registry = lambda rows=rows: {"metrics": rows}
-        assert service._filter_units(step, {**context, "state": {}}) == {}
-    service.filter_registry = lambda: {"metrics": {"base": registration}}
-
+    # 基础指标仍以元计，单独清空差额的单位后，应重新绑定且停止金额筛选。
     with engine.begin() as connection:
-        connection.execute(insert(MetricTerm), [{**base, "metric_code": "same-source-base"}])
-    ambiguous = service.semantics(actor, metric_codes={"formal-diff"})
+        connection.execute(update(MetricTerm).where(MetricTerm.metric_code == "formal-diff").values(unit=None))
+    refreshed = service.semantics(actor, metric_codes={"formal-diff"})
     with pytest.raises(ApplicationError) as caught:
-        ambiguous.resolve(ref)
+        refreshed.resolve(ref)
     assert caught.value.code == "ANALYSIS_METADATA_CHANGED"
-    current = ambiguous.descriptor("formal-diff")
-    assert current == service.semantics(actor).descriptor("formal-diff")
-    assert service._filter_units(step, {"bindings": {ref: current}, "semantics": ambiguous,
-                                        "state": {}}) == {}
+    assert source_threshold(criterion, refreshed.descriptor("formal-diff")) is None

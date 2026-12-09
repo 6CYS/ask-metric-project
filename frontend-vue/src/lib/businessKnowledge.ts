@@ -1,7 +1,24 @@
-import type { BusinessKnowledgePayload } from "@/types/api"
+import type { BusinessKnowledgePayload, QueryPlanDatePolicy, QueryPlanPolicy } from "@/types/api"
 
 export type BusinessKnowledgeForm = Omit<BusinessKnowledgePayload, "revision" | "metric_codes"> & {
   metric_codes: string[]
+}
+
+export const queryDateLabels: Record<QueryPlanDatePolicy, string> = {
+  per_metric_latest: "各指标分别取最新日期",
+  common_core_snapshot: "按核心指标取最近共同日期",
+}
+
+export const MAX_COMPARISON_PAIRS = 7
+
+export function copyQueryPolicy(policy?: QueryPlanPolicy | null): QueryPlanPolicy {
+  return {
+    date_policy: policy?.date_policy ?? "per_metric_latest",
+    single_org_date_policy: policy?.single_org_date_policy ?? null,
+    core_metric_codes: [...(policy?.core_metric_codes ?? [])],
+    rank_metric_codes: [...(policy?.rank_metric_codes ?? [])],
+    compare_pairs: policy?.compare_pairs.map(([left, right]) => [left, right]) ?? [],
+  }
 }
 
 export function knowledgePayload(
@@ -17,10 +34,23 @@ export function knowledgePayload(
   const isPlan = form.batch_query_enabled === true
   const title = text(form.title, isPlan ? "方案名称" : "标题", 200)
   const content = text(form.text, isPlan ? "适用场景与查询说明" : "知识内容", 8000)
-  if (!revision) throw new Error(isPlan ? "请先重新读取查询方案，再保存。" : "请先重新读取业务知识，再保存。")
+  if (!revision)
+    throw new Error(isPlan ? "请先重新读取查询方案，再保存。" : "请先重新读取业务知识，再保存。")
   const codes = [...new Set((form.metric_codes ?? []).map((code) => code.trim()).filter(Boolean))]
   if (isPlan && (codes.length < 1 || codes.length > 24))
     throw new Error("查询方案须关联 1 至 24 个指标。")
+  const policy = isPlan ? form.query_policy : null
+  if (policy) {
+    if (policy.compare_pairs.length > MAX_COMPARISON_PAIRS)
+      throw new Error(`每个方案最多添加 ${MAX_COMPARISON_PAIRS} 组比较指标。`)
+    const groups = new Set<string>()
+    for (const [left, right] of policy.compare_pairs) {
+      if (!left || !right || left === right) throw new Error("每个比较组须选择两个不同的查询指标。")
+      const group = JSON.stringify([left, right])
+      if (groups.has(group)) throw new Error("相同顺序的比较组只需配置一次。")
+      groups.add(group)
+    }
+  }
   return {
     title,
     text: content,
@@ -30,5 +60,6 @@ export function knowledgePayload(
       ? { batch_query_enabled: form.batch_query_enabled }
       : {}),
     metric_codes: codes,
+    ...(policy ? { query_policy: policy } : {}),
   }
 }

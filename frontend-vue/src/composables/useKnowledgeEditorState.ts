@@ -23,6 +23,7 @@ export function useKnowledgeEditorState(
       props.modelValue.enabled,
       props.modelValue.batch_query_enabled === true,
       props.modelValue.metric_codes,
+      props.modelValue.query_policy,
     ])
   let baseline = ""
 

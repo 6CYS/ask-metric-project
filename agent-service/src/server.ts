@@ -19,7 +19,6 @@ import { EvaluationStore } from "./evaluation/store.js";
 import { EvaluationService } from "./evaluation/service.js";
 import { BusinessSkillStore } from "./businessSkillStore.js";
 import { databaseBusinessSkillSnapshot } from "./databaseBusinessSkills.js";
-import { databaseInquiryTopicSnapshot } from "./databaseInquiryTopics.js";
 import { databaseAgentRuntimeSnapshot, materializeAgentRuntime } from "./databaseAgentRuntime.js";
 import { BackendApiError, BackendClient } from "./backendClient.js";
 import { startDiagnosticCleanup } from "./diagnosticCleanup.js";
@@ -56,10 +55,9 @@ async function main(): Promise<void> {
     config,
     (authorize, runtime = config) => createAskMetricModels(runtime, authorize),
     store,
-    [...createAskMetricTools({ topicsEnabled: databaseSkills || (config.topicQueryEnabled ?? false),
-      databaseConfiguration: databaseSkills }), createBusinessSkillReadTool(skills)],
+    [...createAskMetricTools({ topicsEnabled: databaseSkills || (config.topicQueryEnabled ?? false) }), createBusinessSkillReadTool(skills)],
     databaseSkills ? { getSkillSnapshot: databaseBusinessSkillSnapshot,
-      getTopicSnapshot: databaseInquiryTopicSnapshot, getRuntimeSnapshot: databaseAgentRuntimeSnapshot }
+      getRuntimeSnapshot: databaseAgentRuntimeSnapshot }
       : { getSkills: () => {
         if (!skillStore) throw new BackendApiError(503, "业务 Skill 配置不可用，请联系管理员修复", "SKILL_CONFIG_UNAVAILABLE");
         return skillStore.snapshot();
@@ -81,10 +79,8 @@ async function main(): Promise<void> {
       configuration: async (token) => {
         const backend = new BackendClient(config.backendBaseUrl, token, config.backendTimeoutMs);
         const [runtime, skills] = await Promise.all([databaseAgentRuntimeSnapshot(backend), databaseBusinessSkillSnapshot(backend)]);
-        const topic = runtime.document.topicQueryEnabled ? await databaseInquiryTopicSnapshot(backend) : undefined;
         return { config: materializeAgentRuntime(config, runtime.document), versions: {
           agentRuntimeVersion: runtime.version_id, businessSkillVersion: skills.version_id,
-          ...(topic ? { inquiryTopicVersion: topic.version_id } : {}),
         } };
       },
     } : {});

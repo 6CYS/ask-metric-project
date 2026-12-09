@@ -95,8 +95,6 @@ export interface AskMetricRequestContext {
   businessSkills?: readonly Skill[];
   businessSkillVersion?: string;
   businessSkillUnavailable?: boolean;
-  inquiryTopics?: import("./inquiry/topics/registry.js").TopicRegistry;
-  inquiryTopicVersion?: string;
   /** 当前请求的有权机构清单；临时失败不缓存，本轮降级为原文名称解析。 */
   orgCatalog?: Promise<import("./business-context/orgCatalog.js").OrgCatalog>;
   /** 仅本轮复用权限检查，下一轮必须重新校验，不能成为会话授权票。 */

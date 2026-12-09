@@ -528,6 +528,16 @@ export interface QueryReadiness {
   total: number
 }
 
+export type QueryPlanDatePolicy = "per_metric_latest" | "common_core_snapshot"
+
+export type QueryPlanPolicy = {
+  date_policy: QueryPlanDatePolicy
+  single_org_date_policy?: QueryPlanDatePolicy | null
+  core_metric_codes: string[]
+  rank_metric_codes: string[]
+  compare_pairs: [string, string][]
+}
+
 export type BusinessKnowledgePayload = {
   title: string
   text: string
@@ -535,6 +545,7 @@ export type BusinessKnowledgePayload = {
   revision: string
   metric_codes?: string[]
   batch_query_enabled?: boolean
+  query_policy?: QueryPlanPolicy | null
 }
 
 export type BusinessKnowledgeItem = Omit<BusinessKnowledgePayload, "revision"> & {

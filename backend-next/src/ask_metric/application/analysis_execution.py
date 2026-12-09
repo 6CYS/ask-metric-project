@@ -5,7 +5,7 @@ import json
 import time
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Callable, Collection
+from collections.abc import Collection
 from copy import deepcopy
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation, localcontext
@@ -19,11 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.exc import TimeoutError as DatabaseTimeout
 
-from ask_metric.application.analysis_filter import (
-    confirmed_yuan_codes,
-    file_filter_registry,
-    filter_organizations,
-)
+from ask_metric.application.analysis_filter import filter_organizations
 from ask_metric.application.catalog_references import explicit_catalog_references
 from ask_metric.application.commands import ExecuteQueryCommand, SubmitQuestionCommand
 from ask_metric.application.data_availability import (
@@ -188,7 +184,6 @@ class GeneralAnalysisService:
         extensions_document: dict | None = None,
         extensions_unavailable: bool = False,
         topics_document: dict | None = None,
-        filter_registry: Callable[[], dict] = file_filter_registry,
         fact_percent_rule: tuple[str, str] | None = None,
     ):
         self.tasks, self.execution, self.calculation, self.secret = (
@@ -201,7 +196,6 @@ class GeneralAnalysisService:
         self.extensions_document = extensions_document
         self.extensions_unavailable = extensions_unavailable
         self.topics_document = topics_document
-        self.filter_registry = filter_registry
         self.fact_percent_rule = fact_percent_rule
 
     def semantics(self, actor, *, metric_codes: Collection[str] | None = None):
@@ -1311,8 +1305,7 @@ class GeneralAnalysisService:
             if context["state"].get("scope_gap") or missing_binding:
                 result["gaps"].append("机构范围或筛选指标尚未完整确认，无法确定符合条件的机构数。")
             else:
-                filter_organizations(step, context, result, verified_filter_dates,
-                                     self._filter_units(step, context))
+                filter_organizations(step, context, result, verified_filter_dates)
         if step.method == "structure":
             relation = next((
                 item
@@ -1397,26 +1390,6 @@ class GeneralAnalysisService:
                           "fact_conflicts", "inquiry_issues"):
                 result[field].extend(scoped[field])
         return result
-
-    def _filter_units(self, step, context):
-        metrics = context["bindings"]
-        refs = {c.metric_ref for c in step.criteria if c.unit in {"元", "万元", "亿元", "万", "亿"}
-                and metrics[c.metric_ref].get("value_policy") == "source_raw_v1"}
-        if not refs:
-            return {}
-        # 量纲只取已绑定正式指标的声明。运行内固定来源，防止分步恢复时口径漂移。
-        state = context["state"]
-        if "filter_yuan_codes" not in state:
-            semantics = context["semantics"]
-            candidates = {metric["code"]: metric for metric in metrics.values()}
-            for metric in metrics.values():
-                base = metric.get("source_amount_base_code")
-                if base and base not in candidates:
-                    candidates[base] = semantics.descriptor(base)
-            state["filter_yuan_codes"] = sorted(confirmed_yuan_codes(
-                self.filter_registry(), candidates.values(), semantics.topic_units,
-            ))
-        return {ref: "元" for ref in refs if metrics[ref]["code"] in state["filter_yuan_codes"]}
 
     def _finish(self, context):
         state, payload = context["state"], context["payload"]
