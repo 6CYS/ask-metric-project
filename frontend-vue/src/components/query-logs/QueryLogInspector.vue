@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue"
-import { CheckCircle2, Circle, CircleAlert, X } from "@lucide/vue"
+import { CheckCircle2, Circle, CircleAlert } from "@lucide/vue"
 import { TabsContent, TabsList, TabsRoot, TabsTrigger } from "reka-ui"
-import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
 import { getQuerySqlDetail } from "@/lib/api"
 import { logDuration, logStatusText } from "@/lib/queryLogPresentation"
@@ -10,7 +9,7 @@ import type { LogRound } from "@/types/queryLogs"
 import type { QuerySqlDetail } from "@/types/querySql"
 
 const props = defineProps<{ sessionId: string; round: LogRound; tab: string }>()
-const emit = defineEmits<{ close: []; "update:tab": [value: string] }>()
+const emit = defineEmits<{ "update:tab": [value: string] }>()
 const tab = computed({ get: () => props.tab, set: (value) => emit("update:tab", value) })
 const sqlOpen = ref(false)
 const queries = ref<Array<{ taskId: string; detail?: QuerySqlDetail; error?: string }>>([])
@@ -50,7 +49,7 @@ watch(
   { immediate: true },
 )
 watch(
-  () => [props.round.id, props.round.task_ids] as const,
+  () => JSON.stringify([props.round.id, props.round.task_ids]),
   async () => {
     const request = ++generation
     queries.value = []
@@ -107,13 +106,8 @@ const context = computed(() => {
     dates: [...new Set(dates.length ? dates : props.round.context.dates)],
   }
 })
-const summary = computed(() =>
-  props.round.access_restricted
-    ? "本轮结果当前不可访问"
-    : props.round.status === "failed"
-      ? props.round.answers[props.round.answers.length - 1] || "本轮执行失败"
-      : logStatusText[props.round.status],
-)
+const summary = computed(() => logStatusText[props.round.status])
+const processErrors = computed(() => props.round.steps.filter(step => step.status === "failed").length)
 function pretty(value: unknown) {
   return JSON.stringify(value, null, 2) ?? "未记录"
 }
@@ -124,22 +118,12 @@ function pretty(value: unknown) {
     id="query-log-inspector"
     class="am-inspector"
     aria-label="本轮执行详情"
-    @keydown.esc.stop="$emit('close')"
   >
-    <div class="am-inspector-head">
-      <h3>第 {{ round.number }} 轮 · 执行详情</h3>
-      <BaseButton
-        variant="ghost"
-        size="icon"
-        class="am-btn am-icon am-quiet"
-        aria-label="关闭执行详情"
-        @click="$emit('close')"
-        ><X
-      /></BaseButton>
-    </div>
     <div class="am-inspector-summary" :class="{ 'is-error': round.status === 'failed' }">
       <p>{{ summary }}</p>
       <small>总耗时 {{ logDuration(round.duration_ms) }} · 重试 {{ round.retry_count }} 次</small>
+      <p v-if="processErrors && round.status === 'success'" class="am-muted">过程中有 {{ processErrors }} 项异常记录，本轮最终已完成。</p>
+      <p v-if="round.access_restricted" class="am-muted">本轮结果当前不可访问。</p>
     </div>
     <TabsRoot v-model="tab">
       <TabsList class="am-detail-tabs" aria-label="执行详情视图"
@@ -152,7 +136,7 @@ function pretty(value: unknown) {
             v-for="step in round.steps"
             :key="step.id"
             class="am-step"
-            :class="{ 'is-error': step.status === 'failed' }"
+            :class="{ 'is-error': step.status === 'failed' && round.status !== 'success', 'is-recovered': step.status === 'failed' && round.status === 'success' }"
           >
             <span class="am-step-icon"
               ><CircleAlert v-if="step.status === 'failed'" /><CheckCircle2

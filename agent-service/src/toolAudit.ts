@@ -3,9 +3,32 @@ import type { AgentHarnessTool } from "@earendil-works/pi-agent-core";
 import type { AskMetricRequestContext } from "./requestContext.js";
 import {errorFields, technicalCode, type DiagnosticFields} from "./inquiryDiagnostics.js";
 import {businessEvidences} from "./answerEvidence.js";
+import { diagnosticSafeValue } from "./diagnosticEvidence.js";
 
 const object = (input: unknown): Record<string, unknown> =>
   input && typeof input === "object" && !Array.isArray(input) ? input as Record<string, unknown> : {};
+
+/** 只采集实际执行条件、正式引用及控制字段；自由正文、提示词、SQL 和业务结果行不采集。 */
+export function diagnosticToolInput(input: unknown) {
+  const source = object(input), output: Record<string,unknown> = {};
+  let truncated=false;
+  const nestedKeys=new Set(["mode","selection","date","start","end","as_of","dates","preset","expression","calendar","organization_alignment","organizations","time","names","codes","org_codes","org_names","scope","base_ref"]);
+  const nested=(v:unknown,depth=0):unknown=>{
+    if(depth>4){truncated=true;return "[层级超限]";}
+    if(typeof v==="string"){if(v.length>160)truncated=true;return v.slice(0,160);}
+    if(Array.isArray(v)){if(v.length>30)truncated=true;return v.slice(0,30).map(i=>nested(i,depth+1));}
+    if(v&&typeof v==="object")return Object.fromEntries(Object.entries(v).filter(([key])=>nestedKeys.has(key)).map(([key,item])=>[key,nested(item,depth+1)]));
+    return v;
+  };
+  for (const key of ["metric_codes","org_codes","metric_refs","run_ref","target_ref","method","selection","dimension","time","dates","start","end","as_of","organization_alignment","target_change","comparisons","top_n","position"]) {
+    if (source[key] === undefined) continue;
+    const v = source[key];
+    output[key]=nested(v);
+  }
+  const full = JSON.stringify(diagnosticSafeValue(output));
+  // 保证 JSON 可解析，不能把任意字符串切半后冒充结构化条件。
+  return full.length<=900?{json:full,truncated}:{json:JSON.stringify({fields:Object.keys(output),omitted:"conditions_exceed_capture_limit"}),truncated:true};
+}
 
 /** 逐任务记录失败，HTTP 200 和外层 succeeded 都不能掩盖内部查询失败。 */
 export function recordToolResult(request: AskMetricRequestContext, tool: string, toolCallId: string, details: unknown) {
@@ -15,15 +38,23 @@ export function recordToolResult(request: AskMetricRequestContext, tool: string,
   for (const evidence of businessEvidences(details)) {
     const source = object(evidence);
     rows += typeof source.row_count === "number" ? source.row_count : 0;
-    unfinished += Array.isArray(source.inquiry_issues) ? source.inquiry_issues.length : 0;
+    unfinished += queryResultStatus(source).unfinished;
     for (const item of Array.isArray(source.tasks) ? source.tasks : []) {
       const task = object(item), id = task.task_id;
       if (typeof id !== "string" || tasks.has(id)) continue;
       tasks.add(id);
+      const capturedInput = diagnosticToolInput(task.request);
+      request.diagnostics?.record("query.conditions", {tool, tool_call_id:toolCallId,task_id:id,
+        model_call_id:request.diagnostics.currentCallId??null,
+        conditions_json:capturedInput.json,input_truncated:capturedInput.truncated,result_status:typeof task.status==="string"?task.status:null,
+        data_status:typeof object(task.data_availability).status==="string"?String(object(task.data_availability).status):null,
+        truncated:task.truncated===true,
+        result_id:typeof task.result_id==="string"?task.result_id:null},task.status==="failed"?"warning":"info");
       if (task.status !== "failed" && task.status !== "unsupported") continue;
       failed++;
       const debug = object(task.diagnostic), query = object(task.request), time = object(query.time);
       const fields: DiagnosticFields = {tool, tool_call_id: toolCallId, task_id: id,
+        model_call_id:request.diagnostics?.currentCallId??null,
         error_code: technicalCode(task.error_code), reason_code: technicalCode(debug.reason_code),
         failure_stage: typeof debug.stage === "string" ? debug.stage : "query",
         error_reference: typeof debug.error_reference === "string" ? debug.error_reference : null,
@@ -81,7 +112,8 @@ export function auditToolCall(request: AskMetricRequestContext, toolCallId: stri
     result_status?: string; error_code?: string; refs?: DiagnosticFields}): void {
   const failed = stage === "blocked" || timing?.execution_outcome === "threw" || ["failed","error","ARGUMENT_ERROR"].includes(timing?.result_status??"");
   const summary = summarizeToolArguments(args);
-  request.diagnostics?.record(`tool.${stage}`, {tool_call_id:toolCallId,tool,...(summary as DiagnosticFields),duration_ms:timing?.duration_ms??null,execution_outcome:timing?.execution_outcome??null,result_status:timing?.result_status??null,error_code:timing?.error_code??null,...timing?.refs},failed?"failed":"info",failed&&stage==="finished");
+  const input = stage === "executed" || stage === "proposed" ? diagnosticToolInput(args) : undefined;
+  request.diagnostics?.record(`tool.${stage}`, {model_call_id:request.diagnostics.currentCallId??null,tool_call_id:toolCallId,tool,...(summary as DiagnosticFields),...(input?{input_json:input.json,input_truncated:input.truncated}:{}),duration_ms:timing?.duration_ms??null,execution_outcome:timing?.execution_outcome??null,result_status:timing?.result_status??null,error_code:timing?.error_code??null,...timing?.refs},failed?"failed":"info",failed&&stage==="finished");
   const {refs, ...publicTiming} = timing ?? {};
   void refs;
   console.info(JSON.stringify({event: "agent_tool_call", request_id: request.requestId,

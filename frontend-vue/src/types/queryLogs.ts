@@ -27,6 +27,7 @@ export interface LogRound {
   context: { organizations: string[]; dates: string[]; metrics: string[] }
 }
 export interface LogSession {
+  owner?: import("./auditOwnership").AuditOwner
   session_id: string
   title: string
   created_at: number
@@ -42,6 +43,7 @@ export interface LogSessionItem extends Omit<LogSession, "rounds"> {
   matched_text: string | null
 }
 export interface LogSessionList {
+  facets?: import("./auditOwnership").AuditFacets
   items: LogSessionItem[]
   total: number
   page: number
@@ -54,6 +56,11 @@ export interface LogSessionList {
   }
 }
 export interface LogFilters {
+  org_code?: string
+  user_id?: string
+  org_search?: string
+  user_search?: string
+  status?: string
   search: string
   range: "today" | "7d" | "all"
   errors_only: boolean

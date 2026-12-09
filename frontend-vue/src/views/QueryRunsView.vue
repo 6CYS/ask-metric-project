@@ -23,7 +23,11 @@ import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseCheckbox from "@/components/ui/BaseCheckbox.vue"
 import BaseSelect from "@/components/ui/BaseSelect.vue"
 import LoadingSkeleton from "@/components/ui/LoadingSkeleton.vue"
-import { getQueryLogSession, listQueryLogSessions } from "@/lib/agentApi"
+import BaseDrawer from "@/components/ui/BaseDrawer.vue"
+import AuditOwnerSummary from "@/components/query-logs/AuditOwnerSummary.vue"
+import AuditOwnershipFilters from "@/components/query-logs/AuditOwnershipFilters.vue"
+import { keepReadingPosition } from "@/lib/readingPosition"
+import { AgentApiError, getQueryLogSession, listQueryLogSessions } from "@/lib/agentApi"
 import { logDate, logDuration, logStatusText, nextFailedRound } from "@/lib/queryLogPresentation"
 import type { LogFilters, LogRound, LogSession, LogSessionList } from "@/types/queryLogs"
 import "@/styles/queryLogs.css"
@@ -34,10 +38,10 @@ const auth = useAuth()
 const canDiagnose = computed(() => auth.user.value?.role_code === "SYSTEM_ADMIN" && auth.user.value?.can_query_all_organizations === true)
 const showingDiagnostics = computed(() => canDiagnose.value && route.query.view === "diagnostics")
 function openDiagnostics() {
-  router.push({ query: { view: "diagnostics", ...(selectedId.value ? { diagnosticSession: selectedId.value } : {}) } }).catch(navigationError)
+  router.push({ query: { ...route.query, view: "diagnostics", ...(selectedId.value ? { diagnosticSession: selectedId.value } : {}) } }).catch(navigationError)
 }
 function closeDiagnostics() {
-  router.push({ query: {} }).catch(navigationError)
+  router.push({ query: { ...route.query, view: undefined, diagnosticSession: undefined, diagnosticRound: undefined } }).catch(navigationError)
 }
 const queryText = (key: string) => (typeof route.query[key] === "string" ? route.query[key] : "")
 const filters = computed<LogFilters>(() => ({
@@ -46,7 +50,11 @@ const filters = computed<LogFilters>(() => ({
   errors_only: queryText("errors") === "true",
   page: Math.max(1, Number(queryText("page")) || 1),
   page_size: 10,
+  org_code:queryText("org_code"),user_id:queryText("user_id"),org_search:queryText("org_search"),user_search:queryText("user_search"),status:queryText("status")||"all",
 }))
+const orgSearch=ref(queryText("org_search")),userSearch=ref(queryText("user_search"))
+const executionOptions=[{value:"all",label:"全部执行状态"},...Object.entries(logStatusText).map(([value,label])=>({value,label}))]
+function selectOrg(code:string) { updateFilter({org_code:code||undefined,user_id:undefined}) }
 const search = ref(filters.value.search)
 const selectedId = computed(() => queryText("session"))
 const list = ref<LogSessionList | null>(null),
@@ -66,6 +74,9 @@ const inspectorTab = computed({
   },
 })
 const collapsed = ref(new Set<string>())
+const page = ref<HTMLElement>(), drawer = ref<{ scrollElement?: HTMLElement }>()
+let lastInspectorId = "", refreshVersion = 0
+watch(inspectorId, id => { if (id) lastInspectorId = id })
 const inspector = computed(() =>
   session.value?.rounds.find((round) => round.id === inspectorId.value),
 )
@@ -105,10 +116,11 @@ watch(
     search.value = value
   },
 )
+const listKey = computed(() => JSON.stringify(filters.value))
 watch(
-  () => [JSON.stringify(filters.value), showingDiagnostics.value],
+  [listKey, showingDiagnostics, selectedId],
   () => {
-    if (showingDiagnostics.value) { listAbort?.abort(); ++listVersion; return }
+    if (showingDiagnostics.value || selectedId.value) { listAbort?.abort(); ++listVersion; loading.value = false; return }
     return loadList()
   },
   { immediate: true },
@@ -140,8 +152,10 @@ async function loadList() {
     const result = await listQueryLogSessions(filters.value, listAbort.signal)
     if (version === listVersion) list.value = result
   } catch (error) {
-    if (version === listVersion)
+    if (version === listVersion) {
+      if (error instanceof AgentApiError && [401, 403, 404].includes(error.status)) list.value = null
       listError.value = error instanceof Error ? error.message : "日志加载失败，请重试。"
+    }
   } finally {
     if (version === listVersion) loading.value = false
   }
@@ -163,20 +177,26 @@ async function loadDetail() {
       session.value = result
     }
   } catch (error) {
-    if (version === detailVersion)
+    if (version === detailVersion) {
+      if (error instanceof AgentApiError && [401, 403, 404].includes(error.status)) session.value = null
       detailError.value = error instanceof Error ? error.message : "会话加载失败，请重试。"
+    }
   } finally {
     if (version === detailVersion) detailLoading.value = false
   }
 }
 async function refresh() {
   refreshing.value = true
+  const revision = ++refreshVersion
+  const key = route.fullPath
   try {
-    await Promise.all([loadList(), selectedId.value ? loadDetail() : Promise.resolve()])
+    await keepReadingPosition([page.value, drawer.value?.scrollElement],
+      () => selectedId.value ? loadDetail() : loadList(), () => route.fullPath === key && revision === refreshVersion)
   } finally {
-    refreshing.value = false
+    if (revision === refreshVersion) refreshing.value = false
   }
 }
+function applyOwnershipSearch() { updateFilter({org_search:orgSearch.value||undefined,user_search:userSearch.value||undefined}) }
 function openSession(id: string) {
   router
     .push({ query: { ...route.query, session: id, round: undefined, tab: undefined } })
@@ -207,12 +227,13 @@ function openInspector(round: LogRound) {
     .catch(navigationError)
 }
 async function closeInspector() {
-  const id = inspectorId.value
   await router
     .replace({ query: { ...route.query, round: undefined, tab: undefined } })
     .catch(navigationError)
-  await nextTick()
-  document.getElementById(`inspect-${id}`)?.focus()
+}
+function restoreInspectorFocus(event: Event) {
+  event.preventDefault()
+  document.getElementById(`inspect-${lastInspectorId}`)?.focus({ preventScroll: true })
 }
 async function locateFailure() {
   const round = nextFailedRound(session.value?.rounds ?? [], inspectorId.value)
@@ -231,9 +252,9 @@ async function locateFailure() {
 </script>
 
 <template>
-  <AppShell full-bleed :content-padding="false" :compact-navigation="Boolean(inspector) || showingDiagnostics">
+  <AppShell full-bleed :content-padding="false" :compact-navigation="showingDiagnostics">
     <InquiryDiagnosticsView v-if="showingDiagnostics" @close="closeDiagnostics" />
-    <div v-else class="query-log-page" @keydown.esc="inspector && closeInspector()">
+    <div v-else ref="page" class="query-log-page">
       <div class="am-topbar">
         <div class="am-topbar-left">
           <span>{{ selectedId ? "问数日志" : "工作台" }}</span
@@ -299,7 +320,14 @@ async function locateFailure() {
                 @update:model-value="updateFilter({ errors: $event ? 'true' : undefined })"
               />仅看异常会话</label
             >
+            <BaseSelect aria-label="执行状态" :model-value="filters.status || 'all'" :options="executionOptions" @update:model-value="updateFilter({status:$event==='all'?undefined:$event})" />
           </div>
+          <form v-if="canDiagnose" class="am-toolbar" @submit.prevent="applyOwnershipSearch">
+            <AuditOwnershipFilters :facets="list?.facets" :org-code="filters.org_code||''" :user-id="filters.user_id||''"
+              v-model:org-search="orgSearch" v-model:user-search="userSearch" :disabled="loading"
+              @update:org-code="selectOrg" @update:user-id="updateFilter({user_id:$event||undefined})" />
+            <BaseButton variant="outline" type="submit">查询机构与用户</BaseButton>
+          </form>
           <BaseAlert v-if="listError" title="日志加载失败" variant="destructive" role="alert"
             >{{ listError }}<BaseButton variant="link" @click="refresh">重试</BaseButton></BaseAlert
           >
@@ -309,11 +337,12 @@ async function locateFailure() {
             ><span class="am-muted">最近活动优先</span>
           </div>
           <LoadingSkeleton v-if="loading && !list" variant="table" />
-          <div v-else :aria-busy="loading">
-            <table class="am-table">
+          <div v-else :aria-busy="loading" class="audit-list-table">
+            <table class="am-table" :class="{'audit-admin-table':canDiagnose}">
               <colgroup>
                 <col />
                 <col class="am-round-col" style="width: 9%" />
+                <col v-if="canDiagnose" style="width: 29%" />
                 <col style="width: 18%" />
                 <col class="am-date-col" style="width: 17%" />
                 <col style="width: 30px" />
@@ -322,7 +351,8 @@ async function locateFailure() {
                 <tr>
                   <th>会话主题 / 最近问题</th>
                   <th class="am-round-col">轮数</th>
-                  <th>会话概况</th>
+                  <th v-if="canDiagnose">创建用户与归属机构</th>
+                  <th>最后状态</th>
                   <th class="am-date-col">最近活动</th>
                   <th><span class="sr-only">查看会话</span></th>
                 </tr>
@@ -348,15 +378,12 @@ async function locateFailure() {
                     >
                   </td>
                   <td class="am-round-col am-num">{{ item.round_count }}</td>
+                  <td v-if="canDiagnose"><AuditOwnerSummary :owner="item.owner" /></td>
                   <td>
                     <span
                       class="am-badge"
-                      :class="item.failed_count ? 'is-error' : `is-${item.status}`"
-                      ><CircleAlert v-if="item.failed_count" />{{
-                        item.failed_count
-                          ? `含 ${item.failed_count} 轮失败`
-                          : logStatusText[item.status]
-                      }}</span
+                      :class="`is-${item.status}`"
+                      >{{ logStatusText[item.status] }}</span
                     >
                   </td>
                   <td class="am-date-col am-muted am-num">{{ logDate(item.last_active_at) }}</td>
@@ -419,6 +446,7 @@ async function locateFailure() {
             <div class="am-detail-heading">
               <div>
                 <h2>{{ session.title }}</h2>
+                <AuditOwnerSummary :owner="session.owner" />
                 <div class="am-session-meta">
                   <span>{{ logDate(session.created_at) }}</span
                   ><span>·</span><span>{{ session.rounds.length }} 轮对话</span><span>·</span
@@ -453,7 +481,7 @@ async function locateFailure() {
                 }}</BaseButton>
               </div>
             </div>
-            <div class="am-inspect-grid" :class="{ 'has-inspector': inspector }">
+            <div class="am-inspect-grid" :aria-busy="detailLoading">
               <div class="am-turn-list">
                 <article
                   v-for="round in session.rounds"
@@ -533,14 +561,15 @@ async function locateFailure() {
                   <LockKeyhole />会话日志只读 · 共 {{ session.rounds.length }} 轮对话
                 </p>
               </div>
-              <QueryLogInspector
-                v-if="inspector"
-                v-model:tab="inspectorTab"
-                :session-id="session.session_id"
-                :round="inspector"
-                @close="closeInspector"
-              />
             </div>
+            <BaseDrawer ref="drawer" :open="Boolean(inspector)" :title="`第 ${inspector?.number ?? ''} 轮 · 执行详情`"
+              :description="session.title" content-class="query-log-page am-reading-drawer"
+              @update:open="!$event && closeInspector()" @close-auto-focus="restoreInspectorFocus">
+              <template #actions><BaseButton variant="outline" :disabled="detailLoading" aria-label="刷新本轮详情" @click="refresh"><RefreshCw />刷新</BaseButton></template>
+              <BaseAlert v-if="detailError" title="执行详情更新未完成" variant="destructive" class="mb-4">{{ detailError }}</BaseAlert>
+              <QueryLogInspector v-if="inspector" v-model:tab="inspectorTab"
+                :session-id="session.session_id" :round="inspector" />
+            </BaseDrawer>
           </template>
         </template>
       </div>

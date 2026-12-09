@@ -17,6 +17,9 @@ import type { HarnessHost, RequestAssociation } from "./harnessHost.js";
 import { getLegacySession, listLegacySessions, projectLegacyMessages } from "./legacySessions.js";
 import type { NativeSessionStore } from "./nativeSessions.js";
 import { NativeSemanticTaskStore } from "./semantic-task/store.js";
+import { terminalDisplayStatus } from "./executionPresentation.js";
+import { auditOwner, auditSessionRows, localAuditOwner, type AuditOwner } from "./auditOwnership.js";
+import { auditCatalog, auditFacets, auditSince, matchesOwner } from "./auditCatalog.js";
 import { projectEntries, type ProjectedMessage } from "./sessionProjection.js";
 import {
   MODEL_DEADLINE_EXCEEDED,
@@ -53,6 +56,7 @@ export interface LogRound {
   context: { organizations: string[]; dates: string[]; metrics: string[] };
 }
 export interface LogSession {
+  owner?: AuditOwner;
   session_id: string;
   title: string;
   created_at: number;
@@ -102,7 +106,6 @@ const toolNames: Record<string, string> = {
 function receiptContext(messages: ProjectedMessage[]): {
   task_ids: string[];
   context: LogRound["context"];
-  waiting: boolean;
   failed: boolean;
   restricted: boolean;
 } {
@@ -110,8 +113,7 @@ function receiptContext(messages: ProjectedMessage[]): {
     organizations = new Set<string>(),
     dates = new Set<string>(),
     metrics = new Set<string>();
-  let waiting = false,
-    restricted = false;
+  let restricted = false;
   const collect = (input: unknown): void => {
     if (Array.isArray(input)) {
       input.forEach(collect);
@@ -124,9 +126,6 @@ function receiptContext(messages: ProjectedMessage[]): {
       return;
     }
     if (text(node.task_id)) tasks.add(String(node.task_id));
-    const status = text(node.status)?.toLowerCase();
-    if (status === "waiting_user" || status === "needs_clarification") waiting = true;
-    if (Array.isArray(node.pending_questions) && node.pending_questions.length) waiting = true;
     for (const [key, val] of Object.entries(node)) {
       const target = ["org_name", "organization_name", "matched_org_name"].includes(key)
         ? organizations
@@ -144,15 +143,6 @@ function receiptContext(messages: ProjectedMessage[]): {
     .forEach((message) => collect(message.details));
   const last = messages.filter((message) => message.role === "tool").at(-1);
   const finalReceipt = last?.role === "tool" ? object(last.details) : undefined;
-  // 中间澄清或错误不覆盖随后已交付的正式结果；工具返回失败与原生 operation 终态分别判断。
-  if (
-    finalReceipt &&
-    ["business_report", "runtime_delivery", "conversation_reply"].includes(
-      text(finalReceipt.kind) ?? "",
-    ) &&
-    ["succeeded", "delivered", "answered"].includes(text(finalReceipt.status) ?? "")
-  )
-    waiting = false;
   const failed =
     last?.role === "tool" && !restricted
       ? last.is_error ||
@@ -164,7 +154,6 @@ function receiptContext(messages: ProjectedMessage[]): {
   return {
     task_ids: [...tasks],
     context: { organizations: [...organizations], dates: [...dates], metrics: [...metrics] },
-    waiting,
     failed,
     restricted,
   };
@@ -218,31 +207,12 @@ export function projectLogRounds(
       (entry) => entry.type === "message" && entry.message.role === "assistant",
     );
     const lastAssistant = assistants.at(-1);
-    const finalError =
-      lastAssistant?.type === "message" &&
-      lastAssistant.message.role === "assistant" &&
-      ["error", "length"].includes(lastAssistant.message.stopReason);
     const publicError = visible.some((message) => message.role === "assistant" && message.error);
-    const aborted =
-      result?.status === "aborted" ||
-      (lastAssistant?.type === "message" &&
-        lastAssistant.message.role === "assistant" &&
-        lastAssistant.message.stopReason === "aborted");
-    const status: LogStatus = aborted
-      ? "cancelled"
-      : result?.status === "failed" ||
-          result?.status === "declined" ||
-          finalError ||
-          publicError ||
-          receipt.failed
-        ? "failed"
-        : receipt.waiting
-          ? "waiting_user"
-          : result?.status === "completed"
-            ? "success"
-            : operationId
-              ? "running"
-              : "unknown";
+    // 原生 operation 终态优先。中间工具错误、缺数和正文均不是整轮终态。
+    // 旧轮次仅有 operation ID 时不能证明仍在运行，保持“未记录”。
+    const execution = request?.value.execution;
+    const status: LogStatus = result ? terminalDisplayStatus(result.status)
+      : execution?.capture_complete && execution.ended_at === null ? "running" : "unknown";
     let retryCount = 0,
       modelIndex = 0,
       toolIndex = 0;
@@ -444,21 +414,21 @@ export function filterLogSessions(
   };
 }
 
-export function createQueryLogRoutes(
+export function createQueryLogReader(
   config: AgentServiceConfig,
   host: HarnessHost,
   store: NativeSessionStore,
   redact: Redact,
   legacySafe: (messages: ProjectedMessage[]) => ProjectedMessage[],
-  evaluations?: EvaluationService,
 ) {
-  const app = new Hono<{ Variables: Variables }>();
   const read = async (
     actor: BackendUser,
     id: string,
     token: string,
   ): Promise<LogSession | undefined> => {
-    const native = await host.readSession(actor, id, async (session) => {
+    const ownRows = store.cluster ? await auditSessionRows(store.cluster.database, actor, id) : [];
+    if (store.cluster && !ownRows.length) return undefined;
+    const native = await host.readAuditSession(actor, id, async (session) => {
       const entries = await session.findEntries({ order: "asc" }, BACKGROUND_CONTEXT);
       const results = (await session.scanValues(operationResult(""), BACKGROUND_CONTEXT)).map(
         (record) => record.value,
@@ -477,6 +447,7 @@ export function createQueryLogRoutes(
       );
       const rounds = projectLogRounds(entries, messages, metas, results, requests);
       return {
+        owner: ownRows[0] ? auditOwner(ownRows[0]) : await localAuditOwner(session, actor),
         session_id: id,
         title: (await session.getName(BACKGROUND_CONTEXT)) ?? "问数会话",
         created_at: session.metadata.createdAt,
@@ -496,6 +467,7 @@ export function createQueryLogRoutes(
     if (!legacy) return undefined;
     const messages = await redact(legacySafe(projectLegacyMessages(legacy)), token);
     return {
+      owner: auditOwner({owner_user_id: actor.id, owner_username: actor.username, owner_display_name: actor.display_name, owner_org_code: actor.org_code, owner_org_name: actor.org_name}),
       session_id: id,
       title: legacy.title,
       created_at: legacy.createdAt,
@@ -504,6 +476,21 @@ export function createQueryLogRoutes(
       legacy: true,
     };
   };
+  return read;
+}
+export type QueryLogReader = ReturnType<typeof createQueryLogReader>;
+
+export function createQueryLogRoutes(
+  config: AgentServiceConfig, host: HarnessHost, store: NativeSessionStore,
+  redact: Redact, legacySafe: (messages: ProjectedMessage[]) => ProjectedMessage[], evaluations?: EvaluationService,
+) {
+  const app = new Hono<{ Variables: Variables }>();
+  app.use("*",async(c,next)=>{
+    await next();
+    if(c.get("user").role_code==="SYSTEM_ADMIN")console.info(JSON.stringify({event:"query_log_audit_access",actor_id:c.get("user").id,
+      action:c.req.param("id")?"read":"list",session_id:c.req.param("id")??null,http_status:c.res.status,at:new Date().toISOString()}));
+  });
+  const read = createQueryLogReader(config, host, store, redact, legacySafe);
   app.get("/", async (c) => {
     const page = Number(c.req.query("page") ?? 1),
       size = Number(c.req.query("page_size") ?? 10);
@@ -521,6 +508,50 @@ export function createQueryLogRoutes(
       return c.json({ detail: "日志筛选参数无效" }, 400);
     const actor = c.get("user"),
       token = c.get("token");
+    const ownerFilter = {org_code: c.req.query("org_code"), user_id: c.req.query("user_id"),
+      org_search: c.req.query("org_search"), user_search: c.req.query("user_search")};
+    const state = c.req.query("status") ?? "all";
+    if (Object.values(ownerFilter).some(v => v && v.length > 255) || !["all","success","failed","cancelled","running","waiting_user","unknown"].includes(state)) return c.json({detail:"日志筛选参数无效"},400);
+    if (store.cluster) {
+      let items = (await auditCatalog(store.cluster.database, actor)).filter(item => item.round_count && item.last_active_at >= auditSince(range));
+      if (evaluations) {
+        const excluded = new Set<string>();
+        for (const owner of new Set(items.map(item=>item.owner.user_id)))
+          for (const id of await evaluations.listSessionIds(owner)) excluded.add(id);
+        items=items.filter(item=>!excluded.has(item.session_id));
+      }
+      if (c.req.query("errors_only") === "true") items = items.filter(item => item.failed_count > 0);
+      if (state !== "all") items = items.filter(item => item.status === state);
+      // 内容搜索由 SQL 先筛候选；只对命中会话读取和重新授权正文，避免列表全量打开历史。
+      const verified = new Map<string, LogSession>();
+      if (search.trim()) {
+        const encoded = JSON.stringify(search.trim().toLowerCase()).slice(1,-1).replace(/[!%_]/gu,ch=>"!"+ch);
+        const ids = new Set<string>();
+        for(let offset=0;offset<items.length;offset+=100){
+          const batch=items.slice(offset,offset+100);
+          const hits=await store.cluster.database.query(`SELECT DISTINCT s.session_id FROM agent_sessions s WHERE s.deleted = 0
+            AND s.session_id IN (${batch.map(()=>"?").join(",")}) AND (LOWER(s.title) LIKE ? ESCAPE '!' OR EXISTS
+            (SELECT 1 FROM agent_session_records r WHERE r.session_id = s.session_id AND LOWER(r.data_json) LIKE ? ESCAPE '!'))`, [...batch.map(i=>i.session_id), `%${encoded}%`, `%${encoded}%`]);
+          for(const row of hits)ids.add(String(row.session_id));
+        }
+        const query = search.trim().toLowerCase();
+        for (const item of items.filter(item=>ids.has(item.session_id))) {
+          const session = await read(actor,item.session_id,token);
+          if (session && [session.title,...session.rounds.flatMap(r=>[r.question,...r.answers])].some(text=>text.toLowerCase().includes(query))) verified.set(item.session_id,session);
+        }
+        items = items.filter(item=>verified.has(item.session_id));
+      }
+      const facets = auditFacets(items,ownerFilter);
+      const selected = items.filter(item=>matchesOwner(item.owner,ownerFilter)).sort((a,b)=>b.last_active_at-a.last_active_at || a.session_id.localeCompare(b.session_id));
+      const measured = selected.flatMap(i=>i.rounds).filter(r=>r.duration_ms !== null);
+      const selectedPage = Math.min(page,Math.max(1,Math.ceil(selected.length/size)));
+      return c.json({items:selected.slice((selectedPage-1)*size,selectedPage*size).map(({rounds,...item})=>{void rounds;return {...item,
+        last_question: verified.get(item.session_id)?.rounds.at(-1)?.question ?? item.last_question,
+        matched_text: verified.get(item.session_id)?.rounds.flatMap(r=>[r.question,...r.answers]).find(t=>t.toLowerCase().includes(search.trim().toLowerCase())) ?? null,
+        legacy:false}}),total:selected.length,page:selectedPage,page_size:size,facets,
+        stats:{sessions:selected.length,rounds:selected.reduce((s,i)=>s+i.round_count,0),failed_rounds:selected.reduce((s,i)=>s+i.failed_count,0),
+          average_duration_ms:measured.length?measured.reduce((s,r)=>s+(r.duration_ms??0),0)/measured.length:null}});
+    }
     const excluded = new Set((await evaluations?.listSessionIds(actor.id)) ?? []);
     const ids = (await store.list(actor.id)).map((metadata) => metadata.id);
     if (!store.cluster)
@@ -534,7 +565,7 @@ export function createQueryLogRoutes(
           .filter((id) => !excluded.has(id))
           .map((id) => read(actor, id, token)),
       );
-      for (const session of batch) if (session) sessions.push(session);
+      for (const session of batch) if (session && (!session.owner || matchesOwner(session.owner,ownerFilter)) && (state==="all"||session.rounds.at(-1)?.status===state)) sessions.push(session);
     }
     return c.json(
       filterLogSessions(sessions, {
@@ -549,7 +580,9 @@ export function createQueryLogRoutes(
   app.get("/:id", async (c) => {
     const actor = c.get("user"),
       id = c.req.param("id");
-    if ((await evaluations?.listSessionIds(actor.id))?.includes(id))
+    const ownerRows = store.cluster?await auditSessionRows(store.cluster.database,actor,id):[];
+    const ownerId = ownerRows[0]?.owner_user_id;
+    if ((await evaluations?.listSessionIds(typeof ownerId==="string"?ownerId:actor.id))?.includes(id))
       return c.json({ detail: "会话日志不存在" }, 404);
     const session = await read(actor, id, c.get("token"));
     return session ? c.json(session) : c.json({ detail: "会话日志不存在" }, 404);

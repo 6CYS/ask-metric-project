@@ -56,6 +56,8 @@ export interface InquiryDiagnostic extends DiagnosticIdentity {
   expires_at: number;
   outcome: string;
   has_anomaly: boolean;
+  /** 读取投影；不覆盖原始 has_anomaly 事实。 */
+  execution_anomaly?: boolean;
   capture_level: "summary" | "detailed";
   capture_status: "checkpoint" | "finalized";
   failure_stage: string | null;
@@ -67,6 +69,8 @@ export interface InquiryDiagnostic extends DiagnosticIdentity {
     row_count: number;
     failed_queries: number;
     unfinished_queries: number;
+    query_execution_status?: string;
+    data_status?: string;
   };
   truncated: boolean;
   dropped_event_count: number;
@@ -249,7 +253,7 @@ export class RoundDiagnostics {
   startModel(fields: DiagnosticFields): string {
     this.currentCallId = randomUUID();
     this.modelCalls++;
-    this.record("model.call.start", { ...fields, model_call_id: this.currentCallId });
+    this.record("model.call.start", { ...fields, model_request_number: this.modelCalls, model_call_id: this.currentCallId });
     return this.currentCallId;
   }
   modelUsage(fields: DiagnosticFields) {
@@ -285,6 +289,8 @@ export class RoundDiagnostics {
           row_count: Number(fields.row_count ?? 0),
           failed_queries: Number(fields.failed_queries ?? 0),
           unfinished_queries: Number(fields.unfinished_queries ?? 0),
+          ...(typeof fields.query_execution_status === "string" ? {query_execution_status:fields.query_execution_status} : {}),
+          ...(typeof fields.data_status === "string" ? {data_status:fields.data_status} : {}),
         };
         this.partial = state === "partial";
       }
@@ -297,6 +303,10 @@ export class RoundDiagnostics {
     }
     const boundedFields: DiagnosticFields = {};
     for (const [key, field] of Object.entries(fields)) {
+      if (typeof field === "string" && field.length > 1024) {
+        boundedFields[key + "_truncated"] = true;
+        this.warnings.add("FIELD_TRUNCATED");
+      }
       boundedFields[key] =
         typeof field === "string"
           ? field.slice(0, 1024)
@@ -398,7 +408,7 @@ export class RoundDiagnostics {
       delivery_status: this.partial ? "partial" : status === "checkpoint" ? "pending" : "settled",
       ...(this.deliveryResult ? {delivery_result: {...this.deliveryResult}} : {}),
       ...(this.executionSnapshot ? {execution: this.executionSnapshot} : {}),
-      truncated: this.dropped > 0 || this.limit < DIAGNOSTIC_LIMITS.roundBytes,
+      truncated: this.dropped > 0 || this.limit < DIAGNOSTIC_LIMITS.roundBytes || this.warnings.has("FIELD_TRUNCATED"),
       dropped_event_count: this.dropped,
       captured_event_count: this.captured,
       capture_warnings: [...this.warnings],
@@ -416,7 +426,8 @@ export class RoundDiagnostics {
         usage_known_calls: this.usageCalls,
         usage_unknown_calls: Math.max(0, this.modelCalls - this.usageCalls),
       },
-      events: detailed ? [...this.events] : [],
+      // 正常请求仅保留流程骨架，仍遵守原有 4 KiB 摘要上限。
+      events: detailed ? [...this.events] : this.events.filter(event => ["model.call.start","tool.finished","query.conditions","delivery.result","run.end"].includes(event.event_type)),
     };
     const limit = detailed ? this.limit : DIAGNOSTIC_LIMITS.summaryBytes;
     while (Buffer.byteLength(JSON.stringify(result)) > limit && result.events.length) {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch, nextTick } from "vue"
+import { computed, onBeforeUnmount, ref, watch, nextTick, useId } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import {
   ArrowLeft,
@@ -9,7 +9,6 @@ import {
   Download,
   RefreshCw,
   Search,
-  X,
   Bot,
   UserRound,
 } from "@lucide/vue"
@@ -17,7 +16,13 @@ import { TabsRoot, TabsList, TabsTrigger, TabsContent } from "reka-ui"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseSelect from "@/components/ui/BaseSelect.vue"
 import BaseAlert from "@/components/ui/BaseAlert.vue"
+import BaseDrawer from "@/components/ui/BaseDrawer.vue"
+import AuditOwnerSummary from "./AuditOwnerSummary.vue"
+import AuditOwnershipFilters from "./AuditOwnershipFilters.vue"
+import { diagnosticStatus, diagnosticStatusLabel as label, diagnosticStatusTone, diagnosticDeliveryLabel, diagnosticExecutionAnomaly } from "@/lib/diagnosticPresentation"
+import { keepReadingPosition } from "@/lib/readingPosition"
 import {
+  AgentApiError,
   exportDiagnostic,
   getDiagnosticRound,
   getDiagnosticSession,
@@ -37,6 +42,7 @@ import "@/styles/inquiryDiagnostics.css"
 defineEmits<{ close: [] }>()
 const route = useRoute(),
   router = useRouter()
+const filterId = useId()
 const selectedId = computed(() =>
   typeof route.query.diagnosticSession === "string" ? route.query.diagnosticSession : "",
 )
@@ -47,16 +53,23 @@ const list = ref<DiagnosticSessionList>(),
   session = ref<DiagnosticSessionDetail>(),
   detail = ref<DiagnosticDetail>()
 const originalRounds = ref<LogRound[]>([])
-const search = ref(""),
-  owner = ref(""),
-  range = ref("7d"),
-  status = ref("all")
+const queryValue=(key:string,fallback="")=>typeof route.query[key]==="string"?route.query[key]:fallback
+const search = ref(queryValue("diagnosticSearch")),
+  owner = ref(queryValue("diagnosticUsername")),
+  range = ref(queryValue("diagnosticRange","7d")),
+  status = ref(queryValue("diagnosticStatus","all"))
+const ownerOrg = ref(queryValue("diagnosticOrg",queryValue("org_code"))), ownerUser = ref(queryValue("diagnosticUser",queryValue("user_id"))), orgSearch = ref(queryValue("diagnosticOrgSearch"))
+function selectOrg(code:string) { ownerOrg.value=code;ownerUser.value="";return loadList(true) }
 const roundSearch = ref(""),
   roundStatus = ref("all"),
   roundRange = ref("all"),
-  tab = ref("timeline"),
+  tab = ref("explanation"),
   eventFilter = ref("key")
 const format = ref<"txt" | "json">("txt")
+const page = ref<HTMLElement>(), drawer = ref<{ scrollElement?: HTMLElement }>()
+const expanded = ref(new Set<string>())
+const readingStates = new Map<string, {tab: string; filter: string; expanded: Set<string>}>()
+let lastRequest = "", refreshVersion = 0
 const cursor = ref(""),
   previousCursors = ref<string[]>([])
 const error = ref(""),
@@ -73,10 +86,13 @@ const dateOptions = [
 ]
 const statusOptions = [
   { value: "all", label: "全部状态" },
-  { value: "anomaly", label: "全部异常" },
-  { value: "failed", label: "失败" },
-  { value: "recovered", label: "异常后完成" },
-  { value: "normal", label: "正常" },
+  { value: "anomaly", label: "有过程异常" },
+  { value: "failed", label: "执行失败" },
+  { value: "recovered", label: "已完成 · 有过程记录" },
+  { value: "normal", label: "已完成 · 无过程异常" },
+  { value: "running", label: "执行中" },
+  { value: "cancelled", label: "已取消" },
+  { value: "unknown", label: "状态未记录" },
 ]
 const formatOptions = [
   { value: "txt" as const, label: "TXT" },
@@ -90,31 +106,15 @@ const eventOptions = [
   { value: "backend", label: "后端" },
   { value: "failure", label: "异常事件" },
 ]
-const failed = (round: DiagnosticRound) => ["failed", "unknown"].includes(round.outcome)
-  || round.delivery_result?.status === "no_answer"
-const label = (round: DiagnosticRound) =>
-  round.assessment?.label ?? (failed(round)
-    ? "失败"
-    : round.capture_status === "checkpoint"
-      ? "执行未结束"
-      : round.delivery_status === "partial"
-        ? "交付情况待核实"
-        : round.outcome === "aborted"
-          ? "已取消"
-          : round.has_anomaly
-            ? "异常后完成"
-            : ({ completed: "已完成", succeeded: "已完成", success: "已完成", declined: "已拒绝" }[
-                round.outcome
-              ] ?? round.outcome))
 const matches = (round: DiagnosticRound, filter: string) =>
   filter === "all" ||
-  (filter === "anomaly" && round.has_anomaly) ||
-  (filter === "failed" && failed(round)) ||
+  (filter === "anomaly" && diagnosticExecutionAnomaly(round)) ||
+  (filter === "failed" && diagnosticStatus(round) === "failed") ||
+  (["running", "cancelled", "unknown"].includes(filter) && diagnosticStatus(round) === filter) ||
   (filter === "recovered" &&
-    round.has_anomaly &&
-    !failed(round) && round.delivery_status !== "partial" &&
-    round.capture_status === "finalized") ||
-  (filter === "normal" && !round.has_anomaly)
+    diagnosticExecutionAnomaly(round) &&
+    diagnosticStatus(round) === "success") ||
+  (filter === "normal" && !diagnosticExecutionAnomaly(round) && diagnosticStatus(round) === "success")
 const visibleItems = computed(() => list.value?.items ?? [])
 const since = (filter: string) =>
   filter === "all"
@@ -139,7 +139,7 @@ const missingRounds = computed(() =>
     (round) => !session.value?.more && !session.value?.rounds.some((item) => item.request_id === round.request_id),
   ),
 )
-const anomalies = computed(() => visibleRounds.value.filter((round) => round.has_anomaly))
+const anomalies = computed(() => visibleRounds.value.filter(diagnosticExecutionAnomaly))
 const anomalyIndex = computed(() =>
   anomalies.value.findIndex((round) => round.request_id === selectedRequest.value),
 )
@@ -305,13 +305,27 @@ const display = (value: unknown) =>
       ? value
       : JSON.stringify(value)
 const original = (id: string) => originalRounds.value.find((round) => round.request_id === id)
+const selectedNumber = computed(() => original(selectedRequest.value)?.number ??
+  (session.value?.rounds.findIndex(round => round.request_id === selectedRequest.value) ?? -1) + 1)
+function setExpanded(key: string, event: Event) {
+  const node = event.target
+  if (!(node instanceof HTMLDetailsElement) || !node.isConnected) return
+  const next = new Set(expanded.value)
+  if (node.open) next.add(key)
+  else next.delete(key)
+  expanded.value = next
+}
+function restoreFocus(event: Event) {
+  event.preventDefault()
+  document.getElementById("inspect-diagnostic-" + lastRequest)?.focus({ preventScroll: true })
+}
 async function locateEvent(id: string) {
   eventFilter.value = "all"
   tab.value = "timeline"
+  expanded.value = new Set([...expanded.value, "event:" + id])
   await nextTick()
   const node = document.getElementById("diagnostic-event-" + id) as HTMLDetailsElement | null
   if (!node) return
-  node.open = true
   node.scrollIntoView({ block: "center", behavior: "smooth" })
   node.querySelector("summary")?.focus()
 }
@@ -320,9 +334,10 @@ function go(id?: string, requestId?: string) {
   void router
     .push({
       query: {
+        ...route.query,
         view: "diagnostics",
-        ...(id ? { diagnosticSession: id } : {}),
-        ...(requestId ? { diagnosticRound: requestId } : {}),
+        diagnosticSession: id || undefined,
+        diagnosticRound: requestId || undefined,
       },
     })
     .catch((cause) => (error.value = message(cause)))
@@ -331,6 +346,9 @@ async function loadList(reset = false) {
   if (reset) {
     cursor.value = ""
     previousCursors.value = []
+    await router.replace({query:{...route.query,diagnosticSearch:search.value||undefined,diagnosticUsername:owner.value||undefined,
+      diagnosticOrg:ownerOrg.value||undefined,diagnosticUser:ownerUser.value||undefined,diagnosticOrgSearch:orgSearch.value||undefined,
+      diagnosticRange:range.value,diagnosticStatus:status.value}})
   }
   listAbort?.abort()
   const controller = new AbortController()
@@ -345,12 +363,16 @@ async function loadList(reset = false) {
         range: range.value,
         cursor: cursor.value,
         status: status.value,
+        org_code:ownerOrg.value,user_id:ownerUser.value,org_search:orgSearch.value,
       },
       controller.signal,
     )
     if (!controller.signal.aborted) list.value = result
   } catch (cause) {
-    if (!controller.signal.aborted) error.value = message(cause)
+    if (!controller.signal.aborted) {
+      if (cause instanceof AgentApiError && [401, 403, 404].includes(cause.status)) list.value = undefined
+      error.value = message(cause)
+    }
   } finally {
     if (!controller.signal.aborted) busy.value = false
   }
@@ -360,37 +382,39 @@ async function loadSession() {
   const controller = new AbortController()
   sessionAbort = controller
   const id = selectedId.value
-  session.value = undefined
-  originalRounds.value = []
   error.value = ""
   busy.value = true
   try {
     const result = await getDiagnosticSession(id, controller.signal)
     if (controller.signal.aborted) return
     session.value = result
-    if (result.own) {
+    if (result.can_read_log ?? result.own) {
       try {
         const log = await getQueryLogSession(id, controller.signal)
         if (!controller.signal.aborted) originalRounds.value = log.rounds
-      } catch {
+      } catch (cause) {
+        if (!controller.signal.aborted && cause instanceof AgentApiError && [401, 403, 404].includes(cause.status)) originalRounds.value = []
         /* 业务日志独立授权，诊断仍可读取。 */
       }
-    }
+    } else originalRounds.value = []
   } catch (cause) {
-    if (!controller.signal.aborted) error.value = message(cause)
+    if (!controller.signal.aborted) {
+      if (cause instanceof AgentApiError && [401, 403, 404].includes(cause.status)) {
+        session.value = undefined; originalRounds.value = []; detail.value = undefined
+      }
+      error.value = message(cause)
+    }
   } finally {
     if (!controller.signal.aborted) busy.value = false
   }
 }
 async function loadRound() {
   roundAbort?.abort()
-  detail.value = undefined
-  if (!selectedId.value || !selectedRequest.value) return
+  error.value = ""
+  if (!selectedId.value || !selectedRequest.value) { detailBusy.value = false; return }
   const controller = new AbortController()
   roundAbort = controller
   detailBusy.value = true
-  tab.value = "timeline"
-  eventFilter.value = "key"
   try {
     const record = await getDiagnosticRound(
       selectedId.value,
@@ -399,13 +423,40 @@ async function loadRound() {
     )
     if (!controller.signal.aborted) detail.value = record
   } catch (cause) {
-    if (!controller.signal.aborted) error.value = message(cause)
+    if (!controller.signal.aborted) {
+      if (cause instanceof AgentApiError && [401, 403, 404].includes(cause.status)) detail.value = undefined
+      error.value = message(cause)
+    }
   } finally {
     if (!controller.signal.aborted) detailBusy.value = false
   }
 }
-watch(selectedId, (id) => (id ? loadSession() : loadList()), { immediate: true })
-watch([selectedId, selectedRequest], () => loadRound(), { immediate: true })
+watch(selectedId, (id) => {
+  if (id) listAbort?.abort()
+  else sessionAbort?.abort()
+  session.value = undefined
+  originalRounds.value = []
+  return id ? loadSession() : loadList()
+}, { immediate: true })
+watch([selectedId, selectedRequest], ([id, request], previous) => {
+  if (previous?.[0] && previous[1]) readingStates.set(previous.join("/"), {
+    tab: tab.value, filter: eventFilter.value, expanded: new Set(expanded.value),
+  })
+  if (request) lastRequest = request
+  const state = readingStates.get([id, request].join("/"))
+  tab.value = state?.tab ?? "explanation"
+  eventFilter.value = state?.filter ?? "key"
+  expanded.value = new Set(state?.expanded)
+  detail.value = undefined
+  return loadRound()
+}, { immediate: true })
+async function refresh() {
+  const key = route.fullPath
+  const revision = ++refreshVersion
+  await keepReadingPosition([page.value, drawer.value?.scrollElement], () => selectedId.value
+    ? Promise.all([loadSession(), selectedRequest.value ? loadRound() : Promise.resolve()])
+    : loadList(), () => route.fullPath === key && revision === refreshVersion)
+}
 onBeforeUnmount(() => {
   listAbort?.abort()
   sessionAbort?.abort()
@@ -444,7 +495,7 @@ async function download(requests?: string[]) {
 </script>
 
 <template>
-  <div class="query-log-page diagnostic-page" @keydown.esc="selectedRequest && go(selectedId)">
+  <div ref="page" class="query-log-page diagnostic-page">
     <div class="am-topbar">
       <div class="am-topbar-left">
         <span>工作台</span><ChevronRight /><button class="diagnostic-link" @click="$emit('close')">
@@ -463,7 +514,7 @@ async function download(requests?: string[]) {
             <h1>运行诊断</h1>
             <p class="am-description">查看请求执行、模型调用及异常证据</p>
           </div>
-          <BaseButton variant="outline" :disabled="busy" @click="loadList()"
+          <BaseButton variant="outline" :disabled="busy" @click="refresh"
             ><RefreshCw />刷新</BaseButton
           >
         </div>
@@ -483,32 +534,38 @@ async function download(requests?: string[]) {
             </p>
           </div>
           <div class="am-stat">
-            <p class="am-stat-label">异常轮次</p>
-            <p class="am-stat-number diagnostic-error">
+            <p class="am-stat-label">有过程异常的轮次</p>
+            <p class="am-stat-number">
               {{ list?.items.reduce((sum, item) => sum + item.anomaly_count, 0) ?? "—" }}
             </p>
           </div>
         </div>
         <form class="am-toolbar diagnostic-toolbar" @submit.prevent="loadList(true)">
-          <label class="am-search"
-            ><Search /><input v-model="search" placeholder="搜索会话名称" aria-label="会话名称"
-          /></label>
-          <label class="am-search"
-            ><input v-model="owner" placeholder="搜索用户账号或姓名" aria-label="用户账号或姓名"
-          /></label>
-          <BaseSelect v-model="range" :options="dateOptions" aria-label="日期范围" />
-          <BaseSelect v-model="status" :options="statusOptions" aria-label="异常状态" />
-          <BaseButton variant="outline" type="submit" :disabled="busy">查询</BaseButton>
+          <div class="diagnostic-filter-field diagnostic-filter-search">
+            <label :for="`${filterId}-session`">会话名称</label>
+            <div class="am-search"><Search aria-hidden="true" /><input :id="`${filterId}-session`" v-model="search" placeholder="名称关键词" aria-label="会话名称" /></div>
+          </div>
+          <div class="diagnostic-filter-field diagnostic-filter-range">
+            <label :for="`${filterId}-range`">时间范围</label>
+            <BaseSelect :id="`${filterId}-range`" v-model="range" :options="dateOptions" aria-label="日期范围" />
+          </div>
+          <div class="diagnostic-filter-field diagnostic-filter-status">
+            <label :for="`${filterId}-status`">状态</label>
+            <BaseSelect :id="`${filterId}-status`" v-model="status" :options="statusOptions" aria-label="异常状态" />
+          </div>
+          <AuditOwnershipFilters :facets="list?.facets" :org-code="ownerOrg" :user-id="ownerUser" v-model:org-search="orgSearch"
+            v-model:user-search="owner" :disabled="busy" @update:org-code="selectOrg" @update:user-id="ownerUser=$event;loadList(true)" />
+          <BaseButton class="diagnostic-filter-submit" variant="outline" size="lg" type="submit" :disabled="busy">查询</BaseButton>
         </form>
-        <div v-if="busy" class="diagnostic-empty">正在读取诊断记录…</div>
-        <div v-else class="diagnostic-table-wrap">
+        <div v-if="busy && !list" class="diagnostic-empty">正在读取诊断记录…</div>
+        <div v-else class="diagnostic-table-wrap" :aria-busy="busy">
           <table class="am-table diagnostic-table">
             <thead>
               <tr>
                 <th>会话名称</th>
-                <th>用户账号</th>
+                <th>创建用户与归属机构</th>
                 <th>诊断轮次</th>
-                <th>异常</th>
+                <th>过程异常轮次</th>
                 <th>最后状态</th>
                 <th>最近活动时间</th>
                 <th>操作</th>
@@ -521,18 +578,18 @@ async function download(requests?: string[]) {
                     {{ item.title }}</button>
                 </td>
                 <td>
-                  <span>{{ item.owner_username || item.owner_display_name || "账号未记录" }}</span>
-                  <small v-if="item.owner_username && item.owner_display_name && item.owner_display_name !== item.owner_username" class="diagnostic-owner-name">{{ item.owner_display_name }}</small>
+                  <AuditOwnerSummary v-if="item.owner" :owner="item.owner" />
+                  <span v-else>{{ item.owner_username || item.owner_display_name || "账号未记录" }}</span>
                 </td>
                 <td>{{ item.round_count }}{{ item.more ? "+" : "" }}</td>
-                <td :class="{ 'diagnostic-error': item.anomaly_count }">
+                <td>
                   {{ item.anomaly_count }}
                 </td>
                 <td>
                   <span
                     v-if="item.latest"
                     class="diagnostic-badge"
-                    :class="item.latest.has_anomaly ? 'warning' : 'ok'"
+                    :class="diagnosticStatusTone(item.latest)"
                     >{{ label(item.latest) }}</span
                   ><span v-else>无诊断记录</span>
                 </td>
@@ -568,21 +625,23 @@ async function download(requests?: string[]) {
           <div class="am-page-heading">
             <div>
               <h1>{{ session.title }}</h1>
+              <AuditOwnerSummary :owner="session.owner" />
               <p class="am-description">
-                {{ session.owner_username || session.owner_display_name || "账号未记录" }}
-                <template v-if="session.owner_username && session.owner_display_name && session.owner_display_name !== session.owner_username"> · {{ session.owner_display_name }}</template>
+                <template v-if="!session.owner">{{ session.owner_username || session.owner_display_name || "账号未记录" }}
+                <template v-if="session.owner_username && session.owner_display_name && session.owner_display_name !== session.owner_username"> · {{ session.owner_display_name }}</template></template>
                 · {{ session.rounds.length }} 轮诊断
-                <span v-if="anomalies.length" class="diagnostic-badge warning"
-                  >{{ anomalies.length }} 轮异常</span
+                <span v-if="anomalies.length" class="diagnostic-badge info"
+                  >{{ anomalies.length }} 轮含过程记录</span
                 >
               </p>
             </div>
             <div class="diagnostic-actions">
+              <BaseButton variant="outline" :disabled="busy || detailBusy" @click="refresh"><RefreshCw />刷新</BaseButton>
               <BaseButton v-if="showLocate" variant="outline" @click="locate"
                 ><CircleAlert />{{
                   anomalyIndex < 0
-                    ? "定位异常（" + anomalies.length + "）"
-                    : "下一处异常（" + (anomalyIndex + 1) + "/" + anomalies.length + "）"
+                    ? "查看过程记录（" + anomalies.length + "）"
+                    : "下一处记录（" + (anomalyIndex + 1) + "/" + anomalies.length + "）"
                 }}</BaseButton
               >
               <BaseSelect v-model="format" :options="formatOptions" aria-label="导出格式" />
@@ -622,7 +681,7 @@ async function download(requests?: string[]) {
             当前显示最近 100 条诊断。可输入完整请求 ID 查阅更早的记录。
             <BaseButton v-if="roundSearch.trim() && !visibleRounds.length" variant="outline" @click="go(selectedId,roundSearch.trim())">按请求 ID 查询</BaseButton>
           </p>
-          <div class="diagnostic-grid" :class="{ 'has-detail': selectedRequest }">
+          <div class="diagnostic-grid" :aria-busy="busy">
             <div>
               <article
                 v-for="round in visibleRounds"
@@ -636,18 +695,18 @@ async function download(requests?: string[]) {
                     ><Clock />第
                     {{ original(round.request_id)?.number ?? session.rounds.indexOf(round) + 1 }} 轮
                     · {{ logDate(round.started_at) }}</span
-                  ><span class="diagnostic-badge" :class="round.has_anomaly ? 'warning' : 'ok'">{{
+                  ><span class="diagnostic-badge" :class="diagnosticStatusTone(round)">{{
                     label(round)
                   }}</span>
                 </div>
-                <div v-if="session.own && original(round.request_id)" class="diagnostic-message">
+                <div v-if="(session.can_read_log ?? session.own) && original(round.request_id)" class="diagnostic-message">
                   <UserRound />
                   <div>
                     <small>用户提问</small>
                     <p>{{ original(round.request_id)?.question }}</p>
                   </div>
                 </div>
-                <div v-if="session.own && original(round.request_id)" class="diagnostic-message">
+                <div v-if="(session.can_read_log ?? session.own) && original(round.request_id)" class="diagnostic-message">
                   <Bot />
                   <div>
                     <small>系统回答</small>
@@ -668,7 +727,7 @@ async function download(requests?: string[]) {
                   <span
                     >{{ logDuration(round.duration_ms) }} · {{ round.summary.retries }} 次重试 ·
                     {{ round.capture_level === "detailed" ? "详细记录" : "正常摘要" }}</span
-                  ><BaseButton variant="ghost" @click="go(selectedId, round.request_id)"
+                  ><BaseButton :id="'inspect-diagnostic-' + round.request_id" variant="ghost" :aria-expanded="selectedRequest === round.request_id" @click="go(selectedId, round.request_id)"
                     >{{ selectedRequest === round.request_id ? "正在查看" : "运行诊断"
                     }}<ChevronRight
                   /></BaseButton>
@@ -681,7 +740,7 @@ async function download(requests?: string[]) {
                     ><span>未记录或已清理</span>
                   </div>
                 </article>
-                <template v-if="!session.own || !originalRounds.length"
+                <template v-if="!(session.can_read_log ?? session.own) || !originalRounds.length"
                   ><article
                     v-for="round in session.missing_rounds"
                     :key="round.request_id"
@@ -703,11 +762,16 @@ async function download(requests?: string[]) {
                 没有可用的诊断记录
               </p>
             </div>
-            <aside v-if="selectedRequest" class="diagnostic-inspector">
+          </div>
+          <BaseDrawer ref="drawer" :open="Boolean(selectedRequest)" :title="`第 ${selectedNumber || '—'} 轮 · 运行诊断`"
+            description="执行状态、业务结果与过程证据分别记录" content-class="query-log-page diagnostic-page am-reading-drawer"
+            @update:open="!$event && go(selectedId)" @close-auto-focus="restoreFocus">
+            <template #actions><BaseButton variant="outline" :disabled="busy || detailBusy" aria-label="刷新本轮诊断" @click="refresh"><RefreshCw />刷新</BaseButton></template>
+            <BaseAlert v-if="error" title="诊断更新未完成" variant="destructive" class="mb-4">{{ error }}</BaseAlert>
+            <aside class="diagnostic-inspector" :aria-busy="detailBusy" aria-label="本轮运行诊断">
               <div class="diagnostic-inspector-head">
                 <div>
-                  <h3>运行诊断</h3>
-                  <p class="am-description">{{ detail?.node_id ?? "正在读取诊断" }}</p>
+                  <p class="am-description">节点：{{ detail?.node_id ?? (detailBusy ? "正在读取诊断" : "未记录") }}</p>
                 </div>
                 <div class="diagnostic-actions">
                   <BaseButton
@@ -715,26 +779,22 @@ async function download(requests?: string[]) {
                     :disabled="!detail || exporting"
                     @click="download([selectedRequest])"
                     ><Download />导出本轮</BaseButton
-                  ><BaseButton
-                    variant="ghost"
-                    size="icon"
-                    aria-label="关闭诊断面板"
-                    @click="go(selectedId)"
-                    ><X
-                  /></BaseButton>
+                  >
                 </div>
               </div>
-              <div v-if="detailBusy" class="diagnostic-empty">正在读取本轮诊断…</div>
+              <div v-if="detailBusy && !detail" class="diagnostic-empty">正在读取本轮诊断…</div>
               <template v-else-if="detail">
                 <div
                   class="diagnostic-summary"
-                  :class="detail.has_anomaly ? (failed(detail) ? 'failed' : 'warning') : 'ok'"
+                  :class="diagnosticStatusTone(detail)"
                 >
                   <strong
                     >{{ label(detail) }} ·
                     {{ detail.capture_level === "detailed" ? "详细记录" : "正常摘要" }}</strong
                   >
-                  <p v-if="failureEvidence">{{ failureEvidence }}</p>
+                  <p v-if="diagnosticExecutionAnomaly(detail)" class="diagnostic-process-note">{{ diagnosticStatus(detail) === 'success' ? '本轮已正常结束，过程中的异常和恢复记录保留如下。' : '过程记录保留如下，执行状态以本轮终态为准。' }}</p>
+                  <p v-if="!detail.assessment && failureEvidence">{{ failureEvidence }}</p>
+                  <p>业务结果：{{ detail.assessment?.delivery_label ?? diagnosticDeliveryLabel(detail) }}。</p>
                   <p v-if="detail.assessment">{{ detail.assessment.delivery }}</p>
                   <p v-if="original(selectedRequest)?.access_restricted">
                     历史结果当前不可访问，不能据此确认用户已看到回答。执行记录与结果访问状态分别保留。
@@ -743,16 +803,6 @@ async function download(requests?: string[]) {
                     记录可能不完整 · {{ detail.dropped_event_count }} 条省略 ·
                     {{ detail.capture_warnings.join("、") }}
                   </p>
-                </div>
-                <div v-if="detail.assessment?.issues.length" class="diagnostic-issues">
-                  <article v-for="issue in detail.assessment.issues" :key="issue.event_id">
-                    <strong>{{ issue.explanation }}<span v-if="issue.count > 1"> · {{ issue.count }} 次</span></strong>
-                    <p v-if="issue.evidence">{{ issue.evidence }}</p>
-                    <div><code>{{ issue.code }}</code>
-                      <BaseButton variant="ghost" size="sm" @click="locateEvent(issue.event_id)">查看证据</BaseButton>
-                    </div>
-                  </article>
-                  <p class="am-description">{{ detail.assessment.limitation }}</p>
                 </div>
                 <div class="diagnostic-metrics">
                   <div>
@@ -771,12 +821,40 @@ async function download(requests?: string[]) {
                 </div>
                 <TabsRoot v-model="tab"
                   ><TabsList class="am-detail-tabs"
-                    ><TabsTrigger value="timeline" class="am-detail-tab">执行时间线</TabsTrigger
+                    ><TabsTrigger value="explanation" class="am-detail-tab">流程诊断说明</TabsTrigger
+                    ><TabsTrigger value="timeline" class="am-detail-tab">技术时间线</TabsTrigger
                     ><TabsTrigger value="model" class="am-detail-tab">模型与 Token</TabsTrigger
                     ><TabsTrigger value="request" class="am-detail-tab"
                       >请求信息</TabsTrigger
                     ></TabsList
                   >
+                  <TabsContent value="explanation" class="diagnostic-explanation">
+                    <section><h4>业务目标</h4><p>{{ detail.explanation?.business_goal ?? original(selectedRequest)?.question ?? '原问题未记录或当前不可访问' }}</p>
+                      <p class="am-description">对话第 {{ (detail.context?.round_number ?? selectedNumber) || '未记录' }} 轮 · 本轮模型请求 {{ detail.summary.model_calls }} 次 · 自动重试 {{ detail.summary.retries }} 次</p>
+                    </section>
+                    <template v-if="detail.explanation">
+                      <section v-for="issue in detail.explanation.issues" :key="issue.event_id">
+                        <h4>{{ issue.location }}</h4><p><b>已确认事实：</b>{{ issue.confirmed_fact }}</p>
+                        <p><b>预期：</b>{{ issue.expected }}</p><p><b>恢复过程：</b>{{ issue.recovery }}</p>
+                        <p><b>{{ issue.cause_status === 'confirmed_constraint' ? '已确认约束' : '待核查原因' }}：</b>{{ issue.cause }}</p>
+                        <BaseButton variant="ghost" size="sm" @click="locateEvent(issue.event_id)">查看对应证据</BaseButton>
+                        <details><summary>技术标识与错误码</summary><p>{{ issue.code }} · {{ issue.event_id }}</p></details>
+                      </section>
+                      <section><h4>实际执行步骤与关键输入输出</h4>
+                        <p v-if="!detail.explanation.steps.length">此记录未采集详细步骤，不能据此还原完整调用链。</p>
+                        <ol><li v-for="step in detail.explanation.steps.slice(0,6)" :key="step.event_id">
+                          <strong>{{ step.action }}<template v-if="step.model_request"> · {{ step.model_request.label }}</template></strong>
+                          <p v-if="step.input">{{ step.input_summary }}</p><p>观察结果：{{ step.output.status || '状态未采集' }}<template v-if="step.output.rows !== null"> · {{ step.output.rows }} 条数据</template></p>
+                          <BaseButton size="sm" variant="ghost" @click="locateEvent(step.event_id)">核对证据</BaseButton>
+                        </li></ol><p v-if="detail.explanation.steps.length>6" class="am-description">先显示 6 / {{ detail.explanation.steps.length }} 个关键步骤；完整步骤及其输入输出可在技术时间线或导出文件中核查。</p>
+                      </section>
+                      <section><h4>最终影响与记录完整性</h4><p>{{ detail.explanation.business_result }}</p>
+                        <p class="am-description">原始模型请求体、隐藏思考和业务结果行不采集；旧记录缺失的上下文或条件不会补造。</p>
+                        <details><summary>查看缺失、截断及未采集项</summary><dl class="diagnostic-fields"><template v-for="(value,key) in detail.explanation.completeness" :key="key"><dt>{{ key }}</dt><dd>{{ display(value) }}</dd></template></dl></details>
+                      </section>
+                    </template>
+                    <template v-else><section v-for="issue in detail.assessment?.issues" :key="issue.event_id"><h4>{{ issue.explanation }}</h4><p>已观察：{{ issue.evidence || '旧记录未采集具体输入输出' }}</p><p>待核查原因：现有证据不足以判定根因。</p><BaseButton variant="ghost" size="sm" @click="locateEvent(issue.event_id)">查看对应证据</BaseButton></section></template>
+                  </TabsContent>
                   <TabsContent value="timeline">
                     <div class="diagnostic-event-toolbar">
                       <span>显示 {{ events.length }} / {{ detail.events.length }} 个事件 · 按执行顺序</span
@@ -798,7 +876,9 @@ async function download(requests?: string[]) {
                       :key="event.event_id"
                       :id="'diagnostic-event-' + event.event_id"
                       class="diagnostic-event"
-                      :class="event.outcome"
+                      :class="diagnosticStatus(detail) === 'success' ? 'info' : event.outcome"
+                      :open="expanded.has('event:' + event.event_id)"
+                      @toggle="setExpanded('event:' + event.event_id, $event)"
                     >
                       <summary>
                         <span
@@ -810,6 +890,7 @@ async function download(requests?: string[]) {
                         ><ChevronRight />
                       </summary>
                       <small>{{ event.event_type }}</small>
+                      <small> · 原始状态：{{ event.outcome }}</small>
                       <dl class="diagnostic-fields">
                         <template v-for="(value, key) in event.fields" :key="key"
                           ><dt>{{ fieldTitle[key] ?? key }}</dt>
@@ -829,10 +910,12 @@ async function download(requests?: string[]) {
                       v-for="(call, index) in modelCalls"
                       :key="call.start.event_id"
                       class="diagnostic-event"
+                      :open="expanded.has('model:' + call.start.event_id)"
+                      @toggle="setExpanded('model:' + call.start.event_id, $event)"
                     >
                       <summary>
                         <strong
-                          >模型调用 #{{ index + 1 }} · {{ call.start.fields.model_name }}</strong
+                          >{{ typeof call.start.fields.model_request_number === 'number' ? '本轮模型请求序号 ' + call.start.fields.model_request_number : '本段已采集模型请求序号 ' + (index + 1) }} · {{ call.start.fields.model_name }} · {{ typeof call.start.fields.attempt === 'number' ? (call.start.fields.attempt > 1 ? '自动重试第 ' + (call.start.fields.attempt - 1) + ' 次' : '首次尝试') : '尝试序号未采集' }}</strong
                         ><ChevronRight />
                       </summary>
                       <div
@@ -868,7 +951,7 @@ async function download(requests?: string[]) {
               </template>
               <p v-else class="diagnostic-empty">本轮诊断不可用</p>
             </aside>
-          </div>
+          </BaseDrawer>
         </template>
       </template>
     </div>

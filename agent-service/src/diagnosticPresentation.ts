@@ -1,4 +1,5 @@
 import type { DiagnosticEvent, InquiryDiagnostic } from "./inquiryDiagnostics.js";
+import { diagnosticExecutionStatus, executionDisplayLabel } from "./executionPresentation.js";
 
 const reasons: Record<string, string> = {
   QUERY_DATE_RANGE_TOO_WIDE: "查询日期跨度超过执行上限",
@@ -12,14 +13,25 @@ const reasons: Record<string, string> = {
 };
 
 export function diagnosticLabel(record: InquiryDiagnostic): string {
-  if (record.capture_status === "checkpoint") return "执行未结束";
-  if (record.delivery_result?.status === "no_answer") return "未形成有效回答";
-  if (["failed", "unknown"].includes(record.outcome)) return "执行失败";
-  if (record.outcome === "aborted") return "已取消";
-  if (record.delivery_result?.status === "no_data") return "已说明无可用数据";
-  if (record.delivery_result?.status === "partial") return "已生成部分结果";
-  if (record.delivery_status === "partial") return "交付情况待核实";
-  return record.has_anomaly ? "异常后完成" : "已完成";
+  return executionDisplayLabel[diagnosticExecutionStatus(record)];
+}
+
+function dataCompletenessOnly(event: DiagnosticEvent) {
+  const f = event.fields;
+  return event.event_type === "delivery.result" && f.delivery_result === "partial"
+    && f.failed_queries === 0 && f.unfinished_queries === 0 && f.truncated !== true
+    && !f.error_code && !f.incomplete_reason && !["failed","partial","not_executed"].includes(String(f.query_execution_status));
+}
+
+/** 旧详细记录仅因部分结果标记为异常时修正展示，原事件和标记继续导出。采集有缺口时不推断。 */
+export function diagnosticExecutionAnomaly(record: InquiryDiagnostic): boolean {
+  if (!record.has_anomaly) return false;
+  const flagged = record.events.filter(e=>["failed","warning"].includes(e.outcome));
+  if (record.capture_status === "finalized" && record.capture_level === "detailed"
+      && !record.truncated && record.dropped_event_count === 0 && !record.capture_warnings.length
+      && !record.error_code && diagnosticExecutionStatus(record) === "success"
+      && flagged.length && flagged.every(dataCompletenessOnly)) return false;
+  return true;
 }
 
 export function importantDiagnosticEvents(events: readonly DiagnosticEvent[]): DiagnosticEvent[] {
@@ -67,16 +79,18 @@ export function diagnosticAssessment(record: InquiryDiagnostic) {
     count: number;
     tool_call_id: string | null;
     model_call_id: string | null;
+    task_id: string | null;
   }> = [];
   const seen = new Set<string>();
   for (const event of importantDiagnosticEvents(record.events)) {
-    if (!["failed", "warning"].includes(event.outcome) || event.event_type === "retry.start")
+    if (!["failed", "warning"].includes(event.outcome) || event.event_type === "retry.start" || dataCompletenessOnly(event))
       continue;
     const f = event.fields;
     const code = String(f.reason_code ?? f.error_code ?? event.event_type);
-    const key = `${event.event_type}:${code}`;
+    const key = `${event.event_type}:${code}:${String(f.model_call_id ?? f.tool_call_id ?? f.task_id ?? "")}`;
     const existing = issues.find(
-      (issue) => issue.stage === event.event_type && issue.code === code,
+      (issue) => issue.stage === event.event_type && issue.code === code &&
+        issue.model_call_id === (f.model_call_id ?? null) && issue.tool_call_id === (f.tool_call_id ?? null) && issue.task_id === (f.task_id ?? null),
     );
     if (existing) {
       existing.count++;
@@ -94,7 +108,9 @@ export function diagnosticAssessment(record: InquiryDiagnostic) {
         record.events
           .filter((e) => e.event_type === "model.call.start")
           .findIndex((e) => e.fields.model_call_id === call) + 1;
-      if (number > 0) evidence.push(`模型调用 #${number}`);
+      const start = record.events.find(e=>e.event_type==="model.call.start"&&e.fields.model_call_id===call);
+      if (typeof start?.fields.model_request_number === "number") evidence.push(`本轮模型请求序号 ${start.fields.model_request_number}`);
+      else if(number>0)evidence.push(`本段已采集模型请求序号 ${number}`);
       const transport = record.events.find(
         (e) => e.event_type === "model.transport" && e.fields.model_call_id === call,
       );
@@ -130,15 +146,22 @@ export function diagnosticAssessment(record: InquiryDiagnostic) {
       count: 1,
       tool_call_id: typeof f.tool_call_id === "string" ? f.tool_call_id : null,
       model_call_id: typeof call === "string" ? call : null,
+      task_id: typeof f.task_id === "string" ? f.task_id : null,
     });
   }
   return {
+    execution_status: diagnosticExecutionStatus(record),
     label: diagnosticLabel(record),
+    delivery_label: record.delivery_result ? {
+      complete: "已生成结果", partial: "部分结果", no_answer: "未形成有效回答", no_data: "无可用数据",
+    }[record.delivery_result.status] : "交付情况未记录",
     delivery: record.delivery_result
       ? (record.delivery_result.status === "no_answer"
           ? "本轮未形成有效业务结果。"
           : record.delivery_result.status === "no_data"
             ? "查询已完成，服务端已生成无可用数据的说明。"
+            : record.delivery_result.status === "partial"
+              ? `服务端已生成已核实的部分结果（${record.delivery_result.row_count} 条数据），结果覆盖范围与限制见详情。`
             : record.delivery_result.row_count === 0
               ? "服务端已生成回答说明。"
               : `服务端已生成包含 ${record.delivery_result.row_count} 条数据的结果。`) +

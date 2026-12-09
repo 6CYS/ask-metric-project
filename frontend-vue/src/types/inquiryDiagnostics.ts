@@ -20,6 +20,7 @@ export interface DiagnosticRound {
   duration_ms: number
   outcome: string
   has_anomaly: boolean
+  execution_anomaly?: boolean
   capture_level: "summary" | "detailed"
   capture_status: "checkpoint" | "finalized"
   failure_stage: string | null
@@ -31,8 +32,12 @@ export interface DiagnosticRound {
     row_count: number
     failed_queries: number
     unfinished_queries: number
+    query_execution_status?: string
+    data_status?: string
   }
   assessment?: {
+    execution_status?: import("./queryLogs").LogStatus
+    delivery_label?: string
     label: string
     delivery: string
     limitation: string
@@ -66,6 +71,14 @@ export interface DiagnosticRound {
   }
 }
 export interface DiagnosticDetail extends DiagnosticRound {
+  context?: {round_number:number|null; question:string|null; history:{round_number:number;question:string;answer_excerpt:string;request_id:string|null}[];history_status:string;question_truncated:boolean;history_truncated:boolean}
+  explanation?: {
+    business_goal:string;round_number:number|null;execution:string;business_result:string
+    issues:{event_id:string;location:string;confirmed_fact:string;expected:string;recovery:string;recovery_event_id:string|null;cause_status:string;cause:string;code:string}[]
+    steps:{event_id:string;at:number;action:string;observed_status:string;model_request:{label:string}|null;model_call_id:string|null;tool_call_id:string|null;input:string|null;input_summary:string;output:{status:string|null;rows:number|null;task_id:string|null;result_id:string|null;run_ref:string|null}}[]
+    model_requests:{model_call_id:string;label:string;request_number:number;attempt:number|null;retry_number:number|null}[]
+    completeness:Record<string,string|number|boolean|string[]>
+  }
   events: DiagnosticEvent[]
   model_context_window: number
   model_max_tokens: number
@@ -81,6 +94,8 @@ export interface DiagnosticDetail extends DiagnosticRound {
   expires_at: number
 }
 export interface DiagnosticSession {
+  owner?: import("./auditOwnership").AuditOwner
+  can_read_log?: boolean
   session_id: string
   owner_user_id: string
   owner_username: string | null
@@ -92,6 +107,8 @@ export interface DiagnosticSession {
   more: boolean
 }
 export interface DiagnosticSessionList {
+  facets?: import("./auditOwnership").AuditFacets
+  total?: number
   items: (DiagnosticSession & {
     round_count: number
     anomaly_count: number

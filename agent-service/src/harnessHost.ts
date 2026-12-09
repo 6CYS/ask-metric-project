@@ -34,6 +34,7 @@ import {
   type RetryPolicy,
 } from "@earendil-works/pi-ai";
 import { createHash } from "node:crypto";
+import { auditCreatorAddress, creatorSnapshot, canReadAllLogs } from "./auditOwnership.js";
 import { isDeepStrictEqual } from "node:util";
 import { businessEvidences, currentTurnEvidence } from "./answerEvidence.js";
 import { BackendApiError, type BackendClient, type BackendUser } from "./backendClient.js";
@@ -352,6 +353,7 @@ export class HarnessHost {
     this.touch(hosted.sessionId);
     // 归属在创建时落定；缺 owner 的半创建会话不可见、不可运行
     await session.setValue(ownerValue, actor.id, BACKGROUND_CONTEXT);
+    await session.setValue(auditCreatorAddress, creatorSnapshot(actor, session.metadata.createdAt), BACKGROUND_CONTEXT);
     return hosted;
   }
 
@@ -546,6 +548,15 @@ export class HarnessHost {
   }
 
   /** 日志只读入口：不创建 harness、不恢复 operation，也不争用数据库写租约。 */
+  async readAuditSession<T>(actor: BackendUser, sessionId: string,
+    read: (session: Session<JsonlSessionMetadata>) => Promise<T>): Promise<T | undefined> {
+    if (!this.store.cluster || !canReadAllLogs(actor)) return this.readSession(actor, sessionId, read);
+    const [row] = await this.store.cluster.database.query("SELECT owner_user_id FROM agent_sessions WHERE session_id = ? AND deleted = 0", [sessionId]);
+    if (!row || typeof row.owner_user_id !== "string") return undefined;
+    // 仅此管理员审计入口选择原 owner 的只读账本；业务取数仍使用调用方真实 token 再授权。
+    return this.readSession({...actor, id: row.owner_user_id}, sessionId, read);
+  }
+
   async readSession<T>(actor: BackendUser, sessionId: string,
     read: (session: Session<JsonlSessionMetadata>) => Promise<T>): Promise<T | undefined> {
     if (this.store.cluster) {
