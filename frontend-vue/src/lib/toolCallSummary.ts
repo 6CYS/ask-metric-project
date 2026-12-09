@@ -4,6 +4,7 @@ export type ToolCallSummary = {
   note?: string
   /** 部分历史回执未同步传输失败标记，按已知回执状态恢复展示。 */
   failed?: boolean
+  permissionDenied?: boolean
   /** 用于同一条消息内关联后续取数进展；读取历史结果不计入新取数。 */
   queryOutcome?: "returned_data" | "unspecified_error"
   recovery?: "schema" | "conditions" | "answer"
@@ -30,6 +31,7 @@ export type ToolCallStep = {
   summary?: ToolCallSummary
   label?: string
   count?: number
+  occurredAt?: number
 }
 
 const toolLabels: Record<string, string> = {
@@ -126,6 +128,7 @@ type Details = {
   partial_analysis?: unknown
   entries?: unknown
   results?: unknown
+  tasks?: unknown
   inputs?: unknown
   code?: unknown
   error_code?: unknown
@@ -201,12 +204,8 @@ export function groupCatalogSteps(steps: readonly ToolCallStep[]): ToolCallStep[
       const summaries = searches.map(call => call.summary?.catalogSearch)
       const matched = summaries.some(summary => summary?.outcome === "matched")
       const empty = summaries.every(summary => summary?.outcome === "empty")
-      const reused = summaries.filter(summary => summary?.reused).length
-      const exhausted = summaries.filter(summary => summary?.exhausted).length
       // 多次检索可能返回同一候选，合并时只保留是否命中，不累加候选数。
       const notes = [matched ? "找到可能相关的指标" : empty ? "暂未找到符合问题的指标" : "已完成指标查找"]
-      if (reused) notes.push(`沿用已有指标查找结果 ${reused} 次`)
-      if (exhausted) notes.push(`已无更多结果 ${exhausted} 次`)
       grouped.push({ ...first, count: searches.length, summary: { note: notes.join("；") },
         elapsedMs: searches.every(call => call.elapsedMs !== undefined)
           ? searches.reduce((total, call) => total + (call.elapsedMs ?? 0), 0) : undefined })
@@ -224,23 +223,26 @@ export function groupCatalogSteps(steps: readonly ToolCallStep[]): ToolCallStep[
   return grouped
 }
 
-/** 本轮真实交付成功后才收敛已恢复的内部步骤；未恢复的查询和服务异常保留。 */
+/** 普通界面只投影有效进展和权限拒绝；原始步骤仍保留供诊断使用。 */
 export function groupBusinessSteps(steps: readonly ToolCallStep[], pending = false): ToolCallStep[] {
-  const complete = steps.some(step => step.status === "done" && step.summary?.answerComplete)
-  const retained = steps.filter((step, index) => {
-    if (step.status !== "error" || !step.summary?.recovery) return true
-    const later = steps.slice(index + 1)
-    if (step.summary.recovery === "answer") return !later.some(item => item.status === "done" && item.summary?.answerDelivered)
-    if (!complete) return true
-    return !later.some(item => item.tool === step.tool && item.status === "done" &&
-      (!step.summary?.targetRef || item.summary?.targetRef === step.summary.targetRef))
-  })
-  const projected = pending ? retained.filter((step, index) => {
-    const next = retained[index + 1]
-    return !(step.status === "error" && step.summary?.recovery && next?.status === "error" &&
-      next.tool === step.tool && next.summary?.recovery === step.summary.recovery && next.summary.targetRef === step.summary.targetRef)
-  }) : retained
-  return groupCatalogSteps(projected)
+  void pending
+  return groupCatalogSteps(steps.filter(step => step.summary?.permissionDenied ||
+    step.tool === "model_timeout" && step.status === "info" ||
+    step.status === "done" && !step.summary?.failed && !step.summary?.recovery))
+}
+
+const permissionCodes = new Set(["INQUIRY_FORBIDDEN", "ANALYSIS_FORBIDDEN", "ORG_SCOPE_FORBIDDEN",
+  "PERMISSION_DENIED", "FORBIDDEN", "QUERY_FORBIDDEN", "RESULT_FORBIDDEN",
+  "HISTORY_SCOPE_FORBIDDEN", "HISTORY_ACCESS_DENIED"])
+/** 只依据正式状态和错误字段识别拒绝，不根据正文中的文字作语义判断。 */
+export function permissionDenied(details: unknown, depth = 0): boolean {
+  if (depth > 6 || !details || typeof details !== "object") return false
+  if (Array.isArray(details)) return details.some(item => permissionDenied(item, depth + 1))
+  const value = details as Record<string, unknown>
+  if ([value.code, value.error_code, value.status].some(code => typeof code === "string" && permissionCodes.has(code))
+    || value.http_status === 403 || value.status_code === 403) return true
+  return ["tasks", "results", "state", "evidence", "error", "details", "semantic_task"]
+    .some(key => permissionDenied(value[key], depth + 1))
 }
 
 /** 解析条件后宿主会就地执行查询，此时同一步骤的回执已是查询结果。 */
@@ -341,7 +343,7 @@ function analysisResultNote(details: Details, count: number | undefined) {
   else if (count !== undefined) note = reused ? `已读取 ${count} 条已有数据` : `已取得 ${count} 条数据`
   if ((details.topic_execution as { completed?: unknown } | undefined)?.completed === true)
     return details.complete === false ? `${note}，批量处理已结束，部分指标未取得可用结果` : `${note}，批量处理已完成`
-  return details.complete === false ? `${note}，部分查询尚未完成` : note
+  return note
 }
 
 function batchResultNote(details: Details) {
@@ -373,6 +375,7 @@ function businessContextNote(details: Details) {
  */
 export function toolCallSummary(details: unknown, isError = false): ToolCallSummary | undefined {
   const value = asDetails(details)
+  if (permissionDenied(details)) return {permissionDenied: true, failed: true, note: "当前账号无权查询这项数据"}
   const kind = typeof value.kind === "string" ? value.kind : ""
   let conditions: ToolCallSummary["conditions"] = conditionsOf(value)
   let note: string | undefined
@@ -441,8 +444,11 @@ export function toolCallSummary(details: unknown, isError = false): ToolCallSumm
   else if (kind === "answer_present" && value.status === "delivered") note = "回答已生成"
   else if (kind === "runtime_delivery" && value.status === "delivered") note = "已整理正式回执"
   if (isError && !note) note = "执行失败"
-  const failed = (kind === "analysis_catalog" && isError)
-    || (Boolean(note) && typeof value.status === "string" && ["error", "failed", "ARGUMENT_ERROR"].includes(value.status))
+  const emptyFailedQueries = ["analysis_evidence", "business_report", "business_overview"].includes(kind)
+    && analysisRowCount(value) === 0 && Array.isArray(value.tasks)
+    && value.tasks.some(task => ["failed", "unsupported"].includes(String(asDetails(task).status)))
+  const failed = isError || ["tool_schema_error", "inquiry_query_error"].includes(kind) || emptyFailedQueries
+    || (typeof value.status === "string" && ["error", "failed", "ARGUMENT_ERROR", "unsupported", "TEMPORARY_ERROR"].includes(value.status))
   return conditions || note ? { ...(conditions ? { conditions } : {}), ...(note ? { note } : {}),
     ...(catalogSearch ? { catalogSearch } : {}),
     ...(queryOutcome ? { queryOutcome } : {}),

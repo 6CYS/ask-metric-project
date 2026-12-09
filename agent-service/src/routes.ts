@@ -29,7 +29,7 @@ import type { ConfigurationVersions } from "./configurationVersions.js";
 import { createModelDiagnosticRoutes } from "./modelDiagnostics.js";
 import { createDiagnosticRoutes } from "./diagnosticRoutes.js";
 
-type Variables = { user: BackendUser; token: string; startedAt: number; authMs: number };
+type Variables = { user: BackendUser; token: string; startedAt: number; receivedAt: number; authMs: number };
 
 const MESSAGE_MAX_LENGTH = 4000;
 
@@ -70,6 +70,7 @@ export function createApp(
   // 除健康检查外均要求有效 Bearer；身份以后端当次校验为准，不使用短期缓存
   app.use("*", async (c, next) => {
     c.set("startedAt", performance.now());
+    c.set("receivedAt", Date.now());
     const header = c.req.header("Authorization") ?? "";
     const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
     if (!token) {
@@ -205,6 +206,7 @@ export function createApp(
       model_wait: activeModelWait(hosted, info.current?.id),
       ...(hosted.readOnlyReason ? {legacy: true, read_only_reason: hosted.readOnlyReason} : {}),
       messages,
+      executions: await host.requestExecutions(hosted),
       question_states: await projectQuestionStates(messages, new NativeSemanticTaskStore(hosted.session)),
     });
     } finally { await host.releaseView(hosted); }
@@ -286,7 +288,8 @@ export function createApp(
         event: type,
         data: JSON.stringify({protocol_version: 3, session_id: sessionId, ...data,
           ...(type === "run_terminal" && observedOperationId ? {operation_id: observedOperationId} : {})}),
-      }), messages => projectQuestionStates(messages, new NativeSemanticTaskStore(historyView.session)));
+      }), messages => projectQuestionStates(messages, new NativeSemanticTaskStore(historyView.session)),
+        () => host.requestExecutions(historyView));
       if (store.cluster) {
         try {
           if (!hosted.observer && hosted.open.length) void host.resumeOpenOperations(hosted, {actor: user, backend})
@@ -358,7 +361,7 @@ export function createApp(
               break;
             }
             if (performance.now() - lastHeartbeat > 15_000) {
-              await send("progress", {elapsed_ms: Math.round(performance.now() - c.get("startedAt"))});
+              await send("progress", {execution: hosted.activeRequest?.execution?.snapshot()});
               lastHeartbeat = performance.now();
             }
             await new Promise(resolve => setTimeout(resolve, 250));
@@ -434,7 +437,7 @@ export function createApp(
           if (stream.aborted) { resolve(); return; }
           // 重连观察复用提问流的心跳协议，覆盖模型重试与工具执行的静默期间。
           heartbeat = setInterval(() => {
-            void send("progress", { elapsed_ms: Math.round(performance.now() - c.get("startedAt")),
+            void send("progress", { execution: hosted.activeRequest?.execution?.snapshot(),
               model_wait: activeModelWait(hosted, observedOperationId) }).catch(() => {});
           }, 15_000);
           watch.start((event) => {
@@ -499,7 +502,7 @@ export function createApp(
     const backend = new BackendClient(config.backendBaseUrl, token, config.backendTimeoutMs);
     const authorize = createHistoryAuthorizer(backend, new NativeSemanticTaskStore(hosted.session));
     // 失权历史按回合屏蔽；当前输入和真正引用的来源仍分别经过后端权限门禁。
-    const admitted = await host.admitPrompt(hosted, input, { actor: user, backend });
+    const admitted = await host.admitPrompt(hosted, input, { actor: user, backend, receivedAt: c.get("receivedAt") });
     if (!admitted.ok) {
       const status = ["SESSION_BUSY", "LEGACY_QUERY_REQUIRES_NEW_TURN"].includes(admitted.code) ? 409 : 400;
       return c.json({ detail: admitted.message, code: admitted.code }, status);
@@ -547,7 +550,8 @@ export function createApp(
             session_id: sessionId, operation_id: operationId, request_id: input.request_id,
             call_seq: data.call_seq, ...(type === "answer_reset" ? {reason: data.reason} : {mode: data.mode})}));
         }
-      }, messages => projectQuestionStates(messages, new NativeSemanticTaskStore(hosted.session)));
+      }, messages => projectQuestionStates(messages, new NativeSemanticTaskStore(hosted.session)),
+        () => host.requestExecutions(hosted));
       const previewReport = createInquiryReportPreview();
       const projector = new AnswerStreamProjector((type, data) => {
         if (store.cluster || !stream.aborted) void send(type, data).catch(() => {});
@@ -584,7 +588,7 @@ export function createApp(
       // 模型重试与工具执行期间没有原生事件可投影；心跳既避免代理按空闲断连，
       // 也让前端能把“仍在执行”和“卡死”区分开。
       if (!stream.aborted) heartbeat = setInterval(() => {
-        void send("progress", { elapsed_ms: Math.round(performance.now() - c.get("startedAt")) }).catch(() => {});
+        void send("progress", { execution: admitted.request.execution?.snapshot() }).catch(() => {});
       }, 15_000);
       // “理解问题”阶段没有原生事件：宿主在准备模型上下文时播报读取的话题与指标识别结果。
       const reportActivity: NonNullable<typeof admitted.request.reportActivity> = (activity) => {
@@ -594,6 +598,9 @@ export function createApp(
       admitted.request.reportModelWait = phase => {
         if (store.cluster || !stream.aborted) void send("model_wait", { phase }).catch(() => {});
       };
+      admitted.request.reportExecution = execution => {
+        if (store.cluster || !stream.aborted) void send("execution", {execution}).catch(() => {});
+      };
       try {
         const driven = await host.drivePrompt(hosted, admitted)
           .catch(() => ({ok: false as const, code: "SESSION_CLOSED", message: "会话服务暂时不可用，请稍后查看最终状态。"}))
@@ -601,9 +608,6 @@ export function createApp(
         const record = driven.ok && driven.outcome.kind === "settled" ? driven.outcome.outcome : undefined;
         const messages = projectEntries(await hosted.lane.findEntries({ order: "oldestFirst" }, BACKGROUND_CONTEXT), await storedOperationResults(hosted));
         await send("snapshot", { messages, running: false, operation_id: null, answer_stream: null }).catch(() => {});
-        await host.recordRequestTiming(hosted, admitted.request).catch(() => {
-          console.warn(JSON.stringify({event: "agent_request_timing_failed", request_id: input.request_id}));
-        });
         await send("run_terminal", {
           run_status: record?.status ?? (driven.ok ? "unknown" : "failed"),
           answer_status: record?.status === "completed" ? "ok" : "failed",
@@ -622,6 +626,7 @@ export function createApp(
         closeObservation();
         if (admitted.request.reportActivity === reportActivity) delete admitted.request.reportActivity;
         delete admitted.request.reportModelWait;
+        delete admitted.request.reportExecution;
       }
       } finally { release(); await host.releaseIdle(sessionId); }
     });
@@ -886,7 +891,7 @@ export async function redactInaccessibleHistory(messages: ProjectedMessage[], au
 
 function questionsOnly(messages: unknown): ProjectedMessage[] {
   return Array.isArray(messages) ? (messages as ProjectedMessage[]).flatMap(message => message.role === "user"
-    ? [{role: message.role, text: message.text, timestamp: message.timestamp, entry_id: message.entry_id}] : []) : [];
+    ? [{role: message.role, ...(message.request_id ? {request_id: message.request_id} : {}), text: message.text, timestamp: message.timestamp, entry_id: message.entry_id}] : []) : [];
 }
 const finalSnapshot = (messages: ProjectedMessage[]) => ({
   messages, running: false, operation_id: null, answer_stream: null, question_states: [],
@@ -894,8 +899,17 @@ const finalSnapshot = (messages: ProjectedMessage[]) => ({
 
 /** 授权与事件发送串行；问题状态在同样的脱敏结果上定向读取，失权题不随快照泄露。 */
 function authorizedSender(authorize: (messages: ProjectedMessage[]) => Promise<void>,
-  write: (type: string, data: Record<string, unknown>) => Promise<unknown>,
-  readQuestionStates?: (messages: ProjectedMessage[]) => ReturnType<typeof projectQuestionStates>) {
+  emit: (type: string, data: Record<string, unknown>) => Promise<unknown>,
+  readQuestionStates?: (messages: ProjectedMessage[]) => ReturnType<typeof projectQuestionStates>,
+  readExecutions?: () => ReturnType<HarnessHost["requestExecutions"]>) {
+  const write = async (type: string, data: Record<string, unknown>) => {
+    if (readExecutions && ["snapshot", "accepted", "run_terminal"].includes(type)) {
+      const executions = await readExecutions();
+      data = type === "accepted" && object(data.snapshot)
+        ? {...data, snapshot: {...object(data.snapshot), executions}} : {...data, executions};
+    }
+    return emit(type, data);
+  };
   let pending: Promise<unknown> = Promise.resolve();
   let restriction: HistoryAuthorizationError | undefined;
   return (type: string, data: Record<string, unknown>, bodySources?: ProjectedMessage[]): Promise<unknown> => {

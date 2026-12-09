@@ -69,6 +69,7 @@ import { materializeAgentRuntime, type AgentRuntimeSnapshot } from "./databaseAg
 import type { ConfigurationVersions } from "./configurationVersions.js";
 import { modelUsage } from "./modelUsage.js";
 import { activeDiagnostic, diagnosticAddress, diagnosticWarning, errorCode, errorFields, RoundDiagnostics, withDiagnostic } from "./inquiryDiagnostics.js";
+import {RoundExecution, observeRoundExecution, type RoundExecutionSnapshot} from "./roundExecution.js";
 import { modelFailure } from "./modelFailure.js";
 import { readFileSync } from "node:fs";
 import { NativeSessionStore } from "./nativeSessions.js";
@@ -141,6 +142,7 @@ export interface RequestAssociation {
   write?: WriteCommandRecord;
   input?: PromptInput;
   timings_ms?: { model: number[]; tools: number[]; drive_total: number; tool_calls?: Record<string, number> };
+  execution?: RoundExecutionSnapshot;
   /** 已接纳操作的不可变 Skill 版本，跨节点恢复也复用它。 */
   businessSkillVersion?: string;
   inquiryTopicVersion?: string;
@@ -727,15 +729,18 @@ export class HarnessHost {
       }
       return undefined;
     });
-    harness.events.on("retry_scheduled", (event) => {
+    harness.events.on("retry_scheduled", (event, context) => {
+      requireRequestContext(context).execution?.retryScheduled(event.step);
       activeDiagnostic()?.record("retry.scheduled",{step:event.step,attempt:event.attempt,max_attempts:event.maxAttempts,delay_ms:event.delayMs,error_code:errorCode(event.errorMessage)},"warning");
     });
     harness.events.on("retry_start", (event, context) => {
       const request = requireRequestContext(context);
+      request.execution?.retryStarted(event.step);
       request.diagnostics?.record("retry.start",{step:event.step,attempt:event.attempt},"warning");
       invalidateAnswerStream(request);
     });
-    harness.events.on("retry_end", (event) => {
+    harness.events.on("retry_end", (event, context) => {
+      requireRequestContext(context).execution?.retryEnded(event.success);
       activeDiagnostic()?.record("retry.end",{attempt:event.attempt,step:event.step,error_code:errorCode(event.finalError)},event.success?"success":"failed");
     });
     harness.events.on("run_start", (event) => { activeDiagnostic()?.record("harness.run.start",{run_id:event.runId}); });
@@ -751,7 +756,8 @@ export class HarnessHost {
       error.stack = event.stack ?? "";
       diagnostic.record("harness.handler_error",{handler_kind:event.kind,handler:event.kind==="hook"?event.hook:event.event,...errorFields(error)},"failed",true);
     });
-    harness.events.on("run_end", (event) => {
+    harness.events.on("run_end", (event, context) => {
+      requireRequestContext(context).execution?.finish();
       activeDiagnostic()?.record("harness.run.end",{run_id:event.runId,status:event.status,error_code:errorCode(event.error?.code)},event.status==="failed"?"failed":"info");
     });
     harness.events.on("compaction_start", (event) => { activeDiagnostic()?.record("compaction.start",{reason:event.reason}); });
@@ -943,7 +949,7 @@ export class HarnessHost {
         if (tool) try {
           validateToolArguments(tool, {...call, arguments: tool.prepareArguments ? tool.prepareArguments(call.arguments) as Record<string, unknown> : call.arguments});
         } catch (error) {
-          const paths = error instanceof Error ? [...error.message.split("\n\nReceived arguments:")[0]!.matchAll(/^\s*- ([A-Za-z0-9_.\[\]-]+): /gm)].map(match => match[1]).join(",") : "";
+          const paths = error instanceof Error ? [...error.message.split("\n\nReceived arguments:")[0]!.matchAll(/^\s*- ([A-Za-z0-9_.[\]-]+): /gm)].map(match => match[1]).join(",") : "";
           request.diagnostics?.record("tool.schema_failed", {tool_call_id: block.id, tool: block.name, error_code: "TOOL_SCHEMA_VALIDATION", fields: paths}, "failed", true);
         }
         return call;
@@ -1198,7 +1204,7 @@ export class HarnessHost {
   async admitPrompt(
     hosted: HostedSession,
     input: PromptInput,
-    deps: { actor: BackendUser; backend: BackendClient },
+    deps: { actor: BackendUser; backend: BackendClient; receivedAt?: number },
   ): Promise<AdmitOutcome> {
     this.touch(hosted.sessionId);
     return this.exclusiveAdmission(hosted.sessionId, () =>
@@ -1230,7 +1236,7 @@ export class HarnessHost {
   private async admitPromptExclusive(
     hosted: HostedSession,
     input: PromptInput,
-    deps: { actor: BackendUser; backend: BackendClient },
+    deps: { actor: BackendUser; backend: BackendClient; receivedAt?: number },
   ): Promise<AdmitOutcome> {
     if (hosted.observer || !this.live.has(hosted.sessionId) ||
       (this.store.cluster && !this.store.cluster.isWriter(hosted.sessionId)))
@@ -1293,6 +1299,9 @@ export class HarnessHost {
       requestId: input.request_id,
       operationId,
       executionFlow,
+      execution: (hosted.activeRequest?.requestId === input.request_id ? hosted.activeRequest.execution : undefined)
+        ?? new RoundExecution({request_id: input.request_id, operation_id: operationId},
+        deps.receivedAt ?? Date.now(), existing?.value.execution),
       ...(existing?.value.inquiryTargetContext
         ? { inquiryTargetContext: structuredClone(existing.value.inquiryTargetContext) }
         : {}),
@@ -1405,6 +1414,7 @@ export class HarnessHost {
       operationId,
       lane: "main",
       createdAt: Date.now(),
+      ...(requestContext.execution ? {execution: requestContext.execution.snapshot()} : {}),
       toolProtocol: hosted.businessProtocol,
       executionFlow,
       ...(requestContext.businessSkillVersion
@@ -1422,11 +1432,13 @@ export class HarnessHost {
     };
     await hosted.session.mutate(async (tx, mutationContext) => {
       const reverse = await tx.getValue(operationRequestValue(operationId), mutationContext);
+      const currentAssociation = await tx.getValue(requestValue(input.request_id), mutationContext);
       if (reverse && reverse.value !== input.request_id)
         throw new Error("OPERATION_REQUEST_CONFLICT");
       await tx.commit(
         [
-          setValue(requestValue(input.request_id), association),
+          // 同请求接纳与终态统计可能交错；保留事务内最新关联，不用先前读快照覆盖最终耗时。
+          setValue(requestValue(input.request_id), currentAssociation?.value ?? association),
           setValue(operationRequestValue(operationId), input.request_id),
         ],
         mutationContext,
@@ -1456,6 +1468,7 @@ export class HarnessHost {
       content: input.message,
       timestamp: Date.now(),
       businessProtocol: "semantic_v2",
+      requestId: input.request_id,
       ...(trustedAnswers.length ? { clickAnswers: structuredClone(trustedAnswers) } : {}),
       ...(requestContext.inquiryAdmission
         ? { inquiryAdmission: structuredClone(requestContext.inquiryAdmission) }
@@ -1506,13 +1519,19 @@ export class HarnessHost {
   }
 
   private observeDrive<T>(hosted: HostedSession, request: AskMetricRequestContext, drive: () => T): T {
-    return withDiagnostic(request.diagnostics, () => observeModelWait(phase => {
+    if (request.execution) request.execution.onChange = snapshot => {
+      if (request.reportExecution) request.reportExecution(snapshot);
+      else if (this.store.cluster) this.store.cluster.publish(hosted.ownerUserId, hosted.sessionId, request.operationId,
+        "execution", {execution: snapshot}).catch(() => {});
+    };
+    return observeRoundExecution(request.execution, () => withDiagnostic(request.diagnostics, () => observeModelWait(phase => {
       if (hosted.activeRequest !== request) return;
       request.modelWait = phase;
+      request.execution?.setSlow(phase);
       if (request.reportModelWait) request.reportModelWait(phase);
-      else void this.store.cluster?.publish(hosted.ownerUserId, hosted.sessionId, request.operationId,
+      else if (this.store.cluster) this.store.cluster.publish(hosted.ownerUserId, hosted.sessionId, request.operationId,
         "model_wait", { phase }).catch(() => {});
-    }, drive));
+    }, drive)));
   }
 
   async drivePrompt(
@@ -1535,10 +1554,13 @@ export class HarnessHost {
     // 将模型传输绑定到原生驱动的诊断上下文。
     const driven = await this.observeDrive(hosted, admitted.request, () => hosted.lane.drive({operationId:admitted.operationId,waitForRetry:true,pollDeferred:false},admitted.context))
       .then(async result => {
-        if (ownsActiveRequest) await admitted.request.diagnostics?.finish(result.ok ? result.value.kind === "settled" ? result.value.outcome.status : "waiting" : "unknown",result.ok && result.value.kind === "settled" ? result.value.outcome.error?.code : null);
+        if (ownsActiveRequest && (!result.ok || result.value.kind === "settled")) admitted.request.execution?.finish();
+        if (ownsActiveRequest) await this.recordRequestTiming(hosted, admitted.request);
+        if (ownsActiveRequest) await admitted.request.diagnostics?.finish(result.ok ? result.value.kind === "settled" ? result.value.outcome.status : "waiting" : "unknown",result.ok && result.value.kind === "settled" ? result.value.outcome.error?.code : null, admitted.request.execution?.snapshot());
         return result;
       }, async error => {
-        if (ownsActiveRequest) { admitted.request.diagnostics?.record("drive.failed",errorFields(error),"failed"); await admitted.request.diagnostics?.finish("unknown"); }
+        if (ownsActiveRequest) {admitted.request.execution?.finish(); await this.recordRequestTiming(hosted, admitted.request);}
+        if (ownsActiveRequest) { admitted.request.diagnostics?.record("drive.failed",errorFields(error),"failed"); await admitted.request.diagnostics?.finish("unknown", null, admitted.request.execution?.snapshot()); }
         throw error;
       })
       .finally(() => {
@@ -1546,8 +1568,6 @@ export class HarnessHost {
           delete hosted.activeRequest;
         this.touch(hosted.sessionId);
       });
-    if (!admitted.request.timings?.reportAtSnapshot)
-      await this.recordRequestTiming(hosted, admitted.request);
     if (!driven.ok) {
       return { ok: false, code: "SESSION_CLOSED", message: driven.error.message };
     }
@@ -1576,12 +1596,13 @@ export class HarnessHost {
           : Math.round(timings.firstVisibleAt - (timings.receivedAt ?? timings.startedAt)),
       model_first_token_ms: timings.modelFirstTokenMs,
     };
-    if (stored)
-      await hosted.session.setValue(
+    if (stored) {
+      try { await hosted.session.setValue(
         requestValue(request.requestId),
-        { ...stored.value, timings_ms: summary },
+        { ...stored.value, timings_ms: summary, ...(request.execution ? {execution: request.execution.snapshot()} : {}) },
         BACKGROUND_CONTEXT,
-      );
+      ); } catch { diagnosticWarning(hosted.sessionId, request.requestId, "EXECUTION_TIMING_PERSIST_FAILED"); }
+    }
     console.info(
       JSON.stringify({
         event: "agent_request_timing",
@@ -1591,6 +1612,18 @@ export class HarnessHost {
         timings_ms: summary,
       }),
     );
+  }
+
+  /** 同一 request 的最终统计供详情、快照和完成事件共用；不按消息时间推算。 */
+  async requestExecutions(hosted: HostedSession): Promise<RoundExecutionSnapshot[]> {
+    const rows = await hosted.session.scanValues(value<RequestAssociation>(NS, "request/"), BACKGROUND_CONTEXT);
+    const snapshots = new Map(rows.flatMap(row => row.value.execution?.schema_version === 1
+      && row.value.execution.request_id === row.address.key.slice("request/".length)
+      && row.value.execution.operation_id === row.value.operationId
+      ? [[row.value.execution.request_id, row.value.execution] as const] : []));
+    const current = hosted.activeRequest?.execution?.snapshot();
+    if (current) snapshots.set(current.request_id, current);
+    return [...snapshots.values()];
   }
 
   /** 一步到位：先接纳后驱动（测试与非流式调用用） */
@@ -1751,6 +1784,8 @@ export class HarnessHost {
         sessionId: hosted.sessionId,
         requestId: requestRef.value,
         operationId: operation.operationId,
+        execution: new RoundExecution({request_id: requestRef.value, operation_id: operation.operationId},
+          association.value.createdAt, association.value.execution, undefined, true),
         commands: this.createCommandBridge(hosted, requestRef.value),
         frames: new NativeFrameStore(hosted.session),
         semanticTasks: new NativeSemanticTaskStore(hosted.session),
@@ -1792,9 +1827,11 @@ export class HarnessHost {
             withRequestContext(requestContext, BACKGROUND_CONTEXT),
           ))
           .then(async result => {
-            if (ownsActiveRequest) await requestContext.diagnostics?.finish(result.ok ? result.value.kind === "settled" ? result.value.outcome.status : "waiting" : "unknown",result.ok && result.value.kind === "settled" ? result.value.outcome.error?.code : null);
+            if (ownsActiveRequest && (!result.ok || result.value.kind === "settled")) requestContext.execution?.finish();
+            if (ownsActiveRequest) await this.recordRequestTiming(hosted, requestContext);
+            if (ownsActiveRequest) await requestContext.diagnostics?.finish(result.ok ? result.value.kind === "settled" ? result.value.outcome.status : "waiting" : "unknown",result.ok && result.value.kind === "settled" ? result.value.outcome.error?.code : null, requestContext.execution?.snapshot());
             return result;
-          },async error => { if (ownsActiveRequest) {requestContext.diagnostics?.record("drive.failed",errorFields(error),"failed"); await requestContext.diagnostics?.finish("unknown");} throw error; })
+          },async error => { if (ownsActiveRequest) {requestContext.execution?.finish(); await this.recordRequestTiming(hosted, requestContext); requestContext.diagnostics?.record("drive.failed",errorFields(error),"failed"); await requestContext.diagnostics?.finish("unknown", null, requestContext.execution?.snapshot());} throw error; })
           .finally(() => {
             if (ownsActiveRequest && hosted.activeRequest === requestContext)
               delete hosted.activeRequest;

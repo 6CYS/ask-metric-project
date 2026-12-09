@@ -45,6 +45,7 @@ export interface DiagnosticIdentity {
   app_version: string | null;
 }
 export interface InquiryDiagnostic extends DiagnosticIdentity {
+  execution?: import("./roundExecution.js").RoundExecutionSnapshot;
   schema_version: 1;
   node_id: string;
   boot_id: string;
@@ -164,6 +165,7 @@ export class RoundDiagnostics {
   private partial = false;
   private terminalCode: string | null = null;
   private deliveryResult?: InquiryDiagnostic["delivery_result"];
+  private executionSnapshot?: InquiryDiagnostic["execution"];
   private readonly failedTasks = new Set<string>();
   private checkpoint?: Promise<void>;
   private checkpointStarted = false;
@@ -195,6 +197,7 @@ export class RoundDiagnostics {
       this.code = previous.error_code;
       this.partial = previous.delivery_status === "partial";
       this.deliveryResult = previous.delivery_result;
+      this.executionSnapshot = previous.execution;
       this.modelCalls = previous.summary.model_calls;
       this.tools = previous.summary.tool_calls;
       this.retries = previous.summary.retries;
@@ -378,9 +381,9 @@ export class RoundDiagnostics {
       node_id: nodeId,
       boot_id: bootId,
       harness_version: "0.85.1",
-      started_at: this.startedAt,
-      ended_at: endedAt,
-      duration_ms: Math.max(
+      started_at: this.executionSnapshot?.started_at ?? this.startedAt,
+      ended_at: this.executionSnapshot?.ended_at ?? endedAt,
+      duration_ms: this.executionSnapshot?.total_ms ?? Math.max(
         Math.round(performance.now() - this.startedMonotonic),
         Date.now() - this.startedAt,
       ),
@@ -394,6 +397,7 @@ export class RoundDiagnostics {
       outcome_error_code: this.terminalCode,
       delivery_status: this.partial ? "partial" : status === "checkpoint" ? "pending" : "settled",
       ...(this.deliveryResult ? {delivery_result: {...this.deliveryResult}} : {}),
+      ...(this.executionSnapshot ? {execution: this.executionSnapshot} : {}),
       truncated: this.dropped > 0 || this.limit < DIAGNOSTIC_LIMITS.roundBytes,
       dropped_event_count: this.dropped,
       captured_event_count: this.captured,
@@ -422,8 +426,9 @@ export class RoundDiagnostics {
     }
     return result;
   }
-  async finish(outcome: string, code?: string | null) {
+  async finish(outcome: string, code?: string | null, execution?: import("./roundExecution.js").RoundExecutionSnapshot) {
     if (this.closed) return;
+    this.executionSnapshot = execution ?? this.executionSnapshot;
     this.terminalCode = technicalCode(code);
     if (outcome === "failed" || outcome === "unknown") {
       this.anomaly = true;

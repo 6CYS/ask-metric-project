@@ -1,0 +1,179 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
+import type { ModelWaitPhase } from "./models.js";
+
+export interface ModelTimeoutRecord {
+  id: string;
+  code: string;
+  occurred_at: number;
+  recovery: "unrecovered" | "retrying" | "recovered";
+}
+export interface RoundExecutionSnapshot {
+  schema_version: 1;
+  request_id: string;
+  operation_id: string;
+  started_at: number;
+  observed_at: number;
+  ended_at: number | null;
+  total_ms: number | null;
+  model_ms: number | null;
+  model_calls: number;
+  model_phase: "waiting" | "streaming" | "retry_wait" | null;
+  slow_phase: ModelWaitPhase | null;
+  timeouts: ModelTimeoutRecord[];
+  capture_complete: boolean;
+}
+type Interval = { start: number; end: number };
+const timeoutCodes = new Set([
+  "MODEL_FIRST_RESPONSE_TIMEOUT",
+  "MODEL_STREAM_IDLE_EXCEEDED",
+  "MODEL_DEADLINE_EXCEEDED",
+]);
+const active = new AsyncLocalStorage<RoundExecution>();
+export const activeRoundExecution = () => active.getStore();
+export const observeRoundExecution = <T>(
+  execution: RoundExecution | undefined,
+  drive: () => T,
+): T => (execution ? active.run(execution, drive) : drive());
+
+/** 按实际调用和退避区间取并集；独立于诊断开关，不依赖 usage 或 after_response。 */
+export class RoundExecution {
+  onChange?: (snapshot: RoundExecutionSnapshot) => void;
+  private readonly calls = new Map<string, { start: number; output: boolean }>();
+  private readonly waits = new Map<string, number>();
+  private readonly intervals: Interval[] = [];
+  private readonly timeouts: ModelTimeoutRecord[];
+  private slow: ModelWaitPhase | null = null;
+  private ended: number | null;
+  private count: number;
+  private readonly complete: boolean;
+  private readonly totalKnown: boolean;
+  private readonly start: number;
+  private readonly baseModel: number;
+  private readonly clock: () => number;
+
+  constructor(
+    private readonly identity: { request_id: string; operation_id: string },
+    receivedAt: number,
+    previous?: RoundExecutionSnapshot,
+    clock?: () => number,
+    recovering = false,
+  ) {
+    const epoch = Date.now(),
+      mono = performance.now();
+    this.clock = clock ?? (() => epoch + performance.now() - mono);
+    this.start = previous?.started_at ?? receivedAt;
+    this.ended = previous?.ended_at ?? null;
+    this.count = previous?.model_calls ?? 0;
+    this.timeouts = structuredClone(previous?.timeouts ?? []);
+    // 进程恢复时未落盘的执行区间不可补造；整轮起点仍可靠，模型耗时明确缺失。
+    this.complete = !previous
+      ? !recovering
+      : previous.ended_at !== null && previous.capture_complete;
+    this.totalKnown = previous ? previous.total_ms !== null : !recovering;
+    this.baseModel = previous?.model_ms ?? 0;
+  }
+  private changed() {
+    this.onChange?.(this.snapshot());
+  }
+  startModel(): string {
+    const id = randomUUID();
+    if (this.ended !== null) return id;
+    this.calls.set(id, { start: this.clock(), output: false });
+    this.count++;
+    this.changed();
+    return id;
+  }
+  modelProgress(id: string) {
+    const call = this.calls.get(id);
+    if (!call || call.output) return;
+    call.output = true;
+    this.changed();
+  }
+  endModel(id: string, code?: string | null) {
+    const call = this.calls.get(id);
+    if (!call || this.ended !== null) return;
+    const end = this.clock();
+    this.intervals.push({ start: call.start, end });
+    this.calls.delete(id);
+    this.slow = null;
+    if (code && timeoutCodes.has(code))
+      this.timeouts.push({ id, code, occurred_at: Math.round(end), recovery: "unrecovered" });
+    this.changed();
+  }
+  retryScheduled(step: string) {
+    if (this.ended !== null || this.waits.has(step)) return;
+    this.waits.set(step, this.clock());
+    for (const item of this.timeouts)
+      if (item.recovery === "unrecovered") item.recovery = "retrying";
+    this.changed();
+  }
+  retryStarted(step: string) {
+    const start = this.waits.get(step);
+    if (start === undefined || this.ended !== null) return;
+    this.intervals.push({ start, end: this.clock() });
+    this.waits.delete(step);
+    this.changed();
+  }
+  retryEnded(success: boolean) {
+    if (this.ended !== null) return;
+    for (const item of this.timeouts)
+      if (item.recovery === "retrying") item.recovery = success ? "recovered" : "unrecovered";
+    this.changed();
+  }
+  setSlow(phase: ModelWaitPhase | null) {
+    if (this.ended !== null) return;
+    this.slow = phase;
+    this.changed();
+  }
+  finish() {
+    if (this.ended !== null) return;
+    this.ended = this.clock();
+    for (const call of this.calls.values())
+      this.intervals.push({ start: call.start, end: this.ended });
+    for (const start of this.waits.values()) this.intervals.push({ start, end: this.ended });
+    this.calls.clear();
+    this.waits.clear();
+    this.slow = null;
+    for (const item of this.timeouts)
+      if (item.recovery === "retrying") item.recovery = "unrecovered";
+    this.changed();
+  }
+  snapshot(): RoundExecutionSnapshot {
+    const now = this.ended ?? this.clock();
+    const intervals = [
+      ...this.intervals,
+      ...[...this.calls.values()].map((call) => ({ start: call.start, end: now })),
+      ...[...this.waits.values()].map((start) => ({ start, end: now })),
+    ]
+      .map((item) => ({ start: Math.max(this.start, item.start), end: Math.min(now, item.end) }))
+      .sort((a, b) => a.start - b.start);
+    let covered = this.start,
+      model = this.baseModel;
+    for (const item of intervals) {
+      model += Math.max(0, item.end - Math.max(covered, item.start));
+      covered = Math.max(covered, item.end);
+    }
+    const total = Math.max(0, Math.round(now - this.start));
+    return {
+      ...this.identity,
+      schema_version: 1,
+      started_at: Math.round(this.start),
+      observed_at: Math.round(now),
+      ended_at: this.ended === null ? null : Math.round(this.ended),
+      total_ms: this.totalKnown ? total : null,
+      model_ms: this.complete ? Math.min(total, Math.round(model)) : null,
+      model_calls: this.count,
+      model_phase: this.calls.size
+        ? [...this.calls.values()].some((call) => call.output)
+          ? "streaming"
+          : "waiting"
+        : this.waits.size
+          ? "retry_wait"
+          : null,
+      slow_phase: this.slow,
+      timeouts: structuredClone(this.timeouts),
+      capture_complete: this.complete,
+    };
+  }
+}

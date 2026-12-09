@@ -18,6 +18,7 @@ import {createModelTransportDiagnostics} from "./modelTransport.js";
 import {AsyncLocalStorage} from "node:async_hooks";
 import {activeDiagnostic, errorCode} from "./inquiryDiagnostics.js";
 import {modelFailure} from "./modelFailure.js";
+import {activeRoundExecution} from "./roundExecution.js";
 
 export const ASK_METRIC_PROVIDER_ID = "ask-metric";
 /** 模型在首次响应时限内未返回任何内容；错误文本含 timeout，由原生重试策略自动重试一次。 */
@@ -126,6 +127,7 @@ export function wrapStreamsWithAuthorization(
   ): T & {signal: AbortSignal} => {
     // 两阶段计时统一由本层负责；取消旧请求 timeout 参数，避免与响应进度的语义冲突。
     const {timeoutMs: _requestTimeoutMs, ...rest} = options ?? {};
+    void _requestTimeoutMs;
     const diagnostic = activeDiagnostic(), callId = diagnostic?.currentCallId ?? null;
     const observedFetch = createModelTransportDiagnostics(options?.fetch ?? globalThis.fetch, summary => {
       const {provider_request_ids, ...timing} = summary;
@@ -172,10 +174,11 @@ export function wrapStreamsWithAuthorization(
       if (invalid) return denied(model as Model<"openai-completions">, invalid);
       const watch = watchResponseProgress(firstResponseTimeoutMs, idleTimeoutMs, slowNoticeMs);
       const requestOptions = timed(options, watch, model as Model<"openai-completions">);
+      const execution = activeRoundExecution(), executionCall = execution?.startModel();
       try {
         return normalizeProviderResponse(inner.stream(model, context, requestOptions),
-          model as Model<"openai-completions">, options?.signal, watch, requestOptions.signal);
-      } catch (error) {watch.dispose(); throw error;}
+          model as Model<"openai-completions">, options?.signal, watch, requestOptions.signal, executionCall);
+      } catch (error) {watch.dispose(); if (executionCall) execution?.endModel(executionCall, errorCode(error)); throw error;}
     },
     streamSimple: (model, context, options) => {
       if (!authorize()) return denied(model as Model<"openai-completions">);
@@ -183,19 +186,27 @@ export function wrapStreamsWithAuthorization(
       if (invalid) return denied(model as Model<"openai-completions">, invalid);
       const watch = watchResponseProgress(firstResponseTimeoutMs, idleTimeoutMs, slowNoticeMs);
       const requestOptions = timed(options, watch, model as Model<"openai-completions">);
+      const execution = activeRoundExecution(), executionCall = execution?.startModel();
       try {
         return normalizeProviderResponse(inner.streamSimple(model, context, requestOptions),
-          model as Model<"openai-completions">, options?.signal, watch, requestOptions.signal);
-      } catch (error) {watch.dispose(); throw error;}
+          model as Model<"openai-completions">, options?.signal, watch, requestOptions.signal, executionCall);
+      } catch (error) {watch.dispose(); if (executionCall) execution?.endModel(executionCall, errorCode(error)); throw error;}
     },
   };
   if (inner.fetchDeferred) {
-    const fetchDeferred = inner.fetchDeferred;
+    const fetchDeferred = inner.fetchDeferred.bind(inner);
     guarded.fetchDeferred = (model, handle, options) => {
       if (!authorize()) throw new Error("CONTEXT_ACCESS_CHANGED");
       const invalid = configurationError();
       if (invalid) throw new Error(invalid);
-      return fetchDeferred(model, handle, options);
+      // 延迟结果回读沿用其原等待策略，此处仅补齐调用计时与取消结算。
+      const watch = watchResponseProgress();
+      const requestOptions = timed(options, watch, model as Model<"openai-completions">);
+      const execution = activeRoundExecution(), executionCall = execution?.startModel();
+      try {
+        return normalizeProviderResponse(fetchDeferred(model, handle, requestOptions),
+          model as Model<"openai-completions">, options?.signal, watch, requestOptions.signal, executionCall);
+      } catch (error) {watch.dispose(); if (executionCall) execution?.endModel(executionCall, errorCode(error)); throw error;}
     };
   }
   if (inner.cancelDeferred) {
@@ -207,10 +218,11 @@ export function wrapStreamsWithAuthorization(
 /** 传输协议失败不能作为业务回答；本地超时也不等于用户主动取消。 */
 function normalizeProviderResponse(
   source: ReturnType<ProviderStreams["streamSimple"]>, model: Model<"openai-completions">, callerSignal: AbortSignal | undefined,
-  watch: ResponseProgressWatch, signal: AbortSignal,
+  watch: ResponseProgressWatch, signal: AbortSignal, executionCall?: string,
 ): ReturnType<ProviderStreams["streamSimple"]> {
   const output = createAssistantMessageEventStream();
   const diagnostic = activeDiagnostic(), callId = diagnostic?.currentCallId ?? null;
+  const execution = activeRoundExecution();
   let finished = false;
   let lastMessage: AssistantMessage = {
     role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id,
@@ -233,6 +245,7 @@ function normalizeProviderResponse(
     watch.dispose();
     signal.removeEventListener("abort", abort);
     const code = message.stopReason === "error" ? errorCode(message.errorMessage) ?? modelFailure(message.errorMessage??"").code : null;
+    if (executionCall) execution?.endModel(executionCall, code);
     const failureStage = code === MODEL_FIRST_RESPONSE_TIMEOUT ? "model.first_effective_output" :
       code === MODEL_STREAM_IDLE_EXCEEDED ? "model.stream_idle" : "model.stream";
     diagnostic?.record("model.stream.end",{model_call_id:callId,...watch.metrics(),stop_reason:message.stopReason,
@@ -259,6 +272,7 @@ function normalizeProviderResponse(
       if (finished) return;
       lastMessage = event.type === "error" ? event.error : event.type === "done" ? event.message : event.partial;
       watch.progress(event);
+      if (executionCall && hasOutputProgress(event)) execution?.modelProgress(executionCall);
       if (event.type === "error") {
         const error = normalize(event.error);
         output.push({...event, error, reason: error.stopReason === "aborted" ? "aborted" : "error"});
@@ -319,7 +333,7 @@ export function createAskMetricModels(
       apiKey: {
         name: "行内模型 API Key",
         // 自定义 accessKey 头仍需给 SDK apiKey；清除 SDK 默认 Bearer 头，再按现场配置设置鉴权头。
-        resolve: async () => ({ auth: apiKey ? { apiKey, headers: { Authorization: null, [authHeader]: headerValue } } : {} }),
+        resolve: () => Promise.resolve({ auth: apiKey ? { apiKey, headers: { Authorization: null, [authHeader]: headerValue } } : {} }),
       },
     },
     models: [model],

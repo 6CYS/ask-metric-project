@@ -79,6 +79,7 @@ export function diagnosticText(records: InquiryDiagnostic[]): string {
       `结束时间（UTC）：${time(record.ended_at)}`,
       `状态：${diagnosticLabel(record)} · 执行终态 ${record.outcome}`,
       `耗时：${record.duration_ms} ms · 模型调用 ${record.summary.model_calls} 次 · 重试 ${record.summary.retries} 次`,
+      `其中模型耗时：${record.execution?.model_ms === undefined || record.execution.model_ms === null ? "未记录" : record.execution.model_ms + " ms"}（含实际重试退避，重叠区间不重复累计）`,
       `总 Token：${display(record.summary.total_tokens)}（未知用量调用 ${record.summary.usage_unknown_calls} 次）`,
       `失败阶段：${display(record.failure_stage)}`,
       `错误码：${display(record.error_code)}`,

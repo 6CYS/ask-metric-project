@@ -20,8 +20,9 @@ import {isConversationRouteCorrection} from "./tools/turnContract.js";
 
 /** 同一正式回执同时投影任务状态和结果表；不从模型正文重建业务结果。 */
 function browserToolDetails(details: unknown, isError = false, content?: unknown): unknown {
-  if (isError && details == null && Array.isArray(content) && content.length === 1 &&
-      typeof content[0]?.text === "string" && content[0].text.startsWith('Validation failed for tool "'))
+  const block: unknown = Array.isArray(content) && content.length === 1 ? content[0] : undefined;
+  if (isError && (details === null || details === undefined) && block && typeof block === "object" &&
+      "text" in block && typeof block.text === "string" && block.text.startsWith('Validation failed for tool "'))
     return {kind: "tool_schema_error", status: "error", code: "TOOL_SCHEMA_VALIDATION"};
   if (!isSemanticFeedback(details) || !details.state.evidence) return details;
   return {...details.state.evidence, semantic_task: details};
@@ -29,7 +30,7 @@ function browserToolDetails(details: unknown, isError = false, content?: unknown
 
 /** 历史消息条目（与前端 AgentSessionMessage 对齐） */
 export type ProjectedMessage =
-  | { role: "user"; text: string; answer_receipts?: AnswerReceipt[]; timestamp: number | null; entry_id: string }
+  | { role: "user"; request_id?: string; text: string; answer_receipts?: AnswerReceipt[]; timestamp: number | null; entry_id: string }
   | { role: "assistant"; text: string; error?: string; error_code?: string; retryable?: boolean; tools: string[]; business_protocol?: "frame_v1"; tool_calls?: { id: string; tool: string }[]; timestamp: number | null; entry_id: string }
   | {
       role: "tool";
@@ -46,7 +47,7 @@ export type ProjectedEvent =
   | ({type: "activity"} & AgentActivity)
   | { type: "text_delta"; delta: string }
   | { type: "tool_start"; tool: string; tool_call_id: string }
-  | { type: "tool_end"; tool: string; tool_call_id: string; details: unknown; isError: boolean;
+  | { type: "tool_end"; occurred_at?: number; tool: string; tool_call_id: string; details: unknown; isError: boolean;
       answer?: Extract<ProjectedMessage, {role: "assistant"}> }
   | { type: "message_done"; text: string; entry_id?: string };
 
@@ -157,6 +158,7 @@ export function projectEntries(entries: Entry[], results: readonly OperationResu
       stopReason?: string;
       businessProtocol?: string;
       displayText?: string;
+      requestId?: string;
       inquiryAdmission?: {answerReceipts: AnswerReceipt[]};
     };
     const timestamp = message.timestamp ?? entry.timestamp ?? null;
@@ -168,7 +170,7 @@ export function projectEntries(entries: Entry[], results: readonly OperationResu
       directTurnAnswerId = undefined;
       frameTurn = ["frame_v1", "semantic_v2"].includes(message.businessProtocol ?? "");
       question = visibleText(message.content);
-      messages.push({ role: "user", ...(message.inquiryAdmission?.answerReceipts.length ? {answer_receipts: message.inquiryAdmission.answerReceipts} : {}), text: typeof message.displayText === "string" ? message.displayText : visibleText(message.content), timestamp, entry_id: entry.id });
+      messages.push({ role: "user", ...(typeof message.requestId === "string" ? {request_id: message.requestId} : {}), ...(message.inquiryAdmission?.answerReceipts.length ? {answer_receipts: message.inquiryAdmission.answerReceipts} : {}), text: typeof message.displayText === "string" ? message.displayText : visibleText(message.content), timestamp, entry_id: entry.id });
     } else if (message.role === "assistant") {
       const rawCalls = messageToolCalls(message.content);
       const calls = rawCalls.filter(call => !isConversationRouteCorrection(call.name, call.id));
@@ -404,6 +406,7 @@ export function projectWatchEvent(event: {
         entry_id: `auth:${event.toolCallId}`} : !event.isError ? directAnswer(event.result?.details, null) : undefined;
     return {
       type: "tool_end",
+      occurred_at: Date.now(),
       tool: event.toolName ?? "",
       tool_call_id: event.toolCallId ?? "",
       details: browserToolDetails(event.result?.details, Boolean(event.isError), event.result?.content) ?? null,

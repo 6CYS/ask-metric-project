@@ -6,7 +6,7 @@ import { availabilityReply, type AvailabilityDetails } from "@/lib/dataAvailabil
 import { governedReply, catalogOverviewReply, type CatalogOverviewDetails } from "@/lib/replyPresentation"
 import { businessReportPresentation } from "@/lib/businessReportPresentation"
 import { applyChatToolResult } from "@/lib/chatToolResults"
-import { AlertTriangle, Bot, Check, Clock3, Copy, Ellipsis, LoaderCircle, MessageCircleQuestion, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Trash2 } from "@lucide/vue"
+import { AlertTriangle, Bot, Check, Copy, Ellipsis, LoaderCircle, MessageCircleQuestion, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Trash2 } from "@lucide/vue"
 import { computed, nextTick, onActivated, onMounted, onBeforeUnmount, ref, watch } from "vue"
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from "reka-ui"
 
@@ -59,6 +59,7 @@ import { formatConversationDate, mergeConversationHistory, sameConversation } fr
 import { composeQuestion, selectedClarificationAnswer, type ComposerEntity } from "@/lib/composerEntities"
 import { friendlyQueryError, withFailureNotice } from "@/lib/queryErrors"
 import { toolCallLabel, toolCallSummary, type ToolCallSummary } from "@/lib/toolCallSummary"
+import type {RoundExecutionSnapshot} from "@/types/roundExecution"
 
 /**
  * 指标问数面板：问答数据链路走 agent-service（pi harness）的 SSE 事件流，
@@ -66,6 +67,7 @@ import { toolCallLabel, toolCallSummary, type ToolCallSummary } from "@/lib/tool
  * 会话由 agent-service 持久化（重启可恢复），历史消息含工具明细，可还原结果表与历史澄清记录。
  */
 type ToolCallDisplay = {
+  occurredAt?: number
   id: string
   tool: string
   status: "running" | "done" | "error" | "interrupted" | "unknown"
@@ -89,6 +91,8 @@ type ActivityDisplay = {
 }
 
 type DisplayMessage = {
+  requestId?: string
+  execution?: RoundExecutionSnapshot
   id: string
   role: "user" | "assistant"
   content: string
@@ -245,14 +249,6 @@ function formatMessageTime(value?: string) {
 const activeConversation = computed(() => conversations.value.find((item) => item.id === activeConversationId.value) ?? conversations.value[0])
 const activeConversationIsSending = computed(() => Boolean(activeConversation.value && sendingConversationIds.value.has(activeConversation.value.id)))
 const activeConversationIsStopping = computed(() => Boolean(activeConversation.value && stoppingConversationIds.value.has(activeConversation.value.id)))
-const activeModelWait = computed(() => {
-  const messages = activeConversation.value?.messages
-  const latest = messages?.[messages.length - 1]
-  return !activeConversationIsStopping.value && latest?.role === "assistant" && latest.status === "pending"
-    ? latest.modelWait ?? null : null
-})
-// 底部状态条改变消息区高度，只有原本在跟随最新消息时才跟随新的底部。
-watch(() => Boolean(activeModelWait.value), () => scrollToBottom(false), { flush: "post" })
 /** 只有会话中最新、已完成的答案消息可以切换口径。 */
 function isActiveTimeVariant(chatMessage: DisplayMessage): boolean {
   const conversation = activeConversation.value
@@ -673,7 +669,8 @@ function conversationFromDetail(detail: AgentSessionDetail): Pick<DisplayConvers
     if (item.role === "user") {
       const text = "text" in item ? item.text ?? "" : ""
       if (!text.trim()) continue
-      messages.push({ id: createId(), role: "user", content: text, createdAt: historyTimestamp(item.timestamp) })
+      messages.push({ id: createId(), role: "user", content: text, createdAt: historyTimestamp(item.timestamp),
+        ...("request_id" in item && typeof item.request_id === "string" ? {requestId: item.request_id} : {}) })
       continue
     }
     if (item.role === "assistant") {
@@ -728,6 +725,7 @@ function conversationFromDetail(detail: AgentSessionDetail): Pick<DisplayConvers
         const call: ToolCallDisplay = {
           id: item.tool_call_id || calls[index]?.id || createId(), tool: item.tool,
           status: item.is_error || summary?.failed ? "error" : "done", elapsedMs: item.elapsed_ms,
+          ...(typeof item.timestamp === "number" ? {occurredAt: item.timestamp} : {}),
           summary, label: toolCallLabel(item.tool, item.details),
         }
         if (index >= 0) calls[index] = call
@@ -754,6 +752,14 @@ function conversationFromDetail(detail: AgentSessionDetail): Pick<DisplayConvers
     last.response = clarificationResponse(last.clarification, last.clarification.prompt)
   }
   // 结果表在最终助手文本合并完成后再构造，保证回答与表格一致。
+  let requestId: string | undefined
+  for (const item of messages) {
+    if (item.role === "user") requestId = item.requestId
+    else {
+      item.requestId = requestId
+      item.execution = detail.executions?.find(execution => execution.request_id === requestId)
+    }
+  }
   return {
     messages: messages.map((item) => {
       if (item.role !== "assistant") return item
@@ -1024,7 +1030,6 @@ function handleSubmit(text: string, entities: ComposerEntity[] = []) {
 async function runQuestion(conversationId: string, question: string, kind: string, input: AgentPromptInput) {
   if (!queryReady.value) return
   const assistantId = createId()
-  const startedAt = performance.now()
   updateConversation(conversationId, (conversation) => ({
     ...conversation,
     title: conversation.messages.length || conversation.title !== "新的问数会话" ? conversation.title : question.slice(0, 24),
@@ -1032,7 +1037,7 @@ async function runQuestion(conversationId: string, question: string, kind: strin
     messages: [
       ...conversation.messages,
       { id: createId(), role: "user" as const, content: question, kind, createdAt: new Date().toISOString() },
-      { id: assistantId, role: "assistant", content: "", nativeAnswer: true, createdAt: new Date().toISOString(), status: "pending", toolCalls: [] },
+      { id: assistantId, requestId: input.request_id, role: "assistant", content: "", nativeAnswer: true, createdAt: new Date().toISOString(), status: "pending", toolCalls: [] },
     ],
     createdAt: conversation.createdAt ?? new Date().toISOString(),
   }))
@@ -1055,15 +1060,18 @@ async function runQuestion(conversationId: string, question: string, kind: strin
       await reconnectConversation(conversationId, assistantId, controller)
     } else failMessage(conversationId, assistantId, error)
   } finally {
-    // 兜底：流正常结束但没有 run_terminal（服务端 drive 挂起/响应被截断）时，
-    // 消息会永久停在 pending。此处按中断收尾，保证用户总能得到明确结果并可重试。
+    // 观察流结束不等于后台执行结束；用服务端快照确认，不能把断线改记为本轮失败。
     const stuck = conversations.value
       .find((item) => item.id === conversationId)
       ?.messages.find((item) => item.id === assistantId)
-    if (stuck?.status === "pending") {
-      failMessage(conversationId, assistantId, new AgentApiError("智能助手长时间没有响应，本次提问未完成。", 0))
+    if (stuck?.status === "pending" && !controller.signal.aborted) {
+      const serverId = conversations.value.find(item => item.id === conversationId)?.serverId
+      try {
+        if (serverId) applyAgentSnapshot(conversationId, await getAgentSession(serverId), assistantId)
+      } catch {
+        historyError.value = "连接暂时中断，当前执行状态尚未确认。重新打开此会话可查看最终结果。"
+      }
     }
-    updateAssistantMessage(conversationId, assistantId, (item) => ({ ...item, elapsedMs: performance.now() - startedAt }))
     abortControllers.delete(conversationId)
     pendingPrompts.delete(conversationId)
     markConversationSending(conversationId, false)
@@ -1132,6 +1140,11 @@ function handleStreamEvent(conversationId: string, assistantId: string, event: A
     answerFrames.enqueue(conversationId, assistantId, event)
     return
   }
+  if (event.type === "execution") {
+    updateAssistantMessage(conversationId, assistantId, item => item.requestId === event.execution.request_id
+      ? {...item, execution: event.execution} : item)
+    return
+  }
   if (event.type === "model_wait") {
     updateAssistantMessage(conversationId, assistantId, item => item.status === "pending"
       ? { ...item, modelWait: event.phase } : item)
@@ -1173,6 +1186,7 @@ function handleStreamEvent(conversationId: string, assistantId: string, event: A
       ...item,
       ...(typeof event.elapsed_ms === "number" ? { elapsedMs: event.elapsed_ms } : {}),
       ...(event.model_wait !== undefined ? { modelWait: event.model_wait } : {}),
+      ...(event.execution?.request_id === item.requestId ? {execution: event.execution} : {}),
     } : item)
     return
   }
@@ -1208,6 +1222,7 @@ function handleStreamEvent(conversationId: string, assistantId: string, event: A
         modelWait: null,
         retryable: event.retryable ?? item.retryable,
         runTimings: event.timings_ms ?? item.runTimings,
+        execution: event.executions?.find(execution => execution.request_id === item.requestId) ?? item.execution,
         toolCalls: item.toolCalls?.map((call) => finishRunningStep(call, unfinishedStatus)),
         activities: item.activities?.map((activity) => finishRunningStep(activity, unfinishedStatus)),
       }
@@ -1238,6 +1253,7 @@ function handleStreamEvent(conversationId: string, assistantId: string, event: A
     const targetIndex = toolCalls.findIndex(call => event.tool_call_id ? call.id === event.tool_call_id : call.tool === event.tool && call.status === "running")
     const summary = toolCallSummary(event.details, event.isError)
     const ended = {
+      ...(typeof event.occurred_at === "number" ? {occurredAt: event.occurred_at} : {}),
       status: event.isError || summary?.failed ? "error" as const : "done" as const,
       summary, label: toolCallLabel(event.tool, event.details),
     }
@@ -1547,7 +1563,7 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
                     <span class="text-xs" :class="executionStatus(chatMessage).titleClass">{{ executionStatus(chatMessage).title }}</span>
                   </template>
                 </div>
-                <AgentMessageDiagnostics :question="questionForMessage(chatMessage)" :task-ids="chatMessage.taskIds ?? []" :pending="chatMessage.status === 'pending'" :has-answer="Boolean(chatMessage.provisionalContent || chatMessage.answerStreaming)" :started-at="chatMessage.createdAt" :elapsed-ms="chatMessage.elapsedMs" :tools="chatMessage.toolCalls ?? []" :activities="chatMessage.activities ?? []" :run-timings="chatMessage.runTimings" />
+                <AgentMessageDiagnostics :question="questionForMessage(chatMessage)" :task-ids="chatMessage.taskIds ?? []" :pending="chatMessage.status === 'pending'" :has-answer="Boolean(chatMessage.provisionalContent || chatMessage.answerStreaming)" :started-at="chatMessage.createdAt" :elapsed-ms="chatMessage.elapsedMs" :tools="chatMessage.toolCalls ?? []" :activities="chatMessage.activities ?? []" :run-timings="chatMessage.runTimings" :execution="chatMessage.execution" :model-wait="chatMessage.modelWait" />
                 <div v-if="chatMessage.status === 'pending' && chatMessage.response?.result" class="mt-2">
                   <p class="mb-2 text-xs text-muted-foreground">已取得步骤结果，正在继续处理本轮问题…</p>
                   <ChatResultContent :response="{ ...chatMessage.response, answer: '', answer_blocks: undefined }" :question="questionForMessage(chatMessage)" />
@@ -1594,12 +1610,6 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
         <p v-else-if="activeConversation?.legacy" class="mb-3 text-sm text-muted-foreground">旧格式会话仅支持查看，请新建对话继续提问。</p>
         <p v-else-if="activeConversation?.running && !activeConversationIsSending" class="mb-3 text-sm text-muted-foreground">该会话正在其他窗口运行，请稍候或新建对话。</p>
         <p v-if="activeConversationIsStopping" role="status" class="mb-3 text-sm text-muted-foreground">正在停止，请稍候。</p>
-        <div role="status" aria-live="polite" aria-atomic="true">
-          <p v-if="activeModelWait" class="mb-2 flex items-start gap-2 rounded-lg border border-border/70 bg-muted/60 px-3 py-2 text-[13px] leading-5 text-muted-foreground">
-            <Clock3 class="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-            <span><strong class="mr-1.5 font-medium text-foreground">{{ activeModelWait === 'stream_idle' ? '模型输出暂时停顿' : '模型响应较慢' }}</strong>{{ activeModelWait === 'stream_idle' ? '正在等待后续响应' : '仍在处理本轮问题' }}</span>
-          </p>
-        </div>
         <CatalogQuestionComposer ref="questionComposer" :key="auth.user.value?.id" v-model="message" :context-key="`${activeConversationId}:${activeClarificationMessage?.clarification?.id ?? activeConversation?.messages.length ?? 0}`" :clarification="activeClarificationMessage?.clarification" :auto-open-clarification-id="autoOpenClarificationId" :is-submitting="activeConversationIsSending" :disabled="isDeletingConversation || !queryReady || Boolean(activeConversation?.legacy) || Boolean(activeConversation?.running && !activeConversationIsSending)" :placeholder="composerPlaceholder" @submit="handleSubmit" @stop="stopActiveConversation" />
       </div>
     </div>

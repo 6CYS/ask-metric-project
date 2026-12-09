@@ -56,7 +56,7 @@ export interface AgentSessionItem {
 
 /** 历史消息条目：用户提问、助手回答（含调用过的工具名）、工具结果明细。 */
 export type AgentSessionMessage =
-  | { role: "user"; text: string; timestamp: number | null }
+  | { role: "user"; request_id?: string; text: string; timestamp: number | null }
   | { role: "assistant"; business_protocol?: "frame_v1"; text: string; error?: string; error_code?: string; retryable?: boolean; tools?: string[]; tool_calls?: { id?: string; tool: string }[]; timestamp: number | null }
   | { role: "tool"; tool: string; details: unknown; is_error: boolean; tool_call_id?: string; elapsed_ms?: number; timestamp: number | null }
   | { role: string; text?: string; timestamp: number | null }
@@ -124,6 +124,7 @@ export interface QuestionState {
 }
 
 export interface AgentSessionDetail {
+  executions?: import("@/types/roundExecution").RoundExecutionSnapshot[]
   session_id: string
   title?: string
   preview?: string
@@ -217,7 +218,7 @@ export interface ClarificationChoiceSet {
 }
 
 export type ModelWaitPhase = "first_response" | "stream_idle"
-export type AgentSnapshot = Pick<AgentSessionDetail, "messages" | "running" | "operation_id" | "answer_stream" | "model_wait" | "question_states">
+export type AgentSnapshot = Pick<AgentSessionDetail, "messages" | "running" | "operation_id" | "answer_stream" | "model_wait" | "question_states" | "executions">
 
 export interface CalculationDetails {
   sources?: Array<{ task_id: string; result_id: string; source_scope_id: string | null; historical: boolean }>
@@ -236,17 +237,19 @@ export type AgentStreamEvent =
   | ({ type: "snapshot" } & AgentSnapshot)
   | { type: "text_delta"; delta: string }
   | { type: "tool_start"; tool: string; tool_call_id?: string }
-  | { type: "tool_end"; tool: string; tool_call_id?: string; details: unknown; isError: boolean }
+  | { type: "tool_end"; occurred_at?: number; tool: string; tool_call_id?: string; details: unknown; isError: boolean }
   | { type: "message_done"; text: string }
   | { type: "answer_delta"; call_seq: number; mode: "text" | "reply"; text: string; charts?: BusinessReportChart[] }
   | { type: "answer_reset"; call_seq: number; reason: "tool_call" | "retry" | "error" | "superseded" }
   /** 执行期心跳：模型重试与工具执行期间没有可投影事件，用于区分“仍在执行”与“卡死”。 */
-  | { type: "progress"; elapsed_ms?: number; model_wait?: ModelWaitPhase | null }
+  | { type: "progress"; elapsed_ms?: number; model_wait?: ModelWaitPhase | null; execution?: import("@/types/roundExecution").RoundExecutionSnapshot }
+  | { type: "execution"; execution: import("@/types/roundExecution").RoundExecutionSnapshot }
   | { type: "model_wait"; phase: ModelWaitPhase | null }
   /** “理解问题”阶段的非工具步骤（读取上下文、识别指标、模型分析）；同一 activity_id 覆盖更新，只在实时流中出现。 */
   | { type: "activity"; activity_id: string; label: string; status: "running" | "done" | "error" | "interrupted"; note?: string; conditions?: { label: string; value: string }[] }
   | {
       type: "run_terminal"
+      executions?: import("@/types/roundExecution").RoundExecutionSnapshot[]
       run_status: string
       answer_status: string
       error_code?: string | null
@@ -476,7 +479,7 @@ function parseSseBlock(block: string): AgentStreamEvent | null {
   }
   if (!eventName || !dataLines.length) return null
   if (!["accepted", "snapshot", "text_delta", "tool_start", "tool_end", "message_done", "answer_delta", "answer_reset",
-    "progress", "model_wait", "activity", "run_terminal", "error"].includes(eventName)) return null
+    "progress", "model_wait", "execution", "activity", "run_terminal", "error"].includes(eventName)) return null
   let data: Record<string, unknown>
   try {
     data = JSON.parse(dataLines.join("\n")) as Record<string, unknown>

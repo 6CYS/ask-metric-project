@@ -8,6 +8,7 @@ import BaseSelect from "@/components/ui/BaseSelect.vue"
 import { getBackendNextTask } from "@/lib/api"
 import { groupBusinessSteps, toolCallLabel, type ToolCallStep, type ToolCallSummary } from "@/lib/toolCallSummary"
 import type { BackendNextTaskResult } from "@/types/api"
+import type {RoundExecutionSnapshot} from "@/types/roundExecution"
 
 const props = defineProps<{
   question: string
@@ -16,6 +17,8 @@ const props = defineProps<{
   hasAnswer?: boolean
   startedAt?: string
   elapsedMs?: number
+  execution?: RoundExecutionSnapshot
+  modelWait?: "first_response" | "stream_idle" | null
   tools: ToolCallStep[]
   /** 理解问题阶段的非工具步骤（读取上下文、识别指标、模型分析），总在工具步骤之前 */
   activities?: { id: string; label: string; status: string; elapsedMs?: number; summary?: ToolCallSummary }[]
@@ -31,6 +34,13 @@ const currentStage = computed(() => {
   if (!props.pending) return "执行过程"
   const running = props.tools.find(call => call.status === "running")
   const activity = currentActivity.value
+  const execution = props.execution
+  const slow = execution ? execution.slow_phase : props.modelWait
+  if (!running && (execution?.model_phase || slow)) {
+    if (execution?.model_phase === "retry_wait") return "正在等待模型重试"
+    if (slow) return "正在等待模型响应，耗时稍长"
+    return execution?.model_phase === "streaming" ? "正在生成回答" : "正在等待模型响应"
+  }
   if (!running && activity) return activity.label
   if (!running) return props.hasAnswer ? "正在生成回答" : props.tools.length ? "正在整理结果" : "正在理解问题"
   return `正在${toolCallLabel(running.tool)}`
@@ -41,27 +51,22 @@ const allSteps = computed(() => [
   ...(props.activities ?? []).map(item => ({ ...item, tool: "", elapsedMs: (item.elapsedMs ?? 0) >= 500 ? item.elapsedMs : undefined })),
   ...props.tools,
 ])
-const finishedSteps = computed(() => groupBusinessSteps(allSteps.value, props.pending).filter(call => call.status !== "running"))
-const lastQueryWithData = computed(() => finishedSteps.value
-  .map(call => call.tool === "metric_query" && call.status === "done" && call.summary?.queryOutcome === "returned_data")
-  .lastIndexOf(true))
-function stepNote(call: ToolCallStep, index: number) {
-  const summary = call.summary
-  if (props.pending && summary?.recovery) return summary.recovery === "answer" ? "正在整理回答" : "正在调整查询条件"
-  if (!props.pending && call.status === "error" && summary?.recovery) return summary.recovery === "answer"
-    ? "回答整理未完成" : summary.recovery === "schema" ? "查询条件未能完成核对" : summary.note
-  if (call.tool === "metric_query" && call.status === "error" && summary?.queryOutcome === "unspecified_error"
-    && index < lastQueryWithData.value) return `${summary.note}，后续查询已取得数据`
-  return summary?.note
-}
-const hasDetails = computed(() => !props.pending || finishedSteps.value.length > 0)
+const finishedSteps = computed<ToolCallStep[]>(() => {
+  const timeouts = (props.execution?.timeouts ?? []).map(item => ({id: item.id, tool: "model_timeout", status: "info",
+    occurredAt: item.occurred_at, label: item.recovery === "recovered" ? "模型响应超时，重试后已恢复"
+      : item.recovery === "retrying" ? "模型响应超时，正在重试" : "模型响应超时，本次调用未完成"}))
+  const steps: ToolCallStep[] = [...allSteps.value, ...timeouts]
+  steps.sort((a,b) => a.occurredAt !== undefined && b.occurredAt !== undefined ? a.occurredAt - b.occurredAt : 0)
+  return groupBusinessSteps(steps, props.pending)
+})
+const hasDetails = computed(() => true)
 const stepsId = useId()
 const statusLabels: Record<string, string> = {
   running: "执行中", done: "已完成", error: "执行失败", interrupted: "已中断", unknown: "未记录执行结果",
 }
 function readableDuration(ms: number) {
   const seconds = Math.floor(ms / 1000)
-  if (seconds < 1) return "不足 1 秒"
+  if (seconds < 1) return "0 秒"
   return seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`
 }
 const mode = ref<"timing" | "debug" | null>(null)
@@ -71,12 +76,21 @@ const task = ref<BackendNextTaskResult>()
 const loading = ref(false)
 const error = ref("")
 const now = ref(Date.now())
+const snapshotReceivedAt = ref(Date.now())
+watch(() => props.execution, () => { snapshotReceivedAt.value = Date.now(); now.value = Date.now() }, {immediate: true})
 let timer: ReturnType<typeof setInterval> | undefined
 let requestVersion = 0
 const elapsed = computed(() => {
-  if (!props.pending) return props.elapsedMs
-  const start = Date.parse(props.startedAt ?? "")
-  return Number.isFinite(start) ? Math.max(0, now.value - start) : undefined
+  const execution = props.execution
+  if (execution?.total_ms === undefined || execution.total_ms === null || !props.pending && execution.ended_at === null) return undefined
+  return execution.total_ms + (props.pending && execution.ended_at === null ? Math.max(0, now.value - snapshotReceivedAt.value) : 0)
+})
+const modelElapsed = computed(() => {
+  const execution = props.execution
+  if (!execution || execution.model_ms === null || !props.pending && execution.ended_at === null) return undefined
+  const extra = props.pending && execution.ended_at === null && execution.model_phase
+    ? Math.max(0, now.value - snapshotReceivedAt.value) : 0
+  return Math.min(elapsed.value ?? Infinity, execution.model_ms + extra)
 })
 watch(() => props.pending, (pending) => {
   clearInterval(timer)
@@ -160,8 +174,8 @@ const timings = computed(() => timingItems(task.value?.timings_ms))
 // agent-service 侧的模型与编排耗时：用于解释“本轮总耗时”与后端任务耗时的差值。
 type RunTimingRow = { key: string; label: string; formatted: string; total?: boolean; description?: string }
 const runTimingRows = computed<RunTimingRow[]>(() => {
-  const source = props.runTimings
-  if (!source) return []
+  const source = props.runTimings ?? {}
+  if (!props.runTimings && !props.execution) return []
   const rows: RunTimingRow[] = []
   const push = (key: string, label: string, value: number, total = false, description?: string) => {
     rows.push({ key, label, formatted: formatDuration(Math.round(value)), total, description })
@@ -178,9 +192,12 @@ const runTimingRows = computed<RunTimingRow[]>(() => {
   })
   const modelMs = (source.model_ms ?? []).filter((value): value is number => typeof value === "number")
   modelMs.forEach((value, index) => push(`model-${index}`, `大模型调用 · 第 ${index + 1} 次`, value))
-  if (modelMs.length) {
-    push("model-total", `大模型调用累计（${modelMs.length} 次）`, modelMs.reduce((sum, value) => sum + value, 0), true,
-      "编排循环中各次模型调用的耗时之和，通常是整轮总耗时的主要部分；单次接近 30 秒说明触发了模型超时重试。")
+  if (typeof props.execution?.model_ms === "number") {
+    push("model-total", `模型调用及重试等待（${props.execution.model_calls} 次调用）`, props.execution.model_ms, true,
+      "包含成功、失败、超时和取消的实际调用及自动重试退避；重叠区间只计算一次。超时事实以明确事件为准。")
+  } else if (modelMs.length) {
+    push("model-observed", `已记录的模型调用（${modelMs.length} 次）`, modelMs.reduce((sum, value) => sum + value, 0), false,
+      "旧观测值可能缺少失败尝试或退避等待，不能当作完整模型耗时；数值接近阈值不代表发生超时。")
   }
   const toolMs = (source.tool_ms ?? []).filter((value): value is number => typeof value === "number")
   if (toolMs.length) {
@@ -198,25 +215,21 @@ function toggle(next: "timing" | "debug") { mode.value = mode.value === next ? n
       <ChevronRight class="size-3.5 shrink-0 transition-transform" :class="[expanded && 'rotate-90', !hasDetails && 'invisible']" aria-hidden="true" />
       <LoaderCircle v-if="pending" class="size-3 shrink-0 animate-spin" aria-hidden="true" />
       <span aria-live="polite">{{ currentStage }}</span>
-      <span v-if="!pending && allSteps.length">· {{ allSteps.length }} 个步骤</span>
-      <span v-if="elapsed !== undefined" class="tabular-nums">· {{ pending ? '' : '用时 ' }}{{ readableDuration(elapsed) }}</span>
+      <span v-if="finishedSteps.length">· {{ finishedSteps.length }} 个步骤</span>
     </button>
-    <p v-if="pending && currentActivity?.summary?.note" role="status" class="ml-5 mt-1 leading-5">{{ currentActivity.summary.note }}</p>
-    <p v-else-if="pending && (elapsed ?? 0) >= 30000" role="status" class="ml-5 mt-1 leading-5">本轮用时较长，可以继续等待，也可以停止后稍后再试。</p>
     <div v-if="expanded && hasDetails" :id="stepsId" class="pt-1">
       <ol class="ml-1.5 list-none border-l border-border/60 pl-4">
         <li v-for="(call, index) in finishedSteps" :key="call.id ?? index" class="relative py-1">
           <span class="absolute -left-4 top-3 flex size-3 -translate-x-1/2 -translate-y-1/2 items-center justify-center bg-background" aria-hidden="true">
-            <LoaderCircle v-if="pending && call.status === 'error' && call.summary?.recovery" class="size-3 animate-spin" />
-            <CircleAlert v-else-if="call.status === 'error'" class="size-3" />
+            <Clock3 v-if="call.tool === 'model_timeout'" class="size-3" />
+            <CircleAlert v-else-if="call.summary?.permissionDenied" class="size-3" />
             <Check v-else-if="call.status === 'done'" class="size-3 text-muted-foreground/70" />
             <span v-else class="size-1 rounded-full bg-muted-foreground/45" />
           </span>
           <div class="flex min-h-5 flex-wrap items-center gap-x-1.5 gap-y-0.5">
             <span>{{ call.label ?? toolCallLabel(call.tool) }}</span>
-            <span v-if="call.count">（累计 {{ call.count }} 次）</span>
-            <span v-if="!call.summary?.note" :class="call.status === 'done' ? 'sr-only' : ''">{{ statusLabels[call.status] ?? '状态未知' }}</span>
-            <span v-if="call.summary?.note">· {{ stepNote(call, index) }}</span>
+            <span v-if="!call.summary?.note && call.tool !== 'model_timeout'" :class="call.status === 'done' ? 'sr-only' : ''">{{ statusLabels[call.status] ?? '状态未知' }}</span>
+            <span v-if="call.summary?.note">· {{ call.summary.note }}</span>
             <span v-if="call.elapsedMs !== undefined" class="text-muted-foreground/60 tabular-nums">· {{ call.count ? '累计耗时 ' : '' }}{{ call.elapsedMs >= 1000 ? (call.elapsedMs / 1000).toFixed(1) + ' 秒' : call.elapsedMs + ' 毫秒' }}</span>
           </div>
           <ul v-if="call.summary?.conditions?.length" class="mt-1 flex list-none flex-wrap gap-1.5" aria-label="查询条件">
@@ -226,8 +239,9 @@ function toggle(next: "timing" | "debug") { mode.value = mode.value === next ? n
             </li></BaseTooltip>
           </ul>
         </li>
-        <li v-if="!pending && !allSteps.length" class="py-1">本轮没有执行步骤记录。</li>
+        <li v-if="!pending && !finishedSteps.length" class="py-1">本轮暂无可展示的执行步骤。</li>
       </ol>
+      <p class="ml-5 mt-2 break-words leading-5 tabular-nums" aria-label="本轮耗时">本轮总耗时 {{ elapsed === undefined ? '未记录' : readableDuration(elapsed) }} · 其中模型耗时 {{ modelElapsed === undefined ? '未记录' : readableDuration(modelElapsed) }}</p>
     </div>
   </div>
   <div class="absolute right-1 top-1 flex items-center gap-1 opacity-0 transition-opacity group-hover/assistant:opacity-100 group-focus-within/assistant:opacity-100">
@@ -268,6 +282,7 @@ function toggle(next: "timing" | "debug") { mode.value = mode.value === next ? n
   </div>
   <BackendNextDebugPanel v-if="mode === 'debug'" :question="question" :task-id="task?.task_id" :task-version="task?.version" :status="task?.status" :stage="task?.current_stage" :timings="task?.timings_ms" :debug="task ? { ...task.debug, logical_dsl: task.logical_dsl ?? task.debug?.logical_dsl } : undefined" @close="mode = null">
     <template #status>
+      <p class="text-xs text-muted-foreground">原始工具调用 {{ tools.length }} 次，理解阶段记录 {{ activities?.length ?? 0 }} 条。</p>
       <label v-if="taskIds.length > 1" class="flex items-center gap-2 text-xs">后端任务
         <BaseSelect v-model="selectedId" :options="taskOptions" class="min-w-0 max-w-full flex-1" aria-label="后端任务" />
       </label>

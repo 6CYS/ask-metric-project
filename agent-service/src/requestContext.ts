@@ -80,6 +80,8 @@ export interface HistoryBridge {
 
 /** 单次用户请求的可信绑定，由宿主在接纳前装配，模型与工具参数不得改写 */
 export interface AskMetricRequestContext {
+  execution?: import("./roundExecution.js").RoundExecution;
+  reportExecution?: (snapshot: import("./roundExecution.js").RoundExecutionSnapshot) => void;
   diagnostics?: RoundDiagnostics;
   agentRuntime?: import("./databaseAgentRuntime.js").AgentRuntimeDocument;
   agentRuntimeVersion?: string;

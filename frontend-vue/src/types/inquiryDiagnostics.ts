@@ -9,6 +9,7 @@ export interface DiagnosticEvent {
   fields: Record<string, string | number | boolean | null>
 }
 export interface DiagnosticRound {
+  execution?: import("./roundExecution").RoundExecutionSnapshot
   session_id: string
   request_id: string
   operation_id: string
