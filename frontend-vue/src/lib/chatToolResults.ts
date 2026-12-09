@@ -10,6 +10,8 @@ export interface ChatToolResultState {
   content: string
   nativeAnswer?: boolean
   answerDelivered?: boolean
+  /** null 表示本轮请求导出，但没有可用的原回答。 */
+  exportSourceRequestId?: string | null
   taskIds?: string[]
   querySqlReferences?: QuerySqlReference[]
   metricAskDetails?: MetricAskDetails
@@ -57,6 +59,13 @@ export function applyChatToolResult<T extends ChatToolResultState>(state: T, val
   if (!value || typeof value !== "object" || Array.isArray(value)) return state
   const receipt = value as Record<string, unknown>
   if (receipt.answer_selected === false) return state
+  if (receipt.kind === "conversation_reply" && receipt.status === "answered" && receipt.reply_type === "export_previous_pdf") {
+    const action = receipt.export_action
+    if (action && typeof action === "object" && "format" in action && action.format === "pdf"
+      && "source_request_id" in action && typeof action.source_request_id === "string" && action.source_request_id.trim())
+      return { ...state, exportSourceRequestId: action.source_request_id }
+    return { ...state, exportSourceRequestId: null }
+  }
   const previousReferences = state.querySqlReferences ?? []
   const querySqlReferences = appendQuerySqlReferences(previousReferences, receipt)
   if (querySqlReferences !== previousReferences) state = { ...state, querySqlReferences }

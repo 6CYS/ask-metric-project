@@ -13,6 +13,7 @@ import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from "reka
 import CatalogQuestionComposer from "@/components/chat/CatalogQuestionComposer.vue"
 import AgentMessageDiagnostics from "@/components/chat/AgentMessageDiagnostics.vue"
 import ChatResultContent from "@/components/chat/ChatResultContent.vue"
+import ReportDownloadButton from "@/components/chat/ReportDownloadButton.vue"
 import QuerySqlButton from "@/components/chat/QuerySqlButton.vue"
 import type { QuerySqlReference } from "@/types/querySql"
 import CalculationResult from "@/components/chat/CalculationResult.vue"
@@ -92,6 +93,7 @@ type ActivityDisplay = {
 
 type DisplayMessage = {
   requestId?: string
+  exportSourceRequestId?: string | null
   execution?: RoundExecutionSnapshot
   id: string
   role: "user" | "assistant"
@@ -954,6 +956,19 @@ function questionForMessage(chatMessage: DisplayMessage) {
   return [...messages.slice(0, index)].reverse().find((item) => item.role === "user")?.content ?? ""
 }
 
+function exportSourceProps(message: DisplayMessage) {
+  const history = activeConversation.value?.messages ?? []
+  const index = history.findIndex(item => item.id === message.id)
+  if (index < 0) return { sourceId: null }
+  const source = history.slice(0, index).find(item => item.role === "assistant"
+    && item.requestId === message.exportSourceRequestId && item.status === "done"
+    && item.exportSourceRequestId === undefined && !item.metricAskClarification && !item.clarification
+    && Boolean(item.content.trim() || item.response?.analysis_report || item.response?.result))
+  if (!source) return { sourceId: null }
+  const report = source.response?.analysis_report
+  return { sourceId: `chat-answer-${source.id}`, title: report?.document_title || questionForMessage(source), scope: report?.scope }
+}
+
 function updateAssistantMessage(conversationId: string, messageId: string, updater: (message: DisplayMessage) => DisplayMessage) {
   return updateConversation(conversationId, (conversation) => {
     const index = conversation.messages.findIndex(item => item.id === messageId)
@@ -1292,6 +1307,7 @@ function applyAgentSnapshot(conversationId: string, snapshot: AgentSnapshot, ass
       const localPending = assistantId ? item.messages.find(message => message.id === assistantId) : undefined
       restored.push({
         id: assistantId ?? createId(), role: "assistant", content: "", status: "pending", toolCalls: [],
+        requestId: last?.requestId ?? localPending?.requestId,
         nativeAnswer: localPending?.nativeAnswer ?? true,
         ...(localPending?.createdAt ? { createdAt: localPending.createdAt } : {}),
       })
@@ -1557,7 +1573,7 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
                 </div>
               </template>
               <template v-else>
-                <div data-chat-answer class="group/assistant relative min-w-0 px-1 text-sm">
+                <div :id="`chat-answer-${chatMessage.id}`" data-chat-answer class="group/assistant relative min-w-0 px-1 text-sm">
                 <div class="mb-2 flex min-h-9 items-center gap-2 pr-20" role="status" aria-live="polite">
                   <span class="flex size-9 items-center justify-center rounded-xl bg-muted/40 text-foreground" aria-label="智能问数助手"><Bot class="size-4.5" /></span>
                   <time v-if="formatMessageTime(chatMessage.createdAt)" :datetime="chatMessage.createdAt" class="text-xs text-muted-foreground">{{ formatMessageTime(chatMessage.createdAt) }}</time>
@@ -1574,11 +1590,12 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
                   <ChatResultContent :response="{ ...chatMessage.response, answer: '', answer_blocks: undefined }" :question="questionForMessage(chatMessage)" />
                 </div>
                 <CalculationResult v-for="(calculation, index) in chatMessage.calculations" :key="calculation.calculation_id ?? index" :calculation="calculation" />
-                <ChatResultContent :response="chatMessage.response" :report-export-enabled="chatMessage.status === 'done' && !chatMessage.clarification" :pending="chatMessage.status === 'pending'" :provisional-text="pendingAnswer(chatMessage)" :provisional-charts="chatMessage.provisionalCharts" :fallback-text="chatMessage.content" :show-data-details="!showIndividualResults(chatMessage) && (chatMessage.metricAskDetails?.fallback_reason === 'model_timeout' || !chatMessage.calculations?.some(item => item.status === 'succeeded'))" :clarification-resolved="!chatMessage.clarification" :question="questionForMessage(chatMessage)">
+                <ChatResultContent :response="chatMessage.response" :report-export-enabled="chatMessage.status === 'done' && !chatMessage.clarification && chatMessage.exportSourceRequestId === undefined" :pending="chatMessage.status === 'pending'" :provisional-text="pendingAnswer(chatMessage)" :provisional-charts="chatMessage.provisionalCharts" :fallback-text="chatMessage.content" :show-data-details="!showIndividualResults(chatMessage) && (chatMessage.metricAskDetails?.fallback_reason === 'model_timeout' || !chatMessage.calculations?.some(item => item.status === 'succeeded'))" :clarification-resolved="!chatMessage.clarification" :question="questionForMessage(chatMessage)">
                   <template v-if="chatMessage.status !== 'pending' && chatMessage.querySqlReferences?.length" #actions>
                     <QuerySqlButton :references="chatMessage.querySqlReferences" />
                   </template>
                 </ChatResultContent>
+                <ReportDownloadButton v-if="chatMessage.status === 'done' && chatMessage.exportSourceRequestId" v-bind="exportSourceProps(chatMessage)" />
                 <div v-if="canPrepareQuestionRetry(chatMessage)" class="mt-2 flex flex-wrap items-center gap-2">
                   <BaseButton variant="outline" size="sm" :disabled="Boolean(message.trim()) || activeConversationIsSending || Boolean(activeConversation?.running) || !queryReady || isDeletingConversation" @click="prepareQuestionRetry(chatMessage)">重新提问</BaseButton>
                   <span class="text-xs text-muted-foreground">{{ message.trim() ? '输入框已有内容，发送或清空后可重新提问。' : '将原问题填入输入框，确认后发送。' }}</span>

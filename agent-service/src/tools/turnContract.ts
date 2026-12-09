@@ -1,7 +1,7 @@
 import {Type} from "@earendil-works/pi-ai";
 import type {AgentHarnessTool, AgentMessage} from "@earendil-works/pi-agent-core";
 import type {AskMetricRequestContext} from "../requestContext.js";
-import {publicTextProblem} from "../runtime/delivery.js";
+import {publicTextProblem, receiptDelivery, readRuntimeDelivery} from "../runtime/delivery.js";
 import {receiptRole} from "../runtime/control.js";
 import {missingCatalogDefinitionAnswer} from "../runtime/queryDefinitions.js";
 import {analysisCandidates} from "../analysis/bindings.js";
@@ -28,9 +28,9 @@ function isFixedReplyType(value: unknown): value is keyof typeof fixedReplies {
   return typeof value === "string" && Object.hasOwn(fixedReplies, value);
 }
 
-export function isSmallTalkReply(args: unknown): boolean {
+export function isStandaloneReply(args: unknown): boolean {
   return args !== null && typeof args === "object" && "reply_type" in args &&
-    isFixedReplyType(args.reply_type);
+    (isFixedReplyType(args.reply_type) || args.reply_type === "export_previous_pdf");
 }
 
 const clarificationFields = {
@@ -64,8 +64,8 @@ const replyParameters = Type.Object({
   reply_type: Type.Union([
     Type.Literal("greeting"), Type.Literal("thanks"), Type.Literal("capabilities"), Type.Literal("out_of_scope"),
     Type.Literal("clarification"), Type.Literal("catalog_gap"), Type.Literal("business_explanation"),
-    Type.Literal("runtime_recovery"),
-  ], {description: "只有整轮没有业务请求时才用前四类。需要用户补充条件用clarification；已检索无适用资料用catalog_gap；已读正式资料的解释用business_explanation。runtime_recovery由服务端使用。"}),
+    Type.Literal("export_previous_pdf"), Type.Literal("runtime_recovery"),
+  ], {description: "只有整轮没有业务请求时才用前四类。需要用户补充条件用clarification；已检索无适用资料用catalog_gap；已读正式资料的解释用business_explanation。仅要求原样导出上一条回答为PDF时用export_previous_pdf，不传正文或标识。runtime_recovery由服务端使用。"}),
   missing: Type.Optional(Type.Array(Type.Union([
     Type.Literal("metric"), Type.Literal("organization"), Type.Literal("period"), Type.Literal("definition"),
   ]), {minItems: 1, maxItems: 4, description: "仅用于clarification，列出真正需要用户补充的条件。"})),
@@ -110,12 +110,40 @@ function businessReplySource(receipt: AgentMessage) {
   }
 }
 
+/** 原生历史已按当前账号复核，只允许引用紧邻的已交付回答。 */
+function previousAnswerRequestId(messages: AgentMessage[], currentRequestId: string): string | undefined {
+  const ordered = [...messages].reverse();
+  const current = ordered.findIndex(message => message.role === "user");
+  const currentUser = ordered[current];
+  if (!currentUser || !("requestId" in currentUser) || currentUser.requestId !== currentRequestId) return;
+  const prior = ordered.slice(current + 1);
+  const start = prior.findIndex(message => message.role === "user");
+  const user = prior[start];
+  if (!user || !("requestId" in user) || typeof user.requestId !== "string" || !user.requestId) return;
+  const turn = prior.slice(0, start);
+  const last = turn.find(message => (message.role === "toolResult" && receiptDelivery(message) !== undefined) ||
+    (message.role === "assistant" && ["aborted", "error"].includes(message.stopReason)));
+  if (last?.role !== "toolResult" || readRuntimeDelivery(last.details)?.outcome === "incomplete") return;
+  if (last.toolName === CONVERSATION_REPLY) {
+    const call = turn.flatMap(message => message.role === "assistant" ? message.content : [])
+      .find(block => block.type === "toolCall" && block.id === last.toolCallId);
+    if (call?.type !== "toolCall" || call.arguments.reply_type !== "business_explanation") return;
+  }
+  return user.requestId;
+}
+
 export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequestContext, typeof replyParameters> {
   return {name: CONVERSATION_REPLY, label: "普通对话回答",
     description: "交付无需取数的普通回复或有依据的业务说明。整轮仅寒暄、致谢、询问助手能力或提出无关指令时，只传reply_type。夹带无关指令的业务问题仍使用业务工具处理，包括复述已授权的查询事实。需要用户补充条件时用clarification和missing。读到正式目录定义、业务知识或已授权任务状态后可用business_explanation和answer。已检索但无法确认适用资料时用catalog_gap。已有查询结果（含零行）通过正式证据交付。",
     parameters: replyParameters,
     execute: async (id, params, _update, request) => {
       const type = params.reply_type;
+      if (type === "export_previous_pdf") {
+        const source = previousAnswerRequestId(await request.turnMessages?.() ?? [], request.requestId);
+        const reply = delivery(source ? "点击下方按钮，下载上一条回答的 PDF。" : "上一轮没有可导出的回答。", request);
+        return {...reply, details: {...reply.details, reply_type: type,
+          ...(source ? {export_action: {format: "pdf", source_request_id: source}} : {})}};
+      }
       if (isFixedReplyType(type)) {
         return delivery(fixedReplies[type], request);
       }

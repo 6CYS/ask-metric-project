@@ -6,7 +6,7 @@ import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import { downloadBlob } from "@/lib/api"
 import { readAnswerPdfParts } from "@/lib/answerPdfContent"
 
-const props = defineProps<{ title?: string; scope?: string }>()
+const props = defineProps<{ title?: string; scope?: string; sourceId?: string | null }>()
 const busy = ref(false)
 const error = ref("")
 
@@ -16,7 +16,9 @@ async function download(event: MouseEvent) {
   busy.value = true
   error.value = ""
   try {
-    const root = button.closest<HTMLElement>("[data-chat-answer]") ?? button.closest<HTMLElement>("[data-answer-content]")
+    const root = props.sourceId === undefined
+      ? button.closest<HTMLElement>("[data-chat-answer]") ?? button.closest<HTMLElement>("[data-answer-content]")
+      : props.sourceId && button.ownerDocument.getElementById(props.sourceId)
     if (!root) throw new Error("找不到本条回答。")
     const parts = readAnswerPdfParts(root)
     const { createAnswerPdf } = await import("@/lib/businessReportPdf")
@@ -31,10 +33,11 @@ async function download(event: MouseEvent) {
 </script>
 
 <template>
-  <BaseTooltip content="将当前回答导出为 PDF">
-    <BaseButton variant="ghost" size="sm" :disabled="busy" :aria-busy="busy" @click="download">
+  <span v-if="sourceId === null" class="text-xs text-muted-foreground">原回答当前无法导出。</span>
+  <BaseTooltip v-else :content="sourceId ? '将原回答导出为 PDF' : '将当前回答导出为 PDF'">
+    <BaseButton variant="ghost" size="sm" :disabled="busy" :aria-busy="busy" :aria-controls="sourceId || undefined" @click="download">
       <LoaderCircle v-if="busy" class="animate-spin" /><Download v-else />
-      {{ busy ? "正在导出…" : "导出查询结果" }}
+      {{ busy ? "正在导出…" : sourceId ? "下载 PDF" : "导出查询结果" }}
     </BaseButton>
   </BaseTooltip>
   <span v-if="error" role="alert" class="text-xs text-destructive">{{ error }}</span>
