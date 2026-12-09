@@ -2,25 +2,40 @@
 
 from typing import Any
 
+EMPTY_DATA_STATUSES = {"no_values", "no_records", "null_values"}
+
+
+def is_null_value_row(row: dict) -> bool:
+    # 期间比较的 current_value/base_value 可能是整理结果时补空，不能证明源字段为空。
+    return "metric_value" in row and row["metric_value"] is None
+
+
+def has_empty_record_coverage(source: dict) -> bool:
+    # 取值查询可能过滤空字段，未找到共同统计日也不能证明各项都没有记录。
+    coverages = source.get("empty_coverages") or []
+    return not source.get("tasks") and bool(coverages) and all(
+        item["request"].get("match") == "any" for item in coverages
+    )
+
 
 def query_data_status(result, request: dict | None = None) -> dict[str, Any]:
     if result.status != "succeeded":
         return {"status": "unknown"}
     if result.evidence.get("fact_conflicts"):
         return {"status": "unknown", "reason": "conflicting_facts"}
-    values = [fact.get("value") for fact in result.facts]
-    valid = sum(value is not None for value in values)
-    nulls = sum(value is None for value in values)
+    value_facts = [fact for fact in result.facts if fact.get("value") is not None]
+    null_rows = [row for row in result.rows if is_null_value_row(row)]
+    valid, nulls = len(value_facts), len(null_rows)
     missing: list[dict[str, Any]] = []
     omitted = False
     if request and not result.truncated and result.row_count == len(result.rows):
-        facts = {
-            (fact.get("metric_code"), fact.get("org_code"), fact.get("date")): fact
-            for fact in result.facts
-        }
-        pairs: dict[tuple, list] = {}
-        for (metric, org, _), fact in facts.items():
-            pairs.setdefault((metric, org), []).append(fact)
+        by_pair: dict[tuple, dict[str | None, bool]] = {}
+        for row in null_rows:
+            pair = (row.get("metric_code"), row.get("org_code"))
+            by_pair.setdefault(pair, {})[row.get("stat_date")] = False
+        for fact in value_facts:
+            pair = (fact.get("metric_code"), fact.get("org_code"))
+            by_pair.setdefault(pair, {})[fact.get("date")] = True
         period = request.get("time", {})
         days = period.get("dates") or (
             [period["start"]]
@@ -29,13 +44,13 @@ def query_data_status(result, request: dict | None = None) -> dict[str, Any]:
         )
         for metric in request.get("metric_codes", []):
             for org in request.get("org_codes", []):
+                readings = by_pair.get((metric, org), {})
                 for day in days:
-                    selected = (
-                        ([facts[(metric, org, day)]] if (metric, org, day) in facts else [])
-                        if day
-                        else pairs.get((metric, org), [])
-                    )
-                    if selected and all(f.get("value") is not None for f in selected):
+                    if day is None:
+                        has_value = all(readings.values()) if readings else None
+                    else:
+                        has_value = readings.get(day)
+                    if has_value is True:
                         continue
                     if len(missing) >= 1000:
                         omitted = True
@@ -46,14 +61,14 @@ def query_data_status(result, request: dict | None = None) -> dict[str, Any]:
                             "org_code": org,
                             "date": day,
                             "time": period,
-                            "reason": "null_value" if selected else "no_records",
+                            "reason": "null_value" if has_value is False else "no_value",
                         }
                     )
     status = (
-        "no_records"
-        if not result.truncated and result.row_count == 0 and not result.rows and not values
+        "no_values"
+        if not result.truncated and result.row_count == 0 and not result.rows and not result.facts
         else "null_values"
-        if values and not valid
+        if not result.truncated and not valid and nulls > 0 and nulls == result.row_count == len(result.rows)
         else "partial"
         if valid and (nulls or missing)
         else "available"
@@ -115,9 +130,11 @@ def analysis_data_status(source: dict) -> dict[str, Any]:
         else "available"
         if has_values
         else "null_values"
-        if "null_values" in statuses
+        if statuses == {"null_values"} and not source.get("empty_coverages")
         else "no_records"
-        if statuses == {"no_records"} or source.get("empty_coverages")
+        if has_empty_record_coverage(source)
+        else "no_values"
+        if (statuses or source.get("empty_coverages")) and statuses <= EMPTY_DATA_STATUSES
         else "unknown"
     )
     return {"status": status, "queries": queries}
@@ -125,10 +142,7 @@ def analysis_data_status(source: dict) -> dict[str, Any]:
 
 def result_completeness(source: dict) -> str:
     executed = source.get("query_execution", {}).get("status") == "completed"
-    if executed and source.get("data_availability", {}).get("status") in {
-        "no_records",
-        "null_values",
-    }:
+    if executed and source.get("data_availability", {}).get("status") in EMPTY_DATA_STATUSES:
         return "empty"
     if source.get("complete") is True and executed:
         return "complete"

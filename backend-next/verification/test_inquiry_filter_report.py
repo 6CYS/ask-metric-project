@@ -213,7 +213,7 @@ def test_verified_empty_task_and_unfinished_task_keep_both_outcomes(method):
     actor = object()
     result = compose_analysis_report(service, actor, request)
     service.tasks.get_task_result.assert_called_once_with("task-1", actor, limit=1)
-    assert "没有查到记录" in result["public_answer"]
+    assert "未取得可用数值" in result["public_answer"]
     assert source["gaps"][0] in result["public_answer"]
     assert "0家符合" not in result["public_answer"]
     assert result["partial_analysis"]

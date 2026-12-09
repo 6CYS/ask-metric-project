@@ -36,7 +36,12 @@ from ask_metric.application.analysis_report_view import (
 )
 from ask_metric.application.data_availability import AvailabilityRequest, execute_availability
 from ask_metric.application.ports import PermissionDeniedError
-from ask_metric.application.query_result_status import combined_query_execution
+from ask_metric.application.query_result_status import (
+    EMPTY_DATA_STATUSES,
+    combined_query_execution,
+    has_empty_record_coverage,
+    is_null_value_row,
+)
 from ask_metric.application.report_quantities import (
     QUANTITY_PATTERN,
     QUANTITY_UNIT_PATTERN,
@@ -414,7 +419,8 @@ def _empty_inquiry_narrative(service, actor, sources, coverages):
             if has_issues and task.get("truncated") and result.truncated:
                 continue
             # 空字段与零行不同。分页样本不能证明整份结果全空，必要时重读完整小快照。
-            if (task.get("data_availability", {}).get("status") == "null_values"
+            if (result.status == "succeeded" and not result.truncated and not result.facts
+                    and result.rows and all(is_null_value_row(row) for row in result.rows)
                     and len(result.rows) < result.row_count <= 1000):
                 try:
                     result = service.tasks.get_task_result(task["task_id"], actor,
@@ -423,9 +429,8 @@ def _empty_inquiry_narrative(service, actor, sources, coverages):
                     raise ApplicationError("ANALYSIS_FORBIDDEN", "无权读取查询结果。",
                                            status_code=403) from exc
             null_values = (result.row_count > 0 and len(result.rows) == result.row_count
-                           and len(result.facts) == result.row_count
-                           and all("value" in fact and fact["value"] is None
-                                   for fact in result.facts))
+                           and not any(fact.get("value") is not None for fact in result.facts)
+                           and all(is_null_value_row(row) for row in result.rows))
             no_records = result.row_count == 0 and not result.rows and not result.facts
             if (
                 result.status != "succeeded"
@@ -458,8 +463,8 @@ def _empty_inquiry_narrative(service, actor, sources, coverages):
                 if len(orgs) <= 5
                 else f"所查{len(orgs)}家机构"
             )
-            result_note = ("有记录，但指标字段为空，没有可用数值" if null_values
-                           else "未查到可用数据（没有查到记录）")
+            result_note = ("返回的记录中指标字段为空，未取得可用数值" if null_values
+                           else "未取得可用数值")
             paragraphs.append(f"{scope}的{names}在{dates}{result_note}。")
             read_tasks.add(task["task_id"])
     for coverage in coverages:
@@ -2223,6 +2228,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             *[f"**{item['title']}**\n\n{item['text']}" for item in sections],
         ]
     )
+    data_statuses = {source.get("data_availability", {}).get("status") for source in coverage_sources}
     result = {
         "kind": "business_report",
         "status": "succeeded",
@@ -2231,12 +2237,12 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         "analysis_protocol": "general-analysis-v1",
         "query_execution": combined_query_execution(coverage_sources),
         "data_availability": {
-            "status": "partial" if rows and any(source.get("data_availability", {}).get("status")
-                in {"partial", "no_records", "null_values"} for source in coverage_sources)
+            "status": "partial" if rows and data_statuses.intersection(EMPTY_DATA_STATUSES | {"partial"})
             else "available" if rows
-            else "null_values" if any(source.get("data_availability", {}).get("status")
-                                      == "null_values" for source in coverage_sources)
-            else "no_records" if empty_inquiry and not execution_uncertain else "unknown",
+            else "null_values" if data_statuses == {"null_values"}
+            else "no_records" if empty_inquiry and not execution_uncertain and
+            all(has_empty_record_coverage(source) for source in coverage_sources)
+            else "no_values" if empty_inquiry and not execution_uncertain else "unknown",
             "sources": [{"run_ref": source["run_ref"],
                          **source.get("data_availability", {"status": "unknown"})}
                         for source in coverage_sources],
@@ -2308,6 +2314,6 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                                or result["query_execution"]["status"] != "completed")
         else "complete" if rows
         else "empty" if result["query_execution"]["status"] == "completed"
-        and result["data_availability"]["status"] in {"no_records", "null_values"} else "unknown"
+        and result["data_availability"]["status"] in EMPTY_DATA_STATUSES else "unknown"
     )
     return result

@@ -9,7 +9,9 @@ from test_analysis_report_availability import setup_report
 from test_analysis_report_claims import evidence
 
 from ask_metric.application.analysis_report import compose_analysis_report
+from ask_metric.application.calculation_service import build_calculation_facts
 from ask_metric.application.ports import PermissionDeniedError
+from ask_metric.application.query_result_status import query_data_status
 from ask_metric.core.errors import ApplicationError
 
 
@@ -37,9 +39,11 @@ def test_inquiry_empty_delivery_uses_authorized_zero_rows_and_verified_available
     assert result["status"] == "succeeded"
     assert result["partial_analysis"] is True
     assert result["analysis_date"] is None
+    assert result["data_availability"]["status"] == "no_values"
     assert "2026-04-30" in result["public_answer"]
     assert "各项存款余额当日数" in result["report"]["summary"]
-    assert "没有查到记录" in result["report"]["summary"]
+    assert "未取得可用数值" in result["report"]["summary"]
+    assert "没有查到记录" not in result["report"]["summary"]
     assert "2026-08-27" in result["report"]["summary"]
     assert "不能代替" in result["report"]["summary"]
     assert "取得有效值0家" not in result["public_answer"]
@@ -47,12 +51,58 @@ def test_inquiry_empty_delivery_uses_authorized_zero_rows_and_verified_available
     service.tasks.get_task_result.assert_called_once_with("task-1", actor, limit=1)
 
 
-@pytest.mark.parametrize("change", ["filtered_rows", "truncated", "failed", "unexecuted",
+def test_value_query_distinguishes_returned_null_and_missing_coordinate():
+    _, _, _, snapshot = empty_delivery()
+    day = "2026-04-30"
+    request = {"metric_codes": ["A", "B", "C", "D"], "org_codes": ["O1"],
+               "time": {"start": day, "end": day}}
+    snapshot.rows = [{"metric_code": code, "org_code": "O1", "stat_date": day, "metric_value": value}
+                     for code, value in [("A", None), ("B", 42), ("D", 0)]]
+    catalog = {"metrics": [{"code": code, "name": code} for code in request["metric_codes"]]}
+    snapshot.row_count = len(snapshot.rows)
+    snapshot.facts = build_calculation_facts("task-1", snapshot.rows, catalog)
+    assert [(fact["metric_code"], fact["value"]) for fact in snapshot.facts] == [
+        ("B", "42"), ("D", "0"),
+    ]
+
+    availability = query_data_status(snapshot, request)
+    assert availability["status"] == "partial"
+    assert availability["value_count"] == 2
+    assert availability["null_value_count"] == 1
+    assert {(item["metric_code"], item["org_code"], item["date"], item["reason"])
+            for item in availability["missing"]} == {
+        ("A", "O1", day, "null_value"), ("C", "O1", day, "no_value"),
+    }
+
+
+def test_verified_single_day_null_value_snapshot_can_deliver():
+    source, service, request, snapshot = empty_delivery()
+    snapshot.rows = [{"metric_code": "total", "org_code": "O1",
+                      "stat_date": "2026-04-30", "metric_value": None}]
+    snapshot.row_count = 1
+    snapshot.facts = build_calculation_facts(
+        "task-1", snapshot.rows, {"metrics": source["metric_descriptors"]},
+    )
+    dsl = snapshot.evidence["logical_dsl"]
+    availability = query_data_status(snapshot, {
+        "metric_codes": dsl["metrics"], "org_codes": dsl["orgs"], "time": dsl["time"],
+    })
+    assert availability["status"] == "null_values"
+    source["tasks"][0]["data_availability"] = availability
+    report = compose_analysis_report(service, object(), request)
+    assert "指标字段为空" in report["public_answer"]
+    assert "2026-04-30" in report["public_answer"]
+    assert "没有查到记录" not in report["public_answer"]
+
+
+@pytest.mark.parametrize("change", ["filtered_rows", "comparison_row", "truncated", "failed", "unexecuted",
                                     "snapshot_failed"])
 def test_inquiry_empty_delivery_rejects_unproven_empty_results(change):
     source, service, request, snapshot = empty_delivery()
     if change == "filtered_rows":
         snapshot.row_count, snapshot.rows = 1, [{"metric_value": "123", "unit": None}]
+    elif change == "comparison_row":
+        snapshot.row_count, snapshot.rows = 1, [{"current_value": None, "base_value": None}]
     elif change == "truncated":
         snapshot.truncated = True
     elif change == "failed":
@@ -115,4 +165,4 @@ def test_inquiry_empty_delivery_discards_failed_draft_and_does_not_expand_covera
     result = compose_analysis_report(service, object(), deepcopy(request))
     assert "999" not in result["public_answer"]
     assert "2026-08-27" not in result["public_answer"]
-    assert "没有查到记录" in result["report"]["summary"]
+    assert "未取得可用数值" in result["report"]["summary"]

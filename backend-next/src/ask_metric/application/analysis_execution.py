@@ -681,7 +681,7 @@ class GeneralAnalysisService:
                 org = context.get("org_names", {}).get(missing["org_code"], missing["org_code"])
                 name = names.get(missing["metric_code"], missing["metric_code"])
                 when = missing["date"] or period
-                reason = "指标字段为空" if missing["reason"] == "null_value" else "未查到记录"
+                reason = "有记录的指标字段为空" if missing["reason"] == "null_value" else "未取得可用数值"
                 result["gaps"].append(f"{org}的{name}在{when}{reason}。")
         state["query_results"][signature] = result
         self._save(context["run_id"], context["lease"], state)
