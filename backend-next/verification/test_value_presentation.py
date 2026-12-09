@@ -9,11 +9,11 @@ from ask_metric.domain.value_presentation import display_number, money_reply_fie
 
 
 @pytest.mark.parametrize(
-    "name,kind,verified",
-    [("存款余额", "money", True), ("存款余额", "raw", False), ("待核定指标", "money", False)],
+    "unit,kind,verified",
+    [("元", "money", True), ("元", "raw", False), (None, "money", False)],
 )
-def test_only_formal_amount_facts_enable_amount_comparison(name, kind, verified):
-    metric = {"code": "M", "name": name, "value_basis": "当日数", "value_policy": "source_raw_v1"}
+def test_only_formal_amount_facts_enable_amount_comparison(unit, kind, verified):
+    metric = {"code": "M", "name": "存款余额", "value_basis": "当日数", "unit": unit}
     fact = {"ref": "A", "type": "fact", "metric_code": "M", "value": "-12.47"}
     source = {"metric_descriptors": [metric], "evidence_items": [fact]}
     result = value_presentations([source], [ValueFormat(ref="A", kind=kind)])["A"]
@@ -70,4 +70,4 @@ def test_percent_and_percentage_points_preserve_encoding_and_small_values(
 
 def test_unknown_ratio_encoding_or_unit_is_not_inferred():
     assert display_number("0.1", {"unit": "%"}) == "原始值 0.1（目录单位%，数值编码待确认）"
-    assert display_number("0.001", {}) == "0.001（单位未提供）"
+    assert display_number("0.001", {}) == "0.001（单位未维护）"

@@ -455,6 +455,34 @@ def fallback_calculation(*, cross_org=True, unit="元", encoding=None, current="
     return service, actor, sources, result, request
 
 
+@pytest.mark.parametrize("position,first_name", [("top", "测试银行CH"), ("bottom", "测试银行AA")])
+def test_timeout_summary_uses_the_requested_ranking_order(position, first_name):
+    source = ranked_inquiry(position)
+    result = report("", source=source, fallback=True, fallback_summary=True)
+    rows = [line for line in result["report"]["summary"].splitlines() if line.startswith("| 测试银行")]
+    assert len(rows) == 3 and rows[0].startswith(f"| {first_name} |")
+    assert result["row_count"] == 60
+    assert "数据明细" in result["report"]["summary"]
+
+
+def test_timeout_summary_preserves_verified_cross_bank_difference():
+    service, actor, _, calculated, request = fallback_calculation()
+    request.fallback_summary = True
+    result = compose_analysis_report(service, actor, request)
+    ref = calculated["evidence_items"][0]["ref"]
+    assert any(ref in item["evidence_refs"] for item in result["report"]["body_evidence"])
+    assert "取值差额为20.00元" in result["report"]["summary"]
+
+
+def test_timeout_summary_limits_plain_observations_and_retains_authorized_rows():
+    source = ranked_inquiry()
+    source["plan"]["steps"][0]["method"] = "observe"
+    result = report("", source=source, fallback=True, fallback_summary=True)
+    refs = {ref for item in result["report"]["body_evidence"] for ref in item["evidence_refs"]}
+    assert len(refs) == 3
+    assert result["row_count"] == 60
+
+
 @pytest.mark.parametrize("cross_org", [False, True])
 @pytest.mark.parametrize("operation,expression,display", [
     ("difference", "取值差额", "20.00元"), ("change_rate", "相对差异率", "20.00%"),

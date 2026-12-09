@@ -23,6 +23,18 @@ export interface ChatToolResultState {
   clarificationTarget?: { task_id: string; version: number; clarification_id: string }
 }
 
+/** 已交付全部行的合并报告可在本地分页；大查询任务仍通过原任务下载。 */
+export function resultTableFromReceipt(details: MetricAskDetails) {
+  const rows = details.rows
+  if (!Array.isArray(rows)) return null
+  const count = details.row_count ?? rows.length
+  if (details.kind === "business_report" && !details.task_id) {
+    if (details.truncated || rows.length !== count) return null
+  } else if (count > 100) return null
+  const columns = details.columns?.length ? details.columns : Object.keys(rows[0] ?? {})
+  return columns.length ? { columns, rows } : null
+}
+
 function metricAskDetails(value: Record<string, unknown>): MetricAskDetails | undefined {
   const kind = value.kind
   if (typeof value.status !== "string") return undefined

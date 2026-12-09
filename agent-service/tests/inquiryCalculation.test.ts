@@ -5,6 +5,7 @@ import {BackendApiError, type BackendClient} from "../src/backendClient.js";
 import {createAskMetricTools} from "../src/tools/index.js";
 import {createInquiryAnswerTool} from "../src/inquiry/runtime.js";
 import {createInquiryReportTool} from "../src/inquiry/reportTool.js";
+import {createPartialAnalysisTool} from "../src/tools/partialAnalysis.js";
 import {MemoryCommandBridge, runTool, testRequestContext} from "../src/tools/testUtils.js";
 
 type ToolResult = {content: [{type: "text"; text: string}]; details: BusinessEvidence; isError?: boolean; terminate?: boolean};
@@ -33,6 +34,28 @@ function fixture() {
 }
 
 describe("已查结果的受控计算", () => {
+  it.each(["current", "stale", "foreign"] as const)("超时恢复仅重验绑定本轮有效来源的计算：%s", async mode => {
+    const test = fixture();
+    const current = {...source, result_reused: false, execution_turn_id: "op-1"};
+    const history = {...source, run_ref: "old-run", evidence_items: [{ref: "old.f2", type: "fact"}]};
+    const received = {...result, execution_turn_id: mode === "stale" ? "prior-turn" : "op-1",
+      run_refs: ["run-1", mode === "foreign" ? "external-run" : "old-run"],
+      evidence_items: [{...result.evidence_items[0]!, input_refs: ["run-1.f1", "old.f2"]}]};
+    test.request.executionFlow = "inquiry_v1";
+    test.request.answerEvidence = async () => [{ref: "e1", evidence: current}, {ref: "e2", evidence: history},
+      {ref: "e3", evidence: received}];
+    await runTool(createPartialAnalysisTool(), {reason: "model_timeout"}, test.request);
+    if (mode === "current") {
+      expect(test.analysisReport).toHaveBeenCalledWith(expect.objectContaining({
+        run_refs: ["run-1", "old-run"], context_run_refs: ["old-run"], calculation_refs: [result.calculation_ref],
+        focus_refs: expect.arrayContaining(["calculation.calc.difference", "run-1.f1", "run-1.f2"]),
+      }), expect.anything());
+    } else {
+      expect(test.analysisReport).toHaveBeenCalledWith(expect.objectContaining({run_refs: ["run-1"]}), expect.anything());
+      expect(test.analysisReport).not.toHaveBeenCalledWith(expect.objectContaining({calculation_refs: expect.anything()}), expect.anything());
+    }
+  });
+
   it("绑定本轮已读取来源和原问，不手填数值或重复取数", async () => {
     const test = fixture();
     const calculated = await runTool(tool(), {current_ref: "e1.v1", base_ref: "e1.v2"}, test.request) as ToolResult;

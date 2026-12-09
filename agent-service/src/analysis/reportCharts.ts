@@ -390,7 +390,7 @@ function compositionChart(values: Point[], topic?: Row): {charts: BusinessPieCha
   const first = values[0];
   if (!first || !topic || values.length < 3 || values.length > 21
     || (["org", "date", "unit", "period", "group"] as const).some(field => unique(values, field).size !== 1)
-    || !first.group || first.unit === "%" || values.some(item => !item.currentFact || !item.metricId)
+    || !first.group || !first.unit || first.unit === "%" || values.some(item => item.raw || !item.currentFact || !item.metricId)
     || unique(values, "metricId").size !== values.length) return unavailable;
   const definitions = rows(topic.metrics);
   for (const relation of rows(topic.relationships)) {
@@ -410,9 +410,8 @@ function compositionChart(values: Point[], topic?: Row): {charts: BusinessPieCha
       value: item.value, display: item.display}] : []);
     return buildCompositionPieChart({title: `${text(definitions.find(item => item.id === relation.parent)?.label) || total.name}结构`,
       date: first.date, unit: first.unit, total: {ref: total.ref, value: total.value}, parts,
-      sourceRaw: ordered.every(item => item?.raw),
-      tolerance: first.raw ? "0" : text(relation.pie_tolerance) || "0",
-      toleranceUnit: first.raw ? "" : text(relation.pie_tolerance_unit) || first.unit});
+      tolerance: text(relation.pie_tolerance) || "0",
+      toleranceUnit: text(relation.pie_tolerance_unit) || first.unit});
   }
   return unavailable;
 }

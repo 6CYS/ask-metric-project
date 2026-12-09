@@ -7,6 +7,7 @@ import { BACKGROUND_CONTEXT, operationResult } from "@earendil-works/pi-agent-co
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { BackendClient, BackendApiError, type BackendUser } from "./backendClient.js";
+import type { ModelWaitPhase } from "./models.js";
 import type { AgentServiceConfig } from "./config.js";
 import { HarnessHost, type HostedSession, type PromptInput } from "./harnessHost.js";
 import { getLegacySession, listLegacySessions, projectLegacyMessages } from "./legacySessions.js";
@@ -394,7 +395,12 @@ export function createApp(
       });
       let watch = await host.watch(hosted);
       let heartbeat: ReturnType<typeof setInterval> | undefined;
+      const onModelWait = (operationId: string, phase: ModelWaitPhase | null) => {
+        if (!stream.aborted && operationId === observedOperationId)
+          void send("model_wait", { phase }).catch(() => {});
+      };
       const closeObservation = () => {
+        hosted.modelWaitObservers?.delete(onModelWait);
         projector.close();
         clearInterval(heartbeat);
         watch.unsubscribe();
@@ -410,6 +416,8 @@ export function createApp(
         const active = watch.snapshot.operation;
         observedOperationId = active?.id;
         const snapshot = projectSnapshot(watch.snapshot, await storedOperationResults(hosted));
+        // 在快照入队前同步订阅，避免快照授权期间漏掉恢复事件。
+        if (active && !stream.aborted) (hosted.modelWaitObservers ??= new Set()).add(onModelWait);
         await send("snapshot", { ...snapshot,
           answer_stream: answerStreamIdentity(hosted, active?.id, answerStreaming),
           model_wait: activeModelWait(hosted, active?.id) });

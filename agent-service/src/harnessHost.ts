@@ -64,7 +64,7 @@ import {
 } from "./inquiry/runtime.js";
 import { projectInquiryMessages } from "./inquiry/view.js";
 import { modelPayloadDiagnostics } from "./modelPayloadDiagnostics.js";
-import { observeModelWait, type ModelBundle } from "./models.js";
+import { observeModelWait, type ModelBundle, type ModelWaitPhase } from "./models.js";
 import { materializeAgentRuntime, type AgentRuntimeSnapshot } from "./databaseAgentRuntime.js";
 import type { ConfigurationVersions } from "./configurationVersions.js";
 import { modelUsage } from "./modelUsage.js";
@@ -191,6 +191,8 @@ export interface HostedSession {
   createdAt: number;
   /** 仅供在途观察读取本轮证据与调用序号，不持久化，也不参与会话业务决策。 */
   activeRequest?: AskMetricRequestContext;
+  /** 本地重连可以在恢复驱动创建 activeRequest 前开始观察。 */
+  modelWaitObservers?: Set<(operationId: string, phase: ModelWaitPhase | null) => void>;
   readOnlyReason?: "LEGACY_QUERY_REQUIRES_NEW_TURN";
   /** 共享库只读观察句柄不能接纳、续跑或修改原生状态。 */
   observer?: boolean;
@@ -1528,6 +1530,7 @@ export class HarnessHost {
       if (hosted.activeRequest !== request) return;
       request.modelWait = phase;
       request.execution?.setSlow(phase);
+      hosted.modelWaitObservers?.forEach(notify => notify(request.operationId, phase));
       if (request.reportModelWait) request.reportModelWait(phase);
       else if (this.store.cluster) this.store.cluster.publish(hosted.ownerUserId, hosted.sessionId, request.operationId,
         "model_wait", { phase }).catch(() => {});

@@ -124,14 +124,15 @@ def catalog_overview(
                 select(func.count()).select_from(MetricTerm).where(MetricTerm.enabled.is_(True))
             ) or 0
             codes = list(dict.fromkeys(settings.catalog_overview_metric_codes))
-            terms = uow.session.execute(select(
-                MetricTerm.metric_code, MetricTerm.metric_name,
-            ).where(
+            columns = [MetricTerm.metric_code, MetricTerm.metric_name]
+            if codes and uow.metric_catalog.has_unit_column():
+                columns.append(MetricTerm.unit)
+            terms = uow.session.execute(select(*columns).where(
                 MetricTerm.enabled.is_(True), MetricTerm.metric_code.in_(codes)
-            )).all() if codes else []
-            by_code = {term.metric_code: term for term in terms}
+            )).mappings().all() if codes else []
+            by_code = {term["metric_code"]: term for term in terms}
             examples = [
-                {"name": by_code[code].metric_name, "unit": None}
+                {"name": by_code[code]["metric_name"], "unit": by_code[code].get("unit")}
                 for code in codes if code in by_code
             ][:limit]
         else:

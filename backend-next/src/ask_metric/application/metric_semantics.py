@@ -269,7 +269,8 @@ class MetricSemantics:
         if raw and item.value_basis in AMOUNT_DIFFERENCE_PERIODS:
             bases = self.source_bases.get((item.source_metric_code or "", item.base_name or ""), [])
             value["source_amount_base_code"] = (
-                bases[0] if len(bases) == 1 and is_raw_amount_base(self.descriptor(bases[0]))
+                bases[0] if len(bases) == 1 and not encoding and value.get("quantity_kind") not in {"ratio", "ranking"}
+                and is_raw_amount_base(self.descriptor(bases[0]))
                 else None
             )
         value["metadata_version"] = self._metadata_version(value)

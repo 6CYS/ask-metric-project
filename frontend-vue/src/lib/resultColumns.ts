@@ -57,6 +57,7 @@ const monetaryValueColumns = new Set([
 ])
 
 const numericResultColumns = new Set([...monetaryValueColumns, "rank", "change_rate", "share", "ratio"])
+const tooltipNumberColumns = new Set([...numericResultColumns, "metric_increment", "metric_count", "date_count"])
 const detailNumberPattern = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:e([+-]?\d+))?$/i
 
 export function isResultValueColumn(column: string) {
@@ -105,8 +106,12 @@ export function getResultValueTooltip(
   column: string,
   row: Record<string, unknown> = {},
 ) {
-  if (!numericResultColumns.has(normalizeResultColumn(column))) return undefined
-  const source = resultSourceValue(value, column, row)
+  const normalized = normalizeResultColumn(column)
+  if (!tooltipNumberColumns.has(normalized)) return undefined
+  // 报告行的 metric_value 可能已取整，旧快照缺少原值时不能用展示数字补足。
+  const source = normalized === "metric_value" && "value_role" in row
+    ? row.source_metric_value ?? row.raw_value
+    : resultSourceValue(value, normalized, row)
   if (typeof source !== "string" && typeof source !== "number") return undefined
   const raw = String(source)
   return detailNumberPattern.test(raw.trim()) ? `完整原值：${raw}` : undefined

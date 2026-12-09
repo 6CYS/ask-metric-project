@@ -27,7 +27,7 @@ const rounds = new WeakMap<AskMetricRequestContext, number>();
 export interface QueryRecoveryCatalogSource {
   operation_id: string; plan_ref: string; step_id: string; target_ref: string; original_message: string; metric_expression: string;
 }
-export interface AnalysisCandidate {code: string; name: string; aliases?: string[]; binding_ref: string; match_type?: string; source_metric_code?: string; base_name?: string; value_basis?: string; unit?: string;
+export interface AnalysisCandidate {code: string; name: string; aliases?: string[]; binding_ref: string; match_type?: string; source_metric_code?: string; base_name?: string; value_basis?: string; unit?: string | null;
   value_policy?: string; value_encoding?: "ratio" | "percent" | null;
   source_value_encoding?: "ratio" | "percent" | null;
   query_recovery?: QueryRecoveryCatalogSource; analysis_hint?: {
@@ -101,7 +101,7 @@ export function catalogBindingView(request: AskMetricRequestContext, value: unkn
       registry.set(`code:${item.code}`, item.binding_ref);
     const modelKeys = new Set(["binding_ref", "code", "name", "unit", "aliases", "description", "explanation", "value_encoding", "value_policy", "source_value_encoding", "frequency", "quantity_kind", "business_direction", "methods", "match_type", "semantic_source", "semantic_status", "limitations", "analysis_hint", "value_basis", "base_name", "source_metric_code"]);
     const output = Object.fromEntries(Object.entries(item).filter(([key, field]) =>
-      (key !== "binding_ref" || descriptor) && (!descriptor || modelKeys.has(key) && field !== null && field !== undefined)).map(([key, field]) => {
+      (key !== "binding_ref" || descriptor) && (!descriptor || modelKeys.has(key) && field !== undefined && (field !== null || key === "unit"))).map(([key, field]) => {
       if (key !== "binding_ref" || typeof field !== "string") return [key, visit(field)];
       let alias = [...registry.entries()].find(([key, signed]) => /^k\d+$/.test(key) && signed === field)?.[0];
       if (!alias) {alias = `k${[...registry.keys()].filter(key => /^k\d+$/.test(key)).length + 1}`; registry.set(alias, field);}

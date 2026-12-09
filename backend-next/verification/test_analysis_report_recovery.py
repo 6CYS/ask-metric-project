@@ -32,7 +32,7 @@ def test_recovery_does_not_repeat_direction_after_its_comparison_values():
 
 
 @pytest.mark.parametrize("base_code", ["balance", None])
-def test_recovery_formats_a_difference_only_with_a_confirmed_amount_base(base_code):
+def test_historical_amount_relation_without_source_unit_preserves_raw_difference(base_code):
     source = evidence("-1580140.5000000000")
     metric = source["metric_descriptors"][1]
     metric.update(value_policy="source_raw_v1", source_metric_code="balance_source",
@@ -40,23 +40,20 @@ def test_recovery_formats_a_difference_only_with_a_confirmed_amount_base(base_co
     fact = next(atom for atom in source["evidence_items"] if atom["ref"] == metric["code"])
     fact.update(display=fact["value"], value_policy="source_raw_v1")
     result = report("", source=source, fallback=True)
-    if base_code:
-        assert "减少158.01万元" in result["public_answer"]
-        assert result["value_presentations"][fact["ref"]]["kind"] == "money"
-    else:
-        assert "减少1580140.5000000000" in result["public_answer"]
-        assert "158.01万元" not in result["public_answer"]
+    assert "减少1580140.5000000000" in result["public_answer"]
+    assert "158.01万元" not in result["public_answer"]
 
 
 def amount_source(value, basis):
     source = evidence(value)
     metric = source["metric_descriptors"][1]
-    metric.update(value_policy="source_raw_v1", base_name="单位存款余额", value_basis=basis,
-                  name=f"单位存款余额{basis}", source_metric_code="deposits",
-                  source_amount_base_code="deposits")
+    source["metric_descriptors"][0].update(unit="元", value_basis="当日数",
+                                           base_name="单位存款余额", source_metric_code="deposits")
+    metric.update(unit="元", base_name="单位存款余额", value_basis=basis,
+                  name=f"单位存款余额{basis}", source_metric_code="deposits")
     ref = metric["code"]
     fact = next(item for item in source["evidence_items"] if item["ref"] == ref)
-    fact.update(value_policy="source_raw_v1", display=fact["value"], metric_name=metric["name"])
+    fact.update(unit="元", display=fact["value"] + "元", metric_name=metric["name"])
     return source, ref
 
 
@@ -68,7 +65,7 @@ def test_explicit_magnitude_uses_the_verified_amount_unit_without_a_format_hint(
     assert response["report"]["summary"] == f"较同期{expected}。"
     raw = report("来源原值为{{" + ref + "|signed}}。", source=source, explicit_comparison_values=True,
                  value_formats=[{"ref": ref, "kind": "raw"}])
-    assert raw["report"]["summary"] == "来源原值为-231778681.0300000000。"
+    assert raw["report"]["summary"] == "来源原值为-231778681.0300000000元。"
 
 
 @pytest.mark.parametrize("literal", ["14,703.50万元", "14703.5万元", "147035010.392102元"])
@@ -96,7 +93,8 @@ def test_comparison_citation_without_a_quantity_or_confirmed_base_remains_direct
     result = report("同比减少" + token + "。", **options)
     assert result["report"]["summary"].endswith("较同期减少。")
     assert ref not in result.get("value_presentations", {})
-    source["metric_descriptors"][1].pop("source_amount_base_code")
+    source["metric_descriptors"][1]["unit"] = None
+    next(a for a in source["evidence_items"] if a["ref"] == ref)["unit"] = None
     unknown = report("同比减少14,703.50万元" + token + "。", **options)
     assert unknown["report"]["summary"].endswith("较同期减少。")
 
@@ -104,7 +102,7 @@ def test_comparison_citation_without_a_quantity_or_confirmed_base_remains_direct
 def test_signed_noncomparative_fact_retains_its_source_display_without_a_format():
     source, ref = amount_source("12340000.0010", "当日数")
     response = report("余额{{" + ref + "|signed}}。", source=source, explicit_comparison_values=True)
-    assert response["report"]["summary"] == "余额12340000.0010。"
+    assert response["report"]["summary"] == "余额12340000.0010元。"
 
 
 @pytest.mark.parametrize("basis", ["当日数", "较上月", "较上季"])
@@ -128,8 +126,8 @@ def test_integer_amount_cannot_be_displayed_as_count_or_rank(format_spec):
     assert rejected.value.code == "ANALYSIS_REPORT_FORMAT"
 
 
-@pytest.mark.parametrize(("kind", "expected"), [("raw", "100000.00"), ("number", "100,000")])
-def test_amount_allows_unitless_numeric_formats(kind, expected):
+@pytest.mark.parametrize(("kind", "expected"), [("raw", "100000.00元"), ("number", "10万元")])
+def test_amount_format_cannot_override_catalog_units(kind, expected):
     source, ref = amount_source("100000.00", "较上季")
     result = report("该指标为{{" + ref + "}}。", source=source,
                     value_formats=[{"ref": ref, "kind": kind}])
@@ -166,11 +164,12 @@ def test_recovery_preserves_a_comparison_with_confirmed_nonmonetary_semantics(ap
                                     "status": "approved", "source": "隔离指标字典", **approved}}})
     metric = source["metric_descriptors"][1]
     metric.update(semantics.descriptor("total_mom"))
-    assert metric["source_amount_base_code"] == "total"
+    assert metric["source_amount_base_code"] is None
     fact = next(atom for atom in source["evidence_items"] if atom["ref"] == metric["code"])
     fact.update(display=fact["value"], value_policy="source_raw_v1")
     result = report("", source=source, fallback=True)
-    assert "较上月增加2。" in result["public_answer"]
+    expected = "较上月变动原值为2。" if approved.get("quantity_kind") == "ratio" else "较上月增加2。"
+    assert expected in result["public_answer"]
     assert "total_mom" not in result.get("value_presentations", {})
 
 

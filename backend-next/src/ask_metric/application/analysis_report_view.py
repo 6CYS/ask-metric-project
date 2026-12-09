@@ -295,11 +295,12 @@ def validated_report_atoms(sources: list[dict]) -> dict[str, dict]:
 
 
 def unconfirmed_ratio(metric: dict) -> bool:
-    return metric.get("unit") == "%" and metric.get("value_encoding") not in {"ratio", "percent"}
+    return (metric.get("value_policy") != "source_raw_v1" and metric.get("unit") in {"%", "％"}
+            and metric.get("value_encoding") not in {"ratio", "percent"})
 
 
 def fact_narrative(
-    sources: list[dict], *, exact_run_refs: Collection[str] = (),
+    sources: list[dict], *, exact_run_refs: Collection[str] = (), ranking_preview_limit: int | None = None,
 ) -> FactNarrative:
     """按正式指标、日期和机构范围重建事实，不从失败草稿中挑选文字。"""
     displayed_refs = set()
@@ -348,6 +349,8 @@ def fact_narrative(
     coverage_groups: dict[tuple[str | None, tuple[str, ...], bool], list[str]] = {}
     replaced_gaps: list[str] = []
     compared_refs, ranked_refs = set(), set()
+    ranking_rows_left = ranking_preview_limit
+    ranking_abbreviated = False
     for key, group in groups.items():
         metric, day, organizations = group["metric"], group["day"], group["organizations"]
         if unconfirmed_ratio(metric):
@@ -392,6 +395,15 @@ def fact_narrative(
                 compared_refs.update(group_refs)
             if group["rankings"]:
                 ranked_refs.update(group_refs)
+        if group["rankings"] and ranking_rows_left is not None:
+            # 只限制向正文投影的行数；原排名、明细及实际缺数范围仍取完整回执。
+            preview = []
+            for label, selected in selected_groups:
+                visible = selected[:ranking_rows_left]
+                ranking_abbreviated |= len(visible) < len(selected)
+                ranking_rows_left -= len(visible)
+                preview.append((label, visible))
+            selected_groups = preview
         if not single_institution and any(selected for _, selected in selected_groups):
             title = f"**{metric['name']}**" + (f"（{day}）" if day else "")
             if is_comparison:
@@ -408,6 +420,10 @@ def fact_narrative(
                         name = re.sub(r"(?:较上月|较同期|较年初)(?:增幅)?$", "", name)
                         expression = PERIODS[period] + ("增幅为" if role == "rate" else "")
                         modifier = "|signed" if role == "rate" else "|change"
+                        if (metric.get("value_policy") == "source_raw_v1" and metric.get("quantity_kind") == "ratio"
+                                and metric.get("source_value_encoding") not in {"ratio", "percent"}):
+                            expression = PERIODS[period] + "变动原值为"
+                            modifier = "|signed"
                     paragraphs.append({
                         "text": f"截至{day}，{atom['org_name']}{name}{expression}"
                                 + "{{" + atom["ref"] + modifier + "}}。",
@@ -442,6 +458,8 @@ def fact_narrative(
             )
         references.extend(atom["ref"] for atom in group["atoms"].values())
         missing.update((key, org) for org in missing_organizations)
+    if ranking_abbreviated:
+        paragraphs.append({"text": "其余排名结果可展开数据明细查看。", "evidence_refs": []})
     seen_findings = set()
     for source in sources:
         organizations = dict(zip(source["org_codes"], source["org_names"], strict=True))
@@ -600,7 +618,7 @@ def report_rows(sources: list[dict], presentations: dict[str, dict] | None = Non
                 value, atom.get("unit"), atom.get("value_policy"), atom.get("metric_code"),
             ))
         result = {name: value for name, value in row.items()
-                  if name not in {"raw_value", "unit", "rank", "rank_position"}}
+                  if name not in {"raw_value", "source_metric_value", "unit", "rank", "rank_position"}}
         if len(values) == 1:
             raw_value, unit, policy, code = next(iter(values))
             result.update(raw_value=raw_value, unit=unit)
@@ -611,8 +629,8 @@ def report_rows(sources: list[dict], presentations: dict[str, dict] | None = Non
                 amount = Decimal(raw_value)
                 whole = amount.to_integral_value(rounding=ROUND_DOWN)
                 if whole != amount:
-                    # 现有表格优先读取 raw_value；原值保留在事实中，明细使用 metric_value。
-                    result.pop("raw_value")
+                    # 表格和图表共用既有取整展示；另存已核验金额供明细对账。
+                    result["source_metric_value"] = result.pop("raw_value")
                     result["metric_value"] = format(whole, "f") if whole else "0"
             if policy == "source_raw_v1":
                 result.update(value_policy=policy, metric_code=code)

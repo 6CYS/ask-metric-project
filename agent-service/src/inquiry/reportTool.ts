@@ -57,7 +57,7 @@ const parameters = Type.Object(
         // 旧正文传输边界保持兼容；模板附表另有独立预算。
         maxLength: 24000,
         description:
-          "自然回答原问题。数值用受控引用：{{e1.v1|format=money}}金额（新查询原值默认元，正文统一转换为万元，最多2位），{{e1.v1|format=count|unit=户}}计数（支持个户人笔家张台次天），{{e1.v1|format=ranking}}名次，{{e1.v1|format=ratio}}比例，{{e1.v1|format=number}}其他或平均值。金额与已确认比例由服务端统一展示；完整原值通过数据明细核验。原始金额单位明确待确认时说明限制。同指标格式一致；引用已含完整单位和口径说明，不再加元/%/第/名；不添加“约”，正文及补充说明都沿用万元，不另写亿元、万亿元等换算数值。比例由来源编码确定：percent最多2位，ratio乘100最多2位，已确认比例绝对差用百分点；未知编码注明待确认且不加%；工具增幅按已确认百分数最多2位。旧数据库单位不使用，不能从大小猜源单位。格式化保留源精度，不代替业务计算。只问升降时用正式比较事实{{e1.v1|direction}}说明方向；要幅度时用{{e1.v1|change}}生成完整方向和幅度，或用{{e1.v1|signed}}展示有符号值；可与format组合。{{e1.v1|format=money|cite}}关联已写明且与确定展示一致的数值；优先占位符。排名计数用{{e1.j1|higher_count}}、{{e1.j1|lower_count}}、{{e1.j1|equal_count}}（相同值家数含该机构）；直接引用已核验筛选结论{{e1.j1}}。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
+          "自然回答原问题。数值使用回执引用{{e1.v1}}，单位和换算由服务端根据正式指标定义确定，无需填写格式或量词。用户要求原值、原单位或需引用受限指标的原始记录时，使用{{e1.v1|format=raw}}。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。只问升降时用正式比较事实{{e1.v1|direction}}；问幅度时用{{e1.v1|change}}生成方向和幅度，或用{{e1.v1|signed}}展示有符号值。{{e1.v1|cite}}关联与回执展示一致的数值。排名计数用{{e1.j1|higher_count}}、{{e1.j1|lower_count}}、{{e1.j1|equal_count}}（相同值家数含该机构）；直接引用已核验筛选结论{{e1.j1}}。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
       }),
     ),
     report: Type.Optional(structuredReportSchema),
@@ -437,7 +437,7 @@ async function prepareInquiryReport(
     metric_code: string;
     date: string;
   }> = [];
-  const valueFormats: Array<{ref: string; kind: string; unit?: string}> = [];
+  const legacyFormats = new Map<string, string>();
   const fallbackTokens = new Set<string>();
   let hasDirection = false;
   let hasCitation = false;
@@ -448,8 +448,7 @@ async function prepareInquiryReport(
     if (comparison && comparison !== "signed" && comparison !== "change") usesAnalysisModifier = true;
     const canonicalRef = rawRef(ref);
     if (binding) factBindings.push({ ...binding, ref: canonicalRef });
-    if (format && !valueFormats.some(item => item.ref === canonicalRef
-      && item.kind === format.kind && item.unit === format.unit)) valueFormats.push({ref: canonicalRef, ...format});
+    if (format) legacyFormats.set(canonicalRef, format.kind);
     const modifier = citation ? "cite" : comparison;
     const token = `{{${canonicalRef}${modifier ? "|" + modifier : ""}}}`;
     if (fallback) {
@@ -485,24 +484,21 @@ async function prepareInquiryReport(
       if (raw) rawFacts.set(atom.ref, metric);
     }
   }
-  if (directObservation) {
-    const formatted = new Set(valueFormats.map(format => format.ref));
-    // 同一正式映射的余额和差额共用已经明确选定的金额格式，不从指标名称或数值猜测单位。
-    const moneyMetrics = new Set(valueFormats.filter(format => format.kind === "money").flatMap(format => {
-      const hint = rawFacts.get(format.ref)?.analysis_hint;
-      return hint?.topic && hint.metric_id && !hint.comparison ? [`${hint.topic}:${hint.metric_id}`] : [];
-    }));
-    for (const ref of refs) {
-      const metric = rawFacts.get(ref);
-      // 取值口径来自签发目录。未知编码的比例在普通引用与显式比例引用中使用同一展示。
-      if (!metric || formatted.has(ref)) continue;
-      if (unconfirmedRatio(metric)) valueFormats.push({ref, kind: "ratio"});
-      else if (metric.analysis_hint?.comparison_role === "difference" && !metric.source_value_encoding &&
-        moneyMetrics.has(`${metric.analysis_hint.topic}:${metric.analysis_hint.metric_id}`)) valueFormats.push({ref, kind: "money"});
+  // 目录事实的源单位与展示格式由服务端确定。只兼容旧回执的原值展示与已核验排名。
+  const formats = refs.flatMap(ref => {
+    const metric = rawFacts.get(ref);
+    const requested = legacyFormats.get(ref);
+    const atom = known.get(ref);
+    if (requested === "raw" && atom?.type === "fact") return [{ref, kind: "raw"}];
+    if (metric) {
+      if (!metric.source_value_encoding && (directObservation || requested === "ratio") && unconfirmedRatio(metric))
+        return [{ref, kind: "ratio"}];
+      if (requested === "ratio" && !metric.source_value_encoding)
+        return [{ref, kind: "raw"}];
     }
-  }
-  const formats = fallback ? valueFormats.filter(({kind, ref}) => rawFacts.has(ref)
-    && (kind === "raw" || (kind === "ratio" && !rawFacts.get(ref)?.source_value_encoding))) : valueFormats;
+    return !fallback && requested === "ranking" && atom && "judgment_kind" in atom && atom.judgment_kind === "ranking"
+      ? [{ref, kind: "ranking"}] : [];
+  });
   const diagnostic = !reportPlan && !options.compiledReport && (
     Boolean(attributionRequest) || input.diagnosis !== undefined && (!target || topicalReport)
   );
@@ -522,7 +518,7 @@ async function prepareInquiryReport(
       {reason: "missing_body_reference"});
   // 混合调查中的个别原值或未知比例只限制该项的展示；其余已核验事实仍可组织自然分析。
   const rawOnly = refs.length > 0 && refs.every(ref => formats.some(format => format.ref === ref &&
-    (format.kind === "raw" || format.kind === "ratio" && Boolean(rawFacts.get(ref)) && !rawFacts.get(ref)?.source_value_encoding)));
+    (format.kind === "raw" && rawFacts.has(ref) || format.kind === "ratio" && rawFacts.has(ref) && !rawFacts.get(ref)?.source_value_encoding)));
   const valueOnly = directObservation && (diagnostic || rawOnly);
   const availability = preview
     ? []

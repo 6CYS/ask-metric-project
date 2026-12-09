@@ -10,6 +10,7 @@ import {
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BackendApiError, BackendClient } from "../src/backendClient.js";
+import { RoundExecution } from "../src/roundExecution.js";
 import { loadConfig } from "../src/config.js";
 import {createSessionEvaluationClient} from "../src/evaluation/sessionClient.js";
 import type {
@@ -148,6 +149,7 @@ function fixture(snapshotAnswer = false) {
     resumeOpenOperations,
     abort,
     recordRequestTiming: () => Promise.resolve(),
+    requestExecutions: () => Promise.resolve(request.execution ? [request.execution.snapshot()] : []),
   } as unknown as HarnessHost;
   const config = loadConfig({
     AGENT_MODEL_API_KEY: "unused",
@@ -261,6 +263,7 @@ describe("正文 SSE 的观察边界", () => {
   it("GET 活动观察在 150 秒静默期间持续发送 progress，终态后释放心跳", async () => {
     vi.useFakeTimers();
     const test = fixture();
+    test.request.execution = new RoundExecution({ request_id: "request-1", operation_id: "op-1" }, Date.now());
     const response = await test.open("GET");
     let text = "";
     const decoder = new TextDecoder();
@@ -274,8 +277,8 @@ describe("正文 SSE 的观察边界", () => {
       const progress = text.split("\n\n").filter(frame => frame.startsWith("event: progress\n"))
         .map(frame => JSON.parse(frame.split("\ndata: ")[1] ?? "null") as Record<string, unknown>);
       expect(progress).toHaveLength(10);
-      expect(progress[0]).toEqual({ protocol_version: 3, session_id: "session-1", elapsed_ms: 15_000 });
-      expect(progress.at(-1)).toEqual({ protocol_version: 3, session_id: "session-1", elapsed_ms: 150_000 });
+      expect(progress[0]).toMatchObject({ execution: { operation_id: "op-1", total_ms: 15_000 } });
+      expect(progress.at(-1)).toMatchObject({ execution: { operation_id: "op-1", total_ms: 150_000 } });
       expect(text).not.toContain("event: run_terminal");
       expect(test.admitPrompt).not.toHaveBeenCalled();
       expect(test.drivePrompt).not.toHaveBeenCalled();
@@ -285,6 +288,31 @@ describe("正文 SSE 的观察边界", () => {
     }
     expect(text).toContain("event: run_terminal");
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("重连窗口即时收到本轮等待和恢复，其他操作的通知不串入", async () => {
+    const test = fixture();
+    test.request.modelWait = "first_response";
+    const response = await test.open("GET");
+    const body = response.text();
+    await test.ready;
+    try {
+      for (const notify of test.hosted.modelWaitObservers ?? []) {
+        notify("other-op", "first_response");
+        notify("op-1", null);
+        notify("op-1", "stream_idle");
+        notify("op-1", null);
+      }
+    } finally {
+      await test.finish();
+    }
+    const text = await body;
+    expect(snapshots(text)[0]?.model_wait).toBe("first_response");
+    const phases = text.split("\n\n").filter(frame => frame.startsWith("event: model_wait\n"))
+      .map(frame => JSON.parse(frame.split("\ndata: ")[1] ?? "null").phase);
+    expect(phases).toEqual([null, "stream_idle", null]);
+    expect(test.hosted.modelWaitObservers?.size).toBe(0);
+    expect(text).not.toContain("event: progress");
   });
 
   it("GET 断开释放心跳且不中止活动操作", async () => {
@@ -297,7 +325,9 @@ describe("正文 SSE 的观察边界", () => {
       await reader.read();
       await test.ready;
       expect(vi.getTimerCount()).toBe(1);
+      expect(test.hosted.modelWaitObservers?.size).toBe(1);
       await reader.cancel();
+      expect(test.hosted.modelWaitObservers?.size).toBe(0);
       expect(vi.getTimerCount()).toBe(0);
       expect(test.abort).not.toHaveBeenCalled();
     } finally {

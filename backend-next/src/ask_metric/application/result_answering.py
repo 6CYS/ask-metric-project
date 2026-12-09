@@ -9,11 +9,7 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from typing import Any, Literal
 
 from ask_metric.domain.query_execution import QueryExecutionPlan, json_safe
-from ask_metric.domain.value_presentation import (
-    MONEY_UNIT_SCALES,
-    display_number,
-    money_reply_fields,
-)
+from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES, money_reply_fields
 
 _MAX_FACTS_IN_ANSWER = 20
 _COUNT_UNITS = {"户"}
@@ -271,13 +267,8 @@ def _standard_fact_body(fields: dict[str, Any]) -> list[dict[str, Any]]:
     value = fields.get("metric_value")
     rank = fields.get("rank")
     subject = f"{org}{metric}" or "查询结果"
-    value_text = _format_value(value, fields, metric, approximate=True)
+    value_text = _format_value(value, fields, approximate=True)
     connector = "" if value_text.startswith("约") else "为"
-    if "排名" in metric and value is not None and not fields.get("value_encoding"):
-        return [
-            _segment(f"{subject}为"),
-            _segment(f"第{_format_integer(value)}名", bold=True),
-        ]
     if rank is not None:
         rank_text = _format_integer(rank)
         return [
@@ -320,7 +311,7 @@ def _render_period_comparisons(
         base = fields.get("base_value")
         if status == "unconfirmed":
             day, value = (current_date, current) if current is not None else (base_date, base)
-            displayed = _format_value(value, fields, str(fields.get("metric_name") or ""))
+            displayed = _format_value(value, fields)
             text = f"{subject}{day}为{displayed}，另一期间的值尚无法确认，暂无法比较。"
             messages.append(text)
             degraded_blocks.append(_paragraph_block([_segment(text)]))
@@ -330,16 +321,16 @@ def _render_period_comparisons(
             messages.append(text)
             degraded_blocks.append(_paragraph_block([_segment(text)]))
             continue
-        current_text = _format_value(current, fields, str(fields.get("metric_name") or ""))
+        current_text = _format_value(current, fields)
         if status == "base_missing":
             text = f"{subject}{current_date}为{current_text}，未查询到{base_date}数据"
             messages.append(text)
             degraded_blocks.append(_paragraph_block([_segment(text)]))
             continue
-        base_text = _format_value(base, fields, str(fields.get("metric_name") or ""))
+        base_text = _format_value(base, fields)
         difference = fields.get("difference")
         difference_text = _format_value(
-            difference, fields, str(fields.get("metric_name") or ""), difference=True
+            difference, fields, difference=True
         )
         if status == "base_zero":
             text = (
@@ -353,9 +344,7 @@ def _render_period_comparisons(
         difference_decimal = _decimal_or_none(difference) or Decimal("0")
         direction = "增加" if difference_decimal >= 0 else "减少"
         absolute_difference = _format_value(
-            abs(difference_decimal),
-            fields,
-            str(fields.get("metric_name") or ""), difference=True,
+            abs(difference_decimal), fields, difference=True,
         )
         messages.append(
             f"{subject}{current_date}为{current_text}，{base_date}为{base_text}，"
@@ -405,9 +394,9 @@ def _render_entity_comparisons(
         date_label = _format_date(fields.get("stat_date"))
         left_org = str(fields.get("left_org") or "左侧机构")
         right_org = str(fields.get("right_org") or "右侧机构")
-        left = _format_value(fields.get("left_value"), fields, metric)
-        right = _format_value(fields.get("right_value"), fields, metric)
-        difference = _format_value(fields.get("difference"), fields, metric, difference=True)
+        left = _format_value(fields.get("left_value"), fields)
+        right = _format_value(fields.get("right_value"), fields)
+        difference = _format_value(fields.get("difference"), fields, difference=True)
         prefix = f"{date_label}，" if date_label else ""
         body = (
             f"{prefix}{left_org}{metric}为{left}，{right_org}为{right}，"
@@ -441,14 +430,11 @@ def _render_entity_comparisons(
     return "；".join(messages) + "。", blocks
 
 
-def _format_value(
-    value: Any, fields: dict[str, Any], metric_name: str, *,
-    approximate: bool = False, difference: bool = False,
-) -> str:
+def _format_value(value: Any, fields: dict[str, Any], *, approximate: bool = False, difference: bool = False) -> str:
     unit = fields.get("unit") or ""
     if value is None:
         return "暂无数据"
-    if "排名" in metric_name and not fields.get("value_encoding"):
+    if unit == "名" and not difference:
         return f"第{_format_integer(value)}名"
     decimal = _decimal_or_none(value)
     if decimal is None:
@@ -468,13 +454,18 @@ def _format_value(
     if unit in _COUNT_UNITS:
         return f"{decimal.quantize(Decimal('1'), rounding=ROUND_HALF_UP):,.0f}{unit}"
     if unit in {"%", "％"}:
-        if fields.get("value_encoding") in {"ratio", "percent"}:
-            return display_number(str(decimal), fields, difference=(
-                difference or fields.get("comparison_role") == "difference"
-            ))
-        # 兼容旧回执已经按百分数展示的值。
-        return _format_percentage(decimal)
-    return f"{_format_decimal_plain(decimal)}{unit}"
+        encoding = fields.get("value_encoding")
+        if encoding not in {"ratio", "percent"}:
+            return f"{value}（目录单位%，数值编码待确认）"
+        with localcontext() as context:
+            context.prec = max(60, len(decimal.as_tuple().digits) + 12, decimal.adjusted() + 12)
+            percent = decimal * 100 if encoding == "ratio" else decimal
+            shown = _format_percentage(percent)
+            if percent and shown == "0%":
+                shown = _format_decimal_plain(percent) + "%"
+        return (shown.removesuffix("%") + "个百分点"
+                if difference or fields.get("comparison_role") == "difference" else shown)
+    return f"{_format_decimal_plain(decimal)}{unit}" if unit else f"{value}（单位未维护）"
 
 
 def _format_ratio_as_percent(value: Any) -> str:

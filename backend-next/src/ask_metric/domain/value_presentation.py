@@ -32,7 +32,9 @@ def display_number(value: str, metric: dict, *, difference: bool = False) -> str
     if metric.get("value_policy") == "source_raw_v1":
         return value
     amount = Decimal(value)
-    unit = metric.get("unit") or "（单位未提供）"
+    unit = metric.get("unit")
+    if not unit:
+        return f"{value}（单位未维护）"
     money = money_reply_fields(amount, unit)
     if money:
         return money["reply_value"] + money["reply_unit"]

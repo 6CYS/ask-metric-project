@@ -453,7 +453,7 @@ async function changePage(page: number) {
                     }}
                   </p>
                   <p class="my-3 text-xs leading-5 text-slate-500">
-                    悬停或聚焦任一数值可查看完整原值。
+                    悬停或聚焦指标值、增量等数值列可查看完整原值。
                   </p>
                   <ListPagination
                     v-if="!result.truncated && result.row_count > result.limit"

@@ -161,8 +161,9 @@ describe("已核验预览图表", () => {
     await test.preview(`变化{{e1.v1|change|format=${format}}}，差额{{e1.v1|signed}}。`, test.request);
     expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({
       summary: "变化{{M1.A|change}}，差额{{M1.A|signed}}。",
-      value_formats: [{ref: "M1.A", kind: format}], explicit_comparison_values: true,
+      explicit_comparison_values: true,
     });
+    expect(test.analysisReport.mock.calls[0]?.[0].value_formats).toEqual(format === "raw" ? [{ref: "M1.A", kind: "raw"}] : undefined);
   });
 
   it("选图参数尚未确定时照常预览正文，暂不自动配图", async () => {

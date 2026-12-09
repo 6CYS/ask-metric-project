@@ -108,6 +108,8 @@ def quantity(
     if unit in {"%", "％"}:
         if value_encoding == "ratio":
             return Quantity(decimal_value(value))
+        if value_encoding != "percent":
+            raise CalculationError("比例指标缺少数值编码，不能确定百分比换算口径。")
         with localcontext() as context:
             context.prec = 60
             return Quantity(decimal_value(value) / Decimal(100))

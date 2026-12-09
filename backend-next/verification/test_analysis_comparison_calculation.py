@@ -23,7 +23,7 @@ def comparison_fixture(current_value, base_value, *, unit="%", encoding="ratio",
     metric = {**catalog.model_dump(), "binding_ref": "test-binding", "value_encoding": encoding,
               "metadata_version": "test-version", "limitations": []}
     facts = [{"fact_id": f"fact:test-task:{index}:metric_value", "task_id": "test-task",
-              "field": "metric_value", "value": value, "unit": unit, "metric_code": "M1",
+              "field": "metric_value", "value": value, "unit": unit, "value_encoding": encoding, "metric_code": "M1",
               "metric_name": catalog.name, "org_code": "A", "org_name": "甲行",
               "date": day, "role": role, "binding_ref": "test-binding", "value_policy": policy}
              for index, (value, day, role) in enumerate([
@@ -88,7 +88,7 @@ def test_percentage_difference_uses_real_calculator_and_keeps_catalog_precision(
     # 计算回执保留计算器归一值，证据展示按目录的原单位还原，不能修改存储的原始事实。
     with localcontext() as precision:
         precision.prec = 60
-        assert Decimal(receipt["results"][0]["value"]) * 100 == Decimal(expected)
+        assert Decimal(receipt["results"][0]["value"]) * (100 if encoding == "percent" else 1) == Decimal(expected)
     assert receipt["inputs"]["current"]["value"] == current
     answer = report("两期取值差额为{{" + atom["ref"] + "}}。", source=evidence)
     assert answer["status"] == "succeeded"
@@ -238,3 +238,25 @@ def test_structure_share_does_not_apply_difference_conversion():
     assert result["results"][0]["name"] == "share"
     assert Decimal(result["results"][0]["value"]) == Decimal("0.25")
     assert result["results"][0]["display_value"] == "25.00"
+
+
+@pytest.mark.parametrize(("unit", "encoding", "second_encoding", "comparable"), [
+    (None, None, None, False), ("元", None, None, True), ("%", None, None, False),
+    ("％", "ratio", "ratio", True), ("%", "ratio", "percent", False),
+])
+def test_same_day_observations_retain_raw_facts_and_check_comparison_units(unit, encoding, second_encoding, comparable):
+    service, _, metric, _, _ = comparison_fixture("0.03", "0.01", unit=unit, encoding=encoding)
+    service.execution.planner = SimpleNamespace(max_limit=10)
+    day = "2026-07-31"
+    facts = [{"metric_code": "M1", "org_code": org, "org_name": org, "date": day,
+              "fact_id": org, "value": value, "unit": unit, "value_encoding": encoding}
+             for org, value in [("A", "0.03"), ("B", "0.01")]]
+    facts[1]["value_encoding"] = second_encoding
+    service._query = lambda *args, **kwargs: {"facts": facts, "tasks": [
+        {"task_id": "t", "status": "succeeded", "truncated": False}], "gaps": []}
+    context = {"payload": SimpleNamespace(end=day, anchor_date=day, start=None), "today": day,
+               "bindings": {"m": metric}, "org_codes": ["A", "B"], "org_names": {"A": "A", "B": "B"}}
+    result = {"tasks": [], "facts": [], "observations": [], "fact_conflicts": [], "gaps": [], "inquiry_issues": []}
+    service._observe_org_dates(context, SimpleNamespace(metric_refs=["m"]), result, align=True)
+    assert [(f["value"], f["date"]) for f in result["facts"]] == [("0.03", day), ("0.01", day)]
+    assert bool(result["observations"]) is comparable

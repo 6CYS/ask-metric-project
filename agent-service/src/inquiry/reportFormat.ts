@@ -114,32 +114,30 @@ type ReportSource = { ref?: string; evidence: object };
 type Budget = { cells: number; characters: number };
 const TABLE_LIMIT_NOTICE = "为便于阅读，本节仅展示部分数据，其余见数据明细。";
 
-type Fact = { atom: Row; metric: Row };
+type Fact = { atom: Row; metric: Row; rawOnly?: boolean };
 
 const comparisonPeriods = new Map([["较同期", "yoy"], ["较上月", "mom"], ["较年初", "ytd"]]);
 
 /** 核对金额差额的正式期间、量纲和正负号；金额的精度和单位仍由后端统一渲染。 */
-function amountChange({ atom, metric }: Fact, format: string | undefined) {
+function amountChange({ atom, metric }: Fact) {
   const base = text(metric.base_name), basis = text(metric.value_basis);
   const period = comparisonPeriods.get(basis), hint = record(metric.analysis_hint);
   const declaredPeriod = atom.comparison || hint.comparison;
   const role = atom.comparison_role || hint.comparison_role;
   const raw = (atom.value_policy ?? metric.value_policy) === "source_raw_v1";
-  const amount = raw ? !!text(metric.source_amount_base_code)
-    : ["元", "万元", "亿元"].includes(text(atom.unit ?? metric.unit));
+  const amount = !raw && ["元", "万元", "亿元"].includes(text(atom.unit ?? metric.unit));
   if (!base || !period || !amount || (declaredPeriod && declaredPeriod !== period) ||
       (role && role !== "difference") || metric.source_value_encoding ||
-      ["ratio", "ranking"].includes(text(metric.quantity_kind)) || (format && format !== "money")) return;
+      ["ratio", "ranking"].includes(text(metric.quantity_kind))) return;
   let direction: ReturnType<typeof changeDirection>;
   try {
     direction = changeDirection(String(atom.value));
   } catch {
     return;
   }
-  const field = raw || format === "money" ? "|format=money" : "";
   return {
     org: text(atom.org_code), date: text(atom.date), period, direction,
-    clause: `${base}${basis}{{${text(atom.ref)}|change${field}}}`,
+    clause: `${base}${basis}{{${text(atom.ref)}|change}}`,
   };
 }
 
@@ -150,6 +148,7 @@ function factCell(entries: Fact[]): { value: string; fact?: Fact } {
     entries.map(({ atom, metric }) =>
       JSON.stringify([
         atom.value,
+        atom.value_policy ?? metric.value_policy ?? "catalog_units_v1",
         atom.unit ?? metric.unit,
         atom.value_encoding ?? metric.value_encoding,
       ]),
@@ -160,15 +159,12 @@ function factCell(entries: Fact[]): { value: string; fact?: Fact } {
   const { atom, metric } = fact;
   const unit = text(atom.unit) || text(metric.unit);
   const raw = atom.value_policy === "source_raw_v1" || metric.value_policy === "source_raw_v1";
-  if (
-    !raw &&
-    (!unit ||
-      (unit === "%" &&
-        !["ratio", "percent"].includes(text(atom.value_encoding ?? metric.value_encoding))))
-  )
-    return { value: "口径待确认" };
   if (atom.value === null || atom.value === undefined || atom.value === "")
     return { value: "未取得" };
+  if (!raw && (!unit || unit === "%" && !["ratio", "percent"].includes(text(atom.value_encoding ?? metric.value_encoding)))) {
+    if (!text(metric.binding_ref)) return {value: unit ? "口径待确认" : "单位未维护"};
+    return {value: `{{${text(atom.ref)}|format=raw}}`, fact: {...fact, rawOnly: true}};
+  }
   return { value: `{{${text(atom.ref)}}}`, fact };
 }
 
@@ -288,8 +284,7 @@ function reportEvidence(plan: SelectedReportPlan, sources: ReportSource[]) {
           if (!cell.fact) return cell.value;
           const ref = text(cell.fact.atom.ref);
           rowRefs.push(ref);
-          const format = selected.get(ref)?.format;
-          return format ? `{{${ref}|format=${format.kind}${format.unit ? `|unit=${format.unit}` : ""}}}` : cell.value;
+          return selected.get(ref)?.format?.kind === "raw" ? `{{${ref}|format=raw}}` : cell.value;
         });
         const line = `| ${cell(text(metric.name) || code)} | ${cell(date)} | ${values.join(" | ")} |`;
         if (
@@ -322,7 +317,11 @@ function reportEvidence(plan: SelectedReportPlan, sources: ReportSource[]) {
   const factByRef = new Map<string, Fact>();
   for (const entries of facts.values()) {
     const { fact } = factCell(entries);
-    if (fact) for (const entry of entries) factByRef.set(text(entry.atom.ref), entry);
+    if (fact) {
+      for (const entry of entries) {
+        factByRef.set(text(entry.atom.ref), { ...entry, rawOnly: fact.rawOnly === true });
+      }
+    }
   }
   const subjectInputs = (atom: Row) => {
     const subject = rankSubjects.get(text(atom.ref));
@@ -334,7 +333,7 @@ function reportEvidence(plan: SelectedReportPlan, sources: ReportSource[]) {
       inputs.length &&
       inputs.every(
         (ref) =>
-          factByRef.has(ref) &&
+          factByRef.has(ref) && !factByRef.get(ref)?.rawOnly &&
           (atom.type === "calculation" ||
             (factByRef.get(ref)?.atom.date === atom.date &&
               (factByRef.get(ref)?.atom.org_code === atom.org_code))),
@@ -415,14 +414,15 @@ function reportEvidence(plan: SelectedReportPlan, sources: ReportSource[]) {
       const inputs = subjectInputs(judgment);
       if (judgment.judgment_kind !== "comparison_direction" || inputs.length !== 1) continue;
       const ref = inputs[0]!;
-      const change = amountChange(factByRef.get(ref)!, selected.get(ref)?.format?.kind);
+      if (selected.get(ref)?.format?.kind === "raw") continue;
+      const change = amountChange(factByRef.get(ref)!);
       if (change) comparisons.set(ref, change);
     }
-    // 已选择且绑定正式金额基项的差额也可直接核验，无需依赖限量展示的判断列表。
+    // 目录已核验金额单位与比较口径时，差额无需依赖限量展示的判断列表。
     for (const fact of selectedFacts) {
       const ref = text(fact.atom.ref);
-      if (comparisons.has(ref) || !text(fact.metric.source_amount_base_code)) continue;
-      const change = amountChange(fact, selected.get(ref)?.format?.kind);
+      if (comparisons.has(ref) || selected.get(ref)?.format?.kind === "raw") continue;
+      const change = amountChange(fact);
       if (change) comparisons.set(ref, change);
     }
     const quantified = new Set<string>();
@@ -467,15 +467,12 @@ function reportEvidence(plan: SelectedReportPlan, sources: ReportSource[]) {
     }
     if (!explicit && quantified.size + covered.size >= 3) return statements.join("\n\n");
     const seen = new Set<string>();
-    for (const { atom, metric } of explicit ? selectedFacts : candidates) {
+    for (const { atom, metric, rawOnly } of explicit ? selectedFacts : candidates) {
       const ref = text(atom.ref),
         key = JSON.stringify([atom.org_code, atom.metric_code]);
       if (shownFacts.has(ref) || quantified.has(ref) || (!selected.has(ref) && covered.has(ref)) || (!explicit && seen.has(key))) continue;
       seen.add(key);
-      const format = selected.get(ref)?.format;
-      const field = format
-        ? `|format=${format.kind}${format.unit ? `|unit=${format.unit}` : ""}`
-        : "";
+      const field = rawOnly || selected.get(ref)?.format?.kind === "raw" ? "|format=raw" : "";
       const name = names.get(text(atom.org_code)) ?? text(atom.org_code);
       if (
         !append(

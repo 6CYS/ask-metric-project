@@ -84,12 +84,13 @@ def evidence(comparison="3", personal_comparison=None):
 
 
 def report(
-    body, *, source=None, sections=None, fallback=False, organizations=(), bindings=None,
+    body, *, source=None, sections=None, fallback=False, fallback_summary=False, organizations=(), bindings=None,
     explicit_comparison_values=False, value_formats=(), value_refs=(), focus_refs=(), presentation=None, preview=False,
 ):
     source = source or evidence()
     semantics = SimpleNamespace(
         resolve=lambda _ref: None,
+        source_bases={},
         items={
             item["code"]: SimpleNamespace(name=item["name"])
             for item in source["metric_descriptors"]
@@ -111,6 +112,7 @@ def report(
             fact_bindings=bindings or [],
             sections=sections or [],
             fallback=fallback,
+            fallback_summary=fallback_summary,
             explicit_comparison_values=explicit_comparison_values,
             value_formats=list(value_formats),
             value_refs=list(value_refs), focus_refs=list(focus_refs), presentation=presentation, preview=preview,
@@ -128,6 +130,99 @@ def test_natural_business_narrative_does_not_require_fixed_direction_grammar(bod
     assert result["status"] == "succeeded"
     assert body.split("{{")[0] in result["report"]["summary"]
     assert not result.get("narrative_repaired")
+
+
+def deposit_change_source(difference, personal_day="2026-07-31"):
+    source = evidence(difference, personal_comparison="10000")
+    source["execution_mode"] = "inquiry"
+    source["actual_dates"].append("2026-07-31")
+    facts = {a["ref"]: a for a in source["evidence_items"] if a["type"] == "fact"}
+    facts["total"]["value"] = "1000000"
+    facts["personal"].update(date=personal_day, value="600000")
+    facts["personal_mom"]["date"] = personal_day
+    facts["corporate"]["date"] = "2026-07-31"
+    descriptors = {m["code"]: m for m in source["metric_descriptors"]}
+    for ref, base, name, basis in [
+        ("total", "total", "各项存款余额", "当日数"),
+        ("total_mom", "total", "各项存款余额", "较上月"),
+        ("personal", "personal", "个人存款余额", "当日数"),
+        ("personal_mom", "personal", "个人存款余额", "较上月"),
+    ]:
+        descriptors[ref].update(
+            base_name=name, value_basis=basis, source_metric_code=base,
+            source_amount_base_code=base, unit="元",
+        )
+        facts[ref].update(unit="元", display=facts[ref]["value"] + "元")
+    return source
+
+
+@pytest.mark.parametrize(("difference", "direction"), [("30000", "增加"), ("-30000", "减少")])
+@pytest.mark.parametrize("explicit_change", [False, True])
+def test_current_balance_and_change_share_one_scope_in_preview_and_final(
+    difference, direction, explicit_change,
+):
+    change = "{{total_mom|change}}" if explicit_change else direction + "{{total_mom}}"
+    draft = (
+        "截至2026-08-27，测试机构各项存款余额为{{total}}，较上月" + change + "。"
+        "\n\n截至2026-07-31，个人存款余额为{{personal}}。"
+    )
+    options = dict(
+        source=deposit_change_source(difference), explicit_comparison_values=True,
+        value_formats=[{"ref": ref, "kind": "money"} for ref in ("total", "total_mom", "personal")],
+    )
+    result = report(draft, **options)["report"]
+    sentences = result["summary"].split("。")
+    assert any("100万元" in s and "较上月" in s and direction + "3万元" in s for s in sentences)
+    assert result["summary"].count("2026-08-27") == 1
+    assert result["summary"].count("测试机构") == 1
+    assert any("2026-07-31" in s and "个人存款" in s and "60万元" in s for s in sentences)
+    assert set(result["body_evidence"][0]["evidence_refs"]) == {"total", "total_mom"}
+    assert report(draft, preview=True, **options)["preview_text"] == result["summary"]
+
+
+def test_adjacent_balance_paragraphs_share_scope_until_a_new_heading():
+    total = "各项存款余额为{{total}}，较上月增加{{total_mom}}。"
+    personal = "个人存款余额为{{personal}}，较上月增加{{personal_mom}}。"
+    body = "\n\n".join([total, personal, "**分项回顾**", personal])
+    refs = ("total", "total_mom", "personal", "personal_mom")
+    options = dict(
+        source=deposit_change_source("30000", personal_day="2026-08-27"),
+        explicit_comparison_values=True,
+        value_formats=[{"ref": ref, "kind": "money"} for ref in refs],
+    )
+    summary = report(body, **options)["report"]["summary"]
+    before_heading, after_heading = summary.split("**分项回顾**")
+    for scope in ("2026-08-27", "测试机构"):
+        assert before_heading.count(scope) == after_heading.count(scope) == 1
+    assert "各项存款余额" in before_heading and "个人存款余额" in before_heading
+    assert "100万元" in before_heading and "60万元" in before_heading and "60万元" in after_heading
+    assert report(body, preview=True, **options)["preview_text"] == summary
+
+
+@pytest.mark.parametrize(("different", "qualifier"), [
+    ("org", "另一机构"), ("day", "2026-07-31"), ("catalog_source", "各项存款余额"),
+])
+def test_change_with_a_different_scope_or_source_keeps_its_own_subject(different, qualifier):
+    source = deposit_change_source("30000")
+    change = next(a for a in source["evidence_items"] if a["ref"] == "total_mom")
+    if different == "org":
+        source["org_codes"].append("O2")
+        source["org_names"].append(qualifier)
+        change.update(org_code="O2", org_name=qualifier)
+    elif different == "day":
+        change["date"] = qualifier
+    else:
+        metric = next(m for m in source["metric_descriptors"] if m["code"] == "total_mom")
+        metric.update(source_metric_code="other_source", source_amount_base_code="other_source")
+    result = report(
+        "各项存款余额为{{total}}，较上月增加{{total_mom}}。", source=source,
+        explicit_comparison_values=True,
+        value_formats=[{"ref": ref, "kind": "money"} for ref in ("total", "total_mom")],
+    )
+    summary = result["report"]["summary"]
+    assert "100万元" in summary and "增加3万元" in summary
+    between_values = summary.split("100万元", 1)[1].split("增加3万元", 1)[0]
+    assert qualifier in between_values
 
 
 @pytest.mark.parametrize("value,direction", [("3", "增加"), ("0", "持平"), ("-3", "减少")])
@@ -529,7 +624,7 @@ def test_formal_ratio_change_uses_unsigned_magnitude_and_keeps_ratio_scale(value
 def test_formatted_comparison_attached_amount_must_match_its_presentation():
     source = evidence("-20752300.7399978640")
     atom = next(item for item in source["evidence_items"] if item["ref"] == "total_mom")
-    atom["value_policy"] = "source_raw_v1"
+    atom["unit"] = "元"
     kwargs = dict(source=source, value_formats=[{"ref": "total_mom", "kind": "money"}])
     good = report("变化额为{{total_mom|signed}}（即约-2,075.23万元）。", **kwargs)
     assert good["report"]["summary"] == "变化额为-2,075.23万元。"
@@ -543,7 +638,7 @@ def test_formatted_comparison_attached_amount_must_match_its_presentation():
 def test_inline_reference_owns_its_formatted_count_unit(unit):
     source = evidence("3")
     atom = next(item for item in source["evidence_items"] if item["ref"] == "total")
-    atom["value_policy"] = "source_raw_v1"
+    atom.update(unit=unit, display="100" + unit)
     result = report("数量为{{total}}" + unit + "，逐家家访。", source=source,
                     value_formats=[{"ref": "total", "kind": "count", "unit": unit}])
     assert result["report"]["summary"] == f"数量为100{unit}，逐家家访。"
@@ -574,7 +669,7 @@ def test_each_adjacent_comparison_amount_must_agree_with_the_formatted_value(
 ):
     source = evidence("-20752300.7399978640")
     atom = next(item for item in source["evidence_items"] if item["ref"] == "total_mom")
-    atom["value_policy"] = "source_raw_v1"
+    atom["unit"] = "元"
     kwargs = dict(source=source, explicit_comparison_values=True,
                   value_formats=[{"ref": "total_mom", "kind": "money"}])
     prefix = "| 指标 | 较上月 |\n|---|---|\n| 余额 | " if as_table else "变化为"
@@ -621,7 +716,7 @@ def test_literal_before_signed_reference_does_not_authorize_a_second_amount_or_b
 def test_raw_amount_accepts_its_proven_source_scale_only():
     source = evidence()
     metric = next(item for item in source["metric_descriptors"] if item["code"] == "total")
-    metric.update(value_policy="source_raw_v1", base_name="存款余额", value_basis="当日数")
+    metric.update(unit="元", base_name="存款余额", value_basis="当日数")
     options = dict(source=source, value_formats=[{"ref": "total", "kind": "raw"}])
     assert report("原值{{total}}元。", **options)["report"]["summary"] == "原值100元。"
     with pytest.raises(ApplicationError) as caught:
@@ -638,7 +733,7 @@ def test_source_values_render_the_selected_observations_without_unproven_convers
     fact.update(value_policy="source_raw_v1", unit=None, display="-0.0591469949",
                 metric_name="营业收入金额较同期增幅")
     ratio = next(item for item in source["metric_descriptors"] if item["code"] == ref)
-    ratio.update(value_policy="source_raw_v1", value_basis="较同期增幅", name="营业收入金额较同期增幅")
+    ratio.update(value_policy="source_raw_v1", quantity_kind="ratio", value_basis="较同期增幅", name="营业收入金额较同期增幅")
     metrics = {item["code"]: item for item in source["metric_descriptors"]}
     metrics["total"]["unit"] = "元"
     metrics["personal"].update(unit="%", quantity_kind="ratio", value_encoding="percent", name="个人存款占比")
@@ -700,7 +795,7 @@ def test_source_values_cannot_hide_a_selected_source_or_an_independent_analysis(
 def test_unconfirmed_ratio_precision_is_preserved_in_normal_narrative_and_known_formats(encoding, expected):
     source = evidence("-0.0591469949")
     metric = next(item for item in source["metric_descriptors"] if item["code"] == "total_mom")
-    metric.update(value_policy="source_raw_v1", source_value_encoding=encoding)
+    metric.update(value_policy="source_raw_v1", quantity_kind="ratio", source_value_encoding=encoding)
     fact = next(item for item in source["evidence_items"] if item["ref"] == "total_mom")
     fact["value_policy"] = "source_raw_v1"
     result = report("结果为{{total_mom|signed}}。", source=source,

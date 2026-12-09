@@ -23,6 +23,7 @@ interface EvidenceTable extends Row {
 interface UnavailableMetric extends Row {
   metric_code: string; reason: string; org_codes: string[]; row_count: number;
   data_status: "present" | "missing"; data_notice: string;
+  raw_rows?: Array<{ref: string; org_code: string; value: string}>;
   direction_refs?: Array<{ref: string; org_code: string}>;
 }
 
@@ -65,9 +66,9 @@ function executionTables(items: Row[]): Row[] {
 
 function unavailableRecovery(reason: string, dataStatus: "present" | "missing"): string {
   if (reason === "unknown_percentage_encoding")
-    return "需确认正式指标的百分比编码，不能猜测是否乘以100；重复查询同一数值或扩大日期范围不能补齐编码。先交付其他可用事实，并说明该项口径待确认。";
+    return "正式指标的百分比编码未确认。重复查询同一数值不能补齐编码；若有 raw_rows，可按原值引用并说明限制，不换算成百分数。";
   if (reason === "unknown_unit")
-    return "需确认正式指标的单位，不能从数值大小推断；重复查询同一数值不能补齐单位。先交付其他可用事实，并说明该项口径待确认。";
+    return "正式指标单位未维护。重复查询同一数值不能补齐单位；若有 raw_rows，可按原值引用并说明限制，不换算或跨指标比较。";
   if (reason === "unavailable_calculation_input")
     return "先核对所依赖输入的不可用原因；输入未修正时不重复计算，也不引用派生结果，保留其他可用事实。";
   return dataStatus === "missing"
@@ -164,15 +165,17 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
       && metric.semantic_status === "catalog_only" && !metric.quantity_kind
       && !text(metric.description).trim() && !text(metric.explanation).trim();
     const header = {metric_code: metricCode, metric_name: text(atom.metric_name) || text(metric.name), date, unit,
+      ...((atom.value_policy ?? metric.value_policy) === "source_raw_v1" && !metric.source_value_encoding
+        ? {source_unit_notice: "历史原值缺少已核验的源单位，不可自行换算。"} : {}),
       ...(undocumentedPeriod ? {measurement_period: "unconfirmed"} : {}),
       ...pick(compactInquiryMetric(metric), ["source_metric_code", "base_name", "description", "explanation", "quantity_kind", "frequency",
-        "semantic_source", "semantic_status", "limitations", "value_policy", "source_value_encoding"]),
-      ...(atom.value_policy ? {value_policy: atom.value_policy} : {}),
+        "semantic_source", "semantic_status", "limitations", "source_value_encoding"]),
+      ...(atom.value_policy ?? metric.value_policy ? {value_policy: atom.value_policy ?? metric.value_policy} : {}),
       ...(basis !== undefined ? {basis} : {}), ...(role !== undefined ? {comparison_role: role} : {}),
       ...(atom.type === "fact" ? {reference_usage: usage} : {}),
       ...(usage === "direction_only" ? {interpretation: "用 |direction 展示已核实的差额方向；单位或编码待确认，不能换算变动幅度。"}
         : unknownScale && !unconfirmedCatalogValue ? {interpretation: "只可引用源值，不据此推断指标升降或换算幅度。"} : {}),
-      ...(unconfirmedCatalogValue ? {interpretation: "正式比较身份与业务定义尚未确认；可展示该项数值，不能仅凭目录名称判断升降或风险水平。金额和已确认比例按服务端统一格式展示。"} : {}),
+      ...(unconfirmedCatalogValue ? {interpretation: "正式比较身份与业务定义尚未确认；可展示该项数值，不能仅凭目录名称判断升降或风险水平。历史原值缺少正式单位，不可自行换算。"} : {}),
       ...(encoding !== undefined ? {value_encoding: encoding} : {})};
     const key = JSON.stringify([metricCode, date, unit, basis, role, usage]);
     if (reason) {
@@ -183,6 +186,10 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
           ? "本次已取得数值；当前不可用原因属于展示或计算限制，不代表没有数据。"
           : "本次未取得该项数值。", org_codes: [], row_count: 0};
       if (directionOnly.has(ref)) (group.direction_refs ??= []).push({ref: aliases.get(ref) ?? ref, org_code: org});
+      if (atom.type === "fact" && text(metric.binding_ref) && decimal.test(text(atom.value))
+        && (reason === "unknown_unit" || reason === "unknown_percentage_encoding")) {
+        (group.raw_rows ??= []).push({ref: aliases.get(ref) ?? ref, org_code: org, value: text(atom.value)});
+      }
       if (org && !group.org_codes.includes(org)) group.org_codes.push(org);
       group.row_count++; missing.set(id, group); continue;
     }

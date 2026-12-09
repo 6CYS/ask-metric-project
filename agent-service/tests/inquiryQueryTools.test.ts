@@ -1198,7 +1198,9 @@ describe("同轮已知元数据阻塞跨方法复用", () => {
       metadata_blockers: [{metric_code: "M1", reason: "unknown_percentage_encoding"}]});
     expect(JSON.parse(result.content[0].text)).toMatchObject({unavailable_metrics: [{data_status: "present"}],
       metadata_blockers: [{metric_code: "M1", reason: "unknown_percentage_encoding"}]});
-    expect(result.content[0].text).not.toContain("0.125");
+    const view = JSON.parse(result.content[0].text);
+    expect(view.tables).toEqual([]);
+    expect(view.unavailable_metrics[0].raw_rows).toEqual([{ref: "e1.v1", org_code: "3200", value: "0.125"}]);
     expect(currentTurnEvidence(f.messages)).toEqual(original);
     expect(f.resolveOrganizations).toHaveBeenCalledTimes(2);
     expect(f.resolveDate).toHaveBeenCalledTimes(2);

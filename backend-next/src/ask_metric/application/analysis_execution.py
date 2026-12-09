@@ -763,6 +763,8 @@ class GeneralAnalysisService:
         try:
             response = self.calculation.calculate(
                 calculation_request, context["actor"], key,
+                verified_encodings=({metric["code"]: metric["value_encoding"]}
+                                    if metric.get("value_encoding") and metric.get("unit") in {"%", "％"} else None),
                 comparable_metric_codes=(frozenset([current["metric_code"], base["metric_code"]])
                                          if share else frozenset()),
             )
@@ -957,6 +959,7 @@ class GeneralAnalysisService:
             # 同一正式源值口径允许原值比较，沿用计算服务的单位和编码契约。
             facts = [
                 fact for fact in selected if fact.get("unit") == metric.get("unit")
+                and (metric.get("unit") not in {"%", "％"} or fact.get("value_encoding") == metric.get("value_encoding"))
             ] if comparison_encoding_confirmed(metric) else []
             aligned = {}
             if len(facts) >= 2:

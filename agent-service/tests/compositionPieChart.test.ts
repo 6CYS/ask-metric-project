@@ -176,6 +176,11 @@ describe("已确认完整组成的饼图", () => {
     },
   );
 
+  it("无单位旧原值即使总分恰好相等也不能计算结构占比", () => {
+    const historical = {...fixture(), unit: "", sourceRaw: true};
+    expect(buildCompositionPieChart(historical).charts).toEqual([]);
+  });
+
   it("百分比单位与无法换算的容差单位不能当作可加总组成", () => {
     expect(buildCompositionPieChart({ ...fixture(), unit: "%" }).charts).toEqual([]);
     expect(buildCompositionPieChart({ ...fixture(), toleranceUnit: "户" }).charts).toEqual([]);

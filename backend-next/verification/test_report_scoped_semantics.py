@@ -91,11 +91,9 @@ def test_scoped_descriptors_equal_full_catalog_without_loading_unrelated_metrics
         assert scoped.descriptor(code) == descriptor
         binding = full.binding(descriptor, "测试检索")
         assert scoped.resolve(binding) == full.resolve(binding)
-    assert scoped.descriptor("rate")["value_encoding"] is None
-    assert scoped.descriptor("rate")["source_value_encoding"] == "ratio"
+    assert scoped.descriptor("rate")["value_encoding"] == "ratio"
     assert scoped.descriptor(comparison)["analysis_hint"]["comparison"] == "mom"
-    assert scoped.descriptor(comparison)["value_encoding"] is None
-    assert scoped.descriptor(comparison)["source_value_encoding"] == (
+    assert scoped.descriptor(comparison)["value_encoding"] == (
         "ratio" if comparison == "balance_mom_rate" else None
     )
 
@@ -150,14 +148,14 @@ def test_topic_candidates_keep_unit_basis_and_exact_name_rules(scoped_service):
     scoped = service.semantics(actor, metric_codes={"rate"})
     assert {"wrong-unit", "wrong-basis"} <= scoped.items.keys()
     assert scoped.descriptor("rate") == service.semantics(actor).descriptor("rate")
-    assert scoped.descriptor("rate")["value_encoding"] is None
-    # 原值目录不签发源表旧 unit 列；多条同名当日记录不能靠这列消歧。
-    assert scoped.descriptor("rate")["source_value_encoding"] is None
+    # 只有单位与取值口径均匹配的正式指标可应用主题的比例编码。
+    assert scoped.descriptor("rate")["value_encoding"] == "ratio"
+    assert scoped.descriptor("wrong-unit")["value_encoding"] is None
     topics["sample"]["metrics"][1]["code"] = "rate"
     config.write_text(json.dumps({"topics": topics}), encoding="utf-8")
     fixed = service.semantics(actor, metric_codes={"rate"}).descriptor("rate")
     assert fixed == service.semantics(actor).descriptor("rate")
-    assert fixed["source_value_encoding"] == "ratio"
+    assert fixed["value_encoding"] == "ratio"
 
 
 def test_source_descriptor_cannot_borrow_another_users_binding(scoped_service):
@@ -200,6 +198,8 @@ def test_single_difference_filter_uses_its_unique_catalog_base_in_query_and_deta
     scoped_service, basis,
 ):
     service, actor, engine, _config, _topics = scoped_service
+    with engine.begin() as connection:
+        connection.exec_driver_sql("ALTER TABLE metric_terms DROP COLUMN unit")
     base = {"metric_code": "formal-base", "metric_name": "营业利润金额当日数",
             "source_metric_code": "profit-source", "base_name": "营业利润金额",
             "value_basis": "当日数"}

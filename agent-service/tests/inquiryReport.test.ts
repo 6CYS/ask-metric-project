@@ -2416,6 +2416,33 @@ describe("增量正文预览", () => {
 });
 
 describe("普通取值按逐项格式交付", () => {
+
+  it.each([
+    {unit: "万元", draft: "count|unit=户"},
+    {unit: "户", draft: "money"},
+    {unit: null, draft: "money"},
+  ])("目录单位为 $unit 时，模型的 $draft 不决定源单位", async ({unit, draft}) => {
+    const receipt = source();
+    Object.assign(receipt.metric_descriptors[0]!, {unit, value_policy: "catalog_units_v1"});
+    Object.assign(receipt.evidence_items[0]!, {unit});
+    const test = harness([{ref: "e1", evidence: receipt}]);
+    await executeInquiryReport({body: `本期为{{e1.v1|format=${draft}}}。`}, test.request);
+    expect(test.analysisReport.mock.calls[0]![0]).not.toHaveProperty("value_formats");
+  });
+
+  it("旧证据的模型金额提示不能换算金额或传播到同项差额", async () => {
+    const receipt = source();
+    const hint = {topic: "deposits", metric_id: "balance"};
+    Object.assign(receipt.metric_descriptors[0]!, {value_policy: "source_raw_v1", analysis_hint: hint});
+    receipt.metric_descriptors.push(Object.assign({...receipt.metric_descriptors[0]!, code: "D"},
+      {analysis_hint: {...hint, comparison: "yoy", comparison_role: "difference"}}));
+    Object.assign(receipt.evidence_items[1]!, {metric_code: "D"});
+    const test = harness([{ref: "e1", evidence: receipt}]);
+    await executeInquiryReport({body: "本期{{e1.v1|format=money}}，同比变动{{e1.v2}}。"}, test.request);
+    expect(test.analysisReport.mock.calls[0]![0].value_formats ?? []).not.toContainEqual(
+      expect.objectContaining({kind: "money"}));
+  });
+
   it("本轮取值只有未知编码的比例时，流式从首个可核验的引用开始", async () => {
     const receipt = source();
     Object.assign(receipt.metric_descriptors[0]!, {value_policy: "source_raw_v1", value_basis: "较同期增幅"});
@@ -2483,7 +2510,7 @@ describe("普通取值按逐项格式交付", () => {
     test.analysisReport.mockResolvedValue({kind: "analysis_report_preview", status: "succeeded", preview_text: "原值。"});
     await createInquiryReportPreview()(body, test.request, undefined, false);
     for (const [payload] of test.analysisReport.mock.calls) {
-      expect(payload).toMatchObject({value_refs: ["run-1.f1"], value_formats: [{ref: "run-1.f1", kind}]});
+      expect(payload).toMatchObject({value_refs: ["run-1.f1"], value_formats: [{ref: "run-1.f1", kind: "raw"}]});
     }
   });
 
@@ -2549,7 +2576,7 @@ describe("普通取值按逐项格式交付", () => {
     });
   });
 
-  it("混合分析恢复保留经来源证实的原值，历史来源不支持的原值格式仍可恢复", async () => {
+  it("混合分析与正式目录的原值请求均保留源事实精度", async () => {
     const receipt = source();
     receipt.plan.steps[0]!.method = "ranking";
     Object.assign(receipt.evidence_items[0]!, {value_policy: "source_raw_v1"});
@@ -2559,7 +2586,7 @@ describe("普通取值按逐项格式交付", () => {
     expect(test.analysisReport.mock.calls[0]![0]).not.toHaveProperty("value_refs");
     const historical = harness();
     await executeInquiryReport({body: "原值{{e1.v1|format=raw}}。"}, historical.request, undefined, true);
-    expect(historical.analysisReport.mock.calls[0]![0]).not.toHaveProperty("value_formats");
+    expect(historical.analysisReport.mock.calls[0]![0]).toMatchObject({value_formats: [{ref: "run-1.f1", kind: "raw"}]});
     expect(historical.analysisReport.mock.calls[0]![0]).not.toHaveProperty("value_refs");
   });
 

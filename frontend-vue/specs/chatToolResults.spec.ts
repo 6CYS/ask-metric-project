@@ -1,8 +1,22 @@
 import { describe, expect, it } from "vitest"
-import { applyChatToolResult, type ChatToolResultState } from "../src/lib/chatToolResults"
+import { applyChatToolResult, resultTableFromReceipt, type ChatToolResultState } from "../src/lib/chatToolResults"
+import type { MetricAskDetails } from "../src/lib/agentApi"
 
 // 仅验证服务端回执的展示转换，隔离样本不用于实际问数。
 describe("实时与历史共用的工具结果转换", () => {
+  it("合并报告可分页查看全部已交付行，普通大任务仍走下载，未加载的行不能冒充完整明细", () => {
+    const rows = Array.from({ length: 120 }, (_, i) => ({ metric_value: String(i) }))
+    const details: MetricAskDetails = {
+      kind: "business_report", status: "succeeded", rows, row_count: rows.length,
+      columns: ["metric_value"], fallback_reason: "model_timeout",
+    }
+    expect(resultTableFromReceipt(details)?.rows).toBe(rows)
+    expect(resultTableFromReceipt({ ...details, fallback_reason: undefined })?.rows).toBe(rows)
+    expect(resultTableFromReceipt({ ...details, rows: rows.slice(0, 100) })).toBeNull()
+    expect(resultTableFromReceipt({ ...details, truncated: true })).toBeNull()
+    expect(resultTableFromReceipt({ ...details, kind: "metric_ask", task_id: "task" })).toBeNull()
+    expect(resultTableFromReceipt({ ...details, rows: [], row_count: 0 })?.rows).toEqual([])
+  })
   const initial: ChatToolResultState = { content: "" }
   const report = {
     kind: "business_report",

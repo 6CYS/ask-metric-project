@@ -496,7 +496,8 @@ class QueryTaskApplicationService:
             # Match the UI table: comparisons are derived answer facts, not source rows.
             rows = result_payload.get("rows") or []
             columns = result_payload.get("columns") or (list(rows[0]) if rows else [])
-            columns = [column for column in columns if column.strip().lower() != "unit"]
+            if rows and all(row.get("value_policy") == "source_raw_v1" for row in rows):
+                columns = [column for column in columns if column not in {"unit", "value_policy"}]
             workbook = build_xlsx(
                 [
                     (

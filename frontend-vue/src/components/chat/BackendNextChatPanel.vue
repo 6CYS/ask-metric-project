@@ -5,7 +5,7 @@ import { createChatScrollFollow, createProvisionalAnswerScheduler, reconcileAnsw
 import { availabilityReply, type AvailabilityDetails } from "@/lib/dataAvailability"
 import { governedReply, catalogOverviewReply, type CatalogOverviewDetails } from "@/lib/replyPresentation"
 import { businessReportPresentation } from "@/lib/businessReportPresentation"
-import { applyChatToolResult } from "@/lib/chatToolResults"
+import { applyChatToolResult, resultTableFromReceipt } from "@/lib/chatToolResults"
 import { AlertTriangle, Bot, Check, Copy, Ellipsis, LoaderCircle, MessageCircleQuestion, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Trash2 } from "@lucide/vue"
 import { computed, nextTick, onActivated, onMounted, onBeforeUnmount, ref, watch } from "vue"
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from "reka-ui"
@@ -490,10 +490,8 @@ function conversationTitle(serverId: string | null, messages: DisplayMessage[]) 
 /** 由 metric_ask 工具明细构造既有 ChatResponse 形状，复用 ChatResultContent 渲染。 */
 function responseFromMetricAsk(details: MetricAskDetails, answer: string): ChatResponse {
   // 行数据只来自后端不可变快照；工具明细未带 rows 时表格由 hydrateResultTables 回填
-  const hasRows = Array.isArray(details.rows)
-  const rows = details.rows ?? []
-  const columns = details.columns?.length ? details.columns : rows.length ? Object.keys(rows[0]!) : []
-  const rowCount = details.row_count ?? rows.length
+  const table = resultTableFromReceipt(details)
+  const rowCount = details.row_count ?? details.rows?.length ?? 0
   // 服务端结构化回答块优先：仅在非空数组时透传，其余交给前端 markdown 解析回退
   const answerBlocks = Array.isArray(details.public_answer_blocks) && details.public_answer_blocks.length
     ? details.public_answer_blocks
@@ -507,7 +505,7 @@ function responseFromMetricAsk(details: MetricAskDetails, answer: string): ChatR
     answer: answer.trim() || governedReply(details) || (rowCount ? `查询完成，找到 ${rowCount} 条记录。` : "查询完成，暂无匹配数据。"),
     ...(answerBlocks && (!answer.trim() || answer.trim() === details.public_answer) ? { answer_blocks: answerBlocks } : {}),
     ...(timeVariants ? { time_variants: timeVariants } : {}),
-    result: hasRows && rowCount <= 100 && columns.length ? { type: "metric_query", table: { columns, rows } } : null,
+    result: table ? { type: "metric_query", table } : null,
     metric_definition: null,
     clarification: null,
     debug: { task_id: details.task_id, row_count: rowCount },
@@ -517,6 +515,13 @@ function responseFromMetricAsk(details: MetricAskDetails, answer: string): ChatR
       ? { task_id: details.task_id, row_count: rowCount, format: "xlsx" }
       : undefined,
   }
+}
+
+function showIndividualResults(message: DisplayMessage) {
+  const count = message.queryResults?.length ?? 0
+  if (message.metricAskDetails?.fallback_reason === "model_timeout")
+    return count > 0 && !message.response?.result?.table
+  return count > 1
 }
 
 function clarificationResponse(clarification: BackendNextClarification, prompt: string): ChatResponse {
@@ -1569,7 +1574,7 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
                   <ChatResultContent :response="{ ...chatMessage.response, answer: '', answer_blocks: undefined }" :question="questionForMessage(chatMessage)" />
                 </div>
                 <CalculationResult v-for="(calculation, index) in chatMessage.calculations" :key="calculation.calculation_id ?? index" :calculation="calculation" />
-                <ChatResultContent :response="chatMessage.response" :report-export-enabled="chatMessage.status === 'done' && !chatMessage.clarification" :pending="chatMessage.status === 'pending'" :provisional-text="pendingAnswer(chatMessage)" :provisional-charts="chatMessage.provisionalCharts" :fallback-text="chatMessage.content" :show-data-details="chatMessage.metricAskDetails?.fallback_reason === 'model_timeout' || (!(chatMessage.queryResults && chatMessage.queryResults.length > 1) && !chatMessage.calculations?.some(item => item.status === 'succeeded'))" :clarification-resolved="!chatMessage.clarification" :question="questionForMessage(chatMessage)">
+                <ChatResultContent :response="chatMessage.response" :report-export-enabled="chatMessage.status === 'done' && !chatMessage.clarification" :pending="chatMessage.status === 'pending'" :provisional-text="pendingAnswer(chatMessage)" :provisional-charts="chatMessage.provisionalCharts" :fallback-text="chatMessage.content" :show-data-details="!showIndividualResults(chatMessage) && (chatMessage.metricAskDetails?.fallback_reason === 'model_timeout' || !chatMessage.calculations?.some(item => item.status === 'succeeded'))" :clarification-resolved="!chatMessage.clarification" :question="questionForMessage(chatMessage)">
                   <template v-if="chatMessage.status !== 'pending' && chatMessage.querySqlReferences?.length" #actions>
                     <QuerySqlButton :references="chatMessage.querySqlReferences" />
                   </template>
@@ -1578,7 +1583,7 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
                   <BaseButton variant="outline" size="sm" :disabled="Boolean(message.trim()) || activeConversationIsSending || Boolean(activeConversation?.running) || !queryReady || isDeletingConversation" @click="prepareQuestionRetry(chatMessage)">重新提问</BaseButton>
                   <span class="text-xs text-muted-foreground">{{ message.trim() ? '输入框已有内容，发送或清空后可重新提问。' : '将原问题填入输入框，确认后发送。' }}</span>
                 </div>
-                <template v-if="chatMessage.status !== 'pending' && chatMessage.metricAskDetails?.fallback_reason !== 'model_timeout' && chatMessage.queryResults && chatMessage.queryResults.length > 1">
+                <template v-if="chatMessage.status !== 'pending' && showIndividualResults(chatMessage)">
                   <ChatResultContent v-for="result in chatMessage.queryResults" :key="result.task_id" :response="{ ...responseFromMetricAsk(result, ''), answer: '', answer_blocks: undefined }" :question="questionForMessage(chatMessage)" />
                 </template>
                 <div v-if="chatMessage.answerReceipts?.length" class="mt-3 space-y-1" aria-live="polite">

@@ -1,6 +1,7 @@
 import {selectReportSources} from "../analysis/reportSources.js";
 import type {AnalysisEvidence} from "../analysis/tools.js";
 import type {InquiryEvidence} from "../inquiry/queryTools.js";
+import {isInquiryCalculation} from "../inquiry/calculationTool.js";
 import type {EvidenceReference} from "../answerEvidence.js";
 import {Type} from "@earendil-works/pi-ai";
 import type {AgentHarnessTool, AgentMessage} from "@earendil-works/pi-agent-core";
@@ -180,7 +181,8 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
           const ref = (message.details as {empty_draft_run_ref?: unknown} | undefined)?.empty_draft_run_ref;
           return typeof ref === "string" ? [ref] : [];
         }).at(-1);
-        const sources = (await request.answerEvidence?.() ?? []).filter(item => item.evidence.status === "succeeded"
+        const turnEvidence = await request.answerEvidence?.() ?? [];
+        const sources = turnEvidence.filter(item => item.evidence.status === "succeeded"
           && (!emptyRun || emptyCurrentRun(item.evidence, request.operationId) === emptyRun)
           && ["business_overview", "analysis_evidence"].includes(item.evidence.kind)
           && (request.executionFlow !== "inquiry_v1" || item.evidence.kind === "analysis_evidence"
@@ -189,9 +191,27 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
         const notice = notices[input.reason];
         const runRefs = [...new Set(sources.flatMap(item => "run_ref" in item.evidence && typeof item.evidence.run_ref === "string"
           ? [item.evidence.run_ref] : []))];
-        const focused = request.executionFlow === "inquiry_v1"
+        let focused = request.executionFlow === "inquiry_v1"
           ? {run_refs: selectReportSources(sources.filter((item): item is EvidenceReference & {evidence: AnalysisEvidence} => item.evidence.kind === "analysis_evidence"), request.operationId).runRefs, summary: "", sections: []}
           : sources.every(item => item.evidence.kind === "analysis_evidence") ? reportSelection(request, runRefs) : undefined;
+        if (request.executionFlow === "inquiry_v1" && input.reason === "model_timeout" && !emptyRun) {
+          const available = turnEvidence.filter((item): item is EvidenceReference & {evidence: AnalysisEvidence} =>
+            item.evidence.kind === "analysis_evidence" && item.evidence.status === "succeeded");
+          const main = selectReportSources(available, request.operationId);
+          const calculations = turnEvidence.map(item => item.evidence).filter(isInquiryCalculation)
+            .filter(item => item.execution_turn_id === request.operationId &&
+              item.run_refs.some(ref => main.runRefs.includes(ref)) &&
+              item.run_refs.every(ref => available.some(source => source.evidence.run_ref === ref)));
+          if (calculations.length) {
+            // 已绑定的计算可带入它明确使用的历史输入；主查询仍保留本轮完整事实。
+            const outputs = calculations.flatMap(item => item.evidence_items);
+            const selection = selectReportSources(available, request.operationId, new Set(outputs.flatMap(atom => atom.input_refs)));
+            const mainFacts = main.sources.flatMap(item => item.evidence.evidence_items?.filter(atom => atom.type === "fact").map(atom => atom.ref) ?? []);
+            focused = {summary: "", sections: [], run_refs: selection.runRefs, context_run_refs: selection.contextRunRefs,
+              focus_refs: [...new Set([...mainFacts, ...outputs.map(atom => atom.ref)])],
+              calculation_refs: [...new Map(calculations.map(item => [item.calculation_ref.calculation_id, item.calculation_ref])).values()]};
+          }
+        }
         if (focused) {
           // 恢复仍核验本轮查询或追问已绑定的范围，不铺开上一轮整个经营报告。
           const gaps = [...inquiryBatchGaps(messages, request.operationId), ...inquirySourceGaps(sources)];

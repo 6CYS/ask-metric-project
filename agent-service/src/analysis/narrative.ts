@@ -101,13 +101,13 @@ export function parseNarrativeReference(value: string) {
       coordinates[key] !== undefined
     )
       throw new NarrativeReferenceError(
-        "数字引用使用{{ref}}或{{ref|format=money/count/ranking/ratio/number/raw}}；比较可用direction只展示方向、change展示方向与幅度、signed展示带符号值，已写数值用cite关联依据。",
+        "数字引用使用{{ref}}，单位沿用正式回执；比较可用direction只展示方向、change展示方向与幅度、signed展示带符号值，已写数值用cite关联依据。",
       );
     coordinates[key] = content;
   }
   if (Object.keys(coordinates).length && Object.keys(coordinates).length !== 3)
     throw new NarrativeReferenceError("旧坐标声明不完整；请改用工具结果中的 {{ref}} 引用。");
-  if (unit && format !== "count") throw new NarrativeReferenceError("只有count格式可指定量词unit。");
+  if (unit && format !== "count") throw new NarrativeReferenceError("请用{{ref}}引用数值，量词由正式单位决定。");
   return {
     ref,
     citation,

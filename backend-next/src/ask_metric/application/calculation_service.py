@@ -37,8 +37,6 @@ def build_calculation_facts(task_id: str, rows: list[dict], catalog: dict) -> li
         if not metric:
             continue
         raw = metric.get("value_policy") == "source_raw_v1"
-        if not metric.get("unit") and not raw:
-            continue
         org_code = row.get("org_code")
         if not org_code:
             org_name = row.get("org_name")
@@ -89,9 +87,10 @@ class CalculationApplicationService:
     def calculate(
         self, payload: CalculationRequest, actor, request_id: str, *,
         comparable_metric_codes: frozenset[str] = frozenset(),
+        verified_encodings: dict[str, str] | None = None,
     ) -> dict:
         try:
-            return self._calculate(payload, actor, request_id, comparable_metric_codes)
+            return self._calculate(payload, actor, request_id, comparable_metric_codes, verified_encodings)
         except CalculationError as exc:
             raise ApplicationError("CALCULATION_INVALID", str(exc), status_code=422) from exc
         except PermissionDeniedError as exc:
@@ -106,6 +105,7 @@ class CalculationApplicationService:
     def _calculate(
         self, payload: CalculationRequest, actor, request_id: str,
         comparable_metric_codes: frozenset[str] = frozenset(),
+        verified_encodings: dict[str, str] | None = None,
     ) -> dict:
         snapshots = payload.source_policy == "conversation_snapshots"
         if snapshots:
@@ -250,8 +250,14 @@ class CalculationApplicationService:
                       != "source_raw_v1"
                       and current_metric.unit != fact.get("unit")):
                     raise CalculationError("指标单位已变化，请重新查询后计算。")
+                encoding = fact.get("value_encoding")
+                verified = (verified_encodings or {}).get(fact["metric_code"])
+                if encoding and verified and verified != encoding:
+                    raise CalculationError("比例编码已变化，请重新查询后计算。")
+                if verified:
+                    inputs[name]["value_encoding"] = verified
                 values[name] = quantity(fact["value"], fact.get("unit"), raw_identity=raw_identity,
-                                        value_encoding=fact.get("value_encoding"))
+                                        value_encoding=encoding or verified)
             if not snapshots and len(questions) != 1:
                 raise CalculationError("数据必须来自同一个明确的用户问题。")
             # 新计算可组合多轮快照，系数只从本轮原文核验，不能借用历史问题中的数字。

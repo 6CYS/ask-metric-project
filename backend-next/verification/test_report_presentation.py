@@ -27,15 +27,19 @@ def test_public_narrative_keeps_actual_dates_and_gaps_without_appending_internal
     assert answer["partial_analysis"] is True
 
 
-def test_chart_values_come_from_matching_facts_without_changing_table_display():
+def test_fractional_amount_preserves_verified_source_separately_from_the_table_value():
     row = {"metric_name": "存款余额", "org_name": "测试机构", "stat_date": "2026-08-27",
            "metric_value": "23.09亿元", "value_role": "分析时点"}
     atom = {"type": "fact", "metric_name": "存款余额", "org_name": "测试机构",
             "date": "2026-08-27", "display": "23.09亿元", "value": "2309000000.25", "unit": "元"}
     source = {"rows": [row], "evidence_items": [atom]}
     before = deepcopy(source)
-    assert report_rows([source]) == [{**row, "raw_value": "2309000000.25", "unit": "元"}]
+    assert report_rows([source]) == [{
+        **row, "metric_value": "2309000000", "source_metric_value": "2309000000.25", "unit": "元",
+    }]
     assert source == before
+    source["rows"][0] = {**row, "source_metric_value": "999"}
+    assert report_rows([source])[0]["source_metric_value"] == atom["value"]
     del atom["unit"]
     assert report_rows([source]) == [row]
     atom["unit"] = "元"

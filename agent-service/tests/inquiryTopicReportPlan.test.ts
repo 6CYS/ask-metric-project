@@ -154,6 +154,15 @@ function fixture(
 }
 
 describe("主题报告方案执行快照", () => {
+
+  it("方案单位快照过时仍使用本次签发的指标绑定", async () => {
+    const f = fixture();
+    f.backend.analysisBindMetrics.mockResolvedValue({items: [{...metric, unit: "万元"}]});
+    const result = await run(f);
+    expect(result.details.kind).toBe("analysis_evidence");
+    expect(f.execute).toHaveBeenCalledOnce();
+  });
+
   const previous = {
     version: 1 as const,
     ref: "target:old",

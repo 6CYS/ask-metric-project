@@ -68,6 +68,9 @@ class SqlAlchemyMetricCatalogRepository:
     def has_source_structure(self) -> bool:
         return self._catalog_structure()[0]
 
+    def has_unit_column(self) -> bool:
+        return self._catalog_structure()[1]
+
     def _table_version(self, model: type) -> tuple[object, int]:
         # 计数与最新更新时间一起作为版本：硬删除不会推进 updated_at。
         return tuple(self.session.execute(
@@ -82,13 +85,15 @@ class SqlAlchemyMetricCatalogRepository:
                 "base_name": term.base_name, "value_basis": term.value_basis}
 
     def list_disabled(self) -> list[MetricCatalogItem]:
-        source_available = self.has_source_structure()
-        query = (select(MetricTerm).options(defer(MetricTerm.unit))
-                 .where(MetricTerm.enabled.is_(False)))
+        source_available, unit_available = self._catalog_structure()
+        query = select(MetricTerm).where(MetricTerm.enabled.is_(False))
+        if not unit_available:
+            query = query.options(defer(MetricTerm.unit))
         if source_available:
             query = query.options(undefer_group("metric_source"))
-        return [MetricCatalogItem(code=term.metric_code, name=term.metric_name, unit=None,
-                                  value_policy="source_raw_v1",
+        return [MetricCatalogItem(code=term.metric_code, name=term.metric_name,
+                                  unit=term.unit if unit_available else None,
+                                  value_policy="catalog_units_v1" if unit_available else "source_raw_v1",
                                   **self._source_fields(term, source_available))
                 for term in self.session.execute(query).scalars()]
 
@@ -180,9 +185,9 @@ class SqlAlchemyMetricCatalogRepository:
                 value_basis=term.get("value_basis"),
                 aliases=aliases[term["metric_code"]],
                 description=term["description"],
-                unit=None,
+                unit=term.get("unit"),
+                value_policy="catalog_units_v1" if unit_available else "source_raw_v1",
                 catalog_percent_unit=term["unit"] if term.get("unit") in {"%", "％"} else None,
-                value_policy="source_raw_v1",
                 explanation=term["metric_explanation"],
             )
             for term in terms

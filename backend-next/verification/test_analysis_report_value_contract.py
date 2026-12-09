@@ -129,9 +129,9 @@ def test_signed_negative_amount_only_uses_magnitude_in_a_decrease_wrapper(body, 
     ref = "total" if "{{total|" in body else "total_mom"
     source = evidence()
     metric = next(item for item in source["metric_descriptors"] if item["code"] == ref)
-    metric.update(value_policy="source_raw_v1", value_basis="当日数" if ref == "total" else "较同期")
+    metric.update(unit="元", value_basis="当日数" if ref == "total" else "较同期")
     atom = next(item for item in source["evidence_items"] if item["ref"] == ref)
-    atom.update(value_policy="source_raw_v1", value="-108365900.12300", display="-108365900.12300")
+    atom.update(unit="元", value="-108365900.12300", display="-108365900.12300元")
     result = report(body, source=source, explicit_comparison_values=True,
                     value_formats=[{"ref": ref, "kind": "money"}])
     assert result["report"]["summary"] == expected
@@ -277,6 +277,38 @@ def test_unknown_percentage_encoding_cannot_be_displayed_as_verified_ratio():
     assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
 
 
+@pytest.mark.parametrize(("unit", "raw"), [("元", "0.123456789"), ("万元", "0.123456789"), ("亿元", "0.123456789")])
+def test_catalog_source_unit_requested_in_report_retains_exact_amount(unit, raw):
+    source = evidence()
+    source.update(execution_mode="inquiry")
+    source["metric_descriptors"][0].update(unit=unit)
+    source["evidence_items"][0].update(unit=unit, value=raw, display=raw + unit)
+    result = report("原值为{{total}}" + unit + "。", source=source, explicit_comparison_values=True,
+                    value_formats=[{"ref": "total", "kind": "raw"}])
+    assert result["report"]["summary"] == "原值为" + raw + unit + "。"
+
+
+def test_unconfirmed_catalog_percentage_shows_exact_source_only_on_signed_reference():
+    source = ratio_evidence()
+    metric = source["metric_descriptors"][-1]
+    metric.pop("value_encoding")
+    source["evidence_items"][-1]["value"] = "0.752246804567"
+    options = dict(source=source, value_formats=[{"ref": "personal_ratio", "kind": "ratio"}])
+    result = report("源值为{{personal_ratio|signed}}。", **options)
+    assert "0.752246804567" in result["report"]["summary"] and "待确认" in result["report"]["summary"]
+    with pytest.raises(ApplicationError):
+        report("源值为{{personal_ratio|signed}}%。", **options)
+
+
+def test_structured_reference_rejects_a_conflicting_adjacent_display_unit():
+    source = evidence()
+    source["metric_descriptors"][0].update(unit="户")
+    source["evidence_items"][0].update(unit="户", display="100户")
+    with pytest.raises(ApplicationError) as caught:
+        report("数量为{{total}}元。", source=source, value_formats=[{"ref": "total", "kind": "count"}])
+    assert caught.value.code == "ANALYSIS_REPORT_FORMAT"
+
+
 @pytest.mark.parametrize(
     "body", ["余额为--100元。", "余额为++100元。", "余额为100元{{personal|cite}}。"]
 )
@@ -331,9 +363,9 @@ def test_unknown_growth_encoding_keeps_verified_comparisons_together_within_the_
         ("personal_mom", "较上月"), ("personal", "较同期增幅"),
     ]:
         descriptors[code].update(name=base + basis, value_basis=basis, base_name=base,
-                                 value_policy="source_raw_v1", source_metric_code="total",
+                                 unit="%" if code == "personal" else "元", source_metric_code="total",
                                  source_amount_base_code="total")
-        facts[code].update(metric_name=base + basis, value_policy="source_raw_v1")
+        facts[code].update(metric_name=base + basis, unit=descriptors[code]["unit"])
     facts["personal"].update(value="-0.0326587", display="-0.0326587")
     formats = [
         {"ref": ref, "kind": "ratio" if ref == "personal" else "money"}
@@ -347,7 +379,7 @@ def test_unknown_growth_encoding_keeps_verified_comparisons_together_within_the_
     lines = result["report"]["summary"].split("\n\n")
     assert any(base in line and "较同期减少3万元" in line and "较上月增加5万元" in line for line in lines)
     assert not any(x in result["public_answer"] for x in ["增长3.26%", "原因是投资收益", "较同期增加"])
-    assert "-0.0326587，比例口径待确认" in result["public_answer"]
+    assert "-0.0326587" in result["public_answer"] and "编码待确认" in result["public_answer"]
     group = next(p for p in result["report"]["body_evidence"] if "total_mom" in p["evidence_refs"])
     assert set(group["evidence_refs"]) == {"total", "personal_mom", "total_mom"}
     source["actual_dates"].append("2026-07-31")
@@ -360,6 +392,11 @@ def test_unknown_growth_encoding_keeps_verified_comparisons_together_within_the_
     # 同一机构的异期分项可以作为观察线索，不能据此确认本期原因。
     descriptors["personal_mom"].update(base_name="利息净收入金额", source_metric_code="interest",
                                        source_amount_base_code="interest")
+    source["metric_descriptors"].append(dict(
+        descriptors["total"], code="interest", binding_ref="b-interest", name="利息净收入金额当日数",
+        base_name="利息净收入金额", source_metric_code="interest",
+    ))
+    source["plan"]["steps"][0]["metric_refs"].append("b-interest")
     split = report(draft, **options)["report"]["summary"]
     assert "利息净收入金额较上月增加5万元" in split
     assert "2026-07-31" in split and "2026-08-27" in split
@@ -398,9 +435,9 @@ def test_diagnostic_cannot_claim_a_cause_from_only_observed_amounts(with_formats
         ("personal_mom", "投资收益金额", "2026-07-31", "较同期", "investment"),
     ]:
         metrics[ref].update(name=base + basis, value_basis=basis, base_name=base,
-                            value_policy="source_raw_v1", source_metric_code=base_code,
+                            unit="元", source_metric_code=base_code,
                             source_amount_base_code=base_code)
-        facts[ref].update(date=day, value_policy="source_raw_v1", metric_name=base + basis)
+        facts[ref].update(date=day, unit="元", metric_name=base + basis)
     refs = ["total", "total_mom", "personal_mom"]
     options = dict(source=source, explicit_comparison_values=True, fallback=fallback,
                    value_formats=[{"ref": ref, "kind": "money"} for ref in refs] if with_formats else [])
@@ -461,7 +498,7 @@ def test_single_observation_date_is_displayed_consistently_in_preview_and_final(
 def test_observed_ratio_difference_preserves_source_scale_and_verified_direction(value, encoding, role, expected):
     source = evidence(value)
     metric = next(item for item in source["metric_descriptors"] if item["code"] == "total_mom")
-    metric.update(name="不良贷款比率较同期", value_policy="source_raw_v1", source_value_encoding=encoding,
+    metric.update(name="不良贷款比率较同期", value_policy="source_raw_v1", quantity_kind="ratio", source_value_encoding=encoding,
                   base_name="不良贷款比率", value_basis="较同期", analysis_hint={"comparison": "yoy", "comparison_role": role})
     atom = next(item for item in source["evidence_items"] if item["ref"] == "total_mom")
     atom.update(value_policy="source_raw_v1", display=value, metric_name=metric["name"])
@@ -587,6 +624,73 @@ def test_withdrawing_one_fact_keeps_direction_selection_for_the_remaining_fact()
     answer = report("{{total_mom|direction}}{{personal_mom|direction}}", source=source,
                     fallback=True, focus_refs=["total_mom", "personal_mom"])["report"]["summary"]
     assert "较上月减少" in answer and "31元" not in answer and "91元" not in answer
+
+
+def unconfirmed_comparison_source():
+    source = evidence("-0.031")
+    metric = next(m for m in source["metric_descriptors"] if m["code"] == "total_mom")
+    metric.update(name="拨备覆盖比率较同期", quantity_kind="ratio", value_basis="较同期",
+                  value_policy="source_raw_v1", source_value_encoding=None,
+                  analysis_hint={"comparison_role": "difference", "comparison": "yoy"})
+    atom = next(a for a in source["evidence_items"] if a["ref"] == "total_mom")
+    atom.update(value_policy="source_raw_v1", metric_name=metric["name"], display=atom["value"])
+    return source
+
+
+@pytest.mark.parametrize("mode", ["direction", "change"])
+@pytest.mark.parametrize("location", ["summary", "section", "table", "heading"])
+def test_unconfirmed_comparison_cannot_sign_a_draft_with_converted_percentage_points(mode, location):
+    comparison = "{{total_mom|" + mode + "}}"
+    invalid = "拨备覆盖比率下降" + comparison + "，表明风险抵补能力减弱。"
+    summary = "# 贷款质量报告\n\n余额为{{total}}。\n\n较同期变动值对应约-3.1个百分点，但口径尚未确认。"
+    if location == "table":
+        summary += "\n\n| 指标 | 同比变化 |\n|---|---|\n| 拨备覆盖比率 | " + comparison + " |"
+    if location == "summary":
+        summary += "\n\n" + invalid
+    sections = []
+    if location in {"section", "heading"}:
+        sections = [{"title": invalid if location == "heading" else "拨备情况",
+                     "text": invalid if location == "section" else "数值为{{total}}。",
+                     "evidence_refs": ["total_mom"] if location == "section" else ["total"]}]
+    with pytest.raises(ApplicationError) as error:
+        report(summary, source=unconfirmed_comparison_source(), sections=sections,
+               presentation={"document_kind": "report"}, value_formats=[{"ref": "total_mom", "kind": "ratio"}])
+    assert error.value.code == "ANALYSIS_REPORT_NUMBER"
+    assert all(text in error.value.message for text in ["拨备覆盖比率较同期", "原值", "-0.031",
+                                                       "口径待确认", "|signed", "百分点"])
+
+
+def test_corrected_report_can_show_the_unconfirmed_comparison_as_a_signed_raw_value():
+    draft = "# 贷款质量报告\n\n拨备覆盖比率较同期为{{total_mom|signed}}。"
+    result = report(draft, source=unconfirmed_comparison_source(), presentation={"document_kind": "report"},
+                    value_formats=[{"ref": "total_mom", "kind": "ratio"}])["report"]
+    assert result["presentation"]["document_title"] == "贷款质量报告"
+    assert "原值-0.031，比例口径待确认" in result["summary"] and "百分点" not in result["summary"]
+
+
+@pytest.mark.parametrize(("value", "directions"), [
+    ("0.00019", ("增加0.02个百分点", "上升0.02个百分点")),
+    ("-0.00019", ("减少0.02个百分点", "下降0.02个百分点")),
+    ("0", ("持平",)),
+])
+def test_confirmed_ratio_difference_uses_its_signed_direction_without_a_format_override(value, directions):
+    source = evidence(comparison="10000", personal_comparison=value)
+    source["execution_mode"] = "inquiry"
+    ratio = next(metric for metric in source["metric_descriptors"] if metric["code"] == "personal_mom")
+    ratio.update(name="不良贷款比率较同期", unit="%", value_encoding="ratio", value_basis="较同期",
+                 analysis_hint={"comparison_role": "difference", "comparison": "yoy"})
+    facts = {atom["ref"]: atom for atom in source["evidence_items"]}
+    facts["personal_mom"].update(metric_name=ratio["name"], unit="%", display=value)
+    facts["total_mom"]["unit"] = "元"
+
+    options = dict(source=source, explicit_comparison_values=True)
+    draft = "不良贷款比率较同期上升{{personal_mom}}，可结合贷款规模观察。"
+    for body in ("存款余额较上月增加{{total_mom}}，" + draft, draft):
+        answer = report(body, **options)["report"]["summary"]
+        assert any("不良贷款比率较同期" + direction in answer for direction in directions)
+        if body == draft:
+            assert "可结合贷款规模观察" in answer
+        assert report(body, preview=True, **options)["preview_text"] == answer
 
 
 @pytest.mark.parametrize("raw_policy", [True, False])

@@ -192,9 +192,14 @@ describe("查询方案报告格式", () => {
     const section = body.split("## 盈利表现")[1]!;
     const [prose, table] = section.split("| 指标 |");
     expect(prose).not.toMatch(/新产品|上升|当日数为|current/);
-    expect(prose).toContain("营业收入金额较同期{{delta|change|format=money}}");
-    expect(table).toContain("{{current|format=money}}");
-    expect(table).toContain("{{delta|format=money}}");
+    expect(prose).not.toContain("{{delta|change");
+    expect(table).toContain("{{current}}");
+    expect(table).toContain("{{delta}}");
+    const catalog = {...evidence, metric_descriptors: evidence.metric_descriptors.map(item =>
+      ({...item, unit: "万元", value_policy: "catalog_units_v1"}))};
+    const currentBody = compileReportBody({report: draft}, reportPlan, [{evidence: catalog}]);
+    expect(currentBody).toContain("营业收入金额较同期{{delta|change}}");
+    expect(currentBody).not.toContain("format=money");
   });
 
   it("成员行数据不能变成全省汇总结论，带真实引用的错误方向也不能发布", () => {

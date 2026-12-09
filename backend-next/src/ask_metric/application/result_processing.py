@@ -14,20 +14,18 @@ def process_query_result(
     conflicts: list[dict[str, Any]] | None = None,
     truncated: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    # SQL 行本身不提供受信单位。仅由本次计划中已确认的百分比编码恢复量纲。
-    encodings = {
-        metric["code"]: {key: metric[key] for key in ("unit", "value_encoding", "comparison_role")
-                         if key in metric}
-        for metric in plan.catalog.get("metrics", [])
-        if metric.get("unit") in {"%", "％"}
-        and metric.get("value_encoding") in {"ratio", "percent"}
-    }
-    rows = [
-        {**{key: value for key, value in row.items()
-            if key not in {"unit", "value_policy", "value_encoding", "comparison_role"}},
-         **encodings.get(row.get("metric_code"), {"value_policy": "source_raw_v1"})}
-        for row in rows
-    ]
+    # 固化查询所绑定的目录口径，事实表不提供单位。
+    if "metrics" in plan.catalog:
+        metrics = {metric["code"]: metric for metric in plan.catalog["metrics"]}
+        resolved_rows = []
+        for row in rows:
+            metric = metrics.get(row.get("metric_code"), {})
+            resolved = {key: value for key, value in row.items()
+                        if key not in {"value_policy", "value_encoding", "comparison_role"}}
+            resolved["unit"] = metric.get("unit")
+            resolved.update({key: metric[key] for key in ("value_encoding", "comparison_role") if key in metric})
+            resolved_rows.append(resolved)
+        rows = resolved_rows
     safe_rows = [json_safe(row) for row in rows]
     if plan.shape.value == "metric_period_compare":
         safe_rows = _process_period_compare(rows, conflicts or [], truncated=truncated)
@@ -89,8 +87,7 @@ def _process_period_compare(
                     "metric_code": metric_code,
                     "metric_name": sample.get("metric_name"),
                     "unit": sample.get("unit"),
-                    **{key: sample[key] for key in
-                       ("value_policy", "value_encoding", "comparison_role") if key in sample},
+                    **{key: sample[key] for key in ("value_policy", "value_encoding", "comparison_role") if key in sample},
                     "org_code": sample.get("org_code"),
                     "org_name": sample.get("org_name"),
                     "current_date": current.get("stat_date") if current else None,
@@ -140,8 +137,7 @@ def _process_entity_compare(
                 {
                     "metric_code": metric_code,
                     "unit": left_row.get("unit"),
-                    **{key: left_row[key] for key in
-                       ("value_policy", "value_encoding", "comparison_role") if key in left_row},
+                    **{key: left_row[key] for key in ("value_policy", "value_encoding", "comparison_role") if key in left_row},
                     "stat_date": stat_date,
                     "left_org": left_name,
                     "left_value": left,

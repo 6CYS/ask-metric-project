@@ -174,6 +174,10 @@ function valueAxis(unit: string) {
   }
 }
 
+function barPointLabel(display: string) {
+  return display.replace(/^[+-]?\d+(?:\.\d+)?(?=\s*(?:万|亿)?元$)/, groupThousands)
+}
+
 function pointLabels(points: Array<{ display: string }>, bar: boolean) {
   return {
     show: true,
@@ -184,7 +188,7 @@ function pointLabels(points: Array<{ display: string }>, bar: boolean) {
     color: bar ? "#334155" : businessChartTextColor,
     formatter: (item: { dataIndex: number }) => {
       const display = points[item.dataIndex]?.display ?? ""
-      return bar ? display.replace(/^[+-]?\d+(?:\.\d+)?(?=\s*(?:万|亿)?元$)/, groupThousands) : display
+      return bar ? barPointLabel(display) : display
     },
   }
 }
@@ -281,7 +285,7 @@ export function reportChartViews(chart: BusinessReportChart): Array<{
 
 const categorySlotMaxWidth = 120
 
-function categoryLabelWidth(name: string): number {
+function estimateLabelWidth(name: string): number {
   return [...name].reduce(
     (total, character) => total + ((character.codePointAt(0) ?? 0) > 255 ? 12 : 7.2),
     0,
@@ -298,7 +302,7 @@ export function defaultReportChartView(chart: BusinessReportChart): ReportChartV
   // 机构标签沿用类目布局的宽度估算；横向展示避免长名称挤占数值比较空间。
   return chart.points.some((point) => Number(point.value) < 0) ||
     (chart.category_kind === "organization" &&
-      chart.points.some((point) => categoryLabelWidth(point.name) > categorySlotMaxWidth))
+      chart.points.some((point) => estimateLabelWidth(point.name) > categorySlotMaxWidth))
     ? "horizontal_bar"
     : "bar"
 }
@@ -365,7 +369,7 @@ function chartLegend(names: string[]) {
 function measuredCategoryLayout(matrix: ChartMatrix, horizontal: boolean, size: ChartSize) {
   const width = Number.isFinite(size.width) && (size.width ?? 0) > 0 ? size.width! : 860
   const height = Number.isFinite(size.height) && (size.height ?? 0) > 0 ? size.height! : 340
-  const labelWidth = Math.max(...matrix.categories.map(categoryLabelWidth))
+  const labelWidth = Math.max(...matrix.categories.map(estimateLabelWidth))
   const slotWidth = Math.max(
     48,
     Math.min(categorySlotMaxWidth, labelWidth + 12),
@@ -394,10 +398,19 @@ function cartesianOption(
   const horizontal = view === "horizontal_bar"
   const line = view === "line" || view === "area"
   const grouped = matrix.series.length > 1
-  const { unit, factor } = valueScale(
-    chart.unit,
-    matrix.series.flatMap((series) => series.points.map((point) => point.value)),
-  )
+  const points = matrix.series.flatMap((series) => series.points)
+  const values = points.map((point) => point.value)
+  // 负值横条的数值标注位于条形左端，类目文字和数值之间需留出完整标签的宽度。
+  const negativeLabelWidth = horizontal
+    ? Math.max(0, ...points.filter((point) => Number(point.value) < 0)
+      .map((point) => estimateLabelWidth(barPointLabel(point.display))))
+    : 0
+  const { unit, factor } = valueScale(chart.unit, values)
+  const axis = {
+    ...valueAxis(unit),
+    ...(!line && values.every(value => Number(value) >= 0) ? { min: 0 }
+      : !line && values.every(value => Number(value) <= 0) ? { max: 0 } : {}),
+  }
   const categoryLabels = chart.type === "bar" ? reportMetricLabels(chart) : matrix.categories
   const layout = measuredCategoryLayout({ ...matrix, categories: categoryLabels }, horizontal, size)
   const categories = {
@@ -411,7 +424,7 @@ function cartesianOption(
       fontSize: 12,
       lineHeight: 18,
       color: businessChartTextColor,
-      margin: 12,
+      margin: 12 + negativeLabelWidth,
       hideOverlap: true,
       formatter: (value: string) => wrapLabel(value, layout.wrapAt),
     },
@@ -436,8 +449,8 @@ function cartesianOption(
       bottom: layout.needsWindow && !horizontal ? 64 : 16,
       containLabel: true,
     },
-    xAxis: horizontal ? valueAxis(unit) : categories,
-    yAxis: horizontal ? categories : valueAxis(unit),
+    xAxis: horizontal ? axis : categories,
+    yAxis: horizontal ? categories : axis,
     ...(layout.needsWindow
       ? {
           dataZoom: [

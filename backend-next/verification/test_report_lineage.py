@@ -172,7 +172,7 @@ def test_graph_reuses_report_amount_format_without_promoting_unit_for_calculatio
     semantics, data, ref = evidence(raw=True)
     presentations = value_presentations([data], [], user_display=True)
     graph = build_report_lineage(semantics, [data], ref, lambda: {}, presentations=presentations)
-    assert graph["parent"]["change_display"] == presentations[ref]["display"] == "-0.01万元"
+    assert graph["parent"]["change_display"] == presentations[ref]["display"] == "-100（单位未维护）"
     assert graph["parent"]["change_raw"] == "-100"
     assert all("contribution_pct" not in child for child in graph["children"])
 

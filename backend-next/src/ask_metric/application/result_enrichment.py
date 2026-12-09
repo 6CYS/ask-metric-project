@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ask_metric.infrastructure.db.models import MetricTerm, OrgTerm
+from ask_metric.infrastructure.semantic.catalogs import SqlAlchemyMetricCatalogRepository
 
 
 class CatalogResultEnricher:
@@ -21,9 +22,12 @@ class CatalogResultEnricher:
         metric_codes = sorted({str(row["metric_code"]) for row in rows if row.get("metric_code")})
         org_codes = sorted({str(row["org_code"]) for row in rows if row.get("org_code")})
         with self.session_factory() as session:
+            metric_columns = [MetricTerm.metric_code, MetricTerm.metric_name]
+            if metric_codes and SqlAlchemyMetricCatalogRepository(session).has_unit_column():
+                metric_columns.append(MetricTerm.unit)
             metrics = (
                 session.execute(
-                    select(MetricTerm.metric_code, MetricTerm.metric_name).where(
+                    select(*metric_columns).where(
                         MetricTerm.metric_code.in_(metric_codes), MetricTerm.enabled.is_(True)
                     )
                 )
@@ -56,8 +60,9 @@ class CatalogResultEnricher:
             # Never trust the fact table's indcr_nm; the data-lake template does not
             # select it and names are sourced exclusively from the application catalog.
             row["metric_name"] = metric["metric_name"] if metric else "未登记指标"
-            row.pop("unit", None)
-            row["value_policy"] = "source_raw_v1"
+            row["unit"] = metric.get("unit") if metric else None
+            for key in ("value_policy", "value_encoding", "comparison_role"):
+                row.pop(key, None)
             row["org_name"] = organization.org_name if organization else "未登记机构"
             enriched.append(row)
         return enriched

@@ -16,7 +16,7 @@ export interface AnalysisEvidence extends BusinessEvidence {
   tasks?: Array<{task_id: string; status: string; request?: BasicQuerySpec; truncated?: boolean; error_code?: string | null}>;
   requirement_dispositions?: Array<{id: string; question: string; status: string; step_ids: string[]}>;
   metric_descriptors: Array<{binding_ref: string; code: string; name?: string;
-    value_policy?: string | null; value_basis?: string | null; quantity_kind?: string | null;
+    unit?: string | null; value_encoding?: "ratio" | "percent" | null; value_policy?: string | null; value_basis?: string | null; quantity_kind?: string | null;
     source_value_encoding?: "ratio" | "percent" | null;
     analysis_hint?: {topic?: string; metric_id?: string; comparison?: string; comparison_role?: string} | null}>;
   verified_findings?: VerifiedFindings;

@@ -98,6 +98,55 @@ describe("调查模型紧凑证据视图", () => {
     expect(topicEvidenceView(current, "e1", topic, registry)).not.toHaveProperty("profiles.0.periods.0.facts.provision_coverage_yoy.direction");
   });
 
+  it.each(["ratio", "percent"])("有正式基础比例（%s）仍须单独核实比较值的编码", encoding => {
+    const registry = loadTopicRegistry(), topic = registry.topics.find(item => item.id === "loan_quality")!;
+    const metrics = [
+      {code: "ORG_PRVSN_CVR_RT", value_basis: "当日数", source_value_encoding: encoding},
+      {code: "ORG_PRVSN_CVR_RT_CMP_SAMEPRD", value_basis: "较同期", source_metric_code: "ORG_PRVSN_CVR_RT"},
+      {code: "ORG_BAD_RT_CMP_SAMEPRD", value_basis: "较同期", source_value_encoding: encoding},
+      {code: "ORG_BAD_LOAN_BAL_CMP_SAMEPRD", value_basis: "较同期", source_amount_base_code: "ORG_BAD_LOAN_BAL"},
+    ].map(metric => ({...metric, value_policy: "source_raw_v1"}));
+    const values = ["1.6797000000", "-0.0994000000", "0.0001895304", "165836250.0000000000"];
+    const facts = metrics.map(({code}, i) => ({...fact(`r.f${i + 1}`, code, "A", values[i]!),
+      unit: null, value: values[i], value_policy: "source_raw_v1"}));
+    const findings = [
+      {ref: "r.j1", judgment_kind: "comparison_direction", input_refs: ["r.f2"]},
+      {ref: "r.j2", judgment_kind: "baseline_divergence", input_refs: ["r.f2", "r.f3"]},
+      {ref: "r.j3", judgment_kind: "comparison_direction", input_refs: ["r.f3"], display: "不良贷款比率较同期增加。"},
+      {ref: "r.j4", judgment_kind: "comparison_direction", input_refs: ["r.f4"]},
+    ].map(finding => ({...finding, type: "observation"}));
+    const source = {...evidence(), org_codes: ["A"], metric_descriptors: metrics, evidence_items: [...facts, ...findings]};
+    const result = view(source);
+    expect(result.tables[1]).toMatchObject({reference_usage: "direction_only", interpretation: expect.stringContaining("编码"),
+      rows: [["e1.v2", "A", "-0.0994000000"]]});
+    expect(result.tables.slice(2)).toMatchObject([{reference_usage: "change_or_value"}, {reference_usage: "change_or_value"}]);
+    expect(result.findings.map(item => item.ref)).toEqual(["e1.j1", "e1.j2", "e1.j3", "e1.j4"]);
+    const projected = topicEvidenceView(source, "e1", topic, registry);
+    expect(projected).toHaveProperty("findings.2.display", "不良贷款比率较同期增加。");
+    expect(projected).toMatchObject({profiles: [{periods: [{facts: {
+      provision_coverage_yoy: {ref: "e1.v2", value: "-0.0994000000", direction: "减少", expression: "较同期{{e1.v2|direction}}"},
+      npl_ratio_yoy: {ref: "e1.v3", direction: "增加"},
+      npl_balance_yoy: {ref: "e1.v4", direction: "增加", expression: "较同期{{e1.v4|change}}"},
+    }}]}], metric_dictionary: {
+      provision_coverage_yoy: {reference_usage: "direction_only", interpretation: expect.stringContaining("编码")},
+      npl_balance_yoy: {reference_usage: "change_or_value"},
+    }});
+  });
+
+  it("旧专题仍可依据已配置的金额比较展示方向，编码未明的原值比例只展示源值", () => {
+    const registry = loadTopicRegistry(), topic = registry.topics.find(item => item.id === "loan_quality")!;
+    const amount = {code: "ORG_BAD_LOAN_BAL_CMP_SAMEPRD", unit: "元"};
+    const rate = {code: "ORG_PRVSN_CVR_RT_CMP_SAMEPRD", value_basis: "较同期增幅", value_policy: "source_raw_v1",
+      analysis_hint: {comparison: "yoy", comparison_role: "rate"}};
+    const source = {...evidence(), org_codes: ["A"], metric_descriptors: [amount, rate], evidence_items: [
+      {...fact("r.f1", amount.code, "A", "10元"), value: "10", unit: "元"},
+      {...fact("r.f2", rate.code, "A", "-0.06"), value: "-0.06", unit: null, value_policy: "source_raw_v1"},
+    ]};
+    const projected = topicEvidenceView(source, "e1", topic, registry);
+    expect(projected).toHaveProperty("profiles.0.periods.0.facts.npl_balance_yoy.direction", "增加");
+    expect(projected).not.toHaveProperty("profiles.0.periods.0.facts.provision_coverage_yoy.direction");
+  });
+
   it("执行事实保留原请求集合、分页和失败，不由日期并集推断逐机构完整", () => {
     const source = evidence();
     const request = {dimension: "dates", metric_codes: ["M1"], org_codes: ["A", "B"], match: "any",
@@ -305,6 +354,19 @@ describe("调查模型紧凑证据视图", () => {
     const source = evidence(); source.metric_descriptors = [{code: "M1", unit: "元"}, {code: "M2", unit: "%", value_encoding: "ratio"}];
     expect(view(source).tables.flatMap(table => table.rows)).toContainEqual(["e1.v2", "A", "原始值0.987654321"]);
   });
+  it("已签发事实有数但单位或比例编码缺失时，只开放原值引用", () => {
+    const source = evidence();
+    source.metric_descriptors = [{code: "M1", binding_ref: "signed1", unit: null}, {code: "M2", binding_ref: "signed2", unit: "%", value_basis: "较同期"}];
+    source.evidence_items = [{...fact("r.f1", "M1", "A", "123.456"), unit: null, value: "123.456"},
+      {...fact("r.f2", "M2", "A", "0.123"), value: "0.123"}];
+    const result = view(source);
+    expect(result.tables).toEqual([]);
+    expect(result.unavailable_metrics).toMatchObject([
+      {reason: "unknown_unit", raw_rows: [{ref: "e1.v1", org_code: "A", value: "123.456"}]},
+      {reason: "unknown_percentage_encoding", reference_usage: "direction_only", raw_rows: [{ref: "e1.v2", org_code: "A", value: "0.123"}]},
+    ]);
+  });
+
   it("未知单位及缺值不作为可引用值交给模型", () => {
     const source = evidence(); source.evidence_items = [{...fact("r.f1", "M1", "A", "999999.321"), unit: ""},
       {...fact("r.f2", "M1", "B", "暂无"), value: null}];

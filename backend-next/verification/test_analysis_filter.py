@@ -41,7 +41,7 @@ def execute(criteria, values, *, metrics=None, failed=False, truncated=False,
                "state": {},
                "semantics": SimpleNamespace(topic_units={"M": {"元"}}),
                "deadline": float("inf"), "payload": SimpleNamespace(
-                   date_selection="exact", dates=None, start=DAY, end=DAY, anchor_date=None)}
+                   organization_alignment=None, date_selection="exact", dates=None, start=DAY, end=DAY, anchor_date=None)}
 
     def query(ctx, metric, days):
         facts = [{"fact_id": f"{metric['code']}-{code}-{i}", "metric_code": metric["code"],
@@ -235,7 +235,7 @@ def test_incomplete_org_batch_retains_rows_and_never_issues_a_partial_count(meth
                "semantics": SimpleNamespace(topic_units={"M": {"元"}}),
                "org_names": {"A": "甲行", "B": "乙行", "C": "丙行"}, "today": DAY,
                "deadline": float("inf"), "payload": SimpleNamespace(
-                   date_selection="exact", dates=days, start=days[0], end=DAY, anchor_date=None)}
+                   organization_alignment=None, date_selection="exact", dates=days, start=days[0], end=DAY, anchor_date=None)}
     calls = []
 
     def query(ctx, metric, dates):

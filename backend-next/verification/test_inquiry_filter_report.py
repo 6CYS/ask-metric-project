@@ -90,6 +90,27 @@ def test_single_filter_delivers_executed_members_with_their_values(fallback):
     assert "| 甲行 |" in summary and "| 乙行 |" not in summary
 
 
+@pytest.mark.parametrize("outcome", ["matched", "no_match", "unverified"])
+def test_timeout_summary_distinguishes_filter_outcomes(outcome):
+    source = filtered_source(with_result=outcome != "unverified")
+    if outcome == "no_match":
+        observation = source["observations"][0]
+        observation["criteria"][0]["value"] = "30"
+        observation.update(count=0, matched_org_codes=[], text="具备完整数据的2家机构中，0家满足存款余额超过30元。")
+        source["evidence_items"][-1]["display"] = observation["text"]
+    result = report("", source=source, fallback=True, fallback_summary=True)
+    summary = result["report"]["summary"]
+    if outcome == "unverified":
+        assert "无法确定达标机构和家数" in summary and source["gaps"][0] in summary
+    else:
+        assert source["observations"][0]["text"] in summary
+        assert "matched" in result["report"]["body_evidence"][0]["evidence_refs"]
+    assert "| 机构 |" not in summary
+    assert result["row_count"] == (1 if outcome == "matched" else 0)
+    if not result["row_count"]:
+        assert "展开数据明细" not in summary
+
+
 @pytest.mark.parametrize("preview", [False, True])
 @pytest.mark.parametrize("multiple_conditions", [False, True])
 def test_filter_table_keeps_its_sources_and_only_skips_redundant_auto_charts(

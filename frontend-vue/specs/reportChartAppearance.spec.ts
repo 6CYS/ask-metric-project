@@ -58,6 +58,26 @@ function barColor(
 }
 
 describe("报告图表机构配色与紧凑高度", () => {
+  it("柱形图在零点保留基线，正负变动都显示", () => {
+    const values = (first: number, second: number) => ({
+      ...comparison,
+      points: comparison.points.map((point, i) => ({
+        ...point, value: String(i ? second : first), display: String(i ? second : first) + "元",
+      })),
+    })
+    expect(businessChartOption(values(401, 4984), "bar")?.yAxis).toMatchObject({ min: 0 })
+    expect(businessChartOption(values(-10, -20), "horizontal_bar")?.xAxis).toMatchObject({ max: 0 })
+    const negative = businessChartOption(values(-10, -20), "horizontal_bar")
+    expect(negative?.yAxis).toMatchObject({ axisLabel: { margin: expect.any(Number) } })
+    const category = negative?.yAxis as { axisLabel: { margin: number } }
+    expect(category.axisLabel.margin).toBeGreaterThan(12)
+    expect(businessChartOption(values(10, 20), "horizontal_bar")?.yAxis)
+      .toMatchObject({ axisLabel: { margin: 12 } })
+    const mixed = businessChartOption(values(-10, 20), "bar")?.yAxis
+    expect(mixed).not.toHaveProperty("min")
+    expect(mixed).not.toHaveProperty("max")
+  })
+
   it("机构名决定颜色，反转顺序或改变指标值不改变颜色及原数据", () => {
     const before = JSON.stringify(comparison)
     const colors = organizations.map((_, index) => barColor(comparison, index))

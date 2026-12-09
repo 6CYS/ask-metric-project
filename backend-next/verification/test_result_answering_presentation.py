@@ -173,5 +173,11 @@ def test_daily_flow_does_not_get_balance_as_of_wording():
 
 
 def test_ratio_is_not_scaled_or_rounded_like_money():
-    result = render_row(metric_name="存款占比", metric_value=Decimal("24.781"), unit="%")
+    result = render_row(metric_name="存款占比", metric_value=Decimal("24.781"), unit="%", value_encoding="percent")
     assert result.message == "2026年8月27日，甲农村商业银行存款占比为24.781%。"
+
+
+def test_small_signed_percentage_does_not_round_to_zero():
+    result = render_row(metric_name="比率变动", metric_value=Decimal("-0.00000001"), unit="%",
+                        value_encoding="ratio", comparison_role="difference")
+    assert "-0.000001个百分点" in result.message

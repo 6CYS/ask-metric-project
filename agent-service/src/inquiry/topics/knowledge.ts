@@ -58,7 +58,9 @@ export function knowledgeTopicRegistry(
       code,
       name: string(item.name),
       unit: string(item.unit),
-      change: preset && (item.value_policy === "source_raw_v1" || preset.unit === item.unit) ? preset.change : "value",
+      change: preset && (preset.unit === item.unit ||
+        ["元", "万元", "亿元"].includes(preset.unit) && ["元", "万元", "亿元"].includes(string(item.unit)))
+        ? preset.change : "value",
     };
   }
   const keys = Object.keys(metrics);
