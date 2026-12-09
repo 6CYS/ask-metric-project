@@ -30,7 +30,7 @@ import { buildInquiryChart, inquiryCharts } from "./chartTool.js";
 import { currentTurnMessages } from "../tools/turnContract.js";
 import { isInquiryCalculation, type InquiryCalculation } from "./calculationTool.js";
 import type { TimeAlternative } from "../business-context/types.js";
-import { currentInquiryAttributionRequest, currentInquiryTarget, inquirySourceContext, inquiryTargetCoverage } from "./target.js";
+import { currentInquiryAnswerIntent, currentInquiryTarget, inquirySourceContext, inquiryTargetCoverage, readInquiryTargetSnapshot } from "./target.js";
 import { commonDateGapRefs } from "./view.js";
 import { compileReportBody, selectedReportPlan, structuredReportSchema } from "./reportFormat.js";
 
@@ -76,6 +76,28 @@ const parameters = Type.Object(
 type Source = EvidenceReference & {
   evidence: AnalysisEvidence & { time_variants?: TimeAlternative[] };
 };
+
+/** 把本轮查询已接纳的追问坐标绑定到同一轮已取到的正式差额。 */
+function attributionParentRefs(messages: readonly AgentMessage[], sources: Source[], operationId: string) {
+  const currentFacts = sources.filter(({evidence}) =>
+    isCurrentAnalysisEvidence(evidence, operationId) && evidence.inquiry_scope_role !== "reference",
+  ).flatMap(({evidence}) => evidence.evidence_items ?? []);
+  const refs = new Set<string>();
+  for (const message of currentTurnMessages(messages)) {
+    if (message.role !== "toolResult" || message.isError || message.toolName !== "metric_query") continue;
+    const receipt = message.details as {inquiry_target_snapshot?: unknown; inquiry_attribution_anchors?: unknown} | undefined;
+    if (readInquiryTargetSnapshot(receipt?.inquiry_target_snapshot)?.operationId !== operationId ||
+        !Array.isArray(receipt?.inquiry_attribution_anchors)) continue;
+    for (const coordinate of receipt.inquiry_attribution_anchors) {
+      if (!coordinate || typeof coordinate.metric_code !== "string" ||
+          typeof coordinate.org_code !== "string" || typeof coordinate.date !== "string") continue;
+      const fact = currentFacts.find(atom => atom.type === "fact" && atom.value != null &&
+        atom.metric_code === coordinate.metric_code && atom.org_code === coordinate.org_code && atom.date === coordinate.date);
+      if (fact) refs.add(fact.ref);
+    }
+  }
+  return [...refs];
+}
 
 function commonGapForDraft(main: Source, sources: Source[], excludedRefs: string[], targetRef: string) {
   const {evidence} = main;
@@ -222,6 +244,7 @@ function omitRequestedLiteral(body: string, request: AskMetricRequestContext, so
   return body;
 }
 
+
 function reportHeading(markdown: string): string | undefined {
   return /^# [ \t]*([^\s][^\r\n]*)\r?\n(?=\s*\S)/u.exec(markdown)?.[1]?.trim();
 }
@@ -251,7 +274,7 @@ async function prepareInquiryReport(
   const messages = !preview || previewNeedsPlan || needsTargetCoverage || topicalReport
     ? ((await request.turnMessages?.()) ?? []) : [];
   const target = needsTargetCoverage ? currentInquiryTarget(messages, request.operationId) : undefined;
-  const attributionRequest = currentInquiryAttributionRequest(messages, request.operationId);
+  const {attributionRequest, chartPreference} = currentInquiryAnswerIntent(messages, request.operationId);
   const overlappingBodies = input.diagnosis !== undefined && input.body !== undefined;
   if (overlappingBodies && (!target && !attributionRequest || topicalReport))
     throw new NarrativeReferenceError("普通正文、归因分析和方案报告只提交一种。");
@@ -316,7 +339,8 @@ async function prepareInquiryReport(
     throw new NarrativeReferenceError("专题报告首行使用“# 标题”，换行后填写报告正文。");
   let refs = [...new Set(narrativeEvidenceRefs(narrative.summary).map(rawRef))];
   let unknownDraftRefs = refs.filter((ref) => !known.has(ref));
-  const explicitSelections = input.charts ?? (input.chart ? [input.chart] : undefined);
+  const explicitSelections = chartPreference === "none"
+    ? [] : input.charts ?? (input.chart ? [input.chart] : undefined);
   const lineageRefs = new Set(explicitSelections?.filter(selection => selection.type === "lineage")
     .flatMap(selection => selection.evidence_refs).map(rawRef));
   const prepared = explicitSelections !== undefined || preview ? [] : inquiryCharts(messages);
@@ -482,12 +506,17 @@ async function prepareInquiryReport(
   const diagnostic = !reportPlan && !options.compiledReport && (
     Boolean(attributionRequest) || input.diagnosis !== undefined && (!target || topicalReport)
   );
-  const anchor = lineageRefs.size === 1 ? [...lineageRefs][0] : undefined;
-  const lineageRef = attributionRequest && diagnostic && !preview && !fallback && !topicalReport &&
-    anchor && refs.includes(anchor) &&
+  const attributed = Boolean(attributionRequest) && diagnostic && !preview && !fallback && !topicalReport;
+  const parentRefs = attributed ? attributionParentRefs(messages, usable, request.operationId) : [];
+  const wantsLineage = !explicitSelections || lineageRefs.size > 0;
+  // 正式主项来自追问所选结论，选图只决定展示哪个已核实的基期。空数组保留纯文字。
+  const anchor = [...lineageRefs].find(ref => parentRefs.includes(ref)) ?? parentRefs[0];
+  const legacyRef = lineageRefs.size === 1 ? [...lineageRefs][0] : undefined;
+  const lineageRef = parentRefs.length ? (wantsLineage ? anchor : undefined) :
+    attributed && legacyRef && refs.includes(legacyRef) &&
     usable.some(({evidence}) => evidence.inquiry_scope_role !== "reference" &&
-      evidence.evidence_items?.some(atom => atom.ref === anchor && atom.type === "fact"))
-    ? anchor : undefined;
+      evidence.evidence_items?.some(atom => atom.ref === legacyRef && atom.type === "fact"))
+    ? legacyRef : undefined;
   if (diagnostic && directObservation && !refs.length && !gapRefs.length)
     throw new BackendApiError(422, "请引用本轮已核验的观察值说明变化。", "ANALYSIS_REPORT_REFERENCE",
       {reason: "missing_body_reference"});
@@ -579,6 +608,7 @@ async function prepareInquiryReport(
     run_refs: runRefs,
     context_run_refs: contextRefs,
     focus_refs: reuseOnly ? focusRefs : fallbackFocus,
+    ...(parentRefs.length ? {attribution_refs: parentRefs} : {}),
     ...(lineageRef ? {lineage_ref: lineageRef} : {}),
     // 旧 cite 可紧随手写金额。保留邻接关系供后端复核，恢复正文只从签发事实重建。
     summary: !fallback || hasCitation ? summary : hasDirection ? [...fallbackTokens].join("\n") : "",
@@ -617,7 +647,7 @@ async function prepareInquiryReport(
       ),
     ),
     selections,
-    automaticCharts: explicitSelections === undefined && !prepared.length,
+    automaticCharts: !lineageRef && explicitSelections === undefined && !prepared.length,
     runRefs,
     targetCoverage,
     reportPlan: reportPlan ?? null,

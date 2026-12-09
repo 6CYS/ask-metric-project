@@ -41,6 +41,8 @@ describe("正文交付通道提示", () => {
       expect(prompt).toContain("charts");
       expect(prompt).not.toContain("不把全文封装成工具参数");
       expect(prompt.includes("普通问数参考资料中的current_target")).toBe(targetContext);
+      expect(prompt.includes("comparison_conclusions")).toBe(targetContext);
+      expect(prompt.includes("attribution_refs")).toBe(targetContext);
       expect(prompt).toContain("才用respond_without_business_action的greeting");
       expect(prompt).toContain("respond_without_business_action的clarification");
       expect(prompt).toContain("用business_explanation和answer");

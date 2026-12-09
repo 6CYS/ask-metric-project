@@ -273,3 +273,141 @@ def test_legacy_difference_cannot_count_twice_for_two_indistinguishable_children
     graph = render(semantics, source, ref)
     assert [child["metric_code"] for child in graph["children"]] == ["company"]
     assert "contribution_pct" not in graph["children"][0]
+
+
+@pytest.mark.parametrize("with_chart", [True, False])
+def test_attribution_uses_each_selected_parent_and_its_actual_period(with_chart):
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    source, service, request = report_source("classification")
+    semantics = service.semantics(None)
+    more = [
+        item.model_copy(update={"code": item.code.replace("-mom", "-yoy"),
+                                "value_basis": "较同期", "name": item.base_name + "较同期"})
+        for item in semantics.items.values() if item.code.endswith("-mom")
+    ]
+    semantics = MetricSemantics(
+        [*semantics.items.values(), *more], actor_id="user", secret="unit-test-secret",
+        topics={}, extensions_document=semantics.extensions,
+    )
+    service.semantics = lambda actor: semantics
+    for item in more:
+        descriptor = semantics.descriptor(item.code)
+        source["metric_descriptors"].append({
+            **descriptor, "binding_ref": semantics.binding(descriptor, item.code),
+        })
+        mom_code = item.code.replace("yoy", "mom")
+        original = next(a for a in source["evidence_items"] if a["metric_code"] == mom_code)
+        value = {"total": "132", "retail": "110", "company": "22"}[item.source_metric_code]
+        source["evidence_items"].append({
+            **original, "ref": original["ref"].replace("mom", "yoy"), "metric_code": item.code,
+            "metric_name": item.name, "value": value,
+        })
+    source["plan"]["steps"][0]["metric_refs"] = [
+        m["binding_ref"] for m in source["metric_descriptors"]
+    ]
+    yoy = "total-yoy:2026-08-31"
+    if not with_chart:
+        request.lineage_ref = None
+    request = request.model_copy(update={"attribution_refs": ["total-mom:2026-08-31", yoy]})
+    request.summary = "对公存款余额为{{company-mom:2026-08-31|signed}}。"
+    result = compose_analysis_report(service, object(), request)["report"]
+    assert [p["attribution_parent_ref"] for p in result["body_evidence"]
+            if "attribution_parent_ref" in p] == ["total-mom:2026-08-31", yoy]
+    text = result["summary"]
+    assert "各项存款余额较上月" in text and "各项存款余额较同期" in text
+    assert "个人存款余额增量最大" in text
+    assert "对公存款余额减少金额最大" in text
+    assert "同向变化可作为核查线索" not in text
+    assert ("lineage" in result) == with_chart
+    if with_chart:
+        assert result["lineage"]["comparison"] == "较上月"
+        assert result["lineage"]["parent"]["metric_code"] == "total"
+        assert all("contribution_pct" not in node for node in result["lineage"]["children"])
+
+
+def test_missing_period_children_is_local_to_the_selected_parent():
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    source, service, request = report_source("classification")
+    source["evidence_items"] = [a for a in source["evidence_items"]
+                                if a["metric_code"] not in {"company-mom", "retail-mom"}]
+    request = request.model_copy(update={"attribution_refs": [request.lineage_ref]})
+    report = compose_analysis_report(service, object(), request)["report"]
+    assert "各项存款余额较上月减少" in report["summary"]
+    assert "当前可用数据不足以按直接下级拆解这项变化" in report["summary"]
+    assert "lineage" not in report
+
+
+def test_ambiguous_magnitude_or_units_do_not_rank_the_classified_children():
+    from ask_metric.application.analysis_lineage import report_lineage_evidence
+
+    semantics, source, ref = evidence("classification", raw=True)
+    found = report_lineage_evidence(semantics, [source], ref, lambda: {})
+    assert found is not None and not found.comparison_note
+    semantics, source, ref = evidence("classification")
+    for atom in source["evidence_items"]:
+        if atom["metric_code"] in {"retail-mom", "company-mom"}:
+            atom["value"] = "-67"
+    found = report_lineage_evidence(semantics, [source], ref, lambda: {})
+    assert found is not None and not found.comparison_note
+
+@pytest.mark.parametrize("signed_amount", [True, False])
+def test_only_verified_unrounded_amounts_can_rank_children(signed_amount):
+    from ask_metric.application.analysis_lineage import report_lineage_evidence
+
+    semantics, source, ref = evidence("classification", raw=True)
+    # 模拟报告已核验的结构化金额。两个分项的万元展示相同，实际精度不同。
+    raw_and_wan = {"total-mom": ("-200.0003", "-0.02000003"),
+                   "retail-mom": ("-100.0001", "-0.01000001"),
+                   "company-mom": ("-100.0002", "-0.01000002")}
+    amounts = {}
+    for fact in source["evidence_items"]:
+        if fact["metric_code"] in raw_and_wan:
+            raw, wan = raw_and_wan[fact["metric_code"]]
+            fact["value"] = raw
+            display = "-0.02万元" if fact["metric_code"] == "total-mom" else "-0.01万元"
+            amounts[fact["ref"]] = {"kind": "money", "verified_amount": True,
+                                    "value": wan, "unit": "万元", "display": display}
+    if not signed_amount:
+        amounts["company-mom:2026-08-31"].pop("verified_amount")
+    group = report_lineage_evidence(semantics, [source], ref, lambda: {}, presentations=amounts)
+    assert group is not None
+    assert ("对公存款余额减少金额最大" in group.comparison_note) == signed_amount
+    assert all("contribution_pct" not in item for item in group.graph["children"])
+
+
+@pytest.mark.parametrize("case", ["same_operation", "earlier_operation", "other_org", "other_day", "legacy"])
+def test_selected_attribution_uses_only_matching_current_supplemental_differences(case):
+    from copy import deepcopy
+
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    main, service, request = report_source("classification")
+    supplemental = deepcopy(main)
+    supplemental["run_ref"] = "separate-child-query"
+    supplemental["evidence_items"] = [
+        atom for atom in supplemental["evidence_items"] if atom["metric_code"] in {"retail-mom", "company-mom"}
+    ]
+    main["evidence_items"] = [atom for atom in main["evidence_items"] if atom["ref"] == request.lineage_ref]
+    if case == "earlier_operation":
+        supplemental["scope_id"] = "earlier-operation"
+    elif case == "other_org":
+        supplemental["org_codes"] = ["O2"]
+        for atom in supplemental["evidence_items"]:
+            atom["org_code"] = "O2"
+    elif case == "other_day":
+        for atom in supplemental["evidence_items"]:
+            atom["date"] = "2026-07-31"
+    sources = {src["run_ref"]: src for src in (main, supplemental)}
+    service.authorized_evidence = lambda actor, ref: deepcopy(sources[ref])
+    request.run_refs = list(sources)
+    request.context_run_refs = [supplemental["run_ref"]]
+    if case != "legacy":
+        request.attribution_refs = [request.lineage_ref]
+    report = compose_analysis_report(service, object(), request)["report"]
+    if case == "same_operation":
+        assert [node["metric_code"] for node in report["lineage"]["children"]] == ["retail", "company"]
+        assert "对公存款余额减少金额最大" in report["summary"]
+    else:
+        assert "lineage" not in report

@@ -1,3 +1,4 @@
+import { hasInputEvidence } from "../business-context/inputEvidence.js";
 import { Type, type Static } from "@earendil-works/pi-ai";
 import { Check } from "typebox/value";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -48,15 +49,37 @@ const names = Type.Array(Type.String({ minLength: 1, maxLength: 200 }), {
   maxItems: 100,
   uniqueItems: true,
 });
-export const attributionRequestSchema = Type.Optional(Type.String({
-  minLength: 1, maxLength: 500,
-  description: "本轮用户明确要求解释业务变化的原因、分项拉动或下钻分析这项变化时，摘录该子问原文，保留主体和限定。只问取值、变动额、增幅或比较时省略。仅对本轮有效。",
+export const attributionRequestSchema = Type.Optional(Type.Union([
+  Type.Boolean(),
+  Type.String({minLength: 1, maxLength: 500, description: "兼容旧调用的本轮原话摘录。"}),
+], {
+  description: "本轮明确要求解释变化原因、分项拉动或下钻时填true，包括承接上轮的简短追问。普通取值、变动额、增幅或比较时省略。仅对本轮有效。",
 }));
+
+/** 新声明由宿主绑定本轮原话；旧调用仅接受可核对的原文摘录。 */
+export function inquiryAttributionSource(
+  declaration: boolean | string | undefined,
+  originalMessage: string,
+): string | undefined {
+  if (declaration === true) return originalMessage.trim() || undefined;
+  return typeof declaration === "string" && hasInputEvidence(originalMessage, declaration)
+    ? declaration.trim() : undefined;
+}
 export const inquiryTargetChangeSchema = Type.Object(
   {
     mode: Type.Union([Type.Literal("new"), Type.Literal("update"), Type.Literal("continue")]),
     base_ref: Type.Optional(Type.String({ minLength: 1 })),
     attribution_request: attributionRequestSchema,
+    chart_preference: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("none")], {
+      description: "本轮交付是否允许配图。按用户表达判断，仅需文字或表格时选none，允许配图时选auto。只决定本轮展示形式。",
+    })),
+    attribution_refs: Type.Optional(Type.Array(Type.String({minLength: 1}), {
+      maxItems: 12, uniqueItems: true,
+      description: "解释上轮变化时，从上轮 comparison_conclusions 选择所指变化的 ref，可多选；新分析无需沿用上轮结论时用空数组。宿主按选中证据的机构、实际日期和比较期间取数。",
+    })),
+    attribution_selection: Type.Optional(Type.Union([Type.Literal("selected"), Type.Literal("inherit")], {
+      description: "同指标同机构同日有多项同向变化，而 attribution_refs 仅含其中部分时，按本轮所指选择：selected 只解释所选比较，inherit 沿用这些变化涉及的全部同向期间。已选全或没有同向歧义时可省略。",
+    })),
     topic: Type.Optional(Type.String({
       minLength: 1, maxLength: 500,
       description: "所问指标和分析目标。机构和统计期由各自字段保存，只换机构或日期时不改写topic。",
@@ -259,17 +282,24 @@ export function currentInquiryTarget(messages: readonly AgentMessage[], operatio
   return undefined;
 }
 
-/** 归因子问属于本轮交付。只读取带该次目标的工具回执，不从可跨轮继承的目标快照恢复。 */
-export function currentInquiryAttributionRequest(messages: readonly AgentMessage[], operationId: string): string | undefined {
+/** 展示偏好和归因声明属于本轮，不继承历史查询的交付方式。 */
+export function currentInquiryAnswerIntent(messages: readonly AgentMessage[], operationId: string) {
+  const intent: {attributionRequest?: string; chartPreference?: "auto" | "none"} = {};
   for (const message of currentTurnMessages(messages)) {
     if (message.role !== "toolResult" ||
         !["metric_query", "metric_availability", "topic_query"].includes(message.toolName)) continue;
-    const receipt = message.details as { inquiry_attribution_request?: unknown; inquiry_target_snapshot?: unknown } | undefined;
-    if (typeof receipt?.inquiry_attribution_request !== "string") continue;
-    if (readInquiryTargetSnapshot(receipt.inquiry_target_snapshot)?.operationId === operationId)
-      return receipt.inquiry_attribution_request;
+    const receipt = message.details as {inquiry_attribution_request?: unknown; inquiry_chart_preference?: unknown;
+      inquiry_target_snapshot?: unknown} | undefined;
+    if (!receipt || readInquiryTargetSnapshot(receipt.inquiry_target_snapshot)?.operationId !== operationId) continue;
+    if (typeof receipt.inquiry_attribution_request === "string") intent.attributionRequest ??= receipt.inquiry_attribution_request;
+    const preference = receipt.inquiry_chart_preference;
+    if (preference === "auto" || preference === "none") intent.chartPreference ??= preference;
   }
-  return undefined;
+  return intent;
+}
+
+export function currentInquiryAttributionRequest(messages: readonly AgentMessage[], operationId: string): string | undefined {
+  return currentInquiryAnswerIntent(messages, operationId).attributionRequest;
 }
 
 export interface InquiryTargetCoverage {

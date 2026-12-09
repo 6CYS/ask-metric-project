@@ -397,6 +397,21 @@ describe("报告收尾复用主目标实际执行覆盖", () => {
   const lineage = {type: "lineage" as const, evidence_refs: ["e1.v1"]};
   const bar = {type: "bar" as const, evidence_refs: ["e1.v1", "e1.v2"]};
 
+  it.each(["implicit", "child", "text"])("追问结论的正式差额决定归因主项 %s", async mode => {
+    const query = queryReceipt(["A", "B"]);
+    const reasons = [{metric_code: "P", org_code: "A", date: "2026-08-27"}];
+    query.message.details = {...query.evidence, inquiry_target_snapshot: target,
+      inquiry_attribution_request: "为什么增加", inquiry_attribution_anchors: reasons};
+    const test = withQueries([query]);
+    const input = {diagnosis: "分项变化为{{e1.v2|change}}。",
+      ...(mode === "child" ? {charts: [{...lineage, evidence_refs: ["e1.v2"]}]}
+         : mode === "text" ? {charts: []} : {})};
+    await executeInquiryReport(input, test.request);
+    expect(test.analysisReport.mock.lastCall?.[0]).toHaveProperty("attribution_refs", ["run-A-B-2026-08-27.f1"]);
+    if (mode === "text") expect(test.analysisReport.mock.lastCall?.[0]).not.toHaveProperty("lineage_ref");
+    else expect(test.analysisReport.mock.lastCall?.[0]).toHaveProperty("lineage_ref", "run-A-B-2026-08-27.f1");
+  });
+
   it.each([
     {question: "两家利润为什么下降？", charts: [lineage]},
     {question: "请沿指标关系下钻两家利润同比变化。", charts: [lineage, bar]},
@@ -417,6 +432,30 @@ describe("报告收尾复用主目标实际执行覆盖", () => {
       expect(payload).not.toHaveProperty("presentation");
     },
   );
+
+
+  it.each([
+    {question: "照着电台播报的形式讲讲背后的变化", chart: true, preference: "none"},
+    {question: "给我一段可以直接念出来的分析", chart: false, preference: "none"},
+    {question: "沿着分项看看同比怎么涨的", chart: true, preference: undefined},
+  ])("交付使用本轮已经确定的展示偏好 $question", async ({question, chart, preference}) => {
+    const query = queryReceipt(["A", "B"]);
+    query.message.details = {...query.evidence, inquiry_target_snapshot: target,
+      inquiry_attribution_request: question,
+      ...(preference ? {inquiry_chart_preference: preference} : {}),
+      inquiry_attribution_anchors: [{metric_code: "P", org_code: "A", date: "2026-08-27"}]};
+    const test = withQueries([query]);
+    test.request.originalMessage = question;
+    const result = await executeInquiryReport({diagnosis, ...(chart ? {charts: [lineage, bar]} : {})}, test.request);
+    const payload = test.analysisReport.mock.lastCall?.[0];
+    expect(payload).toHaveProperty("attribution_refs", ["run-A-B-2026-08-27.f1"]);
+    if (preference === "none") {
+      expect(payload).not.toHaveProperty("lineage_ref");
+      expect(result.details).toMatchObject({report: {charts: []}});
+    } else {
+      expect(payload).toHaveProperty("lineage_ref", "run-A-B-2026-08-27.f1");
+    }
+  });
 
   it.each([["e1.v2"], ["e9.v1"]])("主项不是正文中的事实时不出图 %s", async ref => {
     const question = "两家利润为什么下降？";

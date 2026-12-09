@@ -18,7 +18,7 @@ from ask_metric.application.analysis_filter_report import (
     filter_report_sources,
     ranking_filter_steps,
 )
-from ask_metric.application.analysis_lineage import build_report_lineage
+from ask_metric.application.analysis_lineage import build_report_lineage, report_lineage_evidence
 from ask_metric.application.analysis_report_view import (
     NarrativeCoverage,
     NarrativeParagraph,
@@ -85,6 +85,7 @@ class BodyEvidence(TypedDict):
     paragraph: int
     evidence_refs: list[str]
     chart_refs: NotRequired[list[str]]
+    attribution_parent_ref: NotRequired[str]
 
 
 class ReportFactBinding(BaseModel):
@@ -111,6 +112,7 @@ class AnalysisReportRequest(BaseModel):
     run_refs: list[str] = Field(min_length=1, max_length=REPORT_SOURCE_LIMIT)
     context_run_refs: list[str] = Field(default_factory=list, max_length=REPORT_SOURCE_LIMIT)
     focus_refs: list[str] = Field(default_factory=list)
+    attribution_refs: list[str] = Field(default_factory=list, max_length=100)
     lineage_ref: str | None = Field(default=None, min_length=1, max_length=200)
     calculation_refs: list[CalculationReference] = Field(default_factory=list, max_length=16)
     summary: str = Field(default="", max_length=32000)
@@ -1369,6 +1371,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
 
     # 没有可用事实且存在冲突或取数异常时，按原始任务区分已查空和未完成。
     has_compound_filter_table = False
+    attributed_graphs = {}
     if filter_sources and not (empty_inquiry and (has_fact_conflicts or execution_uncertain)):
         paragraphs = projected_opening("指标筛选")
         sections = []
@@ -1458,13 +1461,37 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         for ref in value_refs
     )):
         paragraphs = projected_opening("指标变动" if observation_diagnosis else "指标取值")
+        # 从本轮签发事实恢复追问选中的总项；每个统计日和基期各自匹配直接分项。
+        covered_changes: set[str] = set()
+        if observation_diagnosis and request.attribution_refs and not (request.fallback or request.preview):
+            inquiries = [s for s in current if s.get("execution_mode") == "inquiry"]
+            history = [s for s in sources if s["run_ref"] in context_refs and s.get("execution_mode") == "inquiry"]
+            for ref in dict.fromkeys(request.attribution_refs):
+                evidence = report_lineage_evidence(semantics, inquiries, ref, service.filter_registry,
+                                                   reference_sources=history, presentations=presentations,
+                                                   include_same_scope_children=True)
+                if evidence:
+                    attributed_graphs[ref] = evidence.graph
+                    covered_changes.update(evidence.changes.values())
+                    append_factual_paragraphs(paragraphs, [{"text": evidence.paragraph(),
+                                                            "evidence_refs": list(evidence.changes.values())}])
+                    body_evidence[-1]["attribution_parent_ref"] = ref
+                elif any(a["ref"] == ref and a["type"] == "fact" and a.get("value") is not None
+                         for s in inquiries for a in s["evidence_items"]) and comparison_fact(ref):
+                    metric = metrics[atoms[ref]["metric_code"]]
+                    name = metric.get("base_name") or metric["name"]
+                    text = (atoms[ref]["org_name"] + "的" + name + metric["value_basis"] + "{{" + ref
+                            + "|change}}。当前可用数据不足以按直接下级拆解这项变化。")
+                    append_factual_paragraphs(paragraphs, [{"text": text, "evidence_refs": [ref]}])
+                    covered_changes.add(ref)
+        remaining_values = [ref for ref in value_refs if ref not in covered_changes]
         displays, _ = reference_displays(request.summary)
         directions = {ref for ref, mode in displays.items() if mode == "direction"}
         described = set()
         # 原值与未知比例只作取值展示；同一正式金额的已知比较仍能说明变动方向。
         amount_groups: dict[tuple[str, str, str], list[str]] = {}
         selected_differences: set[str] = set()
-        for ref in value_refs:
+        for ref in remaining_values:
             atom = atoms.get(ref, {})
             if atom.get("type") != "fact" or atom.get("value") is None:
                 raise ApplicationError(
@@ -1496,7 +1523,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         if observation_diagnosis:
             # 流式草稿只能向后追加。按引用顺序写相邻事实，避免后到的科目或比较改写开头。
             keys = {ref: key for key, group in amount_groups.items() for ref in group}
-            batches = [(key, list(group)) for key, group in groupby(value_refs, key=keys.get)]
+            batches = [(key, list(group)) for key, group in groupby(remaining_values, key=keys.get)]
         else:
             batches = [(key, group) for key, group in amount_groups.items()
                        if any(atoms[ref]["metric_code"] != key[2] for ref in group)]
@@ -1560,7 +1587,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     described.add(metric["code"])
         if not request.preview and observation_diagnosis:
             note = (f"{first_group[1]}，{'、'.join(aligned_names)}在相同基期的同向变化可作为核查线索。"
-                    if first_group and aligned_refs else "")
+                    if not covered_changes and first_group and aligned_refs else "")
             paragraphs.append(note + diagnosis_limit)
             body_evidence.append({"paragraph": len(paragraphs), "evidence_refs": sorted(aligned_refs or value_refs), "chart_refs": []})
         summary, sections = "\n\n".join(paragraphs), []
@@ -1979,8 +2006,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             place_changes(delivered_section["text"], index, 0, 0)
         if changes:
             presentation["changes"] = changes
-    lineage = None
-    if (diagnostic and request.lineage_ref and not request.fallback and not request.sections
+    lineage = attributed_graphs.get(request.lineage_ref) if request.lineage_ref else None
+    if (not request.attribution_refs and diagnostic and request.lineage_ref and not request.fallback and not request.sections
             and any(request.lineage_ref in item["evidence_refs"] for item in body_evidence)):
         inquiries = [source for source in sources if source.get("execution_mode") == "inquiry"]
         lineage = build_report_lineage(

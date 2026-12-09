@@ -56,6 +56,22 @@ def test_ambiguous_or_incompatible_catalog_entries_do_not_produce_hints():
     assert result["comparison_items"] == []
 
 
+def test_difference_only_resolves_its_unique_formal_base_without_extra_candidates():
+    base = metric("base", "当日数")
+    change = metric("change", "较同期")
+    other_period = metric("other-period", "较上月")
+    foreign_base = metric("foreign", "当日数", source_metric_code="other-source")
+    _, result = bind([base, change, other_period, foreign_base], ["change"], include_comparisons=True)
+    assert [item["code"] for item in result["items"]] == ["change"]
+    assert result["items"][0]["base_metric_code"] == "base"
+    assert result["items"][0]["comparison_period"] == "yoy"
+    assert not result["comparison_items"]
+    for ambiguous in [metric("other-base", "当日数"), metric("other-change", "较同期")]:
+        _, invalid = bind([base, change, ambiguous], ["change"], include_comparisons=True)
+        assert "base_metric_code" not in invalid["items"][0]
+        assert not invalid["comparison_items"]
+
+
 def test_source_raw_amount_exposes_its_registered_difference_to_planning_and_followup():
     raw = {"value_policy": "source_raw_v1", "unit": None}
     items = [

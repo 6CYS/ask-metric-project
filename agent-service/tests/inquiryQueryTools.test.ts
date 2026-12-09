@@ -1,3 +1,4 @@
+import * as comparisonHistory from "../src/inquiry/comparisonConclusions.js";
 import { describe, expect, it, vi } from "vitest";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import {
@@ -23,7 +24,7 @@ import { CONVERSATION_REPLY } from "../src/tools/turnContract.js";
 import { projectInquiryMessages } from "../src/inquiry/view.js";
 import type { InquiryAcceptedTarget } from "../src/inquiry/admission.js";
 import { sourceConditions } from "../src/inquiry/sourceConditions.js";
-import { currentInquiryAttributionRequest, inquiryTargetCoverage, readInquiryTargetSnapshot } from "../src/inquiry/target.js";
+import { currentInquiryAnswerIntent, currentInquiryAttributionRequest, inquiryTargetCoverage, readInquiryTargetSnapshot } from "../src/inquiry/target.js";
 import { businessDate } from "../src/business-context/resolvers.js";
 import { filterCriteriaGrounded } from "../src/inquiry/filterCriteria.js";
 import { inquirySourceGaps } from "../src/tools/partialAnalysis.js";
@@ -1333,9 +1334,220 @@ describe("查询结果中的正式后续指标", () => {
   );
 });
 
+describe("从上轮比较事实下钻", () => {
+  const periodFact = (period: "mom" | "yoy") => ({
+    ref: "fact-" + period, run_ref: "history", metric_code: "total_" + period, metric_name: "总量" + period,
+    base_name: "总量", base_code: "total", source_metric_code: "total", org_code: "3200", org_name: "甲行",
+    date: "2026-08-27", period, direction: period === "mom" ? "decrease" as const : "increase" as const,
+    binding_ref: "signed:total_" + period,
+  });
+  function setup() {
+    const f = fixture();
+    f.request.inquiryTargetContext = {version: 1};
+    f.request.originalMessage = "哪块拉动的？";
+    f.resolveDate.mockResolvedValue({status: "resolved", value: {start: "2026-08-27", end: "2026-08-27"}});
+    f.backend.analysisCatalog.mockResolvedValue({items: [{code: "total", match_type: "exact", binding_ref: "signed:total"}],
+      relations: [{kind: "classification", parent: "total", children: ["one", "two"]},
+        {kind: "ratio", parent: "total", children: ["unrelated"]}]});
+    const rows = ["mom", "yoy"].flatMap(period => ["total", "one", "two"].map(base => {
+      const code = base + "_" + period;
+      return {name: code, code, base_metric_code: base, comparison_period: period, binding_ref: "signed:" + code};
+    }));
+    f.request.backend.analysisBindMetrics = vi.fn().mockResolvedValue({items: rows, comparison_items: rows});
+    return f;
+  }
+  it.each([{periods:["yoy"]}, {periods:["mom", "yoy"]}])("按选中的结论绑定主项和所有可比直接分项 %j", async ({periods}) => {
+    const f = setup();
+    const mock = vi.spyOn(comparisonHistory, "getPriorComparisonConclusions")
+      .mockReturnValue([periodFact("mom"), periodFact("yoy")]);
+    try {
+      const result = await f.call("metric_query", {purpose: "解释变动", method: "observe", metric_refs: [],
+        target_change: {mode:"new", attribution_request:true, attribution_refs:periods.map(p => "fact-" + p), chart_preference:"none"}});
+      expect(result.details.inquiry_chart_preference).toBe("none");
+      expect(result.isError, JSON.stringify(result.details)).not.toBe(true);
+      expect(result.details.inquiry_attribution_anchors).toEqual(periods.map(p =>
+        ({metric_code:"total_" + p, org_code:"3200", date:"2026-08-27"})));
+      const plan = f.backend.analysisExecute.mock.calls[0]?.[0].plan as AnalysisPlan;
+      expect(plan.steps.flatMap(s => s.metric_refs).sort()).toEqual(periods.flatMap(p =>
+        ["one","total","two"].map(base => "signed:" + base + "_" + p)).sort());
+      expect(result.details.inquiry_target_snapshot).toMatchObject({organizations:{codes:["3200"]},time:{start:"2026-08-27",end:"2026-08-27"}});
+    } finally {mock.mockRestore();}
+  });
+  it.each([{source:"total", expected:["one","total","two"]}, {source:"foreign", expected:["total"]}])(
+    "上轮只查差额时，凭其正式指标族及期间恢复直接分项 $source", async ({source, expected}) => {
+      const f = setup();
+      const fact: comparisonHistory.ComparisonConclusion = periodFact("mom");
+      delete fact.base_code;
+      const mock = vi.spyOn(comparisonHistory, "getPriorComparisonConclusions").mockReturnValue([fact]);
+      vi.mocked(f.request.backend.analysisBindMetrics).mockResolvedValueOnce({items:[{
+        code:fact.metric_code, base_name:fact.base_name, source_metric_code:source, base_metric_code:"total",
+        comparison_period:"mom", binding_ref:fact.binding_ref,
+      }], comparison_items:[]});
+      try {
+        const result = await f.call("metric_query", {purpose:"解释变动", method:"observe", metric_refs:[],
+          target_change:{mode:"new", attribution_request:true, attribution_refs:[fact.ref]}});
+        expect(result.isError, JSON.stringify(result.details)).not.toBe(true);
+        expect(f.request.backend.analysisBindMetrics).toHaveBeenCalledWith([fact.metric_code],
+          expect.objectContaining({includeComparisons:true}));
+        const plan = f.backend.analysisExecute.mock.calls[0]?.[0].plan as AnalysisPlan;
+        expect(plan.steps.flatMap(step => step.metric_refs).sort()).toEqual(expected.map(base => "signed:" + base + "_mom"));
+      } finally {mock.mockRestore();}
+    },
+  );
+  it.each([
+    {question:"上面增加的原因呢？", selection:"inherit", sameDirection:true, refs:["yoy"], expected:["mom", "yoy"]},
+    {question:"只解释同比增加，只要文字。", selection:"selected", sameDirection:true, refs:["yoy"], expected:["yoy"]},
+    {question:"请展开刚才说的第二项", selection:"selected", sameDirection:true, refs:["yoy"], expected:["yoy"]},
+    {question:"上面增加的原因呢？", selection:undefined, sameDirection:true, refs:["mom", "yoy"], expected:["mom", "yoy"]},
+    {question:"下降的原因呢？", selection:undefined, sameDirection:false, refs:["mom"], expected:["mom"]},
+  ])("按本轮选定范围取同机构同日的主项和直接分项 $question", async ({
+    question, selection, sameDirection, refs, expected,
+  }) => {
+    const f = setup();
+    f.request.originalMessage = question;
+    const mom = {...periodFact("mom"), direction: sameDirection ? "increase" as const : "decrease" as const};
+    const yoy = periodFact("yoy");
+    const mock = vi.spyOn(comparisonHistory, "getPriorComparisonConclusions").mockReturnValue([
+      mom, yoy,
+      {...mom, ref:"different-org", org_code:"3201"},
+      {...mom, ref:"different-day", date:"2026-07-31"},
+      {...mom, ref:"different-metric", base_code:"loan", source_metric_code:"loan", base_name:"总贷款"},
+    ]);
+    try {
+      const result = await f.call("metric_query", {purpose:"分项解释", method:"observe", metric_refs:[],
+        target_change:{mode:"new", attribution_request:true, attribution_refs: refs.map(p => "fact-" + p),
+          ...(selection ? {attribution_selection:selection} : {})}});
+      expect(result.isError, JSON.stringify(result.details)).not.toBe(true);
+      expect(result.details.inquiry_attribution_anchors).toEqual(expected.map(p => ({
+        metric_code:"total_" + p, org_code:"3200", date:"2026-08-27",
+      })));
+      const plan = f.backend.analysisExecute.mock.calls[0]?.[0].plan as AnalysisPlan;
+      expect(plan.steps.flatMap(s => s.metric_refs).sort()).toEqual(expected.flatMap(period =>
+        ["one","total","two"].map(base => "signed:" + base + "_" + period)).sort());
+    } finally {mock.mockRestore();}
+  });
+  it("同向比较未选全且未定范围时，给出两种可执行范围，等模型明确后再查", async () => {
+    const f = setup();
+    f.request.originalMessage = "刚才说的总量，只解释同比增加的原因。";
+    const mom = {...periodFact("mom"), direction:"increase" as const};
+    const yoy = periodFact("yoy");
+    const mock = vi.spyOn(comparisonHistory, "getPriorComparisonConclusions").mockReturnValue([mom, yoy]);
+    try {
+      const input = {purpose:"分项解释", method:"observe", metric_refs:[], target_change:{
+        mode:"new", attribution_request:true, attribution_refs:[yoy.ref]}};
+      const retry = await f.call("metric_query", input);
+      expect(retry.details).toMatchObject({code:"INQUIRY_ATTRIBUTION_SELECTION_REQUIRED", resolution:{
+        selected:[{ref:yoy.ref, period:"yoy"}], inherit:[{ref:mom.ref, period:"mom"}, {ref:yoy.ref, period:"yoy"}],
+      }});
+      expect(JSON.stringify(retry.content)).not.toContain("signed:");
+      expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+      const result = await f.call("metric_query", {...input, target_change:{...input.target_change, attribution_selection:"selected"}});
+      expect(result.isError, JSON.stringify(result.details)).not.toBe(true);
+      expect(result.details.inquiry_attribution_anchors).toEqual([{metric_code:yoy.metric_code, org_code:yoy.org_code, date:yoy.date}]);
+    } finally {mock.mockRestore();}
+  });
+  it("同一轮归因补查可读直接分项的基期余额，孙级与其他比较期间须由新的目标选取", async () => {
+    const f = setup();
+    const mock = vi.spyOn(comparisonHistory, "getPriorComparisonConclusions").mockReturnValue([periodFact("yoy")]);
+    const supplemental = {purpose:"补查",method:"observe"};
+    try {
+      const result = await f.call("metric_query",{...supplemental, metric_refs:[],target_change:{
+        mode:"new", attribution_request:true, attribution_refs:["fact-yoy"]}});
+      expect(result.isError, JSON.stringify(result.details)).not.toBe(true);
+      f.backend.analysisCatalog.mockResolvedValue({items:["one","grandchild_yoy","one_mom"].map(code => ({
+        name:code, code, binding_ref:"signed:"+code,
+      }))});
+      await f.call("metric_search",{keywords:["分项"]});
+      for (const code of ["grandchild_yoy","one_mom"]) {
+        const wrong = await f.call("metric_query",{...supplemental,metric_refs:[code]});
+        expect(wrong.details.code).toBe("INQUIRY_ATTRIBUTION_SCOPE");
+        expect(f.backend.analysisExecute).toHaveBeenCalledTimes(1);
+      }
+      f.resolveDate.mockResolvedValue({status:"resolved",value:{start:"2025-08-27",end:"2025-08-27"}});
+      const base = await f.call("metric_query",{...supplemental,metric_refs:["one"],date:"2025-08-27"});
+      expect(base.isError, JSON.stringify(base.details)).not.toBe(true);
+      expect(f.backend.analysisExecute.mock.calls.at(-1)?.[0]).toMatchObject({
+        start:"2025-08-27",plan:{steps:[{method:"observe",metric_refs:["signed:one"]}]}});
+      f.request.operationId = "next-op";
+      f.request.originalMessage = "进一步查该分项";
+      f.request.inquiryTargetContext = {version:1};
+      const next = await f.call("metric_query",{...supplemental,metric_refs:["grandchild_yoy"],target_change:{
+        mode:"new",topic:"分项",time:{expression:"2025-08-27"},organizations:{mode:"replace",scope:"named",names:["3200"]}}});
+      expect(next.isError, JSON.stringify(next.details)).not.toBe(true);
+    } finally {mock.mockRestore();}
+  });
+  it("分项引用未经绑定时可用已选结论重试，不擅自扩大分项范围", async () => {
+    const f = setup();
+    const mock = vi.spyOn(comparisonHistory, "getPriorComparisonConclusions").mockReturnValue([periodFact("mom")]);
+    try {
+      const args = {purpose:"解释变动", method:"observe", target_change:{mode:"new", attribution_request:true,
+        attribution_refs:["fact-mom"]}};
+      const invalid = await f.call("metric_query", {...args, metric_refs:["UNKNOWN"]});
+      expect(invalid.details).toMatchObject({code:"ANALYSIS_BINDING_INVALID"});
+      expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+      const corrected = await f.call("metric_query", {...args, metric_refs:[]});
+      expect(corrected.isError, JSON.stringify(corrected.details)).not.toBe(true);
+    } finally {mock.mockRestore();}
+  });
+  it("明确独立的新问题可以查新机构；历史来源不扩大机构权限", async () => {
+    const f = setup();
+    const mock = vi.spyOn(comparisonHistory, "getPriorComparisonConclusions").mockReturnValue([periodFact("yoy")]);
+    try {
+      const command = {purpose:"解释另一机构的变动", method:"observe", target_change:{mode:"new", topic:"余额",
+        time:{expression:"2026-08-27"}, organizations:{mode:"replace",scope:"named",names:["异地行"]}, attribution_request:true}};
+      const invalid = await f.call("metric_query", {...command,metric_refs:[],
+        target_change:{...command.target_change, attribution_refs:["fact-yoy"]}});
+      expect(invalid.details).toMatchObject({code:"INQUIRY_ATTRIBUTION_SCOPE"});
+      expect(invalid.details).not.toHaveProperty("inquiry_target_snapshot");
+      expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+      f.backend.analysisCatalog.mockResolvedValue({items:[descriptor]});
+      await f.call("metric_search",{keywords:["余额"]});
+      const other = await f.call("metric_query",{...command,metric_refs:["k1"],
+        target_change:{...command.target_change, attribution_refs:[]}});
+      expect(other.isError, JSON.stringify(other.details)).not.toBe(true);
+      expect(other.details).not.toHaveProperty("inquiry_attribution_anchors");
+    } finally {mock.mockRestore();}
+  });
+  it.each([{ref:undefined}, {ref:"unavailable"}])("缺选或无法核对的历史引用返回可选结论 %j", async ({ref}) => {
+    const f = setup();
+    const mock = vi.spyOn(comparisonHistory, "getPriorComparisonConclusions").mockReturnValue([periodFact("mom"),periodFact("yoy")]);
+    try {
+      const result = await f.call("metric_query", {...query, target_change: {mode:"new", topic:"新主题", attribution_request:true,
+        ...(ref ? {attribution_refs:[ref]} : {})}});
+      expect(result.details).toMatchObject({code:"INQUIRY_ATTRIBUTION_REFS_REQUIRED"});
+      expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+    } finally {mock.mockRestore();}
+  });
+});
+
 describe("普通追问的执行目标绑定", () => {
   const goalQuery = { purpose: "读取余额", metric_refs: ["k1"], method: "observe" };
   it.each([
+    {question:"和上个月、去年同期比较呢", periods:["mom","yoy"], selected:["D1","D2"]},
+    {question:"都对比一下，包括年初", periods:["mom","yoy","ytd"], selected:["D1","D2","D3"]},
+    {question:"今年以来变化如何", periods:["ytd"], selected:["D3"]},
+  ])("读取同一指标多个正式比较候选时只取本轮选定期间 $question", async ({question,periods,selected}) => {
+    const {baseline} = await declared();
+    const f = fixture();
+    f.request.operationId = "op-2";
+    f.request.originalMessage = question;
+    f.request.inquiryTargetContext = {version:1,baseline};
+    f.backend.analysisCatalog.mockResolvedValue({items:["较上月","较同期","较年初"].map((basis,i) => ({
+      code:"D"+(i+1),name:"余额"+basis,source_metric_code:"DEPOSIT",base_name:"余额",value_basis:basis,binding_ref:"signed:D"+(i+1),
+    }))});
+    await f.call("metric_search",{keywords:["余额"]});
+    const input = {...goalQuery,metric_refs:["D1","D2","D3"],target_change:{mode:"continue",base_ref:baseline.ref}};
+    const incomplete = await f.call("metric_query",input);
+    expect(incomplete.details.code).toBe("INQUIRY_COMPARISON_PERIODS_REQUIRED");
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+    const actual = await f.call("metric_query",{...input,comparisons:periods});
+    expect(actual.isError, JSON.stringify(actual.details)).not.toBe(true);
+    const plan = f.backend.analysisExecute.mock.calls[0]?.[0].plan as AnalysisPlan;
+    expect(plan.steps.flatMap(step=>step.metric_refs)).toEqual(selected.map(code=>"signed:"+code));
+    expect(plan.steps[0]).not.toHaveProperty("comparisons");
+  });
+  it.each([
+    { question: "为什么啊？", request: true, expected: "为什么啊？" },
     { question: "同比环比如何，是什么原因导致的？", request: "是什么原因导致的", expected: "是什么原因导致的" },
     { question: "同比环比如何？", request: "是什么原因导致的", expected: undefined },
     { question: "同比环比如何？", request: undefined, expected: undefined },
@@ -1348,13 +1560,17 @@ describe("普通追问的执行目标绑定", () => {
     await f.call("metric_search", { keywords: ["余额"] });
     const result = await f.call("metric_query", { ...goalQuery, target_change: {
       mode: "continue", base_ref: baseline.ref,
+      chart_preference: "none",
       ...(request ? { attribution_request: request } : {}),
     } });
     expect(result.isError).not.toBe(true);
     const target = readInquiryTargetSnapshot(result.details.inquiry_target_snapshot)!;
     expect(target).not.toHaveProperty("attribution_request");
+    expect(target).not.toHaveProperty("chart_preference");
+    expect(result.details.inquiry_chart_preference).toBe("none");
     await f.call("metric_availability", { metric_refs: ["k1"] });
     expect(currentInquiryAttributionRequest(f.messages, target.operationId)).toBe(expected);
+    expect(currentInquiryAnswerIntent(f.messages, target.operationId).chartPreference).toBe("none");
     expect(currentInquiryAttributionRequest(f.messages, "other-operation")).toBeUndefined();
     const next = fixture([...f.messages, { role: "user", content: "换到六月末", timestamp: 2 }]);
     next.request.originalMessage = "换到六月末";
@@ -1366,6 +1582,8 @@ describe("普通追问的执行目标绑定", () => {
     } });
     expect(followup.isError).not.toBe(true);
     expect(currentInquiryAttributionRequest(next.messages, next.request.operationId)).toBeUndefined();
+    expect(followup.details).not.toHaveProperty("inquiry_chart_preference");
+    expect(currentInquiryAnswerIntent(next.messages, next.request.operationId).chartPreference).toBeUndefined();
   });
   it.each([
     { selection: "latest_common", expected: "latest_common", subsetNeedsQuery: true },

@@ -1,6 +1,7 @@
 """从本轮已核验的正式差额及下钻关系编排归因图。"""
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 
@@ -88,11 +89,31 @@ def _contributions(
         return {code: _percent(proof[code][2] * 100 / total) for code in components}
 
 
-def build_report_lineage(
+@dataclass
+class LineageEvidence:
+    graph: dict
+    changes: dict[str, str]
+    comparison_note: str
+
+    def paragraph(self) -> str:
+        graph = self.graph
+        parent = graph["parent"]
+
+        def change(node: dict) -> str:
+            return "{{" + self.changes[node["metric_code"]] + "|change}}"
+
+        parts = [node["metric_name"] + change(node) for node in graph["children"]]
+        scope = f'{graph["date"]}，{graph["org_name"]}的'
+        main = f'{parent["metric_name"]}{graph["comparison"]}{change(parent)}。'
+        return scope + main + "从已查分项看，" + "，".join(parts) + "。" + self.comparison_note
+
+
+def report_lineage_evidence(
     semantics: MetricSemantics, sources: list[dict], parent_ref: str, registry: Callable[[], dict],
     *, reference_sources: list[dict] | None = None, presentations: dict | None = None,
-) -> dict | None:
-    """主范围确定归因目标与变化。已鉴权的参考来源仅补对应机构及基期的分项余额。"""
+    include_same_scope_children: bool = False,
+) -> LineageEvidence | None:
+    """主查询确定归因目标；显式归因可使用同轮补查的直接分项差额。"""
     presentations = presentations or {}
     facts = [atom for source in sources for atom in source["evidence_items"]
              if atom["type"] == "fact" and atom.get("value") is not None]
@@ -120,6 +141,18 @@ def build_report_lineage(
     actual_date = anchor["date"]
     facts_by_key = {(atom["metric_code"], atom["date"]): atom
                     for atom in facts if atom["org_code"] == anchor["org_code"]}
+    if include_same_scope_children:
+        scope_id = next((source.get("scope_id") for source in sources
+                         if any(atom["ref"] == parent_ref for atom in source["evidence_items"])), None)
+        child_changes = {bindings[child]["code"] for child in children if child != parent and child in bindings}
+        for source in reference_sources or []:
+            if not scope_id or source.get("scope_id") != scope_id:
+                continue
+            for fact in source["evidence_items"]:
+                if (fact["type"] == "fact" and fact.get("value") is not None
+                        and fact["org_code"] == anchor["org_code"] and fact["date"] == actual_date
+                        and fact["metric_code"] in child_changes):
+                    facts_by_key.setdefault((fact["metric_code"], actual_date), fact)
     candidates = [code for code, item in bindings.items() if (item["code"], actual_date)
                   in facts_by_key and item.get("quantity_kind") not in {"ratio", "ranking"}
                   and not (item.get("source_value_encoding") or item.get("value_encoding"))
@@ -149,10 +182,21 @@ def build_report_lineage(
                     prior_facts[fact["metric_code"]] = fact
     nodes = {}
     proof = {}
+    changes = {}
+    amounts = {}
     for code in candidates:
         base_metric, binding = base_metrics[code], bindings[code]
         difference = facts_by_key[binding["code"], actual_date]
         change_unit, base_unit = _unit(binding, confirmed), _unit(base_metric, confirmed)
+        changes[code] = difference["ref"]
+        if change_unit in MONEY_UNIT_SCALES:
+            amounts[code] = _yuan(difference, change_unit)
+        else:
+            # 签发的金额保留未舍入的 value。仅用于比较分项，贡献占比仍需核实两期余额。
+            amount = presentations.get(difference["ref"], {})
+            if (amount.get("verified_amount") is True and amount.get("kind") == "money"
+                    and amount.get("unit") in MONEY_UNIT_SCALES):
+                amounts[code] = _yuan(amount, amount["unit"])
         node = {"metric_code": code,
                 "metric_name": base_metric.get("base_name") or base_metric["name"],
                 "change_raw": str(difference["value"]),
@@ -172,7 +216,30 @@ def build_report_lineage(
         components = next(iter(composition_groups))
         for code, percent in _contributions(proof, parent, components).items():
             nodes[code]["contribution_pct"] = percent
-    return {
+    graph = {
         "org_name": anchor["org_name"], "date": actual_date, "comparison": basis,
         "parent": nodes[parent], "children": [nodes[code] for code in children if code in nodes],
     }
+    comparison_note = ""
+    compared = [code for code in candidates if code != parent]
+    if len(compared) > 1 and all(code in amounts for code in candidates):
+        parent_amount = amounts[parent]
+        ordered = sorted(compared, key=amounts.__getitem__, reverse=parent_amount > 0)
+        first, second = ordered[:2]
+        same_direction = (parent_amount > 0 and amounts[first] > 0
+                          or parent_amount < 0 and amounts[first] < 0)
+        if same_direction and amounts[first] != amounts[second]:
+            label = "增量最大" if parent_amount > 0 else "减少金额最大"
+            comparison_note = f'已查分项中，{nodes[first]["metric_name"]}{label}。'
+    return LineageEvidence(graph, changes, comparison_note)
+
+
+def build_report_lineage(
+    semantics: MetricSemantics, sources: list[dict], parent_ref: str, registry: Callable[[], dict],
+    *, reference_sources: list[dict] | None = None, presentations: dict | None = None,
+) -> dict | None:
+    evidence = report_lineage_evidence(
+        semantics, sources, parent_ref, registry, reference_sources=reference_sources,
+        presentations=presentations,
+    )
+    return evidence.graph if evidence else None

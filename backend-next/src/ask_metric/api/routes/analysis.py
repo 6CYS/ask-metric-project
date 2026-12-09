@@ -34,6 +34,7 @@ from ask_metric.application.task_service import QueryTaskApplicationService
 from ask_metric.core.config import PROJECT_DIR
 from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.analysis_methods import METHODS, AnalysisPlan
+from ask_metric.domain.metric_value_semantics import COMPARISON_PERIODS
 from ask_metric.infrastructure.model.configuration import resolve_config_path
 from ask_metric.infrastructure.model.provider import InvalidModelResponse, ModelServiceUnavailable
 
@@ -138,7 +139,23 @@ def bind_catalog_metrics(
         "missing_codes": [code for code in codes if code not in semantics.items],
     }
     if payload.include_comparisons:
-        result["comparison_items"] = semantics.bind_comparisons(codes)
+        # 只查差额的历史回执也可反查基础指标。先核对唯一当日数，再沿正式关系验证回来。
+        parent_by_change = {}
+        for item in descriptors:
+            if item["value_basis"] in COMPARISON_PERIODS:
+                bases = semantics.source_bases.get((item["source_metric_code"], item["base_name"]), [])
+                if len(bases) == 1:
+                    parent_by_change[item["code"]] = bases[0]
+        lookup_codes = list(dict.fromkeys([*codes, *parent_by_change.values()]))
+        comparisons = semantics.bind_comparisons(lookup_codes)
+        requested = set(codes)
+        result["comparison_items"] = [row for row in comparisons if row["base_metric_code"] in requested]
+        parents = {row["code"]: row for row in comparisons
+                   if row["base_metric_code"] == parent_by_change.get(row["code"])}
+        for item in result["items"]:
+            if parent := parents.get(item["code"]):
+                item.update(base_metric_code=parent["base_metric_code"],
+                            comparison_period=parent["comparison_period"])
     return result
 
 

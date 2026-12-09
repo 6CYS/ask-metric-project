@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { BackendApiError, type BackendClient } from "../src/backendClient.js";
+import { selectAttributionConclusions } from "../src/inquiry/attributionQuery.js";
+import { getPriorComparisonConclusions } from "../src/inquiry/comparisonConclusions.js";
 import { prepareInquiryHistory } from "../src/inquiry/history.js";
 import { catalogBindingState, restoreAnalysisDiscovery } from "../src/analysis/bindings.js";
 import { MemoryCommandBridge, testRequestContext } from "../src/tools/testUtils.js";
@@ -795,5 +797,84 @@ describe("历史压缩保留已查询指标的一跳关系导航", () => {
       user("个人和对公分别多少？"),
     ]);
     expect(result.referenceContext.every((item) => item.related_catalog === undefined)).toBe(true);
+  });
+});
+
+describe("归因追问引用上轮正式差额", () => {
+  const day = "2026-08-27";
+  function answered() {
+    const metric = (code: string, value_basis: string, family = "存款") => ({
+      code, value_basis, source_metric_code: family + "族", base_name: family, name: family + value_basis,
+      binding_ref: "signed:" + code,
+    });
+    const metrics = [metric("BAL", "当日数"), metric("MOM", "较上月"), metric("YOY", "较同期"),
+      metric("NOT_SHOWN", "较年初"), metric("RATE", "较同期增幅"), metric("OTHER", "较同期", "贷款")];
+    const values = ["999", "-305", "225", "225", "1.2", "-0.00"];
+    const details = {...source, metric_descriptors: metrics, actual_dates: [day],
+      evidence_items: metrics.map((m, i) => ({type: "fact", ref: "raw." + m.code, metric_code: m.code,
+        org_code: source.org_codes[0], org_name: source.org_names[0], date: day, value: values[i]}))};
+    const report = {kind: "business_report", status: "succeeded", public_answer: "存款同比增加，环比减少。贷款同比持平。",
+      org_codes: source.org_codes, tasks: [], run_refs: [source.run_ref],
+      report: {body_evidence: [{paragraph: 1, evidence_refs: ["raw.YOY", "raw.MOM", "raw.RATE", "raw.BAL"]},
+        {paragraph: 2, evidence_refs: ["raw.OTHER", "raw.MOM"]}]}};
+    return prior().map(m => m.role === "toolResult" ? {...m, details:
+      m.toolName === "analysis_answer" ? report : m.toolName === "metric_query" ? details : m.details} : m);
+  }
+  it("仅公布最终正文引用的正式差额及方向，保留分别对应的指标与期间", async () => {
+    const req = request();
+    const {referenceContext} = await prepareInquiryHistory(req, [...answered(), user("为什么会增加？")]);
+    const conclusions = referenceContext[0]?.comparison_conclusions;
+    expect(conclusions).toMatchObject([
+      {ref: "raw.YOY", run_ref: source.run_ref, metric_code: "YOY", base_code: "BAL", date: day,
+        period: "yoy", direction: "increase", org_code: source.org_codes[0]},
+      {ref: "raw.MOM", metric_code: "MOM", base_code: "BAL", period: "mom", direction: "decrease"},
+      {ref: "raw.OTHER", metric_code: "OTHER", base_name: "贷款", period: "yoy", direction: "unchanged"},
+    ]);
+    expect(JSON.stringify(conclusions)).not.toMatch(/NOT_SHOWN|signed:|raw.RATE/);
+    expect(getPriorComparisonConclusions(req)[0]?.binding_ref).toBe("signed:YOY");
+    await prepareInquiryHistory(req, [...answered(), ...prior(), user("为什么？")]);
+    expect(getPriorComparisonConclusions(req)).toEqual([]);
+  });
+  it.each(["report", "historical-graph"])("继续问总项时分项只是依据，仍可直接追问分项（%s）", async version => {
+    const original = answered().map(message => {
+      if (message.role !== "toolResult") return message;
+      if (message.toolName === "metric_query") return {...message, details: {
+        ...(message.details as object), inquiry_attribution_anchors: [
+          {metric_code: "YOY", org_code: source.org_codes[0], date: day},
+        ],
+      }};
+      if (message.toolName !== "analysis_answer") return message;
+      return {...message, details: {...(message.details as object), report: {
+        body_evidence: [{paragraph: 1, evidence_refs: ["raw.OTHER", "raw.YOY"],
+          ...(version === "report" ? {attribution_parent_ref: "raw.YOY"} : {})},
+          {paragraph: 2, evidence_refs: ["raw.YOY", "raw.MOM", "raw.OTHER"], chart_refs: []}],
+        ...(version === "historical-graph" ? {lineage: {org_name: source.org_names[0], date: day,
+          parent: {metric_code: "BAL", metric_name: "存款"}, children: [{metric_code: "LOAN", metric_name: "贷款"}]}} : {}),
+      }}};
+    });
+    const req = request();
+    const history = await prepareInquiryHistory(req, [...original, user("刚才的总量，同比怎么回事？")]);
+    expect(history.referenceContext[0]?.comparison_conclusions).toContainEqual(expect.objectContaining({
+      ref:"raw.OTHER", supporting_for:["raw.YOY"],
+    }));
+    const prior = getPriorComparisonConclusions(req);
+    const pick = (refs: string[]) => {
+      const chosen = selectAttributionConclusions(prior, refs, "selected");
+      return Array.isArray(chosen) ? chosen.map(item => item.ref) : undefined;
+    };
+    expect(pick(["raw.YOY", "raw.OTHER"])).toEqual(["raw.YOY"]);
+    expect(pick(["raw.OTHER"])).toEqual(["raw.OTHER"]);
+    expect(pick(["raw.MOM", "raw.OTHER"])).toEqual(expect.arrayContaining(["raw.MOM", "raw.OTHER"]));
+  });
+  it("权限撤销或报告未引用当前查询时不提供结论", async () => {
+    const rejected = request(false);
+    const messages = [...answered(), user("为什么？")];
+    await prepareInquiryHistory(rejected, messages);
+    expect(getPriorComparisonConclusions(rejected)).toEqual([]);
+    const allowed = request();
+    const wrongRun = messages.map(m => m.role === "toolResult" && m.toolName === "analysis_answer"
+      ? {...m, details: {...(m.details as object), run_refs: ["analysis:other"]}} : m);
+    await prepareInquiryHistory(allowed, wrongRun);
+    expect(getPriorComparisonConclusions(allowed)).toEqual([]);
   });
 });
