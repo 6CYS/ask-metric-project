@@ -3,6 +3,7 @@
 import pytest
 from test_analysis_report_claims import evidence, report
 
+from ask_metric.application.verified_findings import attach_analysis_findings
 from ask_metric.core.errors import ApplicationError
 
 
@@ -588,12 +589,67 @@ def test_withdrawing_one_fact_keeps_direction_selection_for_the_remaining_fact()
     assert "较上月减少" in answer and "31元" not in answer and "91元" not in answer
 
 
-def test_unknown_ratio_encoding_does_not_authorize_a_direction():
+@pytest.mark.parametrize("raw_policy", [True, False])
+def test_unscaled_official_difference_supports_direction_without_percentage_points(raw_policy):
+    source = evidence("-0.0994000000")
+    metric = next(item for item in source["metric_descriptors"] if item["code"] == "total_mom")
+    metric.update(name="拨备覆盖比率较同期", value_basis="较同期", quantity_kind="ratio",
+                  unit=None if raw_policy else "%")
+    atom = next(item for item in source["evidence_items"] if item["ref"] == "total_mom")
+    atom.update(metric_name=metric["name"], display=atom["value"])
+    if raw_policy:
+        atom["value_policy"] = metric["value_policy"] = "source_raw_v1"
+    source["evidence_items"] = [item for item in source["evidence_items"] if item["type"] == "fact"]
+    attach_analysis_findings(source)
+    finding = next(f for f in source["verified_findings"]["items"]
+                   if atom["ref"] in f["evidence_refs"])
+    source["execution_mode"] = "inquiry"
+    for ref in ("{{total_mom|direction}}", "{{" + finding["ref"] + "}}"):
+        draft = "扩张导致拨备变化" + ref + "。"
+        result = report(draft, source=source)
+        summary = result["report"]["summary"]
+        assert "拨备覆盖比率较同期减少" in summary
+        assert "导致" not in summary and "百分点" not in summary
+        assert "暂不用于分析" not in " ".join(result["gaps"])
+        preview = report(draft, source=source, preview=True)["preview_text"]
+        assert "拨备覆盖比率较同期减少" in preview and summary.startswith(preview)
+    table = "| 指标 | 同比 |\n|---|---|\n| 拨备覆盖比率 | 9.94个百分点{{total_mom|cite}} |"
+    with pytest.raises(ApplicationError):
+        report(table, source=source)
+
+
+@pytest.mark.parametrize("literal", ["-3.1%", "-3.1个百分点", "3.2个百分点"])
+def test_unscaled_difference_accepts_direction_and_checks_separately_stated_magnitude(literal):
+    source = evidence("-0.031", "0.031")
+    source["execution_mode"] = "inquiry"
+    unscaled = next(m for m in source["metric_descriptors"] if m["code"] == "total_mom")
+    unscaled.update(name="拨备覆盖比率较同期", quantity_kind="ratio", value_basis="较同期",
+                    unit="%", value_encoding=None)
+    known = next(m for m in source["metric_descriptors"] if m["code"] == "personal_mom")
+    known.update(name="不良贷款比率较同期", unit="%", value_basis="较同期", value_encoding="ratio",
+                 analysis_hint={"comparison_role": "difference", "comparison": "yoy"})
+    facts = {atom["ref"]: atom for atom in source["evidence_items"] if atom["type"] == "fact"}
+    facts["total_mom"].update(metric_name=unscaled["name"], unit="%", display="-0.031")
+    facts["personal_mom"].update(metric_name=known["name"], unit="%", display="3.1个百分点")
+    options = dict(source=source, explicit_comparison_values=True, presentation={"document_kind": "report"},
+                   value_formats=[{"ref": "total_mom", "kind": "ratio"}])
+    draft = "# 贷款质量报告\n\n拨备覆盖比率较同期{{total_mom|direction}}。"
+    assert "拨备覆盖比率较同期减少" in report(draft, **options)["report"]["summary"]
+    with pytest.raises(ApplicationError) as error:
+        report(draft + "\n\n较同期变动值约" + literal + "。", **options)
+    assert error.value.code == "ANALYSIS_REPORT_NUMBER"
+    supported = draft + "不良贷款比率较同期增加3.1个百分点{{personal_mom|cite}}。"
+    result = report(supported, **options)["report"]["summary"]
+    assert "拨备覆盖比率较同期减少" in result and "3.1个百分点" in result
+
+
+@pytest.mark.parametrize("role", ["rate", None])
+def test_unknown_ratio_encoding_without_a_formal_difference_rejects_direction(role):
     source = evidence("-0.031")
     atom = next(a for a in source["evidence_items"] if a["ref"] == "total_mom")
     metric = next(m for m in source["metric_descriptors"] if m["code"] == "total_mom")
     metric.update(quantity_kind="ratio", value_policy="source_raw_v1", source_value_encoding=None,
-                  analysis_hint={"comparison_role": "rate", "comparison": "yoy"})
+                  analysis_hint={"comparison_role": role, "comparison": "yoy"})
     atom.update(value_policy="source_raw_v1")
     with pytest.raises(ApplicationError) as error:
         report("同比{{total_mom|direction}}。", source=source)

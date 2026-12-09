@@ -23,6 +23,7 @@ interface EvidenceTable extends Row {
 interface UnavailableMetric extends Row {
   metric_code: string; reason: string; org_codes: string[]; row_count: number;
   data_status: "present" | "missing"; data_notice: string;
+  direction_refs?: Array<{ref: string; org_code: string}>;
 }
 
 export interface InquiryMetadataBlocker {
@@ -133,6 +134,7 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
   codes.forEach((code, index) => {if (names[index]) organizations[code] = names[index];});
   const tables = new Map<string, EvidenceTable>(), missing = new Map<string, UnavailableMetric>();
   const calculations: Row[] = [];
+  const unknownRawScale = new Set<string>(), directionOnly = new Set<string>();
   for (const atom of numericAtoms) {
     const {metric, unit, encoding} = metadata(atom), org = text(atom.org_code), ref = text(atom.ref);
     if (org && text(atom.org_name)) organizations[org] = text(atom.org_name);
@@ -145,6 +147,16 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
     const formalChange = period
       ? ["mom", "yoy", "ytd"].includes(period) && ["difference", "rate"].includes(text(role))
       : ["较上月", "较同期", "较年初"].includes(text(metric.value_basis));
+    const reason = unavailable.get(ref);
+    const raw = (atom.value_policy ?? metric.value_policy) === "source_raw_v1";
+    const unknownScale = raw && !["ratio", "percent"].includes(text(metric.source_value_encoding))
+      && !metric.source_amount_base_code;
+    if (unknownScale) unknownRawScale.add(ref);
+    // 正式差额的符号与百分比倍率无关；当期原值、增幅及缺失值不能证明同一方向。
+    const difference = formalChange && (period ? role === "difference" : !text(metric.name).endsWith("增幅"));
+    if (atom.type === "fact" && difference && decimal.test(text(atom.value)) && text(atom.display)
+      && (unknownScale || reason === "unknown_percentage_encoding")) directionOnly.add(ref);
+    const usage = directionOnly.has(ref) ? "direction_only" : formalChange && !unknownScale && !reason ? "change_or_value" : "value_only";
     const unconfirmedCatalogValue = !formalChange && metric.value_policy === "source_raw_v1" &&
       metric.semantic_status === "catalog_only" && !metric.source_value_encoding && !metric.source_amount_base_code &&
       !metric.analysis_hint && !metric.value_basis && !unit;
@@ -155,18 +167,22 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
       ...(undocumentedPeriod ? {measurement_period: "unconfirmed"} : {}),
       ...pick(compactInquiryMetric(metric), ["source_metric_code", "base_name", "description", "explanation", "quantity_kind", "frequency",
         "semantic_source", "semantic_status", "limitations", "value_policy", "source_value_encoding"]),
+      ...(atom.value_policy ? {value_policy: atom.value_policy} : {}),
       ...(basis !== undefined ? {basis} : {}), ...(role !== undefined ? {comparison_role: role} : {}),
-      ...(atom.type === "fact" ? {reference_usage: formalChange ? "change_or_value" : "value_only"} : {}),
+      ...(atom.type === "fact" ? {reference_usage: usage} : {}),
+      ...(usage === "direction_only" ? {interpretation: "用 |direction 展示已核实的差额方向；单位或编码待确认，不能换算变动幅度。"}
+        : unknownScale && !unconfirmedCatalogValue ? {interpretation: "只可引用源值，不据此推断指标升降或换算幅度。"} : {}),
       ...(unconfirmedCatalogValue ? {interpretation: "正式比较身份与业务定义尚未确认；可展示该项数值，不能仅凭目录名称判断升降或风险水平。金额和已确认比例按服务端统一格式展示。"} : {}),
       ...(encoding !== undefined ? {value_encoding: encoding} : {})};
-    const key = JSON.stringify([metricCode, date, unit, basis, role]), reason = unavailable.get(ref);
+    const key = JSON.stringify([metricCode, date, unit, basis, role, usage]);
     if (reason) {
       // 数值是否存在与能否引用分开表达；元数据未确认不能被压缩成“没有数据”。
       const dataStatus = atom.value === null || atom.value === undefined || atom.value === "" ? "missing" : "present";
-      const id = `${key}:${reason}:${dataStatus}`, group = missing.get(id) ?? {...header, reason,
+      const id = `${key}:${reason}:${dataStatus}`, group: UnavailableMetric = missing.get(id) ?? {...header, reason,
         data_status: dataStatus, data_notice: dataStatus === "present"
           ? "本次已取得数值；当前不可用原因属于展示或计算限制，不代表没有数据。"
           : "本次未取得该项数值。", org_codes: [], row_count: 0};
+      if (directionOnly.has(ref)) (group.direction_refs ??= []).push({ref: aliases.get(ref) ?? ref, org_code: org});
       if (org && !group.org_codes.includes(org)) group.org_codes.push(org);
       group.row_count++; missing.set(id, group); continue;
     }
@@ -177,7 +193,12 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
       ...pick(atom, ["calculation", "formula", "method"]), input_refs: inputs(atom).map(input => aliases.get(input) ?? input)});
   }
   const byRef = new Map(atoms.map(atom => [text(atom.ref), atom])), rankingOrder = new Map<string, number>();
-  const findings = atoms.filter(atom => text(atom.judgment_kind) && !inputs(atom).some(ref => unavailable.has(ref)))
+  const findings = atoms.filter(atom => {
+    const kind = text(atom.judgment_kind);
+    const direction = kind === "comparison_direction" || kind === "baseline_divergence";
+    return kind && inputs(atom).every(ref => direction && directionOnly.has(ref)
+      || !unavailable.has(ref) && !(direction && unknownRawScale.has(ref)));
+  })
     .map(atom => {
       const refs = inputs(atom);
       const ranked = atom.judgment_kind === "ranking" ? refs.map(ref => byRef.get(ref)).filter(item => item?.type === "fact"

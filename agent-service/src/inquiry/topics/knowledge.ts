@@ -99,6 +99,7 @@ export function knowledgeTopicRegistry(
           rank_keys: ranks.length ? ranks : keys.slice(0, 4),
           ...(pairs?.length ? { compare_pairs: pairs } : {}),
           date_policy: core.length ? preset?.date_policy : "per_metric_latest",
+          ...(preset?.single_org_date_policy ? { single_org_date_policy: preset.single_org_date_policy } : {}),
         },
       ],
     }),

@@ -868,7 +868,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             return analysis_comparison(atom, metrics.get(atom.get("metric_code"), {}))
         return None
 
-    def known_direction(ref):
+    def magnitude_encoding_confirmed(ref):
         for parent in expanded_refs([ref]):
             atom = atoms[parent]
             metric = metrics.get(atom.get("metric_code"), {})
@@ -879,6 +879,15 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     and metric.get("source_value_encoding") not in {"ratio", "percent"}):
                 return False
         return True
+
+    def known_direction(ref):
+        comparison = comparison_fact(ref)
+        if comparison:
+            # 正式差额的符号不随百分数缩放而变；幅度仍须按来源编码核验。
+            return comparison[1] == "difference" or magnitude_encoding_confirmed(ref)
+        atom = atoms[ref]
+        return (atom.get("judgment_kind") in direction_kinds and bool(atom.get("input_refs"))
+                and all(known_direction(parent) for parent in atom["input_refs"]))
 
     def reference_displays(text):
         """区分数值、方向、已签发判断与仅作依据的引用，共用于正文、恢复和图表。"""
@@ -984,7 +993,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         atom = atoms[ref]
         metric = metrics.get(atom.get("metric_code"), {})
         shown = presentations.get(ref, {})
-        if not known_direction(ref):
+        if not magnitude_encoding_confirmed(ref):
             return False
         if atom.get("value_policy", metric.get("value_policy")) == "source_raw_v1":
             encoding = metric.get("source_value_encoding")
@@ -1017,7 +1026,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         displayed = [
             match[1] for match in re.finditer(r"\{\{([^{}|]+)(?:\|signed|\|change)?\}\}", text)
         ]
-        if unconfirmed_refs.intersection(displayed):
+        if any(atoms[ref].get("judgment_kind") not in direction_kinds or not known_direction(ref)
+               for ref in unconfirmed_refs.intersection(displayed)):
             raise ApplicationError(
                 "ANALYSIS_REPORT_NUMBER",
                 f"{location}引用了数值口径尚未确认的比率，请说明暂不用于分析，原始记录保留在明细中。",
@@ -1189,8 +1199,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     else display.removeprefix("第")
                 )
             if mode == "|direction":
-                if (atom["type"] != "fact" or atom.get("value") is None or match[1] in unconfirmed_refs
-                        or not comparison_fact(match[1]) or not known_direction(match[1])):
+                if not comparison_fact(match[1]) or not known_direction(match[1]):
                     reject_number("方向展示需要正式比较事实")
                 return comparison_direction(Decimal(str(atom["value"])))
             if mode == "|change":
@@ -1281,10 +1290,10 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     body_evidence: list[BodyEvidence] = []
     sections: list[RenderedReportSection]
     # 引用与依据链是硬边界，正常、恢复和部分交付都不得跳过。
-    validate_references(request.summary)
+    draft_refs = validate_references(request.summary)
     for section in request.sections:
-        validate_references(section.title)
-        validate_references(section.text, section.evidence_refs)
+        draft_refs.extend(validate_references(section.title))
+        draft_refs.extend(validate_references(section.text, section.evidence_refs))
     repaired: NarrativeCoverage | None = None
     omitted_tables: list[ApplicationError] = []
     table_notice = "这张表未能核对数据来源，已核验的结果见数据明细。"
@@ -1608,7 +1617,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         for atom in selected:
             ref = atom["ref"]
             metric = metrics[atom["metric_code"]]
-            period = comparison_fact(ref) if known_direction(ref) else None
+            period = comparison_fact(ref) if magnitude_encoding_confirmed(ref) else None
             label = comparison_label(metric) + PERIODS[period[0]] if period else metric["name"]
             suffix = "|change" if period and period[1] == "difference" else "|signed"
             if suffix == "|signed":
@@ -1657,12 +1666,38 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 "ANALYSIS_REPORT_SUMMARY", "请根据目标与事实提交核心判断。", status_code=422
             )
         failures = []
+        unscaled_draft_refs = [
+            ref for ref in sorted(expanded_refs(draft_refs))
+            if (comparison := comparison_fact(ref)) and comparison[1] == "difference"
+            and not magnitude_encoding_confirmed(ref)
+        ]
 
         def validate_render(
             text, references=None, location="主要判断", used_refs=None, *,
             recover_table=False, change_target=None,
         ):
             try:
+                if unscaled_draft_refs:
+                    # 数字须由本段引用的已知展示值支持，不能借用其他段落的方向判断赋予它单位。
+                    for match in re.finditer(QUANTITY_PATTERN, text):
+                        literal = match[0]
+                        quantity = parse_quantity(literal)
+                        if not quantity or quantity.unit not in {"%", "个百分点"}:
+                            continue
+                        if any(
+                            atoms[ref]["type"] in {"fact", "calculation"} and magnitude_encoding_confirmed(ref)
+                            and matches_fact_quantity(literal, atoms[ref], presentations.get(ref) or atoms[ref])
+                            for ref in [*prose_refs(text), *(references or [])]
+                        ):
+                            continue
+                        pending = "、".join(f"{metrics[atoms[ref]['metric_code']]['name']}（原值{atoms[ref]['value']}）"
+                                          for ref in unscaled_draft_refs)
+                        raise ApplicationError(
+                            "ANALYSIS_REPORT_NUMBER",
+                            f"{location}的{literal}缺少可核对的来源。以下指标的比例口径待确认：{pending}。"
+                            "请引用已核实的百分数或百分点来源；未定倍率差额可以用|direction说明方向，或用|signed展示原值。",
+                            status_code=422,
+                        )
                 return render(text, references, location, used_refs, change_target=change_target)
             except ApplicationError as error:
                 if recover_table and error.details == {"reason": "unbound_table"}:
@@ -1840,6 +1875,11 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     rows = report_rows(filter_views if filter_views is not None else sources,
                        presentations, rankings_by_fact)
     metric_names = {code: item.name for code, item in semantics.items.items()}
+    unscaled_differences = {
+        atom["metric_code"] for ref, atom in atoms.items()
+        if atom.get("metric_code") in unconfirmed_codes
+        and (comparison := comparison_fact(ref)) and comparison[1] == "difference"
+    }
     gaps = list(
         dict.fromkeys(
             cleaned
@@ -1854,7 +1894,9 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     if item["status"] == "pending"
                 ),
                 *(
-                    f"{metrics[code]['name']}的数值口径尚待确认，暂不用于分析。"
+                    f"{metrics[code]['name']}的比例编码尚待确认，暂不展示变动幅度。"
+                    if code in unscaled_differences
+                    else f"{metrics[code]['name']}的数值口径尚待确认，暂不用于分析。"
                     for code in sorted(unconfirmed_codes)
                 ),
             ]

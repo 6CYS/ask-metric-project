@@ -49,6 +49,7 @@ const schema = Type.Object({
         Type.Literal("per_metric_latest"),
         Type.Literal("common_core_snapshot"),
       ]),
+      single_org_date_policy: Type.Optional(Type.Literal("per_metric_latest")),
     }),
     { minItems: 1, maxItems: 100 },
   ),

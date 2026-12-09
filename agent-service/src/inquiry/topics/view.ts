@@ -122,7 +122,11 @@ export function topicEvidenceView(
     }
   const projectedTables = tables
     .map((table): Row & { rows: string[][] } => {
-      const change = metrics.get(string(table.metric_code))?.change !== "value";
+      const preset = metrics.get(string(table.metric_code));
+      const change = table.reference_usage === "direction_only" || table.reference_usage === "change_or_value"
+        || (preset && preset.change !== "value" && !table.basis && !table.comparison_role
+          && table.value_policy !== "source_raw_v1" && ["元", "万元", "亿元"].includes(preset.unit)
+          && ["元", "万元", "亿元"].includes(string(table.unit)));
       return {
         ...table,
         columns: change ? [...strings(table.columns), "change_direction"] : table.columns,
@@ -157,13 +161,18 @@ export function topicEvidenceView(
         facts = periods.get(date) ?? {};
       for (const row of table.rows.filter((row) => row[1] === code)) {
         const direction = row[3];
+        const basis = string(table.basis);
+        const period = ({mom: "较上月", yoy: "较同期", ytd: "较年初"} as Record<string, string>)[basis]
+          ?? (["较上月", "较同期", "较年初"].includes(basis) ? basis : metric.change === "mom_amount" ? "较上月" : "较同期");
         facts[metric.key] = {
           ref: row[0],
           value: row[2],
           ...(direction
             ? {
                 direction,
-                expression: `${metric.change === "mom_amount" ? "较上月" : "较同期"}变化为{{${row[0]}}}（${direction}）`,
+                expression: table.reference_usage === "direction_only" ? `${period}{{${row[0]}|direction}}`
+                  : table.reference_usage === "change_or_value" ? `${period}{{${row[0]}|change}}`
+                  : `${period}变化为{{${row[0]}}}（${direction}）`,
               }
             : {}),
         };
@@ -250,6 +259,8 @@ export function topicEvidenceView(
           name: table.metric_name,
           unit: table.unit,
           basis: table.basis,
+          reference_usage: table.reference_usage,
+          ...(table.interpretation ? {interpretation: table.interpretation} : {}),
           value_encoding: table.value_encoding,
           value_policy: table.value_policy,
           source_value_encoding: table.source_value_encoding,
@@ -262,9 +273,9 @@ export function topicEvidenceView(
       available: comparisons.length,
       displayed: Math.min(48, comparisons.length),
     },
-    findings: findings.map((finding) =>
+    findings: large ? findings.map((finding) =>
       Object.fromEntries(Object.entries(finding).filter(([key]) => key !== "display")),
-    ),
+    ) : findings,
     organizations: Object.fromEntries(
       Object.entries(record(view.organizations)).filter(([code]) => focus.has(code)),
     ),
@@ -286,6 +297,6 @@ export function topicEvidenceView(
     distribution,
     global_patterns: globalPatterns,
     interpretation:
-      "change_direction是程序用原始十进制值确认的方向，解释须沿用该方向。变化额引用保留正负号，宜写‘同比变化为{{ref}}’，不要写成‘增加负数’或‘减少负数’。同比/环比金额不是增幅或下降比例，本主题按金额变化排序。当前值与变化额属于不同正式指标，不可交给analysis_calculate反推同比增速；本题无需增速也可回答，不为表达重算、反复尝试或重复取数。不同日期不得合并归因，规模小不等于经营差；收入、费用或减值的并列变化只能作为解释线索，不能称已证明的唯一或主要原因。",
+      "change_direction是程序用原始十进制值确认的方向，解释须沿用该方向。direction_only 只用 |direction 表示升降，change_or_value 可用 |change 表示方向和幅度。同比/环比金额不是增幅或下降比例，本主题按金额变化排序。当前值与变化额属于不同正式指标，不可交给analysis_calculate反推同比增速；本题无需增速也可回答，不为表达重算、反复尝试或重复取数。不同日期不得合并归因，规模小不等于经营差；收入、费用或减值的并列变化只能作为解释线索，不能称已证明的唯一或主要原因。",
   };
 }

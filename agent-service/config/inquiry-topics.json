@@ -1,5 +1,5 @@
 {
-  "version": "1",
+  "version": "2",
   "status": "trial",
   "notice": "试行分析范围，尚非业务确认的评价标准；排名、变动方向及相关线索不等于已证明的根因。",
   "limits": {
@@ -317,6 +317,7 @@
       ],
       "core_keys": ["loan", "npl_balance"],
       "rank_keys": ["loan", "npl_balance"],
+      "single_org_date_policy": "per_metric_latest",
       "date_policy": "common_core_snapshot"
     },
     {

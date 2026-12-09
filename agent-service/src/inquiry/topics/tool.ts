@@ -133,6 +133,9 @@ export function createTopicQueryTool(
         description:
           "近期=latest；明确年月日、月份或季度原样填写时间短语（如‘今年三季度’），由服务端解析，不把季度改成季末某一天；固定期间未变用inherit；追问同一统计日填上轮已核验的实际日，继续取最新用latest。不得将明确日期替换为latest。",
       }),
+      selection: Type.Optional(Type.Literal("latest_common", {
+        description: "仅当用户明确要求所有所问机构和指标同日均有值时填写，date 保留最近的时间表达。省略时用方案的默认统计日。",
+      })),
       date_calendar: Type.Optional(inquiryDateCalendarSchema),
       attribution_request: attributionRequestSchema,
     },
@@ -158,6 +161,7 @@ export function createTopicQueryTool(
         scope_source?: string;
         date: string;
         date_calendar?: DateModelValue;
+        selection?: "latest_common";
         attribution_request?: string;
       };
       if (request.inquiryAdmission)
@@ -320,6 +324,17 @@ export function createTopicQueryTool(
             "补查沿用本方案，不替换章节或机构范围。",
         };
       };
+      let namedScope: FieldResolution | undefined;
+      let singleOrg = !allBanks && !inherited?.scope && orgNames.length === 1;
+      if (topic.single_org_date_policy && !input.selection && !inherited && input.scope === "named" && orgNames.length > 1) {
+        namedScope = await request.backend.resolveBusinessField("organization", orgNames, {signal: context.abortSignal});
+        const codes = record(namedScope.value).codes;
+        singleOrg = namedScope.status === "resolved" && Array.isArray(codes) && new Set(codes).size === 1;
+      }
+      const defaultDatePolicy = (singleOrg && topic.single_org_date_policy) || topic.date_policy;
+      const datePolicy = input.selection ?? defaultDatePolicy;
+      const useTargetCommon = input.selection === "latest_common" && !!request.inquiryTargetContext &&
+        (!current || current.time.date_selection === "latest_common");
       const key = createHash("sha256")
         .update(
           JSON.stringify({
@@ -333,6 +348,7 @@ export function createTopicQueryTool(
               ? { subject_codes: current.organizations.codes }
               : {}),
             date: input.date,
+            date_policy: datePolicy,
             ...(input.date_calendar ? { date_calendar: input.date_calendar } : {}),
             ...(input.date === "inherit" ? { inherited_time: baseline?.time } : {}),
             version: registry.version,
@@ -424,9 +440,31 @@ export function createTopicQueryTool(
         );
       catalogBindingView(request, { items: matched });
       let selectedDate: string | undefined;
-      if (input.date === "latest" && topic.date_policy === "common_core_snapshot") {
+      let latest = input.date === "latest" && !((topic.single_org_date_policy || input.selection) && input.date_calendar);
+      // 先保留原文的日历范围，再决定是否按无界最近一期查找共同日。
+      if (
+        (input.selection || topic.single_org_date_policy && datePolicy === "common_core_snapshot") &&
+        input.date !== "inherit" && !input.date_calendar &&
+        !/^\d{4}-\d{2}-\d{2}$/u.test(input.date)
+      ) {
+        const period = await request.backend.resolveBusinessField(
+          "date", [input.date], { signal: context.abortSignal }, undefined,
+          { business_date: businessDate(), source_question: request.originalMessage },
+        );
+        const value = record(period.value);
+        const calendar = record(period.metadata?.source_calendar);
+        latest = period.status === "resolved" &&
+          (value.preset === "latest" || value.date_selection === "latest_snapshot") &&
+          !records(calendar.ranges).length &&
+          !(Array.isArray(calendar.unresolved) && calendar.unresolved.length > 0);
+      }
+      if (input.selection && (!latest || request.timeOverride))
+        return declined("TOPIC_PERIOD_CONFLICT", "最近共同日需要无界的最近一期。请保留原题指定的统计期，再选择日期策略。", [], "topic_query");
+      if (input.selection && missing.length)
+        return declined("TOPIC_BINDING_UNAVAILABLE", "部分所需指标尚未绑定，无法核实全部指标的最近共同日。", missing);
+      if (latest && (datePolicy === "common_core_snapshot" || input.selection && !useTargetCommon)) {
         const resolved =
-          verifiedCohort ??
+          verifiedCohort ?? namedScope ??
           (allBanks
             ? await request.backend.resolveOrganizationScope(
                 {
@@ -459,15 +497,16 @@ export function createTopicQueryTool(
             "TOPIC_SCOPE_UNRESOLVED",
             "机构尚未唯一确定，请用原目录能力核对当前目标。",
           );
-        const core = topic.core_keys
-          .map((key) => registry.metrics[key]!.code)
-          .filter((code) => matched.some((item) => item.code === code));
+        const commonCodes = input.selection
+          ? matched.map(item => string(item.code))
+          : topic.core_keys.map(key => registry.metrics[key]!.code)
+              .filter(code => matched.some(item => item.code === code));
         try {
-          if (core.length)
+          if (commonCodes.length)
             selectedDate = await latestCommonDate(
               request,
               { codes: organizations.codes, names: organizations.names },
-              core,
+              commonCodes,
               registry.limits.availability_pages,
               context.abortSignal,
             );
@@ -485,7 +524,8 @@ export function createTopicQueryTool(
         if (!selectedDate)
           return declined(
             "TOPIC_NO_COMMON_PERIOD",
-            "当前核心指标没有覆盖所选全部机构的共同统计日，主题不能静默混合日期。默认能力可保留原目标并分日期定向查询。",
+            input.selection ? "所选机构和全部指标没有可确认的共同统计日。" :
+              "当前核心指标没有覆盖所选全部机构的共同统计日，主题不能静默混合日期。默认能力可保留原目标并分日期定向查询。",
           );
       }
       const selected = new Set(matched.map((item) => item.code));
@@ -500,9 +540,10 @@ export function createTopicQueryTool(
           }
         : {};
       const targetTime =
-        request.inquiryTargetContext?.time_contract !== undefined
+        request.inquiryTargetContext?.time_contract !== undefined || useTargetCommon
           ? date
             ? {
+                ...(useTargetCommon ? {selection: input.selection} : {}),
                 time: {
                   expression: date,
                   ...(input.date_calendar && !selectedDate
@@ -582,7 +623,7 @@ export function createTopicQueryTool(
         topic_id: topic.id,
         topic_name: topic.name,
         source: configuredRegistry ? "configured_registry" : "business_knowledge",
-        date_policy: topic.date_policy,
+        date_policy: datePolicy,
         version: registry.version,
         completed: true,
         requested_date: input.date,
@@ -593,6 +634,9 @@ export function createTopicQueryTool(
           ? "available_or_partial"
           : "no_data",
         no_retry_for_missing_data: true,
+        ...(input.selection && selectedDate ? {
+          date_notice: "该日期为全部指标共同有记录的最近统计日；若实际查询有缺项，无法确认最近的全部指标有效日。",
+        } : {}),
         ...reportPlan(details),
       };
       const body = topicEvidenceView(details, `e${offset + 1}`, topic, registry);

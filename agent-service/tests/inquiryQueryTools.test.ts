@@ -2063,6 +2063,125 @@ describe("普通追问的执行目标绑定", () => {
       });
     }).not.toThrow();
   });
+  it.each([
+    { scope: "named", orgs: ["甲行"], date: "latest", selection: "latest_snapshot" },
+    { scope: "named", orgs: ["甲行"], date: "近期", selection: "latest_snapshot" },
+    { scope: "named", orgs: ["甲行"], date: "2026-07-31", selection: "exact" },
+    { scope: "named", orgs: ["甲行", "乙行"], date: "latest", selection: "exact" },
+    { scope: "named", orgs: ["甲行", "乙行"], date: "近期", selection: "exact" },
+    { scope: "all_banks", orgs: [], date: "latest", selection: "exact" },
+    { scope: "named", orgs: ["甲行", "甲行全称"], date: "latest", selection: "latest_snapshot" },
+    { scope: "named", orgs: ["甲行"], date: "近期", selection: "latest_common", common: true },
+    { scope: "named", orgs: ["甲行"], date: "latest", selection: "exact", common: true, legacy: true },
+    { scope: "named", orgs: ["甲行"], date: "latest", selection: "exact", common: true, legacy: true, noCommonDay: true },
+    { scope: "named", orgs: ["甲行"], date: "2026-07-31", selection: "exact", common: true },
+  ])(
+    "贷款质量方案以实际机构范围选择统计日：$scope $orgs $date $selection",
+    async ({ scope, orgs, date, selection, common, legacy, noCommonDay }) => {
+      const f = fixture();
+      const registry = loadTopicRegistry();
+      const topic = registry.topics.find((item) => item.id === "loan_quality")!;
+      const items = topic.metric_keys
+        .map((key) => registry.metrics[key]!)
+        .map((item) => ({
+          ...item,
+          binding_ref: `signed:${item.code}`,
+        }));
+      Object.assign(f.backend, {
+        knowledgeAnalysisPlan: async () => ({
+          version: "a".repeat(64),
+          entry: {
+            id: topic.id,
+            title: topic.name,
+            text: topic.description,
+            enabled: true,
+            batch_query_enabled: true,
+            metric_codes: items.map((item) => item.code),
+          },
+        }),
+        analysisBindMetrics: async () => ({ items, missing_codes: [] }),
+      });
+      f.backend.dataAvailability.mockImplementation(async (spec) => ({
+        status: "succeeded",
+        request: spec,
+        mode: "dates",
+        metric_count: spec.metric_codes?.length ?? 0,
+        org_count: spec.org_codes.length,
+        org_names: [],
+        metric_names: [],
+        groups: [
+          {
+            date_count: 1,
+            earliest: "2026-08-27",
+            latest: "2026-08-27",
+            dates: noCommonDay ? [] : ["2026-08-27"],
+            has_more: false,
+          },
+        ],
+        page: 1,
+        page_size: 50,
+        has_more: false,
+        notice: "",
+      }));
+      f.backend.resolveBusinessField.mockImplementation(async (entity, values) => {
+        if (entity === "organization") {
+          const codes = [...new Set(values.map(name => name === "甲行全称" ? "甲行" : name))];
+          return { status: "resolved", value: { codes, names: codes } };
+        }
+        const value = values[0];
+        return {
+          status: "resolved",
+          value:
+            value === "近期" || value === "latest"
+              ? { preset: "latest" }
+              : { start: value, end: value },
+        };
+      });
+      f.backend.analysisExecute.mockResolvedValue(
+        evidence({ metric_descriptors: items, evidence_items: [] }),
+      );
+      f.request.inquiryTopics = registry;
+      if (!legacy) f.request.inquiryTargetContext = {version: 1, time_contract: 3};
+      f.request.originalMessage = `${orgs.join("和") || "各家银行"}${date === "latest" ? "近期" : date}贷款质量`;
+      const queryTool = createInquiryQueryTools().find((tool) => tool.name === "metric_query")!;
+      const result = (await runTool(
+        createTopicQueryTool(queryTool),
+        {
+          topic_id: topic.id,
+          scope,
+          org_names: orgs,
+          date,
+          ...(common ? {selection: "latest_common"} : {}),
+        },
+        f.request,
+      )) as InquiryToolTestResult;
+      if (noCommonDay || common && date === "2026-07-31") {
+        expect(result.details.code).toBe(noCommonDay ? "TOPIC_NO_COMMON_PERIOD" : "TOPIC_PERIOD_CONFLICT");
+        expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+        return;
+      }
+      const useCommonDate = scope === "all_banks" || orgs.includes("乙行") || legacy === true;
+      if (legacy && common) {
+        expect(f.backend.dataAvailability.mock.calls[0]?.[0]?.metric_codes).toEqual(items.map(item => item.code));
+        expect(result.details.topic_execution).toHaveProperty("date_notice", expect.stringContaining("全部指标"));
+      }
+      const exactDate = useCommonDate ? "2026-08-27" : date;
+      expect(result.details).toMatchObject({
+        kind: "analysis_evidence",
+        topic_execution: {
+          source: "business_knowledge",
+          date_policy: common ? "latest_common" : useCommonDate ? "common_core_snapshot" : "per_metric_latest",
+          selected_date: useCommonDate ? "2026-08-27" : null,
+        },
+      });
+      expect(f.backend.dataAvailability).toHaveBeenCalledTimes(useCommonDate ? 1 : 0);
+      expect(f.backend.analysisExecute).toHaveBeenCalledOnce();
+      expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({
+        date_selection: selection,
+        ...(selection === "exact" ? { start: exactDate, end: exactDate } : {}),
+      });
+    },
+  );
   it("新协议不能直接执行未声明的自由机构参数", async () => {
     const f = fixture();
     f.request.inquiryTargetContext = { version: 1 };
