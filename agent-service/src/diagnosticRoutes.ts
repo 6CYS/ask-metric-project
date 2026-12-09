@@ -4,6 +4,7 @@ import type { BackendUser } from "./backendClient.js";
 import type { HarnessHost, RequestAssociation } from "./harnessHost.js";
 import type { NativeSessionStore } from "./nativeSessions.js";
 import type { SqlRow } from "./sessionDatabase.js";
+import { diagnosticAssessment, diagnosticLabel, importantDiagnosticEvents } from "./diagnosticPresentation.js";
 import {
   DIAGNOSTIC_NAMESPACE,
   diagnosticAddress,
@@ -21,14 +22,14 @@ const includesText = (value: string | null | undefined, search: string) =>
   value?.toLowerCase().includes(search.toLowerCase()) === true;
 const statuses = ["all", "anomaly", "failed", "recovered", "normal"];
 function matchesStatus(record: InquiryDiagnostic, status: string) {
-  const failed = ["failed", "unknown"].includes(record.outcome);
+  const failed = ["failed", "unknown"].includes(record.outcome) || record.delivery_result?.status === "no_answer";
   return (
     status === "all" ||
     (status === "anomaly" && record.has_anomaly) ||
     (status === "failed" && failed) ||
     (status === "recovered" &&
       record.has_anomaly &&
-      !failed &&
+      !failed && record.delivery_status !== "partial" &&
       record.capture_status === "finalized") ||
     (status === "normal" && !record.has_anomaly)
   );
@@ -56,7 +57,7 @@ function readRecord(row: SqlRow, sessionId: string): InquiryDiagnostic | undefin
 function summarize(record: InquiryDiagnostic) {
   const { events, ...summary } = record;
   void events;
-  return summary;
+  return {...summary, assessment: diagnosticAssessment(record)};
 }
 
 export function diagnosticText(records: InquiryDiagnostic[]): string {
@@ -76,7 +77,7 @@ export function diagnosticText(records: InquiryDiagnostic[]): string {
       `执行节点：${record.node_id}`,
       `开始时间（UTC）：${time(record.started_at)}`,
       `结束时间（UTC）：${time(record.ended_at)}`,
-      `状态：${record.outcome} · ${record.capture_level} · ${record.capture_status}`,
+      `状态：${diagnosticLabel(record)} · 执行终态 ${record.outcome}`,
       `耗时：${record.duration_ms} ms · 模型调用 ${record.summary.model_calls} 次 · 重试 ${record.summary.retries} 次`,
       `总 Token：${display(record.summary.total_tokens)}（未知用量调用 ${record.summary.usage_unknown_calls} 次）`,
       `失败阶段：${display(record.failure_stage)}`,
@@ -84,12 +85,15 @@ export function diagnosticText(records: InquiryDiagnostic[]): string {
       `记录完整性：${record.truncated?"已截断":record.capture_status==="checkpoint"?"尚无最终记录":"已保存"} · 警告 ${record.capture_warnings.join("、")||"无"}`,
       "",
     );
-    const { events, summary, ...metadata } = record;
-    for (const [key, item] of Object.entries(metadata)) lines.push(`${key}: ${display(item)}`);
-    lines.push("", "模型与工具统计");
-    for (const [key, item] of Object.entries(summary)) lines.push(`${key}: ${display(item)}`);
-    lines.push("", "执行时间线（UTC）");
-    for (const event of events) {
+    const assessment = diagnosticAssessment(record);
+    lines.push("交付情况：" + assessment.delivery, "", "关键异常与证据");
+    for (const [index, issue] of assessment.issues.entries()) {
+      lines.push(`${index + 1}. ${issue.explanation} · ${issue.code} · ${issue.count} 次`,
+        `   ${issue.evidence || "旧记录未采集进一步证据"}`,
+        `   event=${issue.event_id} tool_call=${issue.tool_call_id ?? "未知"} model_call=${issue.model_call_id ?? "未知"}`);
+    }
+    lines.push("", assessment.limitation, "", "关键执行过程（UTC）");
+    for (const event of importantDiagnosticEvents(record.events)) {
       lines.push(
         `${time(event.occurred_at)}  ${event.event_type}  ${event.outcome}`,
         `  node=${event.node_id} segment=${event.execution_segment_id} seq=${event.event_seq} event=${event.event_id}`,
@@ -97,6 +101,8 @@ export function diagnosticText(records: InquiryDiagnostic[]): string {
       for (const [key, item] of Object.entries(event.fields))
         lines.push(`  ${key}: ${display(item)}`);
     }
+    // 附录保留全部技术事件，摘要不取代原始证据。
+    lines.push("", "完整诊断附录（JSON，含全部原始事件）", JSON.stringify(record));
     lines.push("", "────────────────────────────────", "");
   }
   lines.push("诊断仅包含应用侧已观测事件；供应商内部执行情况需通过上游请求编号关联核查。");
@@ -293,7 +299,7 @@ export function createDiagnosticRoutes(host: HarnessHost, store: NativeSessionSt
     const { records, ...metadata } = session;
     // 原请求关联仍在但诊断缺失时，只返回请求 ID 和时间，避免跨账号暴露业务正文。
     const known = new Set(records.map((record) => record.request_id));
-    let missing: { request_id: string; started_at: number }[] = [];
+    let missing: { request_id: string; started_at: number }[];
     if (store.cluster) {
       const rows = await store.cluster.database.query(
         "SELECT address_key, data_json FROM agent_session_records WHERE session_id = ? AND kind = 'value' AND namespace_name = ? AND address_key LIKE 'request/%' ORDER BY seq DESC LIMIT 100",
@@ -337,7 +343,7 @@ export function createDiagnosticRoutes(host: HarnessHost, store: NativeSessionSt
       requestId = c.req.param("requestId");
     if (!validId(id) || !validId(requestId)) return c.json({ detail: "请求标识无效" }, 400);
     const record = await readRound(actor, id, requestId);
-    return record ? c.json(record) : c.json({ detail: "本轮无可用诊断记录" }, 404);
+    return record ? c.json({...record, assessment: diagnosticAssessment(record)}) : c.json({ detail: "本轮无可用诊断记录" }, 404);
   });
   app.get("/:id/export", async (c) => {
     const format = c.req.query("format") ?? "txt",
@@ -361,7 +367,8 @@ export function createDiagnosticRoutes(host: HarnessHost, store: NativeSessionSt
       return c.json({ detail: "部分或全部诊断记录不可用" }, 404);
     const body =
       format === "json"
-        ? JSON.stringify({ schema_version: 1, session_id: session.session_id, records }, null, 2)
+        ? JSON.stringify({ schema_version: 1, session_id: session.session_id,
+            records: records.map(record => ({...record, assessment: diagnosticAssessment(record)})) }, null, 2)
         : diagnosticText(records);
     if (Buffer.byteLength(body) > MAX_EXPORT_BYTES)
       return c.json({ detail: "导出超过 10 MiB，请缩小范围" }, 400);

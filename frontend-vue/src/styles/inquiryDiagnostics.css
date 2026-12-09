@@ -261,6 +261,33 @@
   border-top: 1px solid var(--am-line);
   padding-top: 10px;
 }
+.diagnostic-issues {
+  display: grid;
+  gap: 10px;
+  margin: 16px 0;
+}
+.diagnostic-issues article {
+  border: 1px solid var(--am-line);
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+.diagnostic-issues article p {
+  margin: 7px 0;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.diagnostic-issues article div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.diagnostic-issues code {
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  color: var(--am-sub);
+}
 .diagnostic-empty {
   padding: 32px 12px !important;
   text-align: center;

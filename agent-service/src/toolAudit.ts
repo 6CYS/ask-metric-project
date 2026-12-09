@@ -1,7 +1,56 @@
 import { createHash } from "node:crypto";
 import type { AgentHarnessTool } from "@earendil-works/pi-agent-core";
 import type { AskMetricRequestContext } from "./requestContext.js";
-import {errorFields, type DiagnosticFields} from "./inquiryDiagnostics.js";
+import {errorFields, technicalCode, type DiagnosticFields} from "./inquiryDiagnostics.js";
+import {businessEvidences} from "./answerEvidence.js";
+
+const object = (input: unknown): Record<string, unknown> =>
+  input && typeof input === "object" && !Array.isArray(input) ? input as Record<string, unknown> : {};
+
+/** 逐任务记录失败，HTTP 200 和外层 succeeded 都不能掩盖内部查询失败。 */
+export function recordToolResult(request: AskMetricRequestContext, tool: string, toolCallId: string, details: unknown) {
+  const root = object(details);
+  let rows = 0, failed = 0, unfinished = 0;
+  const tasks = new Set<string>();
+  for (const evidence of businessEvidences(details)) {
+    const source = object(evidence);
+    rows += typeof source.row_count === "number" ? source.row_count : 0;
+    unfinished += Array.isArray(source.inquiry_issues) ? source.inquiry_issues.length : 0;
+    for (const item of Array.isArray(source.tasks) ? source.tasks : []) {
+      const task = object(item), id = task.task_id;
+      if (typeof id !== "string" || tasks.has(id)) continue;
+      tasks.add(id);
+      if (task.status !== "failed" && task.status !== "unsupported") continue;
+      failed++;
+      const debug = object(task.diagnostic), query = object(task.request), time = object(query.time);
+      const fields: DiagnosticFields = {tool, tool_call_id: toolCallId, task_id: id,
+        error_code: technicalCode(task.error_code), reason_code: technicalCode(debug.reason_code),
+        failure_stage: typeof debug.stage === "string" ? debug.stage : "query",
+        error_reference: typeof debug.error_reference === "string" ? debug.error_reference : null,
+        selection: typeof query.selection === "string" ? query.selection : null,
+        date_preset: typeof time.preset === "string" ? time.preset : null,
+        metric_count: Array.isArray(query.metric_codes) ? query.metric_codes.length : 0,
+        org_count: Array.isArray(query.org_codes) ? query.org_codes.length : 0};
+      for (const key of ["actual_days", "max_days", "retryable"])
+        if (typeof debug[key] === "number" || typeof debug[key] === "boolean") fields[key] = debug[key];
+      if (typeof debug.frames === "string" && /^[A-Za-z0-9_.: |/-]+$/u.test(debug.frames)) fields.frames = debug.frames;
+      request.diagnostics?.record("query.task.failed", fields, "failed", true);
+    }
+  }
+  const runtimeDelivery = root.kind === "runtime_delivery" && root.version === 1 && root.status === "delivered"
+    && ["result", "explanation", "incomplete"].includes(String(root.outcome));
+  const delivery = runtimeDelivery || ["business_report", "business_overview"].includes(String(root.kind)) && root.status === "succeeded";
+  if (delivery) {
+    const state = runtimeDelivery ? root.outcome === "incomplete" ? "no_answer" : "complete"
+      : rows === 0 && (failed > 0 || unfinished > 0) ? "no_answer"
+        : rows === 0 ? "no_data" : root.partial_analysis === true ? "partial" : "complete";
+    request.diagnostics?.record("delivery.result", {tool, tool_call_id: toolCallId, row_count: rows,
+      failed_queries: failed, unfinished_queries: unfinished, delivery_result: state,
+      error_code: technicalCode(root.error_code)},
+      ["partial", "no_answer"].includes(state) ? "warning" : "success");
+  }
+  return {rows, failed, unfinished};
+}
 
 /** 日志只保留控制字段、数量和指纹；完整参数仍由受归属保护的 pi 原生记录保存。 */
 export function summarizeToolArguments(args: unknown): Record<string, unknown> {
@@ -49,6 +98,7 @@ export function withToolExecutionAudit(tool: AgentHarnessTool<AskMetricRequestCo
     let diagnostic: {result_status?: string; error_code?: string; refs?: DiagnosticFields} = {};
     try {
       const result = await tool.execute(...args);
+      const counts = recordToolResult(args[3], tool.name, args[0], result.details);
       const details = result.details as {status?: unknown; code?: unknown; error_code?: unknown; partial_analysis?: unknown} | undefined;
       const status = details?.status, code = details?.error_code ?? details?.code;
       const refs: DiagnosticFields = {};
@@ -56,7 +106,7 @@ export function withToolExecutionAudit(tool: AgentHarnessTool<AskMetricRequestCo
         const item = (details as Record<string,unknown>)[name];
         if (typeof item === "string" && /^[A-Za-z0-9_:.-]{1,160}$/u.test(item)) refs[name]=item;
       }
-      if(details?.partial_analysis===true) args[3].diagnostics?.record("delivery.partial",{tool_call_id:args[0],tool:tool.name,...refs},"warning");
+      Object.assign(refs, {row_count: counts.rows, failed_queries: counts.failed, unfinished_queries: counts.unfinished});
       // 删除会话后仍能区分执行错误与参数拒绝；不保留正文、业务条件或异常消息。
       diagnostic = {
         ...(typeof status === "string" && ["succeeded", "partial", "failed", "error", "ARGUMENT_ERROR"].includes(status)

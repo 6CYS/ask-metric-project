@@ -25,6 +25,27 @@ export interface DiagnosticRound {
   error_code: string | null
   outcome_error_code?: string | null
   delivery_status?: "partial" | "settled" | "pending"
+  delivery_result?: {
+    status: "complete" | "partial" | "no_answer" | "no_data"
+    row_count: number
+    failed_queries: number
+    unfinished_queries: number
+  }
+  assessment?: {
+    label: string
+    delivery: string
+    limitation: string
+    issues: {
+      stage: string
+      code: string
+      explanation: string
+      evidence: string
+      event_id: string
+      count: number
+      tool_call_id: string | null
+      model_call_id: string | null
+    }[]
+  }
   truncated: boolean
   dropped_event_count: number
   captured_event_count: number

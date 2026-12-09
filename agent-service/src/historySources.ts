@@ -28,7 +28,7 @@ export function emptyAnalysisFailure(value: unknown): boolean {
     const source = object(value);
     return source?.status === "failed" && typeof source.task_id === "string" && !!source.task_id
       && absent(source.result_id) && !source.truncated
-      && Object.keys(source).every(key => ["task_id", "status", "request", "error_code", "truncated", "result_id"].includes(key));
+      && Object.keys(source).every(key => ["task_id", "status", "request", "error_code", "truncated", "result_id", "diagnostic"].includes(key));
   }) && Array.isArray(node.evidence_items) && node.evidence_items.every(value => {
     const item = object(value);
     return item?.type === "gap" && Object.keys(item).every(key => ["ref", "type", "display"].includes(key));

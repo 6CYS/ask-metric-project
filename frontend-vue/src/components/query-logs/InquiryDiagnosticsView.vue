@@ -55,7 +55,7 @@ const roundSearch = ref(""),
   roundStatus = ref("all"),
   roundRange = ref("all"),
   tab = ref("timeline"),
-  eventFilter = ref("all")
+  eventFilter = ref("key")
 const format = ref<"txt" | "json">("txt")
 const cursor = ref(""),
   previousCursors = ref<string[]>([])
@@ -83,6 +83,7 @@ const formatOptions = [
   { value: "json" as const, label: "JSON" },
 ]
 const eventOptions = [
+  { value: "key", label: "关键过程" },
   { value: "all", label: "全部事件" },
   { value: "model", label: "模型" },
   { value: "tool", label: "工具" },
@@ -90,27 +91,28 @@ const eventOptions = [
   { value: "failure", label: "异常事件" },
 ]
 const failed = (round: DiagnosticRound) => ["failed", "unknown"].includes(round.outcome)
+  || round.delivery_result?.status === "no_answer"
 const label = (round: DiagnosticRound) =>
-  failed(round)
+  round.assessment?.label ?? (failed(round)
     ? "失败"
     : round.capture_status === "checkpoint"
       ? "执行未结束"
       : round.delivery_status === "partial"
-        ? "部分交付"
+        ? "交付情况待核实"
         : round.outcome === "aborted"
           ? "已取消"
           : round.has_anomaly
             ? "异常后完成"
             : ({ completed: "已完成", succeeded: "已完成", success: "已完成", declined: "已拒绝" }[
                 round.outcome
-              ] ?? round.outcome)
+              ] ?? round.outcome))
 const matches = (round: DiagnosticRound, filter: string) =>
   filter === "all" ||
   (filter === "anomaly" && round.has_anomaly) ||
   (filter === "failed" && failed(round)) ||
   (filter === "recovered" &&
     round.has_anomaly &&
-    !failed(round) &&
+    !failed(round) && round.delivery_status !== "partial" &&
     round.capture_status === "finalized") ||
   (filter === "normal" && !round.has_anomaly)
 const visibleItems = computed(() => list.value?.items ?? [])
@@ -149,11 +151,20 @@ const events = computed(
     detail.value?.events.filter(
       (event) =>
         eventFilter.value === "all" ||
+        (eventFilter.value === "key" && keyEventIds.value.has(event.event_id)) ||
         (eventFilter.value === "failure"
           ? ["failed", "warning"].includes(event.outcome)
           : event.event_type.startsWith(eventFilter.value + ".")),
     ) ?? [],
 )
+const keyEventIds = computed(() => {
+  const record = detail.value
+  const issues = new Set(record?.assessment?.issues.map(issue => issue.event_id) ?? [])
+  return new Set(record?.events.filter(event => issues.has(event.event_id) || [
+    "request.start", "request.resume", "tool.finished", "query.task.failed", "retry.start",
+    "delivery.result", "run.end",
+  ].includes(event.event_type)).map(event => event.event_id) ?? [])
+})
 const modelCalls = computed(
   () =>
     detail.value?.events
@@ -167,6 +178,8 @@ const modelCalls = computed(
 )
 const failureEvidence = computed(() => {
   const record = detail.value
+  const issue = record?.assessment?.issues[0]
+  if (issue) return [issue.explanation, issue.evidence].filter(Boolean).join("。")
   const failure = record?.events.find(
     (event) => event.event_type === "model.stream.end" && event.outcome === "failed",
   )
@@ -210,6 +223,47 @@ const fieldTitle: Record<string, string> = {
   duration_ms: "耗时 (ms)",
   status: "状态",
   model_call_id: "模型调用 ID",
+  actual_days: "实际日期跨度（天）",
+  max_days: "日期跨度上限（天）",
+  reason_code: "具体原因码",
+  error_type: "异常类型",
+  exception_type: "异常类型",
+  frames: "代码位置",
+  error_reference: "后端错误关联号",
+  task_id: "查询任务 ID",
+  tool_call_id: "工具调用 ID",
+  effective_events: "有效输出次数",
+  first_response_timeout_ms: "首次有效输出阈值（ms）",
+  stream_idle_timeout_ms: "输出停顿阈值（ms）",
+  timeout_source: "超时触发来源",
+  stop_reason: "结束原因",
+  http_status: "HTTP 状态",
+  selection: "取数策略",
+  date_preset: "日期策略",
+  row_count: "已生成数据条数",
+  failed_queries: "失败查询数",
+  unfinished_queries: "未完成项数",
+  delivery_result: "业务结果状态",
+  tool: "工具",
+  route: "后端接口",
+  method: "请求方法",
+  retryable: "是否可重试",
+  org_count: "机构数量",
+  metric_count: "指标数量",
+  max_retries: "重试上限",
+  connection_ready_ms: "连接就绪（ms）",
+  body_sent_ms: "请求体发送（ms）",
+  headers_sent_ms: "请求头发送（ms）",
+  fetch_ms: "HTTP 请求耗时（ms）",
+  connection_reused: "是否复用连接",
+  socket_idle_ms: "连接空闲时长（ms）",
+  usage_unknown_calls: "用量未知的模型调用数",
+  known_total_tokens: "已知 Token 合计",
+  usage_known_calls: "用量已知的模型调用数",
+  model_calls: "模型调用数",
+  tool_calls: "工具调用数",
+  retries: "重试次数",
+  compactions: "上下文压缩次数",
 }
 const eventTitle: Record<string, string> = {
   "request.start": "接纳请求",
@@ -230,6 +284,11 @@ const eventTitle: Record<string, string> = {
   "tool.blocked": "工具调用拦截",
   "tool.executed": "执行工具",
   "tool.finished": "工具执行结束",
+  "query.task.failed": "内部查询失败",
+  "delivery.result": "生成业务结果",
+  "context.ready": "上下文已就绪",
+  "harness.turn.start": "开始执行本轮步骤",
+  "harness.turn.end": "本轮步骤结束",
   "backend.response": "后端响应",
   "backend.failed": "后端调用失败",
   "retry.scheduled": "安排重试",
@@ -246,6 +305,16 @@ const display = (value: unknown) =>
       ? value
       : JSON.stringify(value)
 const original = (id: string) => originalRounds.value.find((round) => round.request_id === id)
+async function locateEvent(id: string) {
+  eventFilter.value = "all"
+  tab.value = "timeline"
+  await nextTick()
+  const node = document.getElementById("diagnostic-event-" + id) as HTMLDetailsElement | null
+  if (!node) return
+  node.open = true
+  node.scrollIntoView({ block: "center", behavior: "smooth" })
+  node.querySelector("summary")?.focus()
+}
 const message = (cause: unknown) => (cause instanceof Error ? cause.message : "运行诊断暂不可用")
 function go(id?: string, requestId?: string) {
   void router
@@ -321,7 +390,7 @@ async function loadRound() {
   roundAbort = controller
   detailBusy.value = true
   tab.value = "timeline"
-  eventFilter.value = "all"
+  eventFilter.value = "key"
   try {
     const record = await getDiagnosticRound(
       selectedId.value,
@@ -666,12 +735,24 @@ async function download(requests?: string[]) {
                     {{ detail.capture_level === "detailed" ? "详细记录" : "正常摘要" }}</strong
                   >
                   <p v-if="failureEvidence">{{ failureEvidence }}</p>
-                  <p v-if="detail.failure_stage">{{ detail.failure_stage }}</p>
-                  <code v-if="detail.error_code">{{ detail.error_code }}</code>
+                  <p v-if="detail.assessment">{{ detail.assessment.delivery }}</p>
+                  <p v-if="original(selectedRequest)?.access_restricted">
+                    历史结果当前不可访问，不能据此确认用户已看到回答。执行记录与结果访问状态分别保留。
+                  </p>
                   <p v-if="detail.truncated || detail.capture_warnings.length">
                     记录可能不完整 · {{ detail.dropped_event_count }} 条省略 ·
                     {{ detail.capture_warnings.join("、") }}
                   </p>
+                </div>
+                <div v-if="detail.assessment?.issues.length" class="diagnostic-issues">
+                  <article v-for="issue in detail.assessment.issues" :key="issue.event_id">
+                    <strong>{{ issue.explanation }}<span v-if="issue.count > 1"> · {{ issue.count }} 次</span></strong>
+                    <p v-if="issue.evidence">{{ issue.evidence }}</p>
+                    <div><code>{{ issue.code }}</code>
+                      <BaseButton variant="ghost" size="sm" @click="locateEvent(issue.event_id)">查看证据</BaseButton>
+                    </div>
+                  </article>
+                  <p class="am-description">{{ detail.assessment.limitation }}</p>
                 </div>
                 <div class="diagnostic-metrics">
                   <div>
@@ -698,7 +779,7 @@ async function download(requests?: string[]) {
                   >
                   <TabsContent value="timeline">
                     <div class="diagnostic-event-toolbar">
-                      <span>{{ events.length }} 个事件 · 按执行顺序</span
+                      <span>显示 {{ events.length }} / {{ detail.events.length }} 个事件 · 按执行顺序</span
                       ><BaseSelect
                         v-model="eventFilter"
                         :options="eventOptions"
@@ -715,18 +796,20 @@ async function download(requests?: string[]) {
                     <details
                       v-for="event in events"
                       :key="event.event_id"
+                      :id="'diagnostic-event-' + event.event_id"
                       class="diagnostic-event"
                       :class="event.outcome"
                     >
                       <summary>
                         <span
                           ><small>{{ eventTime(event.occurred_at) }} · {{ event.node_id }}</small
-                          ><strong>{{ eventTitle[event.event_type] ?? event.event_type }}</strong
+                          ><strong>{{ eventTitle[event.event_type] ?? (event.event_type.startsWith('harness.') ? 'Harness 执行事件' : event.event_type) }}</strong
                           ><small v-if="event.fields.error_code">{{
                             event.fields.error_code
                           }}</small></span
                         ><ChevronRight />
                       </summary>
+                      <small>{{ event.event_type }}</small>
                       <dl class="diagnostic-fields">
                         <template v-for="(value, key) in event.fields" :key="key"
                           ><dt>{{ fieldTitle[key] ?? key }}</dt>

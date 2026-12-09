@@ -61,6 +61,12 @@ export interface InquiryDiagnostic extends DiagnosticIdentity {
   error_code: string | null;
   outcome_error_code: string | null;
   delivery_status: "partial" | "settled" | "pending";
+  delivery_result?: {
+    status: "complete" | "partial" | "no_answer" | "no_data";
+    row_count: number;
+    failed_queries: number;
+    unfinished_queries: number;
+  };
   truncated: boolean;
   dropped_event_count: number;
   captured_event_count: number;
@@ -157,6 +163,8 @@ export class RoundDiagnostics {
   private code: string | null = null;
   private partial = false;
   private terminalCode: string | null = null;
+  private deliveryResult?: InquiryDiagnostic["delivery_result"];
+  private readonly failedTasks = new Set<string>();
   private checkpoint?: Promise<void>;
   private checkpointStarted = false;
   private closed = false;
@@ -186,6 +194,7 @@ export class RoundDiagnostics {
       this.stage = previous.failure_stage;
       this.code = previous.error_code;
       this.partial = previous.delivery_status === "partial";
+      this.deliveryResult = previous.delivery_result;
       this.modelCalls = previous.summary.model_calls;
       this.tools = previous.summary.tool_calls;
       this.retries = previous.summary.retries;
@@ -196,7 +205,11 @@ export class RoundDiagnostics {
       this.total = previous.summary.known_total_tokens ?? previous.summary.total_tokens ?? 0;
       this.usageCalls = previous.summary.usage_known_calls;
       this.dropped = previous.dropped_event_count;
-      for (const event of previous.events) this.storeEvent(event);
+      for (const event of previous.events) {
+        this.storeEvent(event);
+        if (event.event_type === "query.task.failed" && typeof event.fields.task_id === "string")
+          this.failedTasks.add(event.fields.task_id);
+      }
       this.captured = Math.max(previous.captured_event_count, this.captured);
       for (const warning of previous.capture_warnings) this.warnings.add(warning);
       this.warnings.add("RECOVERY_GAP_POSSIBLE");
@@ -253,10 +266,26 @@ export class RoundDiagnostics {
     critical = false,
   ) {
     if (this.closed) return;
+    if (eventType === "query.task.failed" && typeof fields.task_id === "string") {
+      if (this.failedTasks.has(fields.task_id)) return;
+      this.failedTasks.add(fields.task_id);
+    }
     if (eventType === "tool.executed" || eventType === "tool.schema_failed") this.tools++;
     if (eventType === "retry.start") this.retries++;
     if (eventType === "compaction.start") this.compactions++;
     if (eventType === "delivery.partial") this.partial = true;
+    if (eventType === "delivery.result") {
+      const state = fields.delivery_result;
+      if (["complete", "partial", "no_answer", "no_data"].includes(String(state))) {
+        this.deliveryResult = {
+          status: state as NonNullable<InquiryDiagnostic["delivery_result"]>["status"],
+          row_count: Number(fields.row_count ?? 0),
+          failed_queries: Number(fields.failed_queries ?? 0),
+          unfinished_queries: Number(fields.unfinished_queries ?? 0),
+        };
+        this.partial = state === "partial";
+      }
+    }
     if (outcome === "failed" || outcome === "warning") {
       this.anomaly = true;
       // 第一处实质异常保留为定位入口；其余失败仍保存于事件序列。
@@ -364,6 +393,7 @@ export class RoundDiagnostics {
       error_code: this.code,
       outcome_error_code: this.terminalCode,
       delivery_status: this.partial ? "partial" : status === "checkpoint" ? "pending" : "settled",
+      ...(this.deliveryResult ? {delivery_result: {...this.deliveryResult}} : {}),
       truncated: this.dropped > 0 || this.limit < DIAGNOSTIC_LIMITS.roundBytes,
       dropped_event_count: this.dropped,
       captured_event_count: this.captured,
@@ -408,13 +438,12 @@ export class RoundDiagnostics {
     this.closed = true;
     try {
       await this.checkpoint;
-      await this.persist(
-        this.snapshot(
+      const final = this.snapshot(
           outcome === "waiting" ? "checkpoint" : "finalized",
           outcome,
           outcome === "waiting" ? null : Date.now(),
-        ),
-      );
+        );
+      await this.persist(final);
     } catch {
       diagnosticWarning(this.identity.session_id, this.identity.request_id, "FINAL_WRITE_FAILED");
     } finally {

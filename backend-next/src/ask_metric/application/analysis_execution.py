@@ -657,7 +657,9 @@ class GeneralAnalysisService:
             "facts": facts,
             "tasks": [{"task_id": query.task_id, "status": query.status,
                        "request": spec.model_dump(mode="json"),
-                       "truncated": query.truncated, "error_code": query.error_code}],
+                       "truncated": query.truncated, "error_code": query.error_code,
+                       **({"diagnostic": query.debug["error"]}
+                          if not valid and isinstance(query.debug.get("error"), dict) else {})}],
             "conflicts": conflicts,
             "gaps": list(query.evidence.get("data_conflict_notices", []))
             if valid

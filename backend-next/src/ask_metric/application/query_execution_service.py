@@ -876,6 +876,20 @@ class QueryExecutionApplicationService:
             node="query_planning",
             retryable=not (forbidden or unsupported or invalid_plan or expected_error),
         )
+        if isinstance(exc, QueryPlanError) and not unsupported:
+            # 规划错误只传递稳定原因和边界数值，异常原文可能含输入或 SQL。
+            error_debug.update(
+                reason_code=exc.reason_code,
+                exception_type=type(exc).__name__,
+                **exc.diagnostic,
+            )
+            frames = []
+            trace = exc.__traceback__
+            while trace is not None:
+                filename = trace.tb_frame.f_code.co_filename.replace("\\", "/").rsplit("/", 1)[-1]
+                frames.append(f"{filename}:{trace.tb_lineno}")
+                trace = trace.tb_next
+            error_debug["frames"] = " | ".join(frames[-4:])
         public_message = (
             "无权查询所选机构。"
             if forbidden

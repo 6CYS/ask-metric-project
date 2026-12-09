@@ -211,9 +211,9 @@ export function projectLogRounds(
     const result = results.find((result) => result.operationId === operationId);
     const request = requests.find((request) => request.value.operationId === operationId);
     const receipt = receiptContext(visible);
-    const answers = visible.flatMap((message) =>
+    const answers = [...new Set(visible.flatMap((message) =>
       message.role === "assistant" && message.text.trim() ? [message.text] : [],
-    );
+    ))];
     const assistants = raw.filter(
       (entry) => entry.type === "message" && entry.message.role === "assistant",
     );

@@ -92,7 +92,11 @@ class QueryExecutionResult(BaseModel):
 
 
 class QueryPlanError(ValueError):
-    pass
+    def __init__(self, message: str, *, reason_code: str = "QUERY_PLAN_CONSTRAINT",
+                 diagnostic: dict[str, int | str] | None = None) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.diagnostic = diagnostic or {}
 
 
 class UnsupportedQueryError(QueryPlanError):
@@ -439,7 +443,11 @@ def _validate_time_range(dsl: LogicalDSL) -> None:
         raise QueryPlanError("Time range start cannot be after end")
     # 跨度硬上限与字段解析的 model_value 复核口径一致（约十年）。
     if start is not None and end is not None and (end - start).days > 3660:
-        raise QueryPlanError("Time range cannot span more than 3660 days")
+        raise QueryPlanError(
+            "Time range cannot span more than 3660 days",
+            reason_code="QUERY_DATE_RANGE_TOO_WIDE",
+            diagnostic={"actual_days": (end - start).days, "max_days": 3660},
+        )
 
 
 def _resolve_base_date(
