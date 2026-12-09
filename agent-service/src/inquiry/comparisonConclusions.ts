@@ -101,8 +101,8 @@ function conclusion(
   };
 }
 
-/** 只承接上次已交付正文引用的正式差额，机构权限已在历史压缩前复核。 */
-export function prepareComparisonConclusions(
+/** 用已交付正文的证据标明可回读的查询来源，并保留可供归因追问的正式差额。 */
+export function preparePreviousAnswerReferences(
   request: AskMetricRequestContext,
   messages: readonly AgentMessage[],
   answer: string,
@@ -123,6 +123,7 @@ export function prepareComparisonConclusions(
   const cited = new Set(rows(body).flatMap((p) => strings(p.evidence_refs)));
   const runRefs = new Set(strings(delivered?.run_refs));
   const visible = new Set(visibleSources.map((source) => source.run_ref));
+  const answerSources = new Set<string>();
   const byRef = new Map<string, ComparisonConclusion | undefined>();
   const parentRefs = new Set<string>();
   for (const source of receipts) {
@@ -138,13 +139,9 @@ export function prepareComparisonConclusions(
     const anchors = rows(source.inquiry_attribution_anchors);
     const orgs = new Set(strings(source.org_codes));
     for (const fact of rows(source.evidence_items)) {
-      if (
-        fact.type !== "fact" ||
-        typeof fact.ref !== "string" ||
-        !cited.has(fact.ref) ||
-        !orgs.has(String(fact.org_code))
-      )
-        continue;
+      if (typeof fact.ref !== "string" || !cited.has(fact.ref)) continue;
+      answerSources.add(runRef);
+      if (fact.type !== "fact" || !orgs.has(String(fact.org_code))) continue;
       const item = conclusion(fact, descriptors, runRef);
       if (item && anchors.some(a => a.metric_code === item.metric_code &&
         a.org_code === item.org_code && a.date === item.date)) parentRefs.add(item.ref);
@@ -174,7 +171,7 @@ export function prepareComparisonConclusions(
   }
   prior.set(request, selected);
   // 工具根据事实引用恢复签名，模型无需接收或传回签名。
-  return selected.map((item) => ({
+  const conclusions = selected.map((item) => ({
     ref: item.ref,
     run_ref: item.run_ref,
     metric_code: item.metric_code,
@@ -188,4 +185,8 @@ export function prepareComparisonConclusions(
     direction: item.direction,
     ...(item.supporting_for ? {supporting_for: item.supporting_for} : {}),
   }));
+  return {
+    ...(answerSources.size ? {answer_source_refs: [...answerSources]} : {}),
+    ...(conclusions.length ? {comparison_conclusions: conclusions} : {}),
+  };
 }

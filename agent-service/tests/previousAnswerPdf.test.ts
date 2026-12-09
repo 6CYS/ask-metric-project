@@ -41,8 +41,11 @@ describe("导出刚才的回答", () => {
   it("权限复核发现历史结果已变更时，屏蔽真实旧回执的下载", async () => {
     const source = receipt({kind: "business_report", status: "succeeded", public_answer: "历史比较结果。",
       answer_policy: "verified_report_v1", org_codes: ["A"], tasks: [{task_id: "t", result_id: "original"}]});
-    const request = testRequestContext({getTask: async () => ({task_id: "t", status: "SUCCEEDED",
-      result: {result_id: "changed"}})} as BackendClient, new MemoryCommandBridge());
+    const backend: Pick<BackendClient, "getTask"> = {
+      getTask: async (taskId) => ({task_id: taskId, conversation_id: "session-1", version: 1, status: "SUCCEEDED",
+        result: {result_id: "changed"}}),
+    };
+    const request = testRequestContext(backend as BackendClient, new MemoryCommandBridge());
     const checked = await safeWorkingHistory(request, [user("previous"), source, user("current")]);
     const result = await exportAnswer(checked);
     expect(result.details.export_action).toBeUndefined();

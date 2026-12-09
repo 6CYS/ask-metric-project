@@ -2,7 +2,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { businessEvidences } from "../answerEvidence.js";
 import type { AskMetricRequestContext } from "../requestContext.js";
 import { safeWorkingHistory } from "../semantic-task/contextMemory.js";
-import { prepareComparisonConclusions } from "./comparisonConclusions.js";
+import { preparePreviousAnswerReferences } from "./comparisonConclusions.js";
 import { sourceConditions } from "./sourceConditions.js";
 import { inquiryCatalogView } from "./view.js";
 
@@ -221,8 +221,8 @@ export async function prepareInquiryHistory(
   const history = checked.map(compactTurn);
   const previous = checked.at(-1) ?? [];
   const reference = history.at(-1)?.reference;
-  const conclusions = prepareComparisonConclusions(request, previous, historicalAnswer(previous), rows(reference?.sources));
-  if (reference && conclusions.length) reference.comparison_conclusions = conclusions;
+  const answerReferences = preparePreviousAnswerReferences(request, previous, historicalAnswer(previous), rows(reference?.sources));
+  if (reference) Object.assign(reference, answerReferences);
   return {
     authorizedMessages,
     messages: [...history.flatMap((turn) => turn.messages), ...active],

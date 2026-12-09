@@ -2579,7 +2579,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
     label: "读取已有查询结果",
     parameters: readParameters,
     description:
-      "读取当前会话分支中真实出现过的run_ref，重新核验权限并返回本轮e引用。只讨论或画已有结果时使用，无需重新查询；不能读取另一会话或猜测run_ref。本轮主题省略的明细可用focus指定机构编码和指标编码分页读取，已展示事实直接复用。",
+      "读取当前会话分支中真实出现过的run_ref，重新核验权限并返回本轮e引用。复述、作图或在原回答上追加分析时均可使用。补充回答可将回读事实与本轮新查询一同交付；不能读取另一会话或猜测run_ref。本轮主题省略的明细可用focus指定机构编码和指标编码分页读取，已展示事实直接复用。",
     execute: async (_id, input, _update, request, _invocation, context) => {
       const runRef = String(input.run_ref);
       const messages = (await request.turnMessages?.()) ?? [];

@@ -107,6 +107,24 @@ function request(allowed = true) {
 }
 
 describe("inquiry 历史问答投影", () => {
+  it("补充原回答时能定位正文实际引用的查询，排除仅查过的结果", async () => {
+    const unused = {...source, run_ref: "analysis:unused", evidence_items: [{...source.evidence_items[0], ref: "other.f1"}]};
+    const messages = [
+      user("存款余额是多少？"), assistant([]),
+      tool("metric_query", unused), tool("metric_query", source),
+      tool("analysis_answer", {
+        kind: "business_report", status: "succeeded", public_answer: "个人存款余额已查得。",
+        org_codes: source.org_codes, tasks: [],
+        run_refs: ["analysis:unused", "analysis:previous"],
+        report: {body_evidence: [{paragraph: 1, evidence_refs: ["raw.f2"]}]},
+      }),
+      user("把刚才的回答补充上同比。"),
+    ];
+    const history = await prepareInquiryHistory(request(), messages);
+    expect(history.referenceContext[0]?.sources).toHaveLength(2);
+    expect(history.referenceContext[0]?.answer_source_refs).toEqual(["analysis:previous"]);
+  });
+
   it.each(["coded", "legacy-distinct", "legacy-ambiguous"])(
     "同名机构和同名指标的比较基期不会混入另一项现期（%s）", async (mode) => {
       const recent = "2026-09-30", earlier = "2026-08-31";
