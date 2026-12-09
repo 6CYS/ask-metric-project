@@ -167,25 +167,7 @@ export function resolveResultVisualization(
     }
   }
 
-  if (
-    organizations.length === 1
-    && metrics.length >= 2
-    && metrics.length <= 10
-    && dates.length === 1
-  ) {
-    const points = pointsFromRows(rows, "metric_name", "metric_value")
-    if (points.length >= 2 && points.length === rows.length && metrics.length === points.length) {
-      return withPreference(buildDecision({
-        defaultView: chartRequested ? "vertical_bar" : "table",
-        allowedViews: ["vertical_bar", "table"],
-        categoryField: "metric_name",
-        valueField: "metric_value",
-        points,
-        reason: "同一机构同一日期的多个同单位指标",
-      }))
-    }
-  }
-
+  // 同日同单位的多个指标可能分别是余额和不同基期的增量。跨指标柱图使用回答中已核验的配图。
   return tableOnly("结果结构不属于当前可视化范围")
 }
 

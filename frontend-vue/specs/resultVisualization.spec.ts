@@ -50,6 +50,18 @@ describe("按真实结果选择图表", () => {
     expect(resolveResultVisualization(response(trend, "business_report")).defaultView).toBe("line")
   })
 
+  it.each(["同比环比如何呢", "请画柱状图"])("不同口径的单机构明细只提供表格：%s", async (question) => {
+    const mixed = ["各项存款余额当日数", "各项存款余额较上月", "各项存款余额较同期"].map((metric_name, index) => ({
+      ...rows[index]!, org_name: "甲行", metric_name, value_role: "分析时点",
+    }))
+    const input = response(mixed, "metric_query")
+    expect(resolveResultVisualization(input, question).allowedViews).toEqual(["table"])
+    const html = await renderToString(createSSRApp(ChatResultContent, { response: input, question }))
+    expect(html).not.toContain('aria-label="结果展示方式"')
+    expect(html).not.toContain('role="img"')
+    expect(html).toContain("数据明细")
+  })
+
   it("单值与两个数字不自动画图，显式请求两个机构柱图时可以展示", () => {
     expect(resolveResultVisualization(response(rows.slice(0, 1))).defaultView).toBe("table")
     expect(resolveResultVisualization(response(rows.slice(0, 2))).defaultView).toBe("table")
