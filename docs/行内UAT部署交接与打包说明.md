@@ -374,6 +374,8 @@ front.tgz/
 nginx -e "$HOME/ask-metric-pi/logs/nginx-error.log" -p "$HOME/ask-metric-pi/" -c "$HOME/ask-metric-pi/nginx.conf" -t
 ```
 
+业务知识和查询方案的 Excel 导入支持最大 4 MiB。已有实例升级时，先备份 `$HOME/ask-metric-pi/nginx.conf`，在现有 `location /api/` 内合入 [UAT 模板](../deploy/package/runtime/uat-nginx.conf) 的工作簿子路由，子路由的 `proxy_pass` 沿用现场 API 后端地址。上述检查通过后，将命令末尾的 `-t` 换成 `-s reload` 重载该实例。
+
 不能用系统默认 Nginx 配置/日志目录处理本实例。旁路解包并校验，保留旧 assets，切换后检查 8090；失败恢复原静态目录。不要混入默认连接本机后端的开发构建。
 
 ## 8. 发包前必须完成的验证

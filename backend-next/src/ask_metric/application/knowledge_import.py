@@ -77,6 +77,12 @@ def prepare_import(
     if kind not in {"knowledge", "plan"}:
         raise ApplicationError("BUSINESS_KNOWLEDGE_IMPORT_KIND", "条目类型无效。", status_code=422)
     is_plan = kind == "plan"
+    field_names = {
+        **_FIELD_NAMES,
+        "title": "方案名称" if is_plan else "标题",
+        "text": "适用场景与回答说明" if is_plan else "知识内容",
+        "query_policy": "取数与比较规则",
+    }
     positions = {item.id: index for index, item in enumerate(entries)}
     existing_titles = {item.title for item in entries if item.batch_query_enabled == is_plan}
 
@@ -138,22 +144,27 @@ def prepare_import(
             if item == existing:
                 result["action"] = "unchanged"
                 continue
+            changes = [
+                label for field, label in field_names.items()
+                if existing is not None and getattr(existing, field) != getattr(item, field)
+            ]
             if (
                 existing
                 and not row.overwrite_target
                 and not row.matches_baseline(existing)
             ):
+                difference = f"Excel 中的「{'」、「'.join(changes)}」与目标内容不同。"
+                overwrite = "如要采用 Excel 内容，请在本行「冲突处理」填写「覆盖目标」。"
                 if row.matches_baseline(item):
-                    result.update(action="unchanged", message="Excel 未改动此行，保留目标内容。")
+                    result.update(
+                        action="unchanged", message=f"{difference}本行保留目标内容。{overwrite}"
+                    )
                     continue
                 raise ValueError(
-                    "目标内容与导出时的基线不同或缺少基线。请重新导出后编辑；"
-                    "确认使用 Excel 内容时，在本行「冲突处理」填写「覆盖目标」。"
+                    f"{difference}无法根据导出摘要确认可覆盖。请重新导出目标条目后编辑。{overwrite}"
                 )
-            if not existing or item.title != existing.title:
-                ambiguous_title = titles[item.title] > 1 and (not entry_id or existing is not None)
-                if item.title in existing_titles or ambiguous_title:
-                    raise ValueError("同类型中已有同名条目，请核对编号和名称。")
+            if not entry_id and (item.title in existing_titles or titles[item.title] > 1):
+                raise ValueError("无编号新增条目与同类型条目重名，请核对编号和名称。")
             missing = sorted(set(item.metric_codes) & missing_codes)
             if missing:
                 raise ValueError(f"目标指标目录中没有这些编码：{'、'.join(missing)}。")
@@ -170,11 +181,6 @@ def prepare_import(
                 result["id"] = item.id
             planned.append(item.model_copy(update={"updated_at": now}))
             continue
-        changes = [
-            label
-            for key, label in _FIELD_NAMES.items()
-            if getattr(existing, key) != getattr(item, key)
-        ]
         planned[positions[entry_id]] = item.model_copy(update={"updated_at": now})
         result.update(action="update", changes=changes)
     return planned, results

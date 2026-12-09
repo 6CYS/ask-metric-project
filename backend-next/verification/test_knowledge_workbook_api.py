@@ -88,6 +88,15 @@ def test_cross_environment_plan_checks_codes_and_preserves_original(metric_catal
     assert plan["query_policy"]["core_metric_codes"] == ["ORG_A"]
     assert "report_layout" not in plan
 
+    revised = {**seed, "text": "先看余额，再说明变动", "role": "经营分析岗"}
+    retained = post([revised]).json()
+    assert retained["counts"] == {"create": 0, "update": 0, "unchanged": 1, "error": 0}
+    message = retained["rows"][0]["message"]
+    assert "适用场景与回答说明" in message and "适用角色" in message
+    assert "保留目标" in message and "覆盖目标" in message
+    assert "关联指标编码" not in message
+    assert client.get(plan_url).json()["entry"] == plan
+
 
 def test_legacy_template_guards_existing_edits(environment):  # noqa: F811
     client, _, _ = environment

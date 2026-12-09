@@ -87,7 +87,7 @@ def test_invalid_rows_block_entire_batch_including_other_valid_edits(store):
     rows = [
         ImportRow(2, {"id": "k1", "title": "改名有效", "text": "保留原文"}, overwrite_target=True),
         ImportRow(3, {"id": "", "title": "相同标题", "text": "重复"}),
-        ImportRow(4, {"id": "elsewhere", "title": "相同标题", "text": "编号不符"}),
+        ImportRow(4, {"id": "elsewhere", "title": "相同标题", "text": "同名的另一条知识"}),
         ImportRow(5, {"id": "p1", "title": "旧方案", "text": "类型错误"}),
         ImportRow(6, {"id": "dupe", "title": "A", "text": "重复编号"}),
         ImportRow(7, {"id": "dupe", "title": "B", "text": "重复编号"}),
@@ -97,8 +97,8 @@ def test_invalid_rows_block_entire_batch_including_other_valid_edits(store):
     ]
     before = store.read()
     preview = store.import_rows("knowledge", rows, missing_codes={"UNKNOWN"})
-    assert preview["counts"]["error"] == 8
-    assert preview["rows"][0]["action"] == "update"
+    assert preview["counts"] == {"create": 1, "update": 1, "unchanged": 0, "error": 7}
+    assert [row["action"] for row in preview["rows"][:3]] == ["update", "error", "create"]
     with pytest.raises(ApplicationError) as exc:
         store.import_rows("knowledge", rows, before["revision"], missing_codes={"UNKNOWN"})
     assert exc.value.status_code == 422
@@ -142,12 +142,16 @@ def test_offline_workbook_preserves_other_edits_and_requires_explicit_overwrite(
     rows = content(book)
     preview = store.import_rows("knowledge", rows)
     assert preview["counts"] == {"create": 0, "update": 1, "unchanged": 1, "error": 0}
+    retained = preview["rows"][1]
+    assert "知识内容" in retained["message"] and "保留目标" in retained["message"]
+    assert "适用角色" not in retained["message"]
     store.import_rows("knowledge", rows, preview["revision"])
     assert [item["text"] for item in store.read()["items"][:2]] == ["表内新口径", "线上新口径"]
     sheet["C3"] = "第二次离线更改"
     rows = content(book)
     proposal = store.import_rows("knowledge", rows)
     assert proposal["rows"][1]["action"] == "error"
+    assert "知识内容" in proposal["rows"][1]["message"]
     assert "覆盖目标" in proposal["rows"][1]["message"]
     with pytest.raises(ApplicationError):
         store.import_rows("knowledge", rows, proposal["revision"])
@@ -182,6 +186,49 @@ def test_import_distinct_official_ids_with_same_title_and_reject_unroutable_ids(
         )["counts"]["error"]
         == 1
     )
+
+
+@pytest.mark.parametrize("kind", ["knowledge", "plan"])
+def test_incremental_import_and_rename_match_official_ids_even_when_titles_repeat(store, kind):
+    from ask_metric.application.knowledge_workbook import decode_workbook, encode_workbook
+
+    source = [
+        {
+            "id": identity, "title": "同一主题", "text": identity,
+            "enabled": True, "metric_codes": ["M1"], "batch_query_enabled": kind == "plan",
+        }
+        for identity in ("first", "second")
+    ]
+    rows = decode_workbook(kind, encode_workbook(kind, source))
+    store.import_rows(kind, rows[:1], store.read()["revision"])
+    proposal = store.import_rows(kind, rows)
+    assert proposal["counts"] == {"create": 1, "update": 0, "unchanged": 1, "error": 0}
+    store.import_rows(kind, rows, proposal["revision"])
+
+    target_title = "旧方案" if kind == "plan" else "相同标题"
+    rename = [
+        ImportRow(row.number, {**row.fields, "title": target_title}, row.exported_digest)
+        for row in rows
+    ]
+    result = store.import_rows(kind, rename, store.read()["revision"])
+    assert result["counts"] == {"create": 0, "update": 2, "unchanged": 0, "error": 0}
+    saved = {item["id"]: item for item in store.read()["items"]}
+    for entry_id in ("first", "second"):
+        assert saved[entry_id]["title"] == target_title
+        assert saved[entry_id]["text"] == entry_id
+    assert store.import_rows(kind, rename)["counts"]["unchanged"] == 2
+
+
+def test_unnumbered_row_matching_a_numbered_row_title_blocks_the_batch(store):
+    fields = {"title": "批次内同名", "text": "内容"}
+    rows = [ImportRow(2, fields), ImportRow(3, {**fields, "id": "from-source"})]
+    before = store.read()
+    proposal = store.import_rows("knowledge", rows)
+    assert [row["action"] for row in proposal["rows"]] == ["error", "create"]
+    with pytest.raises(ApplicationError) as exc:
+        store.import_rows("knowledge", rows, proposal["revision"])
+    assert exc.value.status_code == 422
+    assert store.read() == before
 
 
 def test_unchanged_plan_with_retired_catalog_link_does_not_block_other_imports(store):
