@@ -338,7 +338,7 @@ def test_classification_explains_selected_changes_without_balances_or_a_chart(sh
     assert "贡献" not in note and "导致" not in note
 
 
-@pytest.mark.parametrize("case", ["other_day", "other_org", "other_period", "ratio", "unrelated"])
+@pytest.mark.parametrize("case", ["other_day", "other_org", "other_period", "ratio", "ratio_metric", "unrelated"])
 def test_classification_conclusion_requires_a_shared_scope_and_direct_relation(case):
     from ask_metric.application.analysis_lineage import classified_change_note
 
@@ -351,6 +351,8 @@ def test_classification_conclusion_requires_a_shared_scope_and_direct_relation(c
         facts[1]["org_code"] = "O2"
     elif case == "other_period":
         metrics[facts[1]["metric_code"]]["value_basis"] = "较同期"
+    elif case == "ratio_metric":
+        metrics["total-mom"]["quantity_kind"] = "ratio"
     elif case == "unrelated":
         facts = facts[1:]
     assert classified_change_note(semantics, facts, metrics) is None
@@ -403,6 +405,71 @@ def two_period_attribution():
     request.attribution_refs = [request.lineage_ref, yoy]
     request.summary = "对公存款余额为{{company-mom:2026-08-31|signed}}。"
     return source, service, request
+
+
+@pytest.mark.parametrize("with_chart", [False, True])
+@pytest.mark.parametrize("compare_balance", [False, True])
+def test_diagnosis_with_a_gap_explains_only_the_period_with_observed_children(with_chart, compare_balance):
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    source, service, request = two_period_attribution()
+    amounts = {"total-mom": "120", "retail-mom": "-15", "company-mom": "-40", "total-yoy": "900"}
+    facts = [a for a in source["evidence_items"] if a["metric_code"] in amounts]
+    for fact in facts:
+        fact["value"] = amounts[fact["metric_code"]]
+        fact["display"] = fact["value"] + "元"
+    gap = {"ref": "missing-prior", "type": "gap", "display": "上月同日余额未取得。"}
+    source["evidence_items"] = facts
+    request.attribution_refs = []
+    if not with_chart:
+        request.lineage_ref = None
+    request.summary = "票据业务拉动了增长。" + "。".join("{{" + a["ref"] + "|change}}" for a in facts)
+    if compare_balance:
+        # 同日余额可用、上月同日余额缺失。正式变化额来自另一次 observe 查询。
+        balance = {**facts[0], "ref": "balance", "metric_code": "total",
+                   "metric_name": "各项存款余额当日数", "value": "1000", "display": "1000元"}
+        step = {**source["plan"]["steps"][0], "method": "compare"}
+        baseline = {**source, "run_ref": "balance-comparison", "evidence_items": [balance, gap],
+                    "plan": {**source["plan"], "steps": [step]}, "gaps": [gap["display"]]}
+        runs = {run["run_ref"]: run for run in (baseline, source)}
+        service.authorized_evidence = lambda actor, ref: runs[ref]
+        request.run_refs = list(runs)
+        request.summary += "。余额为{{balance}}。"
+    else:
+        source["evidence_items"].append(gap)
+        request.summary += "。{{missing-prior}}。"
+
+    report = compose_analysis_report(service, object(), request)["report"]
+    text = report["summary"]
+    monthly_refs = {a["ref"] for a in facts if a.get("metric_code", "").endswith("-mom")}
+    paragraphs = text.split("\n\n")
+    conclusions = [paragraphs[p["paragraph"] - 1] for p in report["body_evidence"]
+                   if set(p["evidence_refs"]) == monthly_refs]
+    assert conclusions, text
+    conclusion = " ".join(conclusions)
+    assert "较上月" in conclusion and "增加" in conclusion and "减少" in conclusion
+    assert "无法解释总额为何增加" in conclusion
+    assert "个人存款余额" in conclusion and "对公存款余额" in conclusion
+    assert "较同期" not in conclusion and "票据" not in text
+    assert "较同期" in text and "上月同日余额未取得" in text
+    assert ("lineage" in report) == with_chart
+
+
+def test_one_period_without_an_explanation_keeps_another_periods_verified_leader():
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    source, service, request = two_period_attribution()
+    for fact in source["evidence_items"]:
+        if fact["metric_code"] == "retail-mom":
+            fact.update(value="50", display="50元")
+        if fact["metric_code"] == "company-mom":
+            fact.update(value="40", display="40元")
+    report = compose_analysis_report(service, object(), request)["report"]
+    paragraphs = report["summary"].split("\n\n")
+    monthly, yearly = [paragraphs[p["paragraph"] - 1] for p in report["body_evidence"]
+                       if "attribution_parent_ref" in p]
+    assert "无法解释总额为何减少" in monthly
+    assert "个人存款余额增量最大" in yearly and "无法解释" not in yearly
 
 
 @pytest.mark.parametrize("with_chart", [True, False])

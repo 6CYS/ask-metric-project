@@ -40,6 +40,12 @@ def _can_show_change(metric: dict) -> bool:
             and (unit in MONEY_UNIT_SCALES or raw))
 
 
+def _unexplained_change(total_direction: str, observed_directions: set[str]) -> str:
+    if observed_directions and total_direction != "持平" and total_direction not in observed_directions:
+        return f"已查分项的变动无法解释总额为何{total_direction}。"
+    return ""
+
+
 def classified_change_note(
     semantics: MetricSemantics, facts: list[dict], metrics: dict[str, dict],
 ) -> tuple[str, set[str]] | None:
@@ -49,8 +55,9 @@ def classified_change_note(
         return None
     by_base = {}
     for fact in facts:
-        base = _base_code(semantics, metrics[fact["metric_code"]])
-        if base:
+        metric = metrics[fact["metric_code"]]
+        base = _base_code(semantics, metric)
+        if base and _can_show_change(metric) and _can_show_change(semantics.descriptor(base)):
             if base in by_base:
                 return None
             by_base[base] = fact
@@ -70,19 +77,23 @@ def classified_change_note(
     total = by_base[parent]
     total_metric = metrics[total["metric_code"]]
     total_direction = comparison_direction(Decimal(str(total["value"])))
-    aligned, other = [], []
+    movements: dict[str, list[str]] = {}
     refs = {total["ref"]}
     for code, fact in by_base.items():
         if code in children:
             name = metrics[fact["metric_code"]]["base_name"]
             direction = comparison_direction(Decimal(str(fact["value"])))
-            if direction == total_direction:
-                aligned.append(name + "也" + direction)
-            else:
-                other.append(name + "则" + direction)
+            movements.setdefault(direction, []).append(name)
             refs.add(fact["ref"])
-    text = f'{total_metric["base_name"]}{total_metric["value_basis"]}{total_direction}。'
-    return text + "从已查分项看，" + "，".join([*aligned, *other]) + "。", refs
+    total_label = f'{total_metric["base_name"]}{total_metric["value_basis"]}{total_direction}'
+    details = []
+    for direction in sorted(movements, key=lambda change: change != total_direction):
+        names = movements[direction]
+        qualifier = "均" if len(names) > 1 else ("也" if direction == total_direction else "则")
+        details.append("、".join(names) + qualifier + direction)
+    text = total_label + "。从已查分项看，" + "，".join(details) + "。"
+    limit = _unexplained_change(total_direction, set(movements))
+    return text + (limit or "具体业务原因仍需结合同期明细核实。"), refs
 
 
 def _display(atom, descriptor, unit, presentations, *, signed: bool) -> str:
@@ -318,7 +329,10 @@ def report_lineage_evidence(
         "org_name": anchor["org_name"], "date": actual_date, "comparison": basis,
         "parent": nodes[parent], "children": [nodes[code] for code in children if code in nodes],
     }
-    comparison_note = ""
+    comparison_note = _unexplained_change(
+        comparison_direction(Decimal(graph["parent"]["change_raw"])),
+        {comparison_direction(Decimal(child["change_raw"])) for child in graph["children"]},
+    )
     leading_child = None
     compared = [code for code in candidates if code != parent]
     if len(compared) > 1 and all(code in amounts for code in candidates):

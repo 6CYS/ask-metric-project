@@ -1459,6 +1459,33 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     )
     diagnosis_limit = "仅凭这些指标变化，无法确认具体原因，还需结合同期业务明细核实。"
 
+    def append_diagnosis_conclusion(paragraphs, references, default_note, default_refs):
+        # 只比较已引用的正式差额。某一基期缺少分项，不妨碍说明其他基期的总分项关系。
+        groups: dict[tuple[str, str, str], list[dict]] = {}
+        selected = set(references)
+        for source in sources if reuse_view else current:
+            if source.get("execution_mode") != "inquiry" or not selected:
+                continue
+            for fact in source["evidence_items"]:
+                ref = fact["ref"]
+                if ref not in selected or not (period := comparison_fact(ref)):
+                    continue
+                metric = metrics[fact["metric_code"]]
+                if period[1] == "difference" and metric.get("value_basis") == PERIODS[period[0]]:
+                    key = fact["org_code"], fact["date"], metric["value_basis"]
+                    groups.setdefault(key, []).append(fact)
+                    selected.remove(ref)
+        conclusions = []
+        for (org, day, _), facts in groups.items():
+            if classification := classified_change_note(semantics, facts, metrics):
+                text, refs = classification
+                if len(org_names) > 1 or len(source_dates) > 1:
+                    text = f"{day}，{org_names[org]}的{text}"
+                conclusions.append((text, refs))
+        for text, refs in conclusions or [(default_note, default_refs)]:
+            paragraphs.append(text)
+            body_evidence.append({"paragraph": len(paragraphs), "evidence_refs": sorted(refs), "chart_refs": []})
+
     if value_refs:
         selected = set(value_refs)
         if (request.sections or request.calculation_refs
@@ -1556,9 +1583,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         text = fact_projection(reference_displays(tokens)[0])
         append_factual_paragraphs(paragraphs, [{"text": text, "evidence_refs": chosen}])
         if not request.preview:
-            paragraphs.append(diagnosis_limit)
-            body_evidence.append({"paragraph": len(paragraphs), "evidence_refs": sorted(expanded_refs(chosen)),
-                                  "chart_refs": []})
+            refs = expanded_refs(chosen)
+            append_diagnosis_conclusion(paragraphs, () if request.fallback else refs, diagnosis_limit, refs)
         summary, sections = "\n\n".join(paragraphs), []
     elif value_refs and not empty_inquiry and (observation_diagnosis or any(
         presentations.get(ref, {}).get("kind") == "raw" or presentations.get(ref, {}).get("encoding_unconfirmed")
@@ -1704,20 +1730,15 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         if not request.preview and observation_diagnosis:
             note = (f"{first_group[1]}，{'、'.join(aligned_names)}在相同基期的同向变化可作为核查线索。"
                     if not covered_changes and first_group and aligned_refs else "")
-            if not covered_changes and selected_differences and not request.fallback:
-                selected_facts = [a for source in (sources if reuse_view else current)
-                                  if source.get("execution_mode") == "inquiry"
-                                  for a in source["evidence_items"] if a["ref"] in selected_differences]
-                if classification := classified_change_note(semantics, selected_facts, metrics):
-                    note, aligned_refs = classification
             if followup_metrics:
                 names = "、".join(dict.fromkeys(followup_metrics.values()))
                 note = f"要进一步判断业务原因，可先核对{names}在对应期间的变动明细，看变化集中在哪些业务。"
                 aligned_refs = covered_changes
             else:
                 note += diagnosis_limit
-            paragraphs.append(note)
-            body_evidence.append({"paragraph": len(paragraphs), "evidence_refs": sorted(aligned_refs or value_refs), "chart_refs": []})
+            # 显式下钻已按主项编写各期间的解释，其余归因按实际引用的比较事实组织。
+            references = () if request.fallback or covered_changes else value_refs
+            append_diagnosis_conclusion(paragraphs, references, note, aligned_refs or value_refs)
         summary, sections = "\n\n".join(paragraphs), []
     elif (compact_observations or strict_reference) and not empty_inquiry:
         # 正文只选取少量已授权事实。完整结果和原有查询覆盖仍由整组来源生成。
