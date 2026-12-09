@@ -1,5 +1,7 @@
 import {createAssistantMessageEventStream, type AssistantMessage, type Model, type ProviderStreams} from "@earendil-works/pi-ai";
 import {afterEach, describe, expect, it, vi} from "vitest";
+import {loadConfig} from "../src/config.js";
+import {agentRuntimeImportDocument, materializeAgentRuntime} from "../src/databaseAgentRuntime.js";
 import {MODEL_FIRST_RESPONSE_TIMEOUT, wrapStreamsWithAuthorization} from "../src/models.js";
 
 const model: Model<"openai-completions"> = {id: "test", name: "test", api: "openai-completions",
@@ -34,6 +36,16 @@ function provider(): ProviderStreams {
 afterEach(() => {vi.restoreAllMocks(); vi.useRealTimers();});
 
 describe("模型接入的传输诊断接线", () => {
+  it("数据库业务配置保留启动时的慢提示阈值，模型超时仍取业务版本", () => {
+    const base = loadConfig({BUSINESS_CONFIGURATION_STORAGE: "database",
+      AGENT_MODEL_SLOW_NOTICE_MS: "3500", AGENT_MODEL_FIRST_RESPONSE_TIMEOUT_MS: "1000"});
+    const version = agentRuntimeImportDocument(loadConfig({AGENT_MODEL_FIRST_RESPONSE_TIMEOUT_MS: "7000"}));
+    expect(materializeAgentRuntime(base, version)).toMatchObject({
+      modelSlowNoticeMs: 3500, modelFirstResponseTimeoutMs: 7000,
+    });
+    expect(loadConfig({BUSINESS_CONFIGURATION_STORAGE: "database"}).modelSlowNoticeMs).toBe(12_000);
+  });
+
   it("保留调用方 fetch 和正常模型结果，并输出一次脱敏 HTTP 摘要", async () => {
     const log = vi.spyOn(console, "info").mockImplementation(() => {});
     const response = new Response("正文不应由诊断读取", {headers: {"x-request-id": "request-1"}});

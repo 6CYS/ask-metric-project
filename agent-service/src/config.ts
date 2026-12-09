@@ -95,7 +95,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentServiceCo
     // 旧节点业务变量不能影响新操作，也不能因旧值无效阻止读取数据库配置。
     env = { ...env };
     for (const name of Object.keys(env)) {
-      if ((name.startsWith("AGENT_MODEL_") && name !== "AGENT_MODEL_API_KEY") ||
+      if ((name.startsWith("AGENT_MODEL_") && name !== "AGENT_MODEL_API_KEY" && name !== "AGENT_MODEL_SLOW_NOTICE_MS") ||
         name.startsWith("AGENT_COMPACTION_") || ["AGENT_ANSWER_STREAMING", "AGENT_TOPIC_QUERY_ENABLED"].includes(name))
         delete env[name];
     }
