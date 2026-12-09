@@ -259,6 +259,14 @@ export type BusinessGroupedChart = {
 }
 export type BusinessReportChart = BusinessPieChart | BusinessSeriesChart | BusinessGroupedChart
 
+/** start 是摘要或对应章节原文中的 UTF-16 下标，text 是已核实的变化幅度及单位。 */
+export type ReportChange = {
+  start: number
+  text: string
+  direction: "up" | "down"
+  section_index?: number
+}
+
 export type InquiryLineageNode = {
   metric_code: string
   metric_name: string
@@ -279,6 +287,7 @@ export type InquiryLineage = {
 /** 已由服务端校验的报告内容；只负责展示，不在前端重新生成业务结论。 */
 export type AnalysisReportView = {
   lineage?: InquiryLineage
+  changes?: ReportChange[]
   document_kind?: "report" | "operating_report" | "answer"
   document_title?: string
   summary: string

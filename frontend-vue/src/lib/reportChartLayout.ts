@@ -1,6 +1,7 @@
 import type { Token } from "markdown-it"
 
-import type { AnalysisReportView, BusinessReportChart } from "@/types/api"
+import type { AnalysisReportView, BusinessReportChart, ReportChange } from "@/types/api"
+import { annotateReportChanges } from "./reportChanges"
 import {
   normalizeAssistantParagraphs,
   parseAssistantMarkdown,
@@ -35,9 +36,10 @@ function paragraphEndLines(source: string): number[] {
   return lines
 }
 
-function prepareText(source: string) {
+function prepareText(source: string, changes: ReportChange[]) {
   const normalized = source.replace(/\r\n?/g, "\n")
   const tokens = parseAssistantMarkdown(normalized)
+  annotateReportChanges(source, tokens, changes)
   const blocks: MarkdownBlock[] = []
   tokens.forEach((token, index) => {
     if (token.level !== 0 || token.nesting === -1 || !token.map) return
@@ -73,12 +75,15 @@ function contentParts(text: ReturnType<typeof prepareText>, section: string): Re
   return parts
 }
 
-/** 全文只解析一次，按安全顶层块插图，保留跨段引用链接、列表和代码块。 */
+/** 按完整 Markdown 的顶层块插图，保留跨段引用链接、列表和代码块。 */
 export function layoutReportCharts(
-  report: Pick<AnalysisReportView, "summary" | "sections" | "charts">,
+  report: Pick<AnalysisReportView, "summary" | "sections" | "charts" | "changes">,
 ) {
-  const summary = prepareText(report.summary)
-  const sections = report.sections.map((section) => prepareText(section.text))
+  const changes = Array.isArray(report.changes) ? report.changes.filter(Boolean) : []
+  const summary = prepareText(report.summary, changes.filter((change) => change.section_index === undefined))
+  const sections = report.sections.map((section, index) =>
+    prepareText(section.text, changes.filter((change) => change.section_index === index)),
+  )
   const trailingCharts: BusinessReportChart[] = []
   const seen = new Set<string>()
   for (const chart of report.charts ?? []) {
@@ -127,4 +132,28 @@ export function layoutReportCharts(
     sections: sections.map((text, index) => contentParts(text, `section:${index}`)),
     trailingCharts,
   }
+}
+
+function sameRenderedTokens(previous: Token[] | null, next: Token[] | null): boolean {
+  if (previous === next) return true
+  if (!previous || !next || previous.length !== next.length) return false
+  return next.every((token, index) => {
+    const old = previous[index]!
+    return old.type === token.type && old.tag === token.tag && old.nesting === token.nesting
+      && old.content === token.content && old.info === token.info && old.hidden === token.hidden
+      && (old.attrs === token.attrs || JSON.stringify(old.attrs) === JSON.stringify(token.attrs))
+      && (old.meta === token.meta || JSON.stringify(old.meta) === JSON.stringify(token.meta))
+      && sameRenderedTokens(old.children, token.children)
+  })
+}
+
+// 累计正文仍整篇解析，跨段链接和终稿标记可更新；仅复用上一帧中渲染内容相同的块。
+export function reuseUnchangedMarkdown(next: ReportPart[], previous?: ReportPart[]): ReportPart[] {
+  if (!previous?.length) return next
+  const byKey = new Map(previous.map(part => [part.key, part]))
+  return next.map(part => {
+    const old = byKey.get(part.key)
+    return old?.kind === "markdown" && part.kind === "markdown" && sameRenderedTokens(old.tokens, part.tokens)
+      ? old : part
+  })
 }

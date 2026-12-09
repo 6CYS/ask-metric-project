@@ -142,6 +142,132 @@ def test_increase_wrapper_on_a_negative_signed_difference_requires_direction_fro
     assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
 
 
+def test_change_marks_locate_only_verified_amounts_in_the_delivered_summary_and_section():
+    source = evidence("-31", "42")
+    for item in source["metric_descriptors"]:
+        item["unit"] = "元"
+    body = ("截至2026-08-27，📊存款较上月{{total_mom|change}}，重复比较{{total_mom|change}}。"
+            "\n\n📊存款较上月{{total_mom|change}}，重复比较{{total_mom|change}}。")
+    sections = [{"title": "个人存款", "text": "📈较上月{{personal_mom|change}}。",
+                 "evidence_refs": ["personal_mom"]}]
+    result = report(body, source=source, sections=sections)["report"]
+    paragraph = "📊存款较上月减少31元，重复比较减少31元。"
+    assert result["summary"] == paragraph + "\n\n" + paragraph
+    expected = []
+    for index, text in enumerate((result["summary"], result["sections"][0]["text"])):
+        magnitude = "31元" if index == 0 else "42元"
+        parts = text.split(magnitude)
+        for hit in range(len(parts) - 1):
+            prefix = magnitude.join(parts[:hit + 1])
+            expected.append({"start": len(prefix.encode("utf-16-le")) // 2, "text": magnitude,
+                             "direction": "down" if index == 0 else "up",
+                             **({"section_index": 0} if index else {})})
+    assert result["presentation"]["changes"] == expected
+
+
+def test_change_marks_leave_zero_balances_and_unconfirmed_units_plain():
+    source = evidence("0", "-7")
+    source["metric_descriptors"][1]["unit"] = "元"
+    source["evidence_items"][0].update(value="-100", display="-100元")
+    text = ("余额{{total|signed}}，较上月{{total_mom|change}}，"
+            "个人存款较上月{{personal_mom|change}}。")
+    output = report(text, source=source)
+    assert "持平" in output["report"]["summary"]
+    assert "changes" not in output["report"]["presentation"]
+    assert "changes" not in report(text, source=source, preview=True)
+
+
+def test_diagnostic_marks_catalogued_amount_differences_and_leaves_the_balance_plain():
+    source = evidence("-310000", "420000")
+    source["execution_mode"] = "inquiry"
+    for metric in source["metric_descriptors"]:
+        base = metric["code"].removesuffix("_mom")
+        metric.update(unit="元", source_metric_code=base, base_name=base,
+                      value_basis="较上月" if metric["code"].endswith("_mom") else "当日数")
+    for atom in source["evidence_items"]:
+        if atom["type"] == "fact":
+            atom["unit"] = "元"
+    refs = ["total", "total_mom", "personal_mom"]
+    result = report("余额{{total}}，总额变动{{total_mom}}，个人存款变动{{personal_mom}}。",
+                    source=source, explicit_comparison_values=True, value_refs=refs,
+                    presentation={"profile": "diagnostic"})["report"]
+    assert [(mark["text"], mark["direction"]) for mark in result["presentation"]["changes"]] == [
+        ("31万元", "down"), ("42万元", "up"),
+    ]
+    for mark in result["presentation"]["changes"]:
+        assert result["summary"][mark["start"]:].startswith(mark["text"])
+
+
+def test_change_reference_renders_one_verified_direction_per_value():
+    source = evidence("-31", "42")
+    for item in source["metric_descriptors"]:
+        item["unit"] = "元"
+    text = ("总额较上月减少{{total_mom|change}}；个人存款较上月增加{{personal_mom|change}}。"
+            "比较增加、减少的分项。")
+    result = report(text, source=source)["report"]
+    summary = "总额较上月减少31元；个人存款较上月增加42元。比较增加、减少的分项。"
+    assert result["summary"] == summary
+    assert result["presentation"]["changes"] == [
+        {"start": summary.index("31元"), "text": "31元", "direction": "down"},
+        {"start": summary.index("42元"), "text": "42元", "direction": "up"},
+    ]
+
+
+def test_change_reference_preserves_direction_on_the_previous_line():
+    result = report("对公存款减少\n{{personal_mom|change}}。", source=evidence("-31", "42"))
+    assert result["report"]["summary"] == "对公存款减少\n增加42元。"
+
+
+@pytest.mark.parametrize(("value", "expected"), [("2", "增加2元"), ("0", "持平")])
+def test_change_reference_uses_verified_sign_even_with_redundant_markdown_wrapper(value, expected):
+    result = report("总额较上月减少**{{total_mom|change}}**。", source=evidence(value))
+    assert result["report"]["summary"] == f"总额较上月**{expected}**。"
+
+
+def test_only_the_bound_change_is_marked_after_removing_a_duplicate_scope_paragraph():
+    source = evidence("-31")
+    source["metric_descriptors"][1]["unit"] = "元"
+    scope = report("余额{{total}}。", source=source)["report"]["presentation"]["scope"]
+    text = scope + "\n\n较上月减少{{total_mom|signed}}，复核{{total_mom|change}}。"
+    result = report(text, source=source)["report"]
+    assert result["summary"] == "较上月减少31元，复核减少31元。"
+    assert result["presentation"]["changes"] == [
+        {"start": result["summary"].rindex("31元"), "text": "31元", "direction": "down"},
+    ]
+
+
+@pytest.mark.parametrize(("unit", "encoding", "atom_type", "kind", "magnitude"), [
+    ("户", None, "fact", "count", "3户"),
+    ("%", "percent", "fact", "ratio", "3%"),
+    ("%", "percent", "calculation", "ratio", "3个百分点"),
+])
+def test_change_marks_follow_the_formal_unit_of_count_rate_and_calculated_differences(
+    unit, encoding, atom_type, kind, magnitude,
+):
+    source = evidence("-3")
+    metric = source["metric_descriptors"][1]
+    role = "rate" if atom_type == "fact" and unit == "%" else "difference"
+    metric.update(unit=unit, value_encoding=encoding,
+                  analysis_hint={"comparison": "mom", "comparison_role": role})
+    atom = source["evidence_items"][1]
+    atom.update(type=atom_type, unit=unit, value_encoding=encoding, display="-3" + unit)
+    if atom_type == "calculation":
+        current = source["evidence_items"][0]
+        current.update(value="12", display="12%", unit=unit, value_encoding=encoding)
+        source["metric_descriptors"][0].update(unit=unit, value_encoding=encoding)
+        source["actual_dates"].append("2026-07-27")
+        previous = dict(current, ref="previous", date="2026-07-27", value="15", display="15%")
+        source["evidence_items"].append(previous)
+        atom.update(name="difference", input_refs=["total", "previous"],
+                    metric_code=current["metric_code"], metric_name=current["metric_name"])
+    result = report("较上月{{total_mom|change}}。", source=source,
+                    value_formats=[{"ref": "total_mom", "kind": kind}])["report"]
+    assert result["summary"] == "较上月减少" + magnitude + "。"
+    assert result["presentation"]["changes"] == [
+        {"start": 5, "text": magnitude, "direction": "down"},
+    ]
+
+
 def test_unknown_percentage_encoding_cannot_be_displayed_as_verified_ratio():
     source = ratio_evidence()
     source["metric_descriptors"][-1].pop("value_encoding")

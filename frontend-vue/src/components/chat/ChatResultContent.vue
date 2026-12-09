@@ -17,7 +17,7 @@ import { clarificationTranscript } from "@/lib/conversationMessages"
 import { copyText } from "@/lib/clipboard"
 import { flattenAssistantBlocks } from "@/lib/assistantText"
 import { blocksToMarkdown } from "@/lib/assistantMarkdown"
-import { layoutReportCharts, reportChartKey } from "@/lib/reportChartLayout"
+import { layoutReportCharts, reportChartKey, reuseUnchangedMarkdown } from "@/lib/reportChartLayout"
 import { paginateResultRows, RESULT_PAGE_SIZE_OPTIONS, resultTotalPages } from "@/lib/resultPagination"
 import { getResultDetailRows, getResultDetailTooltip, type ResultDetailRow } from "@/lib/resultDetails"
 import {
@@ -168,13 +168,14 @@ const reportContent = computed(() => props.pending && props.provisionalText
   ? layoutReportCharts({ summary: props.provisionalText, sections: [], charts: props.provisionalCharts })
   : analysisReport.value ? layoutReportCharts(analysisReport.value) : undefined)
 // 流式前缀和无分节终态共用同一图文列表，位置修正时只移动图表，不重新挂载。
-const summaryParts = computed(() => {
+const summaryParts = computed<ReturnType<typeof layoutReportCharts>["summary"]>((previous) => {
   const content = reportContent.value
   if (!content) return []
-  return content.sections.length ? content.summary : [
+  const parts = content.sections.length ? content.summary : [
     ...content.summary,
     ...content.trailingCharts.map(chart => ({ kind: "chart" as const, key: reportChartKey(chart), chart })),
   ]
+  return reuseUnchangedMarkdown(parts, previous)
 })
 const trailingReportCharts = computed(() => reportContent.value?.sections.length ? reportContent.value.trailingCharts : [])
 const narrativeReport = computed(() => analysisReport.value?.body_mode === "narrative")

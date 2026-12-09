@@ -4,6 +4,7 @@ import type { Token } from "markdown-it"
 
 import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import { parseAssistantMarkdown } from "@/lib/assistantMarkdown"
+import type { ReportTextPart } from "@/lib/reportChanges"
 
 const props = defineProps<{ source?: string; tokens?: Token[] }>()
 const tokens = computed(() => props.tokens ?? parseAssistantMarkdown(props.source ?? ""))
@@ -47,6 +48,17 @@ function renderTokens(source: readonly Token[]): VNodeChild[] {
       children.push(
         h("pre", h("code", language ? { class: `language-${language}` } : {}, token.content)),
       )
+    } else if (token.type === "text" && Array.isArray(token.meta?.reportTextParts)) {
+      const parts = token.meta.reportTextParts as ReportTextPart[]
+      for (const part of parts) {
+        children.push(
+          typeof part === "string" ? part :
+            h("span", { class: `report-change report-change--${part.direction}` }, [
+              h("span", { class: "report-change-arrow", "aria-hidden": "true" }),
+              part.text,
+            ]),
+        )
+      }
     } else if (token.type === "image" || !token.tag) {
       children.push(token.content)
     } else {
@@ -101,6 +113,37 @@ const MarkdownContent: FunctionalComponent<{ tokens: Token[] }> = (input) =>
 
 .chat-markdown :deep(strong) {
   font-weight: 600;
+}
+
+.chat-markdown :deep(.report-change) {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.chat-markdown :deep(.report-change--up) {
+  color: #a43732;
+  --change-arrow: "↑";
+}
+
+.chat-markdown :deep(.report-change--down) {
+  color: #216447;
+  --change-arrow: "↓";
+}
+
+.dark .chat-markdown :deep(.report-change--up) {
+  color: #f7a39d;
+}
+
+.dark .chat-markdown :deep(.report-change--down) {
+  color: #8bd3ac;
+}
+
+.chat-markdown :deep(.report-change-arrow::before) {
+  content: var(--change-arrow);
+  font-size: 0.82em;
+  margin-inline-end: 0.12em;
+  user-select: none;
 }
 
 .chat-markdown :deep(ul) {

@@ -64,7 +64,8 @@ describe("问数回答中的指标下钻", () => {
       analysis_report: report,
     } as ChatResponse
     const html = await renderToString(createSSRApp(ChatResultContent as Component, { response }))
-    expect(html).toContain(summary)
+    expect(html.replace(/<[^>]+>/gu, "")).toContain(summary)
+    expect(html).toContain("report-change--down")
     expect(html).toContain("指标下钻")
     expect(html).toContain("本次查看 1 项")
     expect(html).toContain("−55,191.33 万元")

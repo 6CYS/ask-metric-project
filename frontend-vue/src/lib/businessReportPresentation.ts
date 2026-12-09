@@ -56,6 +56,7 @@ export function businessReportPresentation(details: MetricAskDetails): AnalysisR
   const documentKind = legacyReport ? "operating_report" : view.document_kind
   return { summary: report.summary, sections: report.sections, scope: view.scope,
     ...(view.profile === "diagnostic" && isInquiryLineage(report.lineage) ? { lineage: report.lineage } : {}),
+    ...(Array.isArray(view.changes) ? { changes: view.changes } : {}),
     source_notices: [...new Set(view.source_notices.filter(Boolean))], limitations: [...new Set(view.limitations.filter(Boolean))],
     gaps: [...new Set(details.gaps ?? [])], partial: details.partial_analysis === true,
     ...(charts.length ? { charts } : {}),

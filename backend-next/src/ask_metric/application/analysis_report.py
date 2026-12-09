@@ -52,6 +52,7 @@ from ask_metric.domain.metric_value_semantics import (
     raw_amount_difference_base,
 )
 from ask_metric.domain.value_formatting import ValueFormat, format_value, value_presentations
+from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
 
 # 宿主每轮最多调查16次；每次最多100指标、按32项分批，最多产生4个运行。
 # 此处容纳既有调查预算内的完整来源，不增加调查次数。
@@ -59,6 +60,12 @@ REPORT_SOURCE_LIMIT = 64
 RANK_COUNT_FIELDS = ("higher_count", "lower_count", "equal_count")
 REFERENCE_MODES = "|".join(("cite", "signed", "change", "direction", *RANK_COUNT_FIELDS))
 REFERENCE_TOKEN = re.compile(r"\{\{([^{}|]+)(?:\|(" + REFERENCE_MODES + r"))?\}\}")
+# change 引用自带经核实的方向。只收起紧贴该引用的方向包装，保留数值周围的 Markdown。
+CHANGE_VERB = r"(?:增加|上升|减少|下降|降低|回落|持平)"
+CHANGE_WRAPPER = re.compile(
+    rf"(?:(?P<em>\*\*|__){CHANGE_VERB}(?P=em)|{CHANGE_VERB})(?:了)?"
+    r"(?P<opening>[ \t]*(?:\*\*|__)?[ \t]*)\Z"
+)
 CITED_QUANTITY = re.compile(r"(" + QUANTITY_PATTERN + r")(?:\*\*|__)?[ \t]*$")
 REPORT_HEADING = re.compile(r"\A# [ \t]*([^\s\r\n][^\r\n]*)\r?\n(?=\s*\S)")
 
@@ -968,7 +975,30 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         expanded_refs([*refs, *(references or [])])
         return refs
 
-    def render(text, references=None, location="主要判断", used_refs=None):
+    # 段号与章节定位沿用正文编排。只有实际展开比较引用时才记录幅度前缀。
+    change_anchors: dict[tuple[int | None, int], list[tuple[str, str, str]]] = {}
+
+    def confirmed_change_unit(ref, magnitude):
+        atom = atoms[ref]
+        metric = metrics.get(atom.get("metric_code"), {})
+        shown = presentations.get(ref, {})
+        if not known_direction(ref):
+            return False
+        if atom.get("value_policy", metric.get("value_policy")) == "source_raw_v1":
+            encoding = metric.get("source_value_encoding")
+            return shown.get("kind") == "ratio" and (
+                encoding in {"ratio", "percent"} and magnitude.endswith(("%", "个百分点"))
+                or encoding == "ratio" and magnitude.startswith("比值")
+            )
+        unit = atom.get("unit") or metric.get("unit")
+        if unit in MONEY_UNIT_SCALES:
+            return magnitude.endswith(tuple(MONEY_UNIT_SCALES))
+        if unit in {"%", "％"}:
+            encoding = atom.get("value_encoding") or metric.get("value_encoding")
+            return encoding in {"ratio", "percent"} and magnitude.endswith(("%", "个百分点"))
+        return bool(unit and magnitude.endswith(unit))
+
+    def render(text, references=None, location="主要判断", used_refs=None, *, change_target=None):
         def reject_number(value: str, *, unbound_table: bool = False) -> NoReturn:
             raise ApplicationError(
                 "ANALYSIS_REPORT_NUMBER",
@@ -1163,7 +1193,16 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 return comparison_direction(Decimal(str(atom["value"])))
             if mode == "|change":
                 value, magnitude = change_value(match[1])
-                return "持平" if value.is_zero() else ("减少" if value < 0 else "增加") + magnitude
+                fragments[-1] = CHANGE_WRAPPER.sub(r"\g<opening>", fragments[-1])
+                if value.is_zero():
+                    return "持平"
+                verb = "减少" if value < 0 else "增加"
+                if (change_target is not None and not (request.preview or request.fallback)
+                        and confirmed_change_unit(match[1], magnitude)):
+                    change_anchors.setdefault(change_target, []).append(
+                        ("".join(fragments) + verb, magnitude, "down" if value < 0 else "up")
+                    )
+                return verb + magnitude
             if mode == "|signed":
                 comparison = analysis_comparison(atom, metrics.get(atom.get("metric_code"), {}))
                 if (atom["type"] != "fact" or not comparison or comparison[1] != "difference"
@@ -1205,8 +1244,9 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         fragments = []
         cursor = 0
         for match in re.finditer(r"\{\{([^{}|]+)(\|(?:" + REFERENCE_MODES + r"))?\}\}", value_text):
+            fragments.append(value_text[cursor:match.start()])
             displayed_value = display_reference(match)
-            fragments.extend((value_text[cursor:match.start()], displayed_value))
+            fragments.append(displayed_value)
             cursor = match.end()
             if displayed_value:
                 shown = presentations.get(match[1], {})
@@ -1275,7 +1315,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             for paragraph in re.split(r"\n\s*\n", item["text"]):
                 if paragraph.strip():
                     used: set[str] = set()
-                    body.append(render(paragraph, used_refs=used))
+                    body.append(render(paragraph, used_refs=used, change_target=(None, len(body))))
                     summary_refs.update(used)
                     body_evidence.append(body_record(len(body), used, paragraph))
 
@@ -1423,6 +1463,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         described = set()
         # 原值与未知比例只作取值展示；同一正式金额的已知比较仍能说明变动方向。
         amount_groups: dict[tuple[str, str, str], list[str]] = {}
+        selected_differences: set[str] = set()
         for ref in value_refs:
             atom = atoms.get(ref, {})
             if atom.get("type") != "fact" or atom.get("value") is None:
@@ -1432,6 +1473,10 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             if ref in directions or presentations.get(ref, {}).get("kind") != "money":
                 continue
             metric = metrics[atom["metric_code"]]
+            if (observation_diagnosis and (period := comparison_fact(ref))
+                    and period[1] == "difference" and metric.get("value_basis") == PERIODS[period[0]]
+                    and metric.get("source_metric_code") and metric.get("base_name")):
+                selected_differences.add(ref)
             base = metric["code"] if is_raw_amount_base(metric) else (
                 raw_amount_difference_base(metric, metrics.values()) if is_temporal_comparison(atom) else None
             )
@@ -1496,6 +1541,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 raw = presentation.get("kind") == "raw"
                 label = "原值为" if raw else "为"
                 text = f"{atom['date']}，{atom['org_name']}的{metric['name']}{label}" + "{{" + ref + "|signed}}。"
+                if ref in selected_differences:
+                    text = f"{atom['date']}，{atom['org_name']}的{metric['name']}" + "{{" + ref + "|change}}。"
                 hint = metric.get("analysis_hint") or {}
                 if (presentation.get("unit") == "比值" and hint.get("comparison_role") == "difference"
                         and analysis_comparison(atom, metric)):
@@ -1585,10 +1632,11 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         failures = []
 
         def validate_render(
-            text, references=None, location="主要判断", used_refs=None, *, recover_table=False
+            text, references=None, location="主要判断", used_refs=None, *,
+            recover_table=False, change_target=None,
         ):
             try:
-                return render(text, references, location, used_refs)
+                return render(text, references, location, used_refs, change_target=change_target)
             except ApplicationError as error:
                 if recover_table and error.details == {"reason": "unbound_table"}:
                     rows = list(report_table_rows(text))
@@ -1610,7 +1658,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             paragraphs.append(
                 validate_render(
                     shaped, location=f"正文第{len(paragraphs) + 1}段", used_refs=paragraph_refs,
-                    recover_table=recover_table,
+                    recover_table=recover_table, change_target=(None, len(paragraphs)),
                 )
             )
             paragraph_refs.update(expanded_refs(prose_refs(paragraph)))
@@ -1634,6 +1682,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     "text": validate_render(
                         draft_text(section.text), section.evidence_refs,
                         location=section.title, used_refs=section_refs,
+                        change_target=(len(sections), 0),
                     ),
                     "evidence_refs": sorted(section_refs),
                 }
@@ -1848,6 +1897,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     # 范围由服务端统一展示；只去除完全相同且不承载事实的重复首段。
     # 不推断自然语言中的机构或日期，更不能删去与实际范围冲突的表述。
     opening, separator, remainder = summary.partition("\n\n")
+    first_paragraph = 0
     if (
         separator
         and opening.strip() == scope
@@ -1855,6 +1905,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         and not body_evidence[0]["evidence_refs"]
     ):
         summary = remainder
+        first_paragraph = 1
         body_evidence = [{**item, "paragraph": item["paragraph"] - 1} for item in body_evidence[1:]]
     plans = [
         {
@@ -1902,6 +1953,32 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 ],
             )
         )
+    if change_anchors:
+        changes = []
+
+        def utf16_length(text):
+            return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
+
+        def place_changes(text, section_index, paragraph, offset):
+            for prefix, magnitude, direction in change_anchors.get((section_index, paragraph), []):
+                if section_index is None:
+                    prefix = shared_date_text(prefix, dates)
+                if text.startswith(prefix + magnitude):
+                    # 浏览器按 UTF-16 代码单元索引，保留非 BMP 字符后的正确位置。
+                    change = {"start": offset + utf16_length(prefix), "text": magnitude,
+                              "direction": direction}
+                    if section_index is not None:
+                        change["section_index"] = section_index
+                    changes.append(change)
+
+        offset = 0
+        for paragraph, text in enumerate(summary.split("\n\n"), first_paragraph):
+            place_changes(text, None, paragraph, offset)
+            offset += utf16_length(text) + 2
+        for index, delivered_section in enumerate(sections):
+            place_changes(delivered_section["text"], index, 0, 0)
+        if changes:
+            presentation["changes"] = changes
     lineage = None
     if (diagnostic and request.lineage_ref and not request.fallback and not request.sections
             and any(request.lineage_ref in item["evidence_refs"] for item in body_evidence)):

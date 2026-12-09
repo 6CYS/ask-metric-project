@@ -170,6 +170,7 @@ export interface MetricAskDetails {
     sections?: Array<{ title: string; text: string }>
     charts?: BusinessReportChart[]
     presentation?: {
+      changes?: AnalysisReportView["changes"]
       document_kind?: AnalysisReportView["document_kind"]
       document_title?: string
       body_mode?: "narrative"
