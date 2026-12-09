@@ -34,6 +34,28 @@ function details(charts: unknown): MetricAskDetails {
 }
 
 describe("报告中的已核验图表", () => {
+  it("按同日指标生成标题，机构名由报告范围和明细共同确认", () => {
+    const section = {
+      ...comparison, title: "一、规模与资管业务", category_kind: "metric",
+      points: comparison.points.map((point, index) => ({
+        ...point, name: ["各项存款余额当日数", "各项贷款余额当日数"][index],
+      })),
+    }
+    const input = details([section])
+    input.rows = [{ org_name: "测试机构" }, { org_name: "测试机构" }]
+    const title = () => businessReportPresentation(input)?.charts?.[0]?.title
+    expect(title()).toBe("测试机构 · 各项存款与各项贷款余额")
+    expect(section.title).toBe("一、规模与资管业务")
+    input.rows[1] = { org_name: "另一家机构" }
+    expect(title()).toBe("各项存款与各项贷款余额")
+    input.rows = []
+    expect(title()).toBe("各项存款与各项贷款余额")
+    expect(businessReportPresentation(details([{ ...section, title: "授信专题" }]))?.charts?.[0]?.title)
+      .toBe("授信专题")
+    expect(businessReportPresentation(details([{ ...comparison, category_kind: "metric", title: "一、规模 · 同比变化" }]))?.charts?.[0]?.title)
+      .toBe("一、规模 · 同比变化")
+  })
+
   it("多机构报告使用固定绘图区与类别窗口，折线图和饼图高度保持原样", async () => {
     const points = Array.from({ length: 8 }, (_, index) => ({ name: `江苏测试${index + 1}农村商业银行`,
       value: String(index - 3), display: `${index - 3}元` }))

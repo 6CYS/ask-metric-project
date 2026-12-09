@@ -1,6 +1,6 @@
 import type { AgentStreamEvent } from "./agentApi"
 import type { BusinessReportChart } from "@/types/api"
-import { isBusinessReportChart } from "./businessReportChart"
+import { isBusinessReportChart, withMetricChartHeading } from "./businessReportChart"
 
 export interface ProvisionalAnswer {
   provisionalContent?: string
@@ -30,6 +30,7 @@ export function applyProvisionalAnswer<T extends { status?: string }>(
       const next = Array.isArray(event.charts)
         ? event.charts
             .filter(isBusinessReportChart)
+            .map(chart => withMetricChartHeading(chart))
             .map((chart) => previous.get(JSON.stringify(chart)) ?? chart)
         : []
       if (

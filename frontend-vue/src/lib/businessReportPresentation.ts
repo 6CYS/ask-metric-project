@@ -1,6 +1,6 @@
 import type { MetricAskDetails } from "./agentApi"
 import type { AnalysisReportView, InquiryLineage, InquiryLineageNode } from "@/types/api"
-import { isBusinessReportChart } from "./businessReportChart"
+import { isBusinessReportChart, withMetricChartHeading } from "./businessReportChart"
 
 function isLineageNode(value: unknown): value is InquiryLineageNode {
   if (!value || typeof value !== "object") return false
@@ -43,7 +43,13 @@ export function businessReportPresentation(details: MetricAskDetails): AnalysisR
     || view.density !== undefined && !densities.includes(view.density)
     || !validLayout(view.layout) || !validLabels(view.labels)) return undefined
   if (view.body_mode !== undefined && view.body_mode !== "narrative") return undefined
-  const charts = Array.isArray(report.charts) ? report.charts.filter(isBusinessReportChart) : []
+  // 旧图没有机构字段，只有明细机构与整份报告的已核实范围一致时才在标题中展示。
+  const scopeName = view.scope.split(" · ", 1)[0]?.trim()
+  const organization = scopeName && details.rows?.length && details.rows.every(row => row.org_name === scopeName)
+    ? scopeName : undefined
+  const charts = Array.isArray(report.charts)
+    ? report.charts.filter(isBusinessReportChart).map(chart => withMetricChartHeading(chart, organization))
+    : []
   // 旧回执没有文档类型；报告编排器将一级标题和经营摘要作为固定开头。
   const legacyReport = view.document_kind === undefined && !details.narrative_repaired &&
     /^# [^\r\n]+\r?\n(?:[ \t]*\r?\n)*## 经营摘要[ \t]*(?:\r?\n|$)/.test(report.summary.trimStart())

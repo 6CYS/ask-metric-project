@@ -27,11 +27,11 @@ const chart: BusinessSeriesChart = {
 
 describe("报告柱图与折线图", () => {
   it.each([
-    ["存款", ["498373000000", "238179000000"], ["4983.73亿元", "2381.79亿元"]],
-    ["贷款", ["409490000000", "204323000000"], ["4094.90亿元", "2043.23亿元"]],
-    ["正负变化", ["-498373000000", "238179000000"], ["-4983.73亿元", "2381.79亿元"]],
-    ["全负变化", ["-409490000000", "-204323000000"], ["-4094.90亿元", "-2043.23亿元"]],
-  ])("%s金额轴采用整齐刻度并保留零基线，精确点标签不变", async (_title, values, displays) => {
+    ["存款", ["498373000000", "238179000000"], ["4983.73亿元", "2381.79亿元"], ["4,983.73亿元", "2,381.79亿元"]],
+    ["贷款", ["409490000000", "204323000000"], ["4094.90亿元", "2043.23亿元"], ["4,094.90亿元", "2,043.23亿元"]],
+    ["正负变化", ["-498373000000", "238179000000"], ["-4983.73亿元", "2381.79亿元"], ["-4,983.73亿元", "2,381.79亿元"]],
+    ["全负变化", ["-409490000000", "-204323000000"], ["-4094.90亿元", "-2043.23亿元"], ["-4,094.90亿元", "-2,043.23亿元"]],
+  ])("%s金额轴保留零基线，柱上金额分组展示且保留精度", async (_title, values, displays, labels) => {
     const input: BusinessSeriesChart = {
       ...chart,
       points: values.map((value, index) => ({
@@ -49,16 +49,32 @@ describe("报告柱图与折线图", () => {
       expect(ticks).toContain("0")
       expect(ticks.length).toBeGreaterThan(2)
       expect(ticks.some((tick) => /\.\d{4,}/.test(tick))).toBe(false)
-      for (const display of displays) expect(svg).toContain(display)
+      for (const label of labels) expect(svg).toContain(label)
     } finally {
       instance.dispose()
     }
   })
 
+  it("同日指标轴精简共同的当日口径，保留完整来源标签", () => {
+    const names = ["各项存款余额当日数", "各项贷款余额当日数"]
+    const points = chart.points.map((point, index) => ({ ...point, name: names[index]! }))
+    const source = { ...chart, category_kind: "metric" as const, points }
+    const option = businessChartOption(source, "bar")
+    expect(option?.xAxis).toMatchObject({ data: ["各项存款余额", "各项贷款余额"] })
+    const tooltip = (option?.tooltip as { formatter: (input: unknown) => string }).formatter
+    expect(tooltip([{ dataIndex: 0 }])).toContain(names[0]!)
+    expect(businessChartOption({ ...source, category_kind: "organization" }, "bar")?.xAxis)
+      .toMatchObject({ data: names })
+    const mixed = [{ ...points[0]!, name: "贷款余额" }, { ...points[1]!, name: "贷款余额当日数" }]
+    expect(businessChartOption({ ...source, points: mixed }, "bar")?.xAxis)
+      .toMatchObject({ data: mixed.map((point) => point.name) })
+  })
+
   it("金额轴按相同比例缩放，负值与精确提示不丢失", () => {
     const options = businessSeriesOption(chart)
     expect(options).toMatchObject({
-      yAxis: { type: "value", name: "亿元" },
+      xAxis: { type: "value", name: "亿元" },
+      yAxis: { type: "category", data: chart.points.map((point) => point.name) },
       series: [{ data: [12.340000000001, -8.230000000002] }],
     })
     const formatter = (options?.tooltip as { formatter: (input: unknown) => string }).formatter
@@ -95,8 +111,8 @@ describe("报告柱图与折线图", () => {
     for (const count of [6, 7]) {
       const points = Array.from({ length: count }, (_, index) => ({
         name: `江苏测试${index}农村商业银行`,
-        value: String(index - 2),
-        display: `${index - 2}元`,
+        value: String(index + 1),
+        display: `${index + 1}元`,
       }))
       const source = { ...chart, points, source_refs: points.map((_, index) => `source-${index}`) }
       expect(businessSeriesOption(source)).toMatchObject({

@@ -1,6 +1,7 @@
 import type { EChartsCoreOption } from "echarts/core"
 import type { BusinessGroupedChart, BusinessReportChart, BusinessSeriesChart } from "@/types/api"
 import { businessPieOption, isBusinessPieChart, selectedValuesPieOption } from "./businessPieChart"
+import { groupThousands } from "./resultColumns"
 import {
   businessChartColors,
   businessChartGridColor,
@@ -109,6 +110,21 @@ function wrapLabel(value: string, size: number): string {
   return lines.join("\n")
 }
 
+/** 用图里实际比较的指标命名。已有的专题标题和带比较基期的章节标题保留原意。 */
+export function withMetricChartHeading(chart: BusinessReportChart, organization?: string): BusinessReportChart {
+  if (chart.type !== "bar" || chart.category_kind !== "metric" ||
+      !(chart.title === "指标比较" || (/^[一二三四五六七八九十百]+、/.test(chart.title) && !chart.title.includes(" · "))) ||
+      !chart.points.every(point => point.name.endsWith("当日数"))) return chart
+
+  const labels = reportMetricLabels(chart)
+  const balanceGroup = labels.every(label => label.length > 2 && label.endsWith("余额"))
+  const names = balanceGroup ? labels.map(label => label.slice(0, -2)) : labels
+  const subject = names.length > 3
+    ? `${labels.slice(0, 2).join("、")}等${labels.length}项指标`
+    : `${names.slice(0, -1).join("、")}与${names[names.length - 1]}${balanceGroup ? "余额" : ""}`
+  return { ...chart, title: organization ? `${organization} · ${subject}` : subject }
+}
+
 export function businessReportDimensions(chart: BusinessReportChart): {
   height: number
   maxWidth: number
@@ -158,15 +174,18 @@ function valueAxis(unit: string) {
   }
 }
 
-function pointLabels(points: Array<{ display: string }>) {
+function pointLabels(points: Array<{ display: string }>, bar: boolean) {
   return {
     show: true,
     position: "outside" as const,
     distance: 10,
-    fontSize: 11,
+    fontSize: bar ? 12 : 11,
     lineHeight: 18,
-    color: businessChartTextColor,
-    formatter: (item: { dataIndex: number }) => points[item.dataIndex]?.display ?? "",
+    color: bar ? "#334155" : businessChartTextColor,
+    formatter: (item: { dataIndex: number }) => {
+      const display = points[item.dataIndex]?.display ?? ""
+      return bar ? display.replace(/^[+-]?\d+(?:\.\d+)?(?=\s*(?:万|亿)?元$)/, groupThousands) : display
+    },
   }
 }
 
@@ -288,6 +307,15 @@ type ChartSize = { width?: number; height?: number }
 type ChartPoint = { value: string; display: string }
 type ChartMatrix = { categories: string[]; series: Array<{ name: string; points: ChartPoint[] }> }
 
+export function reportMetricLabels(chart: BusinessSeriesChart): string[] {
+  const names = chart.points.map((point) => point.name)
+  const suffix = "当日数"
+  if (chart.type !== "bar" || chart.category_kind !== "metric" || chart.dates.length !== 1 ||
+      !names.every((name) => name.endsWith(suffix))) return names
+  const labels = names.map((name) => name.slice(0, -suffix.length).trimEnd())
+  return labels.every(nonempty) && new Set(labels).size === labels.length ? labels : names
+}
+
 function chartMatrix(chart: BusinessReportChart): ChartMatrix {
   return chart.type === "grouped_bar"
     ? { categories: chart.categories, series: chart.series }
@@ -370,10 +398,11 @@ function cartesianOption(
     chart.unit,
     matrix.series.flatMap((series) => series.points.map((point) => point.value)),
   )
-  const layout = measuredCategoryLayout(matrix, horizontal, size)
+  const categoryLabels = chart.type === "bar" ? reportMetricLabels(chart) : matrix.categories
+  const layout = measuredCategoryLayout({ ...matrix, categories: categoryLabels }, horizontal, size)
   const categories = {
     type: "category",
-    data: [...matrix.categories],
+    data: [...categoryLabels],
     ...(horizontal ? { inverse: true } : { boundaryGap: !line }),
     axisTick: { show: false },
     axisLine: { lineStyle: { color: businessChartGridColor } },
@@ -462,7 +491,7 @@ function cartesianOption(
             }
           : {}),
       label: {
-        ...pointLabels(series.points),
+        ...pointLabels(series.points, !line),
         ...(line ? { position: "top" } : {}),
       },
       labelLayout: { hideOverlap: true },
