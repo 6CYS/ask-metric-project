@@ -20,6 +20,7 @@ import ListPagination from "@/components/ListPagination.vue"
 import ManagementListPanel from "@/components/ManagementListPanel.vue"
 import PageHeader from "@/components/PageHeader.vue"
 import BusinessKnowledgeEditor from "@/components/knowledge/BusinessKnowledgeEditor.vue"
+import KnowledgeWorkbookActions from "@/components/knowledge/KnowledgeWorkbookActions.vue"
 import BusinessKnowledgeDetails from "@/components/knowledge/BusinessKnowledgeDetails.vue"
 import BaseAlert from "@/components/ui/BaseAlert.vue"
 import BaseBadge from "@/components/ui/BaseBadge.vue"
@@ -28,7 +29,7 @@ import BaseModal from "@/components/ui/BaseModal.vue"
 import BaseTextPreview from "@/components/ui/BaseTextPreview.vue"
 import { useKnowledgeManagement } from "@/composables/useKnowledgeManagement"
 import { listMetrics } from "@/lib/api"
-import type { BusinessKnowledgeItem, MetricItem } from "@/types/api"
+import type { BusinessKnowledgeItem, KnowledgeWorkbookPreview, MetricItem } from "@/types/api"
 
 const PAGE_SIZE = 15
 const route = useRoute()
@@ -64,6 +65,7 @@ const metricsLoaded = ref(false)
 const metricsLoading = ref(false)
 const metricsError = ref("")
 const navigationError = ref("")
+const workbookFeedback = ref<{ message: string; error?: boolean } | null>(null)
 const viewingMetrics = ref<BusinessKnowledgeItem | null>(null)
 const viewingItem = ref<BusinessKnowledgeItem | null>(null)
 const metricSearch = ref("")
@@ -221,6 +223,16 @@ async function clearMetricFilter() {
   }
 }
 
+watch(activeTab, () => { workbookFeedback.value = null })
+
+async function afterWorkbookImport(result: KnowledgeWorkbookPreview) {
+  notice.value = null
+  workbookFeedback.value = {
+    message: `${sectionName.value}已导入，新增 ${result.counts.create} 条，更新 ${result.counts.update} 条。`,
+  }
+  await load()
+}
+
 function createKnowledge() {
   openCreate(
     relatedMetric.value ? [relatedMetric.value] : [],
@@ -282,6 +294,13 @@ onDeactivated(() => {
         <BaseButton :disabled="!hasLoaded || isMutating || isRefreshing" @click="createKnowledge">
           <Plus />新增{{ entryName }}
         </BaseButton>
+        <KnowledgeWorkbookActions
+          :key="activeTab"
+          :kind="isPlanTab ? 'plan' : 'knowledge'"
+          :disabled="!hasLoaded || isMutating || isRefreshing"
+          @imported="afterWorkbookImport"
+          @export-finished="workbookFeedback = $event ? { message: $event, error: true } : null"
+        />
         <BaseButton
           variant="outline"
           :disabled="isLoading || isRefreshing || isMutating"
@@ -306,6 +325,8 @@ onDeactivated(() => {
         :value="activeTab"
         class="space-y-5 outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
+        <BaseAlert v-if="workbookFeedback?.error" title="导出失败" variant="destructive">{{ workbookFeedback.message }}</BaseAlert>
+        <p v-else-if="workbookFeedback" role="status" class="rounded-lg border bg-muted/30 px-4 py-3 text-sm">{{ workbookFeedback.message }}</p>
         <BaseAlert v-if="actionError" title="操作未完成" variant="destructive">{{
           actionError
         }}</BaseAlert>

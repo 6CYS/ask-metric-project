@@ -9,11 +9,11 @@ import tempfile
 import unicodedata
 from collections import Counter
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import AbstractContextManager, suppress
 from datetime import UTC, date, datetime
 from pathlib import Path
 from threading import RLock
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 from uuid import uuid4
 
 from pydantic import (
@@ -30,6 +30,9 @@ from pydantic import (
 )
 
 from ask_metric.core.errors import ApplicationError
+
+if TYPE_CHECKING:
+    from ask_metric.application.knowledge_import import ImportRow
 
 _LOCK = RLock()
 _HTTP_URL = TypeAdapter(AnyHttpUrl)
@@ -217,6 +220,8 @@ def _search_terms(text: str) -> set[str]:
 
 
 class BusinessKnowledgeStore:
+    _edit_lock: AbstractContextManager = _LOCK
+
     def __init__(self, path: Path):
         self.path = path
 
@@ -312,7 +317,7 @@ class BusinessKnowledgeStore:
         version = hashlib.sha256(serialized).hexdigest()
         return {"entry": entry, "version": version}
 
-    def _persist(self, document: KnowledgeDocument) -> str:
+    def _persist(self, document: KnowledgeDocument, expected_revision: str) -> str:
         data = (json.dumps(document.model_dump(mode="json"), ensure_ascii=False, indent=2)
                 + "\n").encode("utf-8")
         temporary = None
@@ -340,15 +345,49 @@ class BusinessKnowledgeStore:
     def _change(
         self, revision: str, change: Callable[[list[KnowledgeEntry]], KnowledgeEntry],
     ) -> dict:
-        with _LOCK:
+        with self._edit_lock:
             document, current_revision = self._load()
             if revision != current_revision:
-                raise ApplicationError(
-                    "BUSINESS_KNOWLEDGE_CONFLICT", "业务知识已被更新，请刷新后重新编辑。",
-                    status_code=409,
-                )
+                self._conflict()
             item = change(document.entries)
-            return {"item": item.model_dump(mode="json"), "revision": self._persist(document)}
+            new_revision = self._persist(document, revision)
+            return {"item": item.model_dump(mode="json"), "revision": new_revision}
+
+    @staticmethod
+    def _conflict() -> None:
+        raise ApplicationError(
+            "BUSINESS_KNOWLEDGE_CONFLICT", "业务知识已被更新，请刷新后重新编辑。",
+            status_code=409,
+        )
+
+    def import_rows(
+        self, kind: Literal["knowledge", "plan"], rows: list["ImportRow"],
+        revision: str | None = None, *, missing_codes: set[str] | None = None,
+    ) -> dict:
+        from ask_metric.application.knowledge_import import prepare_import
+
+        with self._edit_lock:
+            document, current_revision = self._load()
+            if revision is not None and revision != current_revision:
+                self._conflict()
+            planned, results = prepare_import(
+                document.entries, kind, rows, missing_codes or set(),
+                assign_ids=revision is not None,
+            )
+            counts = dict.fromkeys(("create", "update", "unchanged", "error"), 0)
+            for row in results:
+                counts[row["action"]] += 1
+            report = {"revision": current_revision, "rows": results, "counts": counts}
+            if revision is None:
+                return report
+            if counts["error"]:
+                raise ApplicationError(
+                    "BUSINESS_KNOWLEDGE_IMPORT_INVALID", "请更正有问题的行后重新导入。",
+                    status_code=422, details=report,
+                )
+            if counts["create"] or counts["update"]:
+                report["revision"] = self._persist(KnowledgeDocument(entries=planned), revision)
+            return report
 
     def create(self, fields: KnowledgeFields, revision: str) -> dict:
         def add(entries):

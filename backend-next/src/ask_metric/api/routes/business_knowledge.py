@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from sqlalchemy import select
 
@@ -13,6 +13,12 @@ from ask_metric.application.business_knowledge import (
     KnowledgeFields,
 )
 from ask_metric.application.database_business_knowledge import DatabaseBusinessKnowledgeStore
+from ask_metric.application.knowledge_workbook import (
+    MAX_WORKBOOK_BYTES,
+    WorkbookKind,
+    decode_workbook,
+    encode_workbook,
+)
 from ask_metric.application.requests import ActorContext
 from ask_metric.core.config import PROJECT_DIR
 from ask_metric.core.errors import ApplicationError
@@ -61,24 +67,78 @@ def list_knowledge(
     return knowledge_store(request).read(metric_code=metric_code)
 
 
-def validate_metric_links(fields: KnowledgeFields) -> None:
-    metric_codes = list(fields.metric_codes)
-    if fields.report_layout is not None:
-        metric_codes.extend(code for section in fields.report_layout.sections
-                            for code in section.metric_codes)
-    metric_codes = list(dict.fromkeys(metric_codes))
-    if not metric_codes:
-        return
+def missing_metric_codes(codes: set[str]) -> set[str]:
+    if not codes:
+        return set()
+    ordered = sorted(codes)
+    existing: set[str] = set()
     with app_read_session() as session:
-        existing = set(session.scalars(select(MetricTerm.metric_code).where(
-            MetricTerm.metric_code.in_(metric_codes),
-        )))
-    missing = [code for code in metric_codes if code not in existing]
+        for offset in range(0, len(ordered), 500):
+            existing.update(session.scalars(select(MetricTerm.metric_code).where(
+                MetricTerm.metric_code.in_(ordered[offset:offset + 500]),
+            )))
+    return codes - existing
+
+
+def validate_metric_links(fields: KnowledgeFields) -> None:
+    codes = set(fields.metric_codes)
+    if fields.report_layout is not None:
+        for section in fields.report_layout.sections:
+            codes.update(section.metric_codes)
+    missing = missing_metric_codes(codes)
     if missing:
         raise ApplicationError(
             "BUSINESS_KNOWLEDGE_METRIC_NOT_FOUND",
             "关联指标不存在，请刷新指标目录后重新选择。", status_code=422,
         )
+
+
+_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+@router.get("/workbook/{kind}", response_class=Response)
+def export_workbook(kind: WorkbookKind, request: Request) -> Response:
+    entries = knowledge_store(request).read()["items"]
+    return Response(
+        content=encode_workbook(kind, entries),
+        media_type=_XLSX,
+        headers={
+            "Content-Disposition": f'attachment; filename="{kind}.xlsx"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+async def workbook_bytes(request: Request) -> bytes:
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != _XLSX:
+        raise ApplicationError("KNOWLEDGE_WORKBOOK_TYPE", "请选择 .xlsx 工作簿。", status_code=415)
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(chunk) + len(data) > MAX_WORKBOOK_BYTES:
+            raise ApplicationError(
+                "KNOWLEDGE_WORKBOOK_TOO_LARGE", "工作簿超过 4 MiB。", status_code=413,
+            )
+        data.extend(chunk)
+    return bytes(data)
+
+
+@router.post("/workbook/{kind}")
+def import_workbook(
+    kind: WorkbookKind,
+    request: Request,
+    data: Annotated[bytes, Depends(workbook_bytes)],
+    actor: Annotated[ActorContext, Depends(require_actor)],
+    revision: Annotated[str | None, Query(pattern=r"^[a-f0-9]{64}$")] = None,
+) -> dict:
+    rows = decode_workbook(kind, data)
+    codes = set()
+    for row in rows:
+        codes.update(row.fields["metric_codes"])
+        for section in (row.fields.get("report_layout") or {}).get("sections", []):
+            codes.update(section["metric_codes"])
+    return knowledge_store(request, actor).import_rows(
+        kind, rows, revision=revision, missing_codes=missing_metric_codes(codes),
+    )
 
 
 @router.post("", status_code=201)

@@ -21,6 +21,8 @@ import type {
   BusinessKnowledgeList,
   BusinessKnowledgePayload,
   BusinessKnowledgeWriteResult,
+  KnowledgeWorkbookKind,
+  KnowledgeWorkbookPreview,
   BusinessSkillItem,
   ConfigurationSetupStatus,
   AgentRuntimeSnapshot,
@@ -366,6 +368,23 @@ export function listDatasets() {
 }
 
 const businessKnowledgePath = "/api/v1/catalog/business-knowledge"
+
+function knowledgeWorkbookUrl(kind: KnowledgeWorkbookKind, revision?: string) {
+  const suffix = revision === undefined ? "" : `?revision=${encodeURIComponent(revision)}`
+  return apiUrl(backendNextBase, `${businessKnowledgePath}/workbook/${kind}${suffix}`)
+}
+
+export function exportKnowledgeWorkbook(kind: KnowledgeWorkbookKind) {
+  return downloadAuthenticated(knowledgeWorkbookUrl(kind), kind === "plan" ? "查询方案.xlsx" : "业务知识.xlsx")
+}
+
+export function importKnowledgeWorkbook(kind: KnowledgeWorkbookKind, file: File, revision?: string) {
+  return request<KnowledgeWorkbookPreview>(knowledgeWorkbookUrl(kind, revision), {
+    method: "POST",
+    headers: { "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
+    body: file,
+  })
+}
 
 export function listBusinessKnowledge(metricCode?: string) {
   const suffix = metricCode ? `?metric_code=${encodeURIComponent(metricCode)}` : ""

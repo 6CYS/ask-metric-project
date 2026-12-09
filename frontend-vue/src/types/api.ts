@@ -562,4 +562,19 @@ export type BusinessKnowledgeList = {
   revision: string
 }
 
+export type KnowledgeWorkbookKind = "knowledge" | "plan"
+export type KnowledgeWorkbookAction = "create" | "update" | "unchanged" | "error"
+export type KnowledgeWorkbookPreview = {
+  revision: string
+  counts: Record<KnowledgeWorkbookAction, number>
+  rows: Array<{
+    row: number
+    id?: string | null
+    title: string
+    action: KnowledgeWorkbookAction
+    message?: string | null
+    changes?: string[]
+  }>
+}
+
 export type BusinessKnowledgeWriteResult = { item: BusinessKnowledgeItem; revision: string }

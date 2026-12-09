@@ -1,7 +1,7 @@
 """复用知识校验和召回算法，仅将同源文档读写换成共享数据库事务。"""
 
 import json
-from collections.abc import Callable
+from contextlib import nullcontext
 
 from sqlalchemy import Connection, delete, insert, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -71,6 +71,9 @@ def import_knowledge(
 
 
 class DatabaseBusinessKnowledgeStore(BusinessKnowledgeStore):
+    # 数据库发布事务通过 expected_revision 处理跨进程并发。
+    _edit_lock = nullcontext()
+
     def __init__(self, repository: DatabaseConfigRepository, *, actor: str = "system"):
         self.repository, self.actor = repository, actor
 
@@ -110,20 +113,12 @@ class DatabaseBusinessKnowledgeStore(BusinessKnowledgeStore):
                 status_code=503,
             ) from error
 
-    def _change(
-        self,
-        revision: str,
-        change: Callable[[list[KnowledgeEntry]], KnowledgeEntry],
-    ) -> dict:
-        document, current_revision = self._load()
-        if current_revision != revision:
-            self._conflict()
-        item = change(document.entries)
+    def _persist(self, document: KnowledgeDocument, expected_revision: str) -> str:
         try:
             snapshot = self.repository.publish(
                 KNOWLEDGE_RESOURCE,
                 serialize_document(document.model_dump(mode="json")),
-                expected_revision=revision,
+                expected_revision=expected_revision,
                 actor=self.actor,
                 projection=project_knowledge,
             )
@@ -131,12 +126,4 @@ class DatabaseBusinessKnowledgeStore(BusinessKnowledgeStore):
             if error.code == "CONFIG_VERSION_CONFLICT":
                 self._conflict()
             raise
-        return {"item": item.model_dump(mode="json"), "revision": snapshot.revision}
-
-    @staticmethod
-    def _conflict() -> None:
-        raise ApplicationError(
-            "BUSINESS_KNOWLEDGE_CONFLICT",
-            "业务知识已被更新，请刷新后重新编辑。",
-            status_code=409,
-        )
+        return snapshot.revision

@@ -1,0 +1,164 @@
+"""将工作簿行与生效版本按正式编号匹配，生成整批变更及逐行预览。"""
+
+import hashlib
+import json
+from collections import Counter
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Literal
+from uuid import uuid4
+
+from pydantic import ValidationError
+
+from ask_metric.application.business_knowledge import KnowledgeEntry
+from ask_metric.core.errors import ApplicationError
+
+_FIELD_NAMES = {
+    "title": "标题",
+    "text": "正文",
+    "source": "资料来源",
+    "role": "适用角色",
+    "url": "资料链接",
+    "date": "资料日期",
+    "enabled": "启用状态",
+    "topic": "业务主题",
+    "metric_codes": "关联指标编码",
+    "query_policy": "取数规则",
+    "report_layout": "报告布局",
+}
+
+
+@dataclass(frozen=True)
+class ImportRow:
+    number: int
+    fields: dict
+    exported_digest: str | None = None
+    overwrite_target: bool = False
+
+
+def content_digest(entry: KnowledgeEntry) -> str:
+    # 按业务内容比较，编号和各环境独立维护的更新时间不参与摘要。
+    fields = entry.model_dump(mode="json", exclude={"id", "updated_at"})
+    data = json.dumps(fields, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode("ascii")).hexdigest()
+
+
+def _row_error(error: ValidationError) -> str:
+    problem = error.errors(include_input=False, include_url=False)[0]
+    detail = problem.get("ctx", {}).get("error")
+    if detail:
+        return str(detail)
+    field = str(next(iter(problem["loc"]), ""))
+    label = _FIELD_NAMES.get(field, field or "条目")
+    return f"请核对「{label}」的内容或格式。"
+
+
+def prepare_import(
+    entries: list[KnowledgeEntry],
+    kind: Literal["knowledge", "plan"],
+    rows: list[ImportRow],
+    missing_codes: set[str],
+    *,
+    assign_ids: bool,
+) -> tuple[list[KnowledgeEntry], list[dict]]:
+    if kind not in {"knowledge", "plan"}:
+        raise ApplicationError("BUSINESS_KNOWLEDGE_IMPORT_KIND", "条目类型无效。", status_code=422)
+    is_plan = kind == "plan"
+    positions = {item.id: index for index, item in enumerate(entries)}
+    existing_titles = {item.title for item in entries if item.batch_query_enabled == is_plan}
+
+    def text_key(value) -> str:
+        return value.strip() if isinstance(value, str) else ""
+
+    ids = Counter(text_key(row.fields.get("id")) for row in rows)
+    titles = Counter(text_key(row.fields.get("title")) for row in rows)
+    planned = list(entries)
+    results = []
+    now = datetime.now(UTC)
+    for row in rows:
+        fields = row.fields
+        entry_id = text_key(fields.get("id"))
+        existing = entries[positions[entry_id]] if entry_id in positions else None
+        title = text_key(fields.get("title", existing.title if existing else ""))
+        result: dict = {"row": row.number, "title": title}
+        if entry_id:
+            result["id"] = entry_id
+        results.append(result)
+        try:
+            if fields.get("id") is not None and not isinstance(fields["id"], str):
+                raise ValueError("条目编号必须为文本。")
+            if entry_id and ids[entry_id] > 1:
+                raise ValueError("条目编号在工作簿中重复，请每个编号只保留一行。")
+            if (
+                existing is None
+                and entry_id
+                and (
+                    entry_id in {".", ".."}
+                    or "/" in entry_id
+                    or "\\" in entry_id
+                    or not entry_id.isprintable()
+                )
+            ):
+                raise ValueError("条目编号须能作为单个路径段使用，请清除斜杠、控制字符或点路径。")
+            if existing and existing.batch_query_enabled != is_plan:
+                raise ValueError("条目编号属于另一种类型，请核对编号和工作表。")
+            if fields.get("batch_query_enabled", is_plan) is not is_plan:
+                raise ValueError("条目类型与当前工作表不一致。")
+            if "updated_at" in fields:
+                raise ValueError("更新时间由系统维护，请核对导入字段。")
+            values = existing.model_dump() if existing else {}
+            item = KnowledgeEntry.model_validate(
+                {
+                    **values,
+                    **fields,
+                    "id": entry_id or str(uuid4()),
+                    "batch_query_enabled": is_plan,
+                }
+            )
+            if item == existing:
+                result["action"] = "unchanged"
+                continue
+            if (
+                existing
+                and not row.overwrite_target
+                and row.exported_digest != content_digest(existing)
+            ):
+                if row.exported_digest == content_digest(item):
+                    result.update(action="unchanged", message="Excel 未改动此行，保留目标内容。")
+                    continue
+                raise ValueError(
+                    "目标内容与导出时的基线不同或缺少基线。请重新导出后编辑；"
+                    "确认使用 Excel 内容时，在本行「冲突处理」填写「覆盖目标」。"
+                )
+            if not existing or item.title != existing.title:
+                ambiguous_title = titles[item.title] > 1 and (not entry_id or existing is not None)
+                if item.title in existing_titles or ambiguous_title:
+                    raise ValueError("同类型中已有同名条目，请核对编号和名称。")
+            referenced = set(item.metric_codes)
+            if item.report_layout:
+                for section in item.report_layout.sections:
+                    referenced.update(section.metric_codes)
+            missing = sorted(referenced & missing_codes)
+            if missing:
+                raise ValueError(f"目标指标目录中没有这些编码：{'、'.join(missing)}。")
+        except ValidationError as error:
+            result.update(action="error", message=_row_error(error))
+            continue
+        except ValueError as error:
+            result.update(action="error", message=str(error))
+            continue
+
+        if existing is None:
+            result["action"] = "create"
+            if assign_ids:
+                result["id"] = item.id
+            planned.append(item.model_copy(update={"updated_at": now}))
+            continue
+        changes = [
+            label
+            for key, label in _FIELD_NAMES.items()
+            if getattr(existing, key) != getattr(item, key)
+        ]
+        planned[positions[entry_id]] = item.model_copy(update={"updated_at": now})
+        result.update(action="update", changes=changes)
+    return planned, results

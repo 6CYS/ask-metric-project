@@ -426,6 +426,7 @@ dependencies = [
     { name = "hanlp-trie" },
     { name = "httpx" },
     { name = "nacos-sdk-python" },
+    { name = "openpyxl" },
     { name = "pwdlib", extra = ["argon2"] },
     { name = "pydantic" },
     { name = "pydantic-settings" },
@@ -448,9 +449,6 @@ dev = [
     { name = "pytest-asyncio" },
     { name = "ruff" },
 ]
-identity-sync = [
-    { name = "openpyxl" },
-]
 
 [package.metadata]
 requires-dist = [
@@ -462,7 +460,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = "==2.4.0" },
     { name = "nacos-sdk-python", specifier = ">=2.0.11,<3.0.0" },
-    { name = "openpyxl", marker = "extra == 'identity-sync'", specifier = ">=3.1.0,<4.0.0" },
+    { name = "openpyxl", specifier = ">=3.1.0,<4.0.0" },
     { name = "pwdlib", extras = ["argon2"], specifier = ">=0.2.1" },
     { name = "pydantic", specifier = ">=2.10.0,<2.11.0" },
     { name = "pydantic-settings", specifier = ">=2.7.0,<2.8.0" },

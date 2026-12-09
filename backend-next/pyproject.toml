@@ -17,6 +17,7 @@ dependencies = [
   "pypinyin==0.55.0",
   "rapidfuzz==3.13.0",
   "nacos-sdk-python>=2.0.11,<3.0.0",
+  "openpyxl>=3.1.0,<4.0.0",
   "PyJWT>=2.10.0",
   "pwdlib[argon2]>=0.2.1",
   "pymysql>=1.1.1,<2.0.0",
@@ -39,9 +40,7 @@ dev = [
   "pytest-asyncio==1.4.0",
   "ruff==0.16.8",
 ]
-identity-sync = [
-  "openpyxl>=3.1.0,<4.0.0",
-]
+identity-sync = []
 
 [project.scripts]
 ask-metric = "ask_metric.__main__:main"
