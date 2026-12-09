@@ -254,6 +254,25 @@ def test_reference_run_supplies_only_target_baseline_balances(case):
         assert all("contribution_pct" in child for child in children) == (case == "correct")
 
 
+@pytest.mark.parametrize("kind", ["composition", "classification"])
+def test_verified_change_shares_use_authorized_balance_facts_from_previous_query(kind):
+    from ask_metric.application.analysis_lineage import report_lineage_evidence
+
+    semantics, source, ref = evidence(kind)
+    balances = {**source, "evidence_items": [a for a in source["evidence_items"]
+                                              if not a["metric_code"].endswith("-mom")]}
+    change_source = {**source, "evidence_items": [a for a in source["evidence_items"]
+                                                  if a["metric_code"].endswith("-mom")]}
+    result = report_lineage_evidence(semantics, [change_source], ref, reference_sources=[balances])
+    children = result.graph["children"]
+    if kind == "composition":
+        assert [node["contribution_pct"] for node in children] == ["-50.00", "150.00"]
+        assert "占本期净减少额的150.00%" in result.paragraph()
+    else:
+        assert all("contribution_pct" not in node for node in children)
+    assert "balance_display" not in result.graph["parent"]
+
+
 def test_reused_source_never_expands_past_selected_facts():
     from ask_metric.application.analysis_report import compose_analysis_report
 
@@ -415,6 +434,24 @@ def test_compares_the_same_two_increases_across_periods_without_claiming_contrib
     from ask_metric.application.analysis_report import compose_analysis_report
 
     source, service, request = two_period_attribution()
+    # 目录也支持按期限下钻，本轮只查询按客户类型分的个人、对公。
+    sem = service.semantics(None)
+    extra = [item.model_copy(update={
+        "code": item.code.replace("retail", "term"), "source_metric_code": "term",
+        "base_name": "定期存款余额", "name": "定期存款余额" + item.value_basis,
+    }) for item in sem.items.values() if item.source_metric_code == "retail"]
+    relation = {**sem.extensions["relations"][0], "id": "term-split", "children": ["term"]}
+    sem = MetricSemantics(
+        [*sem.items.values(), *extra], actor_id="user", secret="unit-test-secret", topics={},
+        extensions_document={"relations": [*sem.extensions["relations"], relation]},
+    )
+    service.semantics = lambda actor: sem
+    for descriptor in source["metric_descriptors"]:
+        code = descriptor["code"]
+        descriptor["binding_ref"] = sem.binding(sem.descriptor(code), code)
+    source["plan"]["steps"][0]["metric_refs"] = [
+        descriptor["binding_ref"] for descriptor in source["metric_descriptors"]
+    ]
     monthly = {"total-mom": "110", "retail-mom": "100", "company-mom": "10"}
     for atom in source["evidence_items"]:
         if atom["metric_code"] in monthly:
@@ -424,6 +461,7 @@ def test_compares_the_same_two_increases_across_periods_without_claiming_contrib
     conclusion = report["summary"].split("\n\n")[0]
     assert "个人存款余额" in conclusion and "对公存款余额" in conclusion
     assert "较上月约10倍" in conclusion and "较同期约5倍" in conclusion
+    assert "未取得可比数据" not in report["summary"]
     assert "贡献" not in conclusion and "较上月" in conclusion
     assert set(report["body_evidence"][0]["evidence_refs"]) == {
         a["ref"] for a in source["evidence_items"] if a["metric_code"].endswith(("-mom", "-yoy"))
@@ -443,14 +481,30 @@ def test_explains_signed_contributions_only_after_reconciliation(kind):
     assert "逆向增加" in report["summary"]
 
 
-def test_partial_lineage_names_the_limit_without_ranking_the_only_child():
+@pytest.mark.parametrize("requested_company", [False, True])
+def test_only_a_reported_query_gap_is_shown_without_ranking_the_only_child(requested_company):
     from ask_metric.application.analysis_report import compose_analysis_report
 
     source, service, request = report_source("classification")
-    source["evidence_items"] = [a for a in source["evidence_items"] if a["metric_code"] != "company-mom"]
+    source["evidence_items"] = [
+        a for a in source["evidence_items"] if a["metric_code"] != "company-mom"
+    ]
+    gap = "对公存款余额较上月在2026-08-31没有可用数据。"
+    if requested_company:
+        source["complete"] = False
+        source["gaps"] = [gap]
+    else:
+        source["metric_descriptors"] = [d for d in source["metric_descriptors"]
+                                        if d["code"] != "company-mom"]
+        source["plan"]["steps"][0]["metric_refs"] = [
+            d["binding_ref"] for d in source["metric_descriptors"]
+        ]
     request.attribution_refs = [request.lineage_ref]
-    text = compose_analysis_report(service, object(), request)["report"]["summary"]
-    assert "个人存款余额" in text and "其他分项" in text
+    result = compose_analysis_report(service, object(), request)
+    text = result["report"]["summary"]
+    assert "个人存款余额" in text and "其他分项未取得可比数据" not in text
+    assert text.count(gap) == int(requested_company)
+    assert (gap in result["gaps"]) == requested_company
     assert "最大" not in text and "倍" not in text
 
 

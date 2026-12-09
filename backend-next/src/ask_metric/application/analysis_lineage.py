@@ -142,7 +142,6 @@ class LineageEvidence:
     org_code: str
     amounts: dict[str, Decimal]
     leading_child: str | None
-    partial: bool
 
     def paragraph(self, *, detail_only: bool = False) -> str:
         graph = self.graph
@@ -155,7 +154,8 @@ class LineageEvidence:
         for node in graph["children"]:
             detail = node["metric_name"] + change(node)
             if "contribution_pct" in node:
-                detail += f'（占净变动的{node["contribution_pct"]}%）'
+                denominator = "净增量" if self.amounts[parent["metric_code"]] > 0 else "净减少额"
+                detail += f'（占本期{denominator}的{node["contribution_pct"]}%）'
             parts.append(detail)
         scope = f'{graph["date"]}，{graph["org_name"]}的'
         main = f'{parent["metric_name"]}{graph["comparison"]}{change(parent)}。'
@@ -176,7 +176,7 @@ def compare_lineage_periods(items: list[LineageEvidence]) -> str:
     for item in items:
         view = item.graph
         leader = item.leading_child
-        if (item.partial or leader is None or item.changes.keys() != first.changes.keys()
+        if (leader is None or item.changes.keys() != first.changes.keys()
                 or (item.org_code, view["date"], view["parent"]["metric_code"]) != scope):
             return ""
         direction = "增量" if item.amounts[leader] > 0 else "减少金额"
@@ -266,14 +266,17 @@ def report_lineage_evidence(
     }
     period = bindings[parent]["comparison_period"]
     baseline = _baseline(date.fromisoformat(actual_date), period, bool(metric.get("analysis_hint")))
-    prior_facts = {code: fact for (code, day), fact in facts_by_key.items() if day == str(baseline)}
+    # 已授权的背景余额只参与两期核对，不扩展本轮展示的指标或余额。
+    history_balances = {}
+    prior_date = baseline.isoformat() if baseline else None
     if baseline and composition_groups:
         for source in reference_sources or []:
             for fact in source["evidence_items"]:
                 if (fact["type"] == "fact" and fact.get("value") is not None
-                        and fact["org_code"] == anchor["org_code"] and fact["date"] == str(baseline)
+                        and fact["org_code"] == anchor["org_code"]
+                        and fact["date"] in (actual_date, prior_date)
                         and fact["metric_code"] in base_metrics):
-                    prior_facts[fact["metric_code"]] = fact
+                    history_balances[(fact["metric_code"], fact["date"])] = fact
     nodes = {}
     proof = {}
     changes = {}
@@ -301,7 +304,8 @@ def report_lineage_evidence(
         if current:
             node["balance_display"] = _display(current, base_metric, base_unit, presentations,
                                                signed=False)
-        prior = prior_facts.get(code)
+        current = current or history_balances.get((code, actual_date))
+        prior = facts_by_key.get((code, prior_date)) or history_balances.get((code, prior_date))
         if (composition_groups and current and prior and base_unit in MONEY_UNIT_SCALES
                 and change_unit in MONEY_UNIT_SCALES):
             proof[code] = (_yuan(current, base_unit), _yuan(prior, base_unit),
@@ -333,11 +337,9 @@ def report_lineage_evidence(
                 direction = "减少" if parent_amount > 0 else "增加"
                 comparison_note = (f'已查分项中，{nodes[first]["metric_name"]}{label}，'
                                    f'{"、".join(opposite)}则逆向{direction}。')
-    partial = any(code not in changes for code in children)
-    if partial:
-        comparison_note += "本期其他分项未取得可比数据，只能说明已查分项的变化。"
-    return LineageEvidence(graph, changes, comparison_note, anchor["org_code"], amounts,
-                           leading_child, partial)
+    return LineageEvidence(
+        graph, changes, comparison_note, anchor["org_code"], amounts, leading_child,
+    )
 
 
 def build_report_lineage(

@@ -70,7 +70,7 @@ describe("问数回答中的指标下钻", () => {
     expect(html).toContain("环比变动 · 1 个分项")
     expect(html).toContain("−55,191.33 万元")
     expect(html).toContain("+31,044.12 万元")
-    expect(html).not.toContain("净变动贡献")
+    expect(html).not.toContain("占本期净减少额")
   })
   it("分项较多时先展示四项，单位缺失时沿用后端原有展示", async () => {
     const children = Array.from({ length: 6 }, (_, i) => ({
@@ -107,22 +107,33 @@ describe("问数回答中的指标下钻", () => {
     }
   })
   it.each([
-    ["较同期", "同比变动"],
-    ["较年初", "较年初变动"],
-    ["较上季", "较上季变动"],
-  ])("用本图的%s口径标明两个已查分项及其贡献", async (comparison, label) => {
+    ["较同期", "同比变动", "100", "占本期净增量"],
+    ["较年初", "较年初变动", "-100", "占本期净减少额"],
+    ["较上季", "较上季变动", "-100", "占本期净减少额"],
+  ])("用本图的%s口径标明两个已查分项及其贡献", async (comparison, label, total, shareLabel) => {
+    const growing = total === "100"
     const children = [
-      { ...child, contribution_pct: "-56.25" },
+      {
+        ...child,
+        change_display: growing ? "−56.25 元" : "+56.25 元",
+        change_raw: growing ? "-56.250000" : "56.250000",
+        contribution_pct: "-56.25",
+      },
       {
         ...child,
         metric_code: "CORP",
         metric_name: "对公存款余额",
-        change_raw: "-862354507.5099993000",
-        change_display: "−86,235.45 万元",
+        change_raw: growing ? "156.25" : "-156.25",
+        change_display: growing ? "+156.25 元" : "−156.25 元",
         contribution_pct: "156.25",
       },
     ]
-    const report = readReport({ ...lineage, comparison, children })
+    const report = readReport({
+      ...lineage,
+      parent: { ...lineage.parent, change_raw: total, change_display: growing ? "+100 元" : "−100 元" },
+      comparison,
+      children,
+    })
     expect(report?.lineage?.children).toEqual(children)
     const response = {
       message_id: "signed",
@@ -132,8 +143,8 @@ describe("问数回答中的指标下钻", () => {
     } as ChatResponse
     const html = await renderToString(createSSRApp(ChatResultContent as Component, { response }))
     expect(html).toContain(`${label} · 2 个分项`)
-    expect(html).toContain("净变动贡献 -56.25%")
-    expect(html).toContain("净变动贡献 156.25%")
-    expect(html).not.toContain(child.change_raw)
+    expect(html).toContain(`${shareLabel} -56.25%`)
+    expect(html).toContain(`${shareLabel} 156.25%`)
+    expect(html).not.toContain("56.250000")
   })
 })

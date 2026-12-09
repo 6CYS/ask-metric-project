@@ -19,6 +19,9 @@ const comparisonLabel = computed(() => {
   if (basis === "较上月") return "环比"
   return basis
 })
+const contributionLabel = computed(() =>
+  props.lineage.parent.change_raw.startsWith("-") ? "占本期净减少额" : "占本期净增量",
+)
 const visibleChildren = computed(() =>
   expanded.value ? props.lineage.children : props.lineage.children.slice(0, previewLimit),
 )
@@ -89,7 +92,7 @@ function select(node: InquiryLineageNode) {
                 v-if="node.contribution_pct !== undefined"
                 class="text-xs text-muted-foreground tabular-nums"
               >
-                净变动贡献 {{ node.contribution_pct }}%
+                {{ contributionLabel }} {{ node.contribution_pct }}%
               </span>
             </button>
           </li>
