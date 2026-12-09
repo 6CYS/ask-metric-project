@@ -352,10 +352,7 @@ def test_legacy_difference_cannot_count_twice_for_two_indistinguishable_children
     assert "contribution_pct" not in graph["children"][0]
 
 
-@pytest.mark.parametrize("with_chart", [True, False])
-def test_attribution_uses_each_selected_parent_and_its_actual_period(with_chart):
-    from ask_metric.application.analysis_report import compose_analysis_report
-
+def two_period_attribution():
     source, service, request = report_source("classification")
     semantics = service.semantics(None)
     more = [
@@ -384,23 +381,77 @@ def test_attribution_uses_each_selected_parent_and_its_actual_period(with_chart)
         m["binding_ref"] for m in source["metric_descriptors"]
     ]
     yoy = "total-yoy:2026-08-31"
+    request.attribution_refs = [request.lineage_ref, yoy]
+    request.summary = "对公存款余额为{{company-mom:2026-08-31|signed}}。"
+    return source, service, request
+
+
+@pytest.mark.parametrize("with_chart", [True, False])
+def test_attribution_uses_each_selected_parent_and_its_actual_period(with_chart):
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    _, service, request = two_period_attribution()
     if not with_chart:
         request.lineage_ref = None
-    request = request.model_copy(update={"attribution_refs": ["total-mom:2026-08-31", yoy]})
-    request.summary = "对公存款余额为{{company-mom:2026-08-31|signed}}。"
     result = compose_analysis_report(service, object(), request)["report"]
+    yoy = request.attribution_refs[-1]
     assert [p["attribution_parent_ref"] for p in result["body_evidence"]
             if "attribution_parent_ref" in p] == ["total-mom:2026-08-31", yoy]
     text = result["summary"]
     assert "各项存款余额较上月" in text and "各项存款余额较同期" in text
-    assert "个人存款余额增量最大" in text
-    assert "对公存款余额减少金额最大" in text
+    conclusion = text.split("\n\n")[0]
+    assert "较上月" in conclusion and "对公存款余额减少金额最大" in conclusion
+    assert "较同期" in conclusion and "个人存款余额增量最大" in conclusion
+    assert "个人存款余额增加" in text and "对公存款余额减少" in text
     assert "同向变化可作为核查线索" not in text
     assert ("lineage" in result) == with_chart
     if with_chart:
         assert result["lineage"]["comparison"] == "较上月"
         assert result["lineage"]["parent"]["metric_code"] == "total"
         assert all("contribution_pct" not in node for node in result["lineage"]["children"])
+
+
+def test_compares_the_same_two_increases_across_periods_without_claiming_contributions():
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    source, service, request = two_period_attribution()
+    monthly = {"total-mom": "110", "retail-mom": "100", "company-mom": "10"}
+    for atom in source["evidence_items"]:
+        if atom["metric_code"] in monthly:
+            atom["value"] = monthly[atom["metric_code"]]
+            atom["display"] = atom["value"] + "元"
+    report = compose_analysis_report(service, object(), request)["report"]
+    conclusion = report["summary"].split("\n\n")[0]
+    assert "个人存款余额" in conclusion and "对公存款余额" in conclusion
+    assert "较上月约10倍" in conclusion and "较同期约5倍" in conclusion
+    assert "贡献" not in conclusion and "较上月" in conclusion
+    assert set(report["body_evidence"][0]["evidence_refs"]) == {
+        a["ref"] for a in source["evidence_items"] if a["metric_code"].endswith(("-mom", "-yoy"))
+    }
+    assert "个人存款余额" in report["summary"].split("\n\n")[-1]
+
+
+@pytest.mark.parametrize("kind", ["classification", "composition"])
+def test_explains_signed_contributions_only_after_reconciliation(kind):
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    _, service, request = report_source(kind)
+    request.attribution_refs = [request.lineage_ref]
+    report = compose_analysis_report(service, object(), request)["report"]
+    for pct in ("-50.00%", "150.00%"):
+        assert (pct in report["summary"]) == (kind == "composition")
+    assert "逆向增加" in report["summary"]
+
+
+def test_partial_lineage_names_the_limit_without_ranking_the_only_child():
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    source, service, request = report_source("classification")
+    source["evidence_items"] = [a for a in source["evidence_items"] if a["metric_code"] != "company-mom"]
+    request.attribution_refs = [request.lineage_ref]
+    text = compose_analysis_report(service, object(), request)["report"]["summary"]
+    assert "个人存款余额" in text and "其他分项" in text
+    assert "最大" not in text and "倍" not in text
 
 
 def test_missing_period_children_is_local_to_the_selected_parent():

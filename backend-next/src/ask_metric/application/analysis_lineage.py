@@ -139,18 +139,73 @@ class LineageEvidence:
     graph: dict
     changes: dict[str, str]
     comparison_note: str
+    org_code: str
+    amounts: dict[str, Decimal]
+    leading_child: str | None
+    partial: bool
 
-    def paragraph(self) -> str:
+    def paragraph(self, *, detail_only: bool = False) -> str:
         graph = self.graph
         parent = graph["parent"]
 
         def change(node: dict) -> str:
             return "{{" + self.changes[node["metric_code"]] + "|change}}"
 
-        parts = [node["metric_name"] + change(node) for node in graph["children"]]
+        parts = []
+        for node in graph["children"]:
+            detail = node["metric_name"] + change(node)
+            if "contribution_pct" in node:
+                detail += f'（占净变动的{node["contribution_pct"]}%）'
+            parts.append(detail)
         scope = f'{graph["date"]}，{graph["org_name"]}的'
         main = f'{parent["metric_name"]}{graph["comparison"]}{change(parent)}。'
-        return scope + main + "从已查分项看，" + "，".join(parts) + "。" + self.comparison_note
+        details = main + "分项来看，" + "，".join(parts) + "。"
+        return details if detail_only else scope + details + self.comparison_note
+
+
+def compare_lineage_periods(items: list[LineageEvidence]) -> str:
+    """同一组分项在不同基期的变动可直接比较，倍数的分母是另一分项的变动额。"""
+    if len(items) < 2:
+        return ""
+    first = items[0]
+    graph = first.graph
+    children = {node["metric_code"]: node["metric_name"] for node in graph["children"]}
+    parent = graph["parent"]["metric_code"]
+    scope = (first.org_code, graph["date"], parent)
+    periods: dict[str, tuple[str, str]] = {}
+    for item in items:
+        view = item.graph
+        leader = item.leading_child
+        if (item.partial or leader is None or item.changes.keys() != first.changes.keys()
+                or (item.org_code, view["date"], view["parent"]["metric_code"]) != scope):
+            return ""
+        direction = "增量" if item.amounts[leader] > 0 else "减少金额"
+        periods[view["comparison"]] = (leader, direction)
+    if len(periods) != len(items):
+        return ""
+    opening = f'截至{graph["date"]}，在{graph["org_name"]}{graph["parent"]["metric_name"]}的已查分项中，'
+    if len(set(periods.values())) > 1:
+        return opening + "，".join(
+            f"{basis}是{children[code]}{direction}最大" for basis, (code, direction) in periods.items()
+        ) + "。"
+    leader, direction = next(iter(periods.values()))
+    conclusion = f"{children[leader]}在各比较期间的{direction}均最大。"
+    if len(children) != 2:
+        return opening + conclusion
+    other = next(code for code in children if code != leader)
+    ratios = {}
+    for item in items:
+        left, right = item.amounts[leader], item.amounts[other]
+        if not right or (left > 0) != (right > 0):
+            return opening + conclusion
+        ratio = abs(left / right)
+        ratios[item.graph["comparison"]] = format(ratio, ".1f").removesuffix(".0")
+    # 两个分项同向且跨期差距可见时才展示倍数；分母始终是另一分项的变动额。
+    if len(set(ratios.values())) == 1:
+        return opening + conclusion
+    comparisons = "，".join(f"{basis}约{value}倍" for basis, value in ratios.items())
+    return (opening + f'{children[leader]}的{direction}在各比较期间均高于{children[other]}的{direction}。'
+            f'两者的{direction}之比，{comparisons}。')
 
 
 def report_lineage_evidence(
@@ -260,6 +315,7 @@ def report_lineage_evidence(
         "parent": nodes[parent], "children": [nodes[code] for code in children if code in nodes],
     }
     comparison_note = ""
+    leading_child = None
     compared = [code for code in candidates if code != parent]
     if len(compared) > 1 and all(code in amounts for code in candidates):
         parent_amount = amounts[parent]
@@ -268,9 +324,20 @@ def report_lineage_evidence(
         same_direction = (parent_amount > 0 and amounts[first] > 0
                           or parent_amount < 0 and amounts[first] < 0)
         if same_direction and amounts[first] != amounts[second]:
+            leading_child = first
             label = "增量最大" if parent_amount > 0 else "减少金额最大"
             comparison_note = f'已查分项中，{nodes[first]["metric_name"]}{label}。'
-    return LineageEvidence(graph, changes, comparison_note)
+            opposite = [nodes[code]["metric_name"] for code in compared
+                        if amounts[code] and (amounts[code] > 0) != (parent_amount > 0)]
+            if opposite:
+                direction = "减少" if parent_amount > 0 else "增加"
+                comparison_note = (f'已查分项中，{nodes[first]["metric_name"]}{label}，'
+                                   f'{"、".join(opposite)}则逆向{direction}。')
+    partial = any(code not in changes for code in children)
+    if partial:
+        comparison_note += "本期其他分项未取得可比数据，只能说明已查分项的变化。"
+    return LineageEvidence(graph, changes, comparison_note, anchor["org_code"], amounts,
+                           leading_child, partial)
 
 
 def build_report_lineage(

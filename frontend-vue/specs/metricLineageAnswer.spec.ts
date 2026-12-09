@@ -67,7 +67,7 @@ describe("问数回答中的指标下钻", () => {
     expect(html.replace(/<[^>]+>/gu, "")).toContain(summary)
     expect(html).toContain("report-change--down")
     expect(html).toContain("指标下钻")
-    expect(html).toContain("本次查看 1 项")
+    expect(html).toContain("环比变动 · 1 个分项")
     expect(html).toContain("−55,191.33 万元")
     expect(html).toContain("+31,044.12 万元")
     expect(html).not.toContain("净变动贡献")
@@ -106,7 +106,11 @@ describe("问数回答中的指标下钻", () => {
       expect(report?.lineage).toBeUndefined()
     }
   })
-  it("只在已核实的子节点旁显示净变动贡献，允许超过 100% 或反向抵消", async () => {
+  it.each([
+    ["较同期", "同比变动"],
+    ["较年初", "较年初变动"],
+    ["较上季", "较上季变动"],
+  ])("用本图的%s口径标明两个已查分项及其贡献", async (comparison, label) => {
     const children = [
       { ...child, contribution_pct: "-56.25" },
       {
@@ -118,7 +122,7 @@ describe("问数回答中的指标下钻", () => {
         contribution_pct: "156.25",
       },
     ]
-    const report = readReport({ ...lineage, children })
+    const report = readReport({ ...lineage, comparison, children })
     expect(report?.lineage?.children).toEqual(children)
     const response = {
       message_id: "signed",
@@ -127,6 +131,7 @@ describe("问数回答中的指标下钻", () => {
       analysis_report: report,
     } as ChatResponse
     const html = await renderToString(createSSRApp(ChatResultContent as Component, { response }))
+    expect(html).toContain(`${label} · 2 个分项`)
     expect(html).toContain("净变动贡献 -56.25%")
     expect(html).toContain("净变动贡献 156.25%")
     expect(html).not.toContain(child.change_raw)

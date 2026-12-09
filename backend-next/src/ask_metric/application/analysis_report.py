@@ -18,7 +18,12 @@ from ask_metric.application.analysis_filter_report import (
     filter_report_sources,
     ranking_filter_steps,
 )
-from ask_metric.application.analysis_lineage import build_report_lineage, classified_change_note, report_lineage_evidence
+from ask_metric.application.analysis_lineage import (
+    build_report_lineage,
+    classified_change_note,
+    compare_lineage_periods,
+    report_lineage_evidence,
+)
 from ask_metric.application.analysis_report_view import (
     NarrativeCoverage,
     NarrativeParagraph,
@@ -1547,17 +1552,29 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         paragraphs = projected_opening("指标变动" if observation_diagnosis else "指标取值")
         # 从本轮签发事实恢复追问选中的总项；每个统计日和基期各自匹配直接分项。
         covered_changes: set[str] = set()
+        followup_metrics: dict[str, str] = {}
         if observation_diagnosis and request.attribution_refs and not (request.fallback or request.preview):
             inquiries = [s for s in current if s.get("execution_mode") == "inquiry"]
             history = [s for s in sources if s["run_ref"] in context_refs and s.get("execution_mode") == "inquiry"]
-            for ref in dict.fromkeys(request.attribution_refs):
-                evidence = report_lineage_evidence(semantics, inquiries, ref,
-                                                   reference_sources=history, presentations=presentations,
-                                                   include_same_scope_children=True)
+            lineages = {
+                ref: report_lineage_evidence(semantics, inquiries, ref, reference_sources=history,
+                                             presentations=presentations, include_same_scope_children=True)
+                for ref in dict.fromkeys(request.attribution_refs)
+            }
+            available = [item for item in lineages.values() if item is not None]
+            overview = compare_lineage_periods(available) if len(available) == len(lineages) else ""
+            if overview:
+                refs = [ref for item in available for ref in item.changes.values()]
+                citations = "".join("{{" + ref + "|cite}}" for ref in refs)
+                append_factual_paragraphs(paragraphs, [{"text": overview + citations, "evidence_refs": refs}])
+            for ref, evidence in lineages.items():
                 if evidence:
                     attributed_graphs[ref] = evidence.graph
                     covered_changes.update(evidence.changes.values())
-                    append_factual_paragraphs(paragraphs, [{"text": evidence.paragraph(),
+                    for node in evidence.graph["children"]:
+                        if node["metric_code"] == evidence.leading_child:
+                            followup_metrics[evidence.changes[node["metric_code"]]] = node["metric_name"]
+                    append_factual_paragraphs(paragraphs, [{"text": evidence.paragraph(detail_only=bool(overview)),
                                                             "evidence_refs": list(evidence.changes.values())}])
                     body_evidence[-1]["attribution_parent_ref"] = ref
                 elif any(a["ref"] == ref and a["type"] == "fact" and a.get("value") is not None
@@ -1678,7 +1695,13 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                                   for a in source["evidence_items"] if a["ref"] in selected_differences]
                 if classification := classified_change_note(semantics, selected_facts, metrics):
                     note, aligned_refs = classification
-            paragraphs.append(note + diagnosis_limit)
+            if followup_metrics:
+                names = "、".join(dict.fromkeys(followup_metrics.values()))
+                note = f"要进一步判断业务原因，可先核对{names}在对应期间的变动明细，看变化集中在哪些业务。"
+                aligned_refs = covered_changes
+            else:
+                note += diagnosis_limit
+            paragraphs.append(note)
             body_evidence.append({"paragraph": len(paragraphs), "evidence_refs": sorted(aligned_refs or value_refs), "chart_refs": []})
         summary, sections = "\n\n".join(paragraphs), []
     elif (compact_observations or strict_reference) and not empty_inquiry:

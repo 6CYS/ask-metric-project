@@ -13,6 +13,12 @@ const previewLimit = 4
 const detailId = useId()
 const expanded = ref(false)
 const selectedCode = ref("")
+const comparisonLabel = computed(() => {
+  const basis = props.lineage.comparison
+  if (basis === "较同期") return "同比"
+  if (basis === "较上月") return "环比"
+  return basis
+})
 const visibleChildren = computed(() =>
   expanded.value ? props.lineage.children : props.lineage.children.slice(0, previewLimit),
 )
@@ -49,7 +55,7 @@ function select(node: InquiryLineageNode) {
       <span class="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
         <GitFork class="size-4 text-muted-foreground" aria-hidden="true" />
         <strong class="font-semibold">指标下钻</strong>
-        <span class="text-xs text-muted-foreground">本次查看 {{ lineage.children.length }} 项</span>
+        <span class="text-xs text-muted-foreground">{{ comparisonLabel }}变动 · {{ lineage.children.length }} 个分项</span>
       </span>
     </template>
     <div class="space-y-3 border-t bg-slate-50/80 px-4 py-3 dark:bg-slate-900/40">
