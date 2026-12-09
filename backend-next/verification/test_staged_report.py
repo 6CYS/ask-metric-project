@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from test_analysis_report_claims import evidence
 
-from ask_metric.application.analysis_execution import GeneralAnalysisService
+from ask_metric.application.analysis_execution import AnalysisRequest, GeneralAnalysisService
 from ask_metric.application.analysis_report import AnalysisReportRequest, compose_analysis_report
 from ask_metric.core.errors import ApplicationError
 
@@ -115,13 +115,22 @@ def test_finish_keeps_all_owning_steps_for_shared_facts_and_derived_atoms():
         observations=[{"type": "ranking", "text": "测试机构排名已核实", "date": "2026-08-27",
                        "rank": 1, "position": "bottom", "org_code": "O1",
                        "comparison_fact_refs": ["fact-1"]}])
-    payload = SimpleNamespace(
-        execution_mode="inquiry",
-        plan=SimpleNamespace(requirements=[], model_dump=lambda: {}),
-        calculation_context=SimpleNamespace(user_question="存款情况", scope_id="scope-1"),
-        organization_scope=None, conversation_id="session-1", date_selection="exact",
-        start=date(2026, 8, 27), end=date(2026, 8, 27), org_codes=["O1"],
-    )
+    payload = AnalysisRequest.model_validate({
+        "execution_mode": "inquiry", "conversation_id": "session-1", "org_codes": ["O1"],
+        "date_selection": "exact", "start": "2026-08-27", "end": "2026-08-27",
+        "calculation_context": {"user_question": "存款情况", "scope_id": "scope-1"},
+        "plan": {
+            "objective": "核实存款余额和排名", "scope_notice": "测试机构",
+            "requirements": [{"id": "q1", "question": "存款余额是多少"},
+                             {"id": "q2", "question": "存款余额排名如何"}],
+            "steps": [
+                {"id": "s1", "method": "observe", "answers": ["q1"],
+                 "metric_refs": ["total"], "rationale": "查询存款余额"},
+                {"id": "s2", "method": "ranking", "position": "bottom", "answers": ["q2"],
+                 "metric_refs": ["total"], "rationale": "按存款余额排名"},
+            ],
+        },
+    })
     result = GeneralAnalysisService._finish(None, {
         "state": {"completed_steps": {"s1": first, "s2": second}, "query_count": 1},
         "payload": payload, "run_id": "analysis:run-1", "bindings": {"total": metric},
