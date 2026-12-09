@@ -1,7 +1,6 @@
 """复用已授权分析事实作同指标比较；计算和存储仍由现有计算服务负责。"""
 
 from copy import deepcopy
-from decimal import Decimal, localcontext
 from typing import NoReturn
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -11,7 +10,7 @@ from ask_metric.application.metric_semantics import MetricSemantics, digest
 from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.calculation import CalculationScope
 from ask_metric.domain.metric_value_semantics import comparison_encoding_confirmed
-from ask_metric.domain.value_presentation import display_number
+from ask_metric.domain.value_presentation import display_number, source_difference_value
 
 
 class CalculationReference(BaseModel):
@@ -99,11 +98,9 @@ def comparison_atoms(result, metric, current, base):
     atoms = []
     for item in items:
         difference = item["name"] == "difference"
-        with localcontext() as precision:
-            precision.prec = 60
-            value = str(
-                Decimal(item["value"]) * (100 if difference and metric["unit"] == "%" else 1)
-            )
+        value = item["value"]
+        if difference:
+            value = source_difference_value(value, metric, result)
         display = (
             display_number(value, metric, difference=True)
             if difference

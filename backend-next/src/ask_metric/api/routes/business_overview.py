@@ -82,6 +82,7 @@ def search_knowledge(
             PROJECT_DIR, request.app.state.settings.analysis_semantics_path,
         ),
         extensions_document=metric_semantics_document(request),
+        fact_percent_rule=getattr(request.app.state.settings, "fact_percent_rule", None),
         topics_document=business_topics_document(request),
     )
     items = []

@@ -14,9 +14,20 @@ def process_query_result(
     conflicts: list[dict[str, Any]] | None = None,
     truncated: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    # 新执行统一保留源数值，旧目录或 SQL 返回的单位不参与新结果；历史快照不经过此入口。
-    rows = [{**{key: value for key, value in row.items() if key != "unit"},
-             "value_policy": "source_raw_v1"} for row in rows]
+    # SQL 行本身不提供受信单位。仅由本次计划中已确认的百分比编码恢复量纲。
+    encodings = {
+        metric["code"]: {key: metric[key] for key in ("unit", "value_encoding", "comparison_role")
+                         if key in metric}
+        for metric in plan.catalog.get("metrics", [])
+        if metric.get("unit") in {"%", "％"}
+        and metric.get("value_encoding") in {"ratio", "percent"}
+    }
+    rows = [
+        {**{key: value for key, value in row.items()
+            if key not in {"unit", "value_policy", "value_encoding", "comparison_role"}},
+         **encodings.get(row.get("metric_code"), {"value_policy": "source_raw_v1"})}
+        for row in rows
+    ]
     safe_rows = [json_safe(row) for row in rows]
     if plan.shape.value == "metric_period_compare":
         safe_rows = _process_period_compare(rows, conflicts or [], truncated=truncated)
@@ -78,8 +89,8 @@ def _process_period_compare(
                     "metric_code": metric_code,
                     "metric_name": sample.get("metric_name"),
                     "unit": sample.get("unit"),
-                    **({"value_policy": sample["value_policy"]}
-                       if "value_policy" in sample else {}),
+                    **{key: sample[key] for key in
+                       ("value_policy", "value_encoding", "comparison_role") if key in sample},
                     "org_code": sample.get("org_code"),
                     "org_name": sample.get("org_name"),
                     "current_date": current.get("stat_date") if current else None,
@@ -129,8 +140,8 @@ def _process_entity_compare(
                 {
                     "metric_code": metric_code,
                     "unit": left_row.get("unit"),
-                    **({"value_policy": left_row["value_policy"]}
-                       if "value_policy" in left_row else {}),
+                    **{key: left_row[key] for key in
+                       ("value_policy", "value_encoding", "comparison_role") if key in left_row},
                     "stat_date": stat_date,
                     "left_org": left_name,
                     "left_value": left,

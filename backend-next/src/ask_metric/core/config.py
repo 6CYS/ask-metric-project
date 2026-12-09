@@ -82,6 +82,7 @@ class Settings(BaseSettings):
     metric_catalog_database_url: str | None = None
     org_catalog_database_url: str | None = None
     sit_fact_table: str = "ads_lake.adm_rmt_pub_gnrl_drv_indcr_tab"
+    sit_fact_percent_encoding: dict[str, Literal["ratio", "percent"]] = Field(default_factory=dict)
     sit_metric_config_table: str = "ads_lake.adm_rmt_pub_drv_indcr_cnfgon_infotab"
     sit_org_table: str = "ads_lake.fdm_pub_org_inf_all"
     sit_fact_metric_code_field: str = "indcr_no"
@@ -303,6 +304,14 @@ class Settings(BaseSettings):
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){0,2}", value):
             raise ValueError("SIT table settings must be qualified SQL identifiers")
         return value
+
+    @property
+    def fact_percent_rule(self) -> tuple[str, Literal["ratio", "percent"]] | None:
+        # 普通 MySQL 查询使用 metric_values；结果表的业务约定仅覆盖 indcvl 原值。
+        if self.query_database_dialect != "inceptor" or self.sit_fact_value_field != "indcvl":
+            return None
+        encoding = self.sit_fact_percent_encoding.get(self.sit_fact_table)
+        return (self.sit_fact_table, encoding) if encoding else None
 
     @field_validator("sit_fact_increment_field", "sit_batch_order", mode="before")
     @classmethod

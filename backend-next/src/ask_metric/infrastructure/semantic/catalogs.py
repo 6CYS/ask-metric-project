@@ -41,28 +41,32 @@ class SqlAlchemyMetricCatalogRepository:
     _cache_lock = Lock()
     _cache_key: tuple | None = None
     _cache_value: list[MetricCatalogItem] = []
-    # 已确认具备来源字段的库；迁移只增不减，确认后不再每次请求查询 information_schema。
-    _source_structure_binds: set[str] = set()
+    # 完整目录无需反复读取 information_schema；旧库迁移后重新识别新增字段。
+    _complete_structure_binds: set[str] = set()
 
     def __init__(self, session: Session) -> None:
         self.session = session
 
-    def has_source_structure(self) -> bool:
+    def _catalog_structure(self) -> tuple[bool, bool]:
         bind_key = str(self.session.get_bind().url)
         with self._cache_lock:
-            if bind_key in self._source_structure_binds:
-                return True
+            if bind_key in self._complete_structure_binds:
+                return True, True
         # 走当前 Session 的连接：inspect(engine) 会另从连接池取连接，执行链持有任务行锁时
         # 并发请求可能互相等待连接直到超时。
         inspector = inspect(self.session.connection())
         columns = {
             column["name"] for column in inspector.get_columns("metric_terms")
         }
-        available = {"source_metric_code", "base_name", "value_basis"} <= columns
-        if available:
+        sources = {"source_metric_code", "base_name", "value_basis"} <= columns
+        unit = "unit" in columns
+        if sources and unit:
             with self._cache_lock:
-                self._source_structure_binds.add(bind_key)
-        return available
+                self._complete_structure_binds.add(bind_key)
+        return sources, unit
+
+    def has_source_structure(self) -> bool:
+        return self._catalog_structure()[0]
 
     def _table_version(self, model: type) -> tuple[object, int]:
         # 计数与最新更新时间一起作为版本：硬删除不会推进 updated_at。
@@ -89,15 +93,15 @@ class SqlAlchemyMetricCatalogRepository:
                 for term in self.session.execute(query).scalars()]
 
     def list_enabled(self, *, refresh: bool = False) -> list[MetricCatalogItem]:
-        source_available = self.has_source_structure()
+        source_available, unit_available = self._catalog_structure()
         cache_key = (
             str(self.session.get_bind().url), self._table_version(MetricTerm),
-            self._table_version(MetricSynonym), source_available,
+            self._table_version(MetricSynonym), source_available, unit_available,
         )
         with self._cache_lock:
             if not refresh and self._cache_key == cache_key:
                 return list(self._cache_value)
-        result = self._read_enabled(source_available)
+        result = self._read_enabled(source_available, unit_available)
         with self._cache_lock:
             self.__class__._cache_key = cache_key
             self.__class__._cache_value = result
@@ -120,7 +124,7 @@ class SqlAlchemyMetricCatalogRepository:
             matches.extend([
                 MetricTerm.metric_name.in_(names), MetricTerm.metric_code.in_(matching_aliases),
             ])
-        source_available = self.has_source_structure()
+        source_available, unit_available = self._catalog_structure()
         if source_available:
             # 差额回执复核同源的全部当日口径，包括编码和名称都不同的候选。
             sources = select(MetricTerm.source_metric_code).where(
@@ -129,16 +133,19 @@ class SqlAlchemyMetricCatalogRepository:
             ).correlate(None)
             matches.append(and_(MetricTerm.value_basis == "当日数",
                                 MetricTerm.source_metric_code.in_(sources)))
-        return self._read_enabled(source_available, matching=or_(*matches))
+        return self._read_enabled(source_available, unit_available, matching=or_(*matches))
 
     def _read_enabled(
-        self, source_available: bool, *, matching: ColumnElement[bool] | None = None,
+        self, source_available: bool, unit_available: bool, *,
+        matching: ColumnElement[bool] | None = None,
     ) -> list[MetricCatalogItem]:
         # 正文预览需要实时复核目录，但无需逐行加载时间戳等管理字段及完整 ORM 实体。
         columns = [
             MetricTerm.metric_code, MetricTerm.metric_name, MetricTerm.description,
             MetricTerm.metric_explanation,
         ]
+        if unit_available:
+            columns.append(MetricTerm.unit)
         if source_available:
             columns.extend([
                 MetricTerm.source_metric_code, MetricTerm.base_name, MetricTerm.value_basis,
@@ -174,6 +181,7 @@ class SqlAlchemyMetricCatalogRepository:
                 aliases=aliases[term["metric_code"]],
                 description=term["description"],
                 unit=None,
+                catalog_percent_unit=term["unit"] if term.get("unit") in {"%", "％"} else None,
                 value_policy="source_raw_v1",
                 explanation=term["metric_explanation"],
             )

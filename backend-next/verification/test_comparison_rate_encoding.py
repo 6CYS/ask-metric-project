@@ -5,6 +5,7 @@ import json
 import pytest
 
 from ask_metric.application.metric_semantics import MetricSemantics, load_business_topics
+from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.semantics import MetricCatalogItem
 from ask_metric.domain.value_presentation import display_number
 
@@ -39,6 +40,46 @@ def semantics(items, topics, **kwargs):
     return MetricSemantics(
         items, secret="isolated-test", actor_id="test-user", topics=topics, **kwargs
     )
+
+
+@pytest.mark.parametrize("unit", ["%", "％"])
+def test_fact_table_rule_applies_only_to_percentage_values(unit):
+    units = {"rate": unit, "balance": "元", "rank": "名", "other": None}
+    catalog = [
+        MetricCatalogItem(code=code, name=code, unit=metric_unit)
+        for code, metric_unit in units.items()
+    ]
+    service = semantics(catalog, {}, fact_percent_rule=("ads_report.sil_ai_cnnctr", "ratio"))
+    metric = service.descriptor("rate")
+    assert display_number("0.0250517410", metric) == "2.51%"
+    assert display_number("1.6797", metric) == "167.97%"
+    for code in ("balance", "rank", "other"):
+        assert service.descriptor(code)["value_encoding"] is None
+
+
+def test_fact_table_rule_does_not_relabel_a_snapshot_from_another_source():
+    item = MetricCatalogItem(code="rate", name="占比", unit="%")
+    old = semantics([item], {}, fact_percent_rule=("other.facts", "percent"))
+    snapshot = old.descriptor("rate")
+    snapshot["binding_ref"] = old.binding(snapshot, "占比")
+    new = semantics([item], {}, fact_percent_rule=("ads_report.sil_ai_cnnctr", "ratio"))
+    with pytest.raises(ApplicationError) as exc:
+        new.refresh_snapshot_descriptor(snapshot)
+    assert exc.value.code == "ANALYSIS_METADATA_CHANGED"
+
+
+def test_value_encoding_matches_the_active_source_if_the_metric_has_a_different_encoding():
+    item = MetricCatalogItem(code="rate", name="占比", unit="%")
+    document = {"metrics": {"rate": {
+        "status": "approved", "source": "已有指标口径", "value_encoding": "percent",
+    }}}
+    existing = semantics([item], {}, extensions_document=document).descriptor("rate")
+    scoped = semantics(
+        [item], {}, extensions_document=document,
+        fact_percent_rule=("ads_report.sil_ai_cnnctr", "ratio"),
+    ).descriptor("rate")
+    assert display_number("2.5", existing) == "2.50%"
+    assert display_number("0.025", scoped) == "2.50%"
 
 
 @pytest.mark.parametrize("period", ["mom", "yoy", "ytd"])

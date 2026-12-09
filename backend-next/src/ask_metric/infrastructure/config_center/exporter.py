@@ -139,8 +139,12 @@ def export_configs(
                 else RUNTIME_DATA_ID
             )
         )
-        # BaseSettings 的复杂列表字段需要 JSON 数组，不能把 JSON 文本再当列表传入。
-        if name in {"all_organization_org_codes", "catalog_overview_metric_codes"}:
+        # dotenv 中的 JSON 文本须还原成 YAML 的列表或映射。
+        if name in {
+            "all_organization_org_codes",
+            "catalog_overview_metric_codes",
+            "sit_fact_percent_encoding",
+        }:
             value = json.loads(value)
         docs[target][name] = value
     for name in (

@@ -80,12 +80,20 @@ class MetricSemantics:
         semantics_path: Path | None = None,
         extensions_document: dict | None = None,
         optional_extensions: bool = False,
+        fact_percent_rule: tuple[str, str] | None = None,
     ):
         if not secret:
             raise ApplicationError(
                 "ANALYSIS_CONFIGURATION_ERROR", "指标绑定配置缺失。", status_code=503
             )
         self.items = {item.code: item for item in catalog}
+        self.fact_percent_rule = fact_percent_rule
+        if fact_percent_rule:
+            for code, item in self.items.items():
+                if item.value_policy == "source_raw_v1" and item.catalog_percent_unit:
+                    self.items[code] = item.model_copy(update={
+                        "unit": item.catalog_percent_unit, "value_policy": "catalog_units_v1",
+                    })
         self.source_bases: dict[tuple[str, str], list[str]] = defaultdict(list)
         for item in self.items.values():
             if item.value_basis == "当日数" and item.source_metric_code and item.base_name:
@@ -225,10 +233,17 @@ class MetricSemantics:
         attributes = self.topic_attributes.get(code, {})
         raw = item.value_policy == "source_raw_v1"
         encoding = approved.get("value_encoding") or attributes.get("value_encoding")
+        encoding_table = None
+        if self.fact_percent_rule and item.unit in {"%", "％"} and not raw:
+            table, source_encoding = self.fact_percent_rule
+            if source_encoding != encoding:
+                # 将依赖结果表的编码绑定到来源，跨表追问时不能用新表口径重解旧数。
+                encoding_table, encoding = table, source_encoding
         value = {
             # 目录口径沿用原描述字段，维持相同口径下历史引用的版本。
             **item.model_dump(exclude=set() if raw else {"value_policy"}),
             "value_encoding": None if raw else encoding,
+            **({"value_encoding_table": encoding_table} if encoding_table else {}),
             **({"source_value_encoding": encoding} if raw else {}),
             "frequency": approved.get("frequency"),
             "quantity_kind": approved.get("quantity_kind"),
@@ -243,7 +258,7 @@ class MetricSemantics:
             value["limitations"].append(
                 "目录未提供完整业务定义，不能据名称推断公式、层级或业务原因。"
             )
-        if item.unit == "%" and encoding not in {"ratio", "percent"}:
+        if item.unit in {"%", "％"} and encoding not in {"ratio", "percent"}:
             value["limitations"].append(
                 "百分比数值编码未审核，保留原始值，不自动乘100或计算百分点。"
             )

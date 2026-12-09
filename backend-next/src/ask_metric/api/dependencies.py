@@ -10,16 +10,22 @@ from typing import Annotated
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from ask_metric.api.configuration import semantic_repository
+from ask_metric.api.configuration import (
+    business_topics_document,
+    metric_semantics_document,
+    semantic_repository,
+)
 from ask_metric.application.actor_provider import ActorProvider, ContextActorProvider
 from ask_metric.application.auth_service import AuthenticationService
 from ask_metric.application.metric_candidates import metric_candidate_index
+from ask_metric.application.metric_semantics import MetricSemantics
 from ask_metric.application.ports import ScopedOrganizationPermissionService
 from ask_metric.application.query_execution_service import QueryExecutionApplicationService
 from ask_metric.application.requests import ActorContext
 from ask_metric.application.result_enrichment import CatalogResultEnricher
 from ask_metric.application.task_service import QueryTaskApplicationService
 from ask_metric.core.config import PROJECT_DIR, Settings
+from ask_metric.core.errors import ApplicationError
 from ask_metric.core.security import AuthenticationError, decode_access_token
 from ask_metric.domain.query_execution import QueryPlanner
 from ask_metric.domain.semantics import MetricCatalogItem
@@ -168,6 +174,35 @@ def get_query_execution_service(request: Request) -> QueryExecutionApplicationSe
             current = authenticate_access_token(request, token)
             if current != actor:
                 raise AuthenticationError("AUTH_TOKEN_INVALID", "账号权限已变化，请重新登录")
+
+    def percentage_metadata(catalog, codes, actor):
+        # 百分比的源数值编码与分析报告共用一份受治理配置，缺失时普通查值仍可交付原数。
+        try:
+            extensions = metric_semantics_document(request)
+        except ApplicationError as exc:
+            if exc.code not in {
+                "CONFIG_NOT_INITIALIZED", "CONFIG_STORAGE_UNAVAILABLE", "ANALYSIS_CONFIGURATION_ERROR",
+            }:
+                raise
+            extensions = {}
+        semantics = MetricSemantics(
+            catalog, secret=settings.jwt_secret, actor_id=actor.subject,
+            topics=business_topics_document(request, optional=True), extensions_document=extensions,
+            semantics_path=resolve_config_path(PROJECT_DIR, settings.analysis_semantics_path),
+            optional_extensions=True,
+            fact_percent_rule=settings.fact_percent_rule,
+        )
+        metadata = {}
+        for code in codes:
+            descriptor = semantics.descriptor(code)
+            encoding = descriptor.get("value_encoding")
+            if encoding:
+                metadata[code] = {"unit": descriptor["unit"], "value_encoding": encoding}
+                role = (descriptor.get("analysis_hint") or {}).get("comparison_role")
+                if role:
+                    metadata[code]["comparison_role"] = role
+        return metadata
+
     return QueryExecutionApplicationService(
         planner=QueryPlanner(
             dialect=settings.query_database_dialect,
@@ -175,6 +210,7 @@ def get_query_execution_service(request: Request) -> QueryExecutionApplicationSe
         ),
         sql_builder=sql_builder_from_settings(settings),
         actor_validator=validate_current_actor,
+        percentage_metadata=percentage_metadata,
         running_stale_after=_running_stale_after(settings),
         data_source=data_source,
         permission_service=ScopedOrganizationPermissionService(

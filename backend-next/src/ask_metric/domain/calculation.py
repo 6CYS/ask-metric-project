@@ -97,6 +97,7 @@ class Quantity:
 
 def quantity(
     value: str | int | Decimal, unit: str | None, *, raw_identity: str | None = None,
+    value_encoding: str | None = None,
 ) -> Quantity:
     if raw_identity:
         # 未知单位不是无量纲；只有同一正式指标/口径的原值可相减、聚合或相除。
@@ -104,7 +105,9 @@ def quantity(
     if not unit:
         raise CalculationError("指标缺少正式单位，不能猜测计算口径。")
     # 百分数按比率进入计算，返回时按指定展示格式恢复百分数。
-    if unit == "%":
+    if unit in {"%", "％"}:
+        if value_encoding == "ratio":
+            return Quantity(decimal_value(value))
         with localcontext() as context:
             context.prec = 60
             return Quantity(decimal_value(value) / Decimal(100))

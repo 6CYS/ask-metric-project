@@ -65,6 +65,8 @@ def build_calculation_facts(task_id: str, rows: list[dict], catalog: dict) -> li
                     **{key: metric[key] for key in ("source_metric_code", "value_basis")
                        if key in metric},
                     **({"value_policy": metric["value_policy"]} if raw else {}),
+                    **({"value_encoding": metric["value_encoding"]}
+                       if metric.get("value_encoding") else {}),
                     **money_reply_fields(value, metric.get("unit")),
                     "metric_code": metric["code"],
                     "metric_name": metric["name"],
@@ -240,11 +242,16 @@ class CalculationApplicationService:
                         # 正式关系仅由治理模块传入，HTTP/模型请求不开放此参数。
                         raw_identity = json.dumps(["approved_relation",
                                                    sorted(comparable_metric_codes)])
+                elif fact.get("value_encoding") and fact.get("unit") in {"%", "％"}:
+                    current_unit = current_metric.unit or current_metric.catalog_percent_unit
+                    if current_unit not in {"%", "％"}:
+                        raise CalculationError("指标单位已变化，请重新查询后计算。")
                 elif (getattr(current_metric, "value_policy", "catalog_units_v1")
                       != "source_raw_v1"
                       and current_metric.unit != fact.get("unit")):
                     raise CalculationError("指标单位已变化，请重新查询后计算。")
-                values[name] = quantity(fact["value"], fact.get("unit"), raw_identity=raw_identity)
+                values[name] = quantity(fact["value"], fact.get("unit"), raw_identity=raw_identity,
+                                        value_encoding=fact.get("value_encoding"))
             if not snapshots and len(questions) != 1:
                 raise CalculationError("数据必须来自同一个明确的用户问题。")
             # 新计算可组合多轮快照，系数只从本轮原文核验，不能借用历史问题中的数字。

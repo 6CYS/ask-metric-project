@@ -38,7 +38,7 @@ def display_number(value: str, metric: dict, *, difference: bool = False) -> str
         return money["reply_value"] + money["reply_unit"]
     with localcontext() as context:
         context.prec = max(60, len(amount.as_tuple().digits) + 12, amount.adjusted() + 12)
-        if unit == "%":
+        if unit in {"%", "％"}:
             encoding = metric.get("value_encoding")
             if encoding not in {"ratio", "percent"}:
                 return f"原始值 {value}（目录单位%，数值编码待确认）"
@@ -47,3 +47,13 @@ def display_number(value: str, metric: dict, *, difference: bool = False) -> str
             hint = metric.get("analysis_hint") or {}
             unit = "个百分点" if difference or hint.get("comparison_role") == "difference" else "%"
         return _rounded_display(amount) + unit
+
+
+def source_difference_value(normalized: str, metric: dict, receipt: dict) -> str:
+    """按计算回执的归一方式还原差额；旧百分比回执对所有输入统一除以 100。"""
+    if metric.get("unit") not in {"%", "％"}:
+        return normalized
+    encoding = receipt["inputs"]["current"].get("value_encoding")
+    with localcontext() as precision:
+        precision.prec = 60
+        return str(Decimal(normalized) * (1 if encoding == "ratio" else 100))

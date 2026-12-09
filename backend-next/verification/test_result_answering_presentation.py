@@ -3,13 +3,18 @@
 from copy import deepcopy
 from datetime import date
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
+from test_analysis_comparison_calculation import comparison_fixture
 
 from ask_metric.application.calculation_service import build_calculation_facts
 from ask_metric.application.result_answering import flatten_blocks, render_fact_answer
 from ask_metric.application.result_processing import process_query_result
+from ask_metric.core.errors import ApplicationError
+from ask_metric.domain.calculation import quantity
 from ask_metric.domain.query_execution import QueryExecutionPlan
+from ask_metric.domain.semantics import MetricCatalogItem
 from ask_metric.domain.value_presentation import money_reply_fields
 
 
@@ -17,6 +22,57 @@ def value_plan():
     return QueryExecutionPlan(
         shape="metric_value", template="metric_value_exact", dialect="mysql", dsl={},
     )
+
+
+@pytest.mark.parametrize(("encoding", "current", "base"), [
+    ("ratio", "0.0255", "0.0153"), ("percent", "2.55", "1.53"),
+])
+def test_confirmed_percentage_reaches_answers_facts_and_period_comparisons(encoding, current, base):
+    plan = value_plan()
+    plan.catalog = {"metrics": [{"code": "rate", "name": "增幅", "unit": "%",
+                                 "value_encoding": encoding}]}
+    row = {"metric_code": "rate", "metric_name": "增幅", "org_code": "o", "org_name": "机构",
+           "stat_date": "2026-08-27", "metric_value": Decimal(current), "period": "current",
+           "unit": "元", "value_policy": "source_raw_v1"}
+    rows, comparisons = process_query_result(plan, [row])
+    fact = build_calculation_facts("t", rows, plan.catalog)[0]
+    assert fact["value"] == current and fact["value_encoding"] == encoding
+    assert quantity(fact["value"], fact["unit"], value_encoding=encoding).value == Decimal("0.0255")
+    assert "2.55%" in render_fact_answer(plan, rows, comparisons).message
+
+    plan = plan.model_copy(update={"shape": type(plan.shape)("metric_period_compare")})
+    rows, comparisons = process_query_result(plan, [
+        row, {**row, "period": "base", "metric_value": Decimal(base), "stat_date": "2026-07-31"},
+    ])
+    message = render_fact_answer(plan, rows, comparisons).message
+    assert "1.02个百分点" in message
+    assert "66.667%" in message
+
+
+@pytest.mark.parametrize("catalog_unit", ["％", None])
+def test_encoded_comparison_rechecks_the_current_catalog_unit(catalog_unit):
+    service, context, metric, facts, _ = comparison_fixture("0.035", "0.01")
+    for fact in facts:
+        fact["value_encoding"] = "ratio"
+    item = MetricCatalogItem(code="M1", name="隔离测试指标", value_policy="source_raw_v1",
+                             catalog_percent_unit=catalog_unit)
+    service.execution._authorize_query = lambda **_: (SimpleNamespace(orgs=["A"]), [item], [])
+    if catalog_unit:
+        result = service._calculate(context, metric, facts[0], facts[1], "mom")
+        assert Decimal(result["difference_value"]) == Decimal("0.025")
+    else:
+        with pytest.raises(ApplicationError, match="指标单位已变化"):
+            service._calculate(context, metric, facts[0], facts[1], "mom")
+
+
+def test_unconfirmed_query_rows_do_not_acquire_untrusted_percentage_metadata():
+    plan = value_plan()
+    plan.catalog = {"metrics": [{"code": "amount", "unit": "元"}]}
+    rows, _ = process_query_result(plan, [
+        {"metric_code": "amount", "metric_value": "50", "unit": "%", "value_encoding": "ratio"},
+    ])
+    assert len(rows) == 1 and rows[0]["metric_value"] == "50"
+    assert rows[0].get("unit") not in {"%", "％"} and "value_encoding" not in rows[0]
 
 
 def test_period_comparisons_preserve_same_named_organization_codes_in_rows_and_answer():

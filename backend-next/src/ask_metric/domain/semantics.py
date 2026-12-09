@@ -262,6 +262,8 @@ class MetricCatalogItem(BaseModel):
     aliases: list[str] = Field(default_factory=list)
     description: str = ""
     unit: str | None = None
+    # 原值协议下只供匹配事实表百分比规则，不能改变对外单位或历史绑定。
+    catalog_percent_unit: Literal["%", "％"] | None = Field(default=None, exclude=True)
     value_policy: Literal["catalog_units_v1", "source_raw_v1"] = "catalog_units_v1"
     explanation: str = ""
 

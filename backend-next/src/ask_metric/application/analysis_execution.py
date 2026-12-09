@@ -55,7 +55,7 @@ from ask_metric.domain.metric_value_semantics import (
 )
 from ask_metric.domain.organization_scope import OrganizationScopeSpec
 from ask_metric.domain.query_execution import MAX_ORG_CODES, MAX_TARGET_DATES
-from ask_metric.domain.value_presentation import display_number
+from ask_metric.domain.value_presentation import display_number, source_difference_value
 from ask_metric.infrastructure.db.models import ChatConversation, ChatMessage
 
 
@@ -131,6 +131,7 @@ def load_analysis_semantics(
     extensions_document: dict | None = None,
     topics_document: dict | None = None,
     optional_extensions: bool = False,
+    fact_percent_rule: tuple[str, str] | None = None,
 ):
     """目录发现、知识关联与执行复核共用同一份正式元数据绑定。"""
     topics = topics_document
@@ -155,7 +156,8 @@ def load_analysis_semantics(
             catalog = uow.metric_catalog.list_enabled_matching(codes=codes, names=names)
     return MetricSemantics(catalog, secret=secret, actor_id=actor_id, topics=topics,
                            semantics_path=semantics_path, extensions_document=extensions_document,
-                           optional_extensions=optional_extensions)
+                           optional_extensions=optional_extensions,
+                           fact_percent_rule=fact_percent_rule)
 
 
 def _analysis_scope_changed() -> ApplicationError:
@@ -171,6 +173,7 @@ class GeneralAnalysisService:
         extensions_unavailable: bool = False,
         topics_document: dict | None = None,
         filter_registry: Callable[[], dict] = file_filter_registry,
+        fact_percent_rule: tuple[str, str] | None = None,
     ):
         self.tasks, self.execution, self.calculation, self.secret = (
             tasks,
@@ -183,6 +186,7 @@ class GeneralAnalysisService:
         self.extensions_unavailable = extensions_unavailable
         self.topics_document = topics_document
         self.filter_registry = filter_registry
+        self.fact_percent_rule = fact_percent_rule
 
     def semantics(self, actor, *, metric_codes: Collection[str] | None = None):
         return load_analysis_semantics(
@@ -192,6 +196,7 @@ class GeneralAnalysisService:
             extensions_document=self.extensions_document,
             topics_document=self.topics_document,
             optional_extensions=True,
+            fact_percent_rule=self.fact_percent_rule,
         )
 
     def validate_plan(self, plan, actor, question="", *, require_all_explicit=True, gaps=None):
@@ -757,7 +762,7 @@ class GeneralAnalysisService:
         with localcontext() as precision:
             precision.prec = 60
             difference_value = (
-                str(Decimal(difference["value"]) * (100 if metric["unit"] == "%" else 1))
+                source_difference_value(difference["value"], metric, response)
                 if difference else None
             )
         return {**response, "difference_value": difference_value,

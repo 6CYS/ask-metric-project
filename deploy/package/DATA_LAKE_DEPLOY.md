@@ -16,6 +16,13 @@
 
 不要执行原文档 2.5 或 `0003_sit_catalog_metadata`。本版不增加 `source_org_no`、`corporation_code`、`org_hier_code`、`source_metadata` 等字段，直接使用现有应用表。如果旧 0003 已执行，不要自行回滚，先让 DBA 核对。
 
+百分比编码按完整表名绑定。`ads_report.sil_ai_cnnctr.indcvl` 的百分比按小数存储，例如 `0.025` 展示为 `2.5%`。在 Nacos 数据源配置中维护以下映射，环境文件使用 `SIT_FACT_PERCENT_ENCODING='{"ads_report.sil_ai_cnnctr":"ratio"}'`。`ratio` 表示原值是小数比值，`percent` 表示原值已经是百分数。此规则仅用于 Inceptor 查询结构的 `indcvl` 字段和单位为百分比的指标。未配置的表沿用指标目录与已审核的指标口径。
+
+```yaml
+sit_fact_percent_encoding:
+  ads_report.sil_ai_cnnctr: ratio
+```
+
 ## backend.env 最小映射
 
 先将完整数据库 URL 作为隐藏输入交给

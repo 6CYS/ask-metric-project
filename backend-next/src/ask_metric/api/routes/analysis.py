@@ -68,6 +68,7 @@ def get_analysis_service(
         extensions_unavailable=extensions_unavailable,
         topics_document=business_topics_document(request, optional=True),
         filter_registry=lambda: filter_registry_document(request),
+        fact_percent_rule=getattr(request.app.state.settings, "fact_percent_rule", None),
     )
 
 

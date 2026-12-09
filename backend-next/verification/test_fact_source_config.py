@@ -36,6 +36,42 @@ def test_optional_fact_columns_follow_backend_env(monkeypatch, tmp_path, config,
     assert settings.sit_batch_order == order
 
 
+@pytest.mark.parametrize(
+    ("dialect", "table", "column", "expected"),
+    [
+        ("inceptor", "ads_report.sil_ai_cnnctr", "indcvl", ("ads_report.sil_ai_cnnctr", "ratio")),
+        ("inceptor", "ads_lake.sil_ai_cnnctr", "indcvl", None),
+        ("inceptor", "ads_report.sil_ai_cnnctr", "other_value", None),
+        ("mysql", "ads_report.sil_ai_cnnctr", "indcvl", None),
+    ],
+)
+def test_fact_percent_rule_follows_the_queried_value_column(dialect, table, column, expected):
+    settings = Settings(
+        _env_file=None,
+        query_database_dialect=dialect,
+        sit_fact_table=table,
+        sit_fact_value_field=column,
+        sit_fact_percent_encoding={"ads_report.sil_ai_cnnctr": "ratio"},
+    )
+    assert settings.fact_percent_rule == expected
+
+
+def test_fact_percent_encoding_is_unknown_without_a_source_rule(monkeypatch):
+    monkeypatch.delenv("SIT_FACT_PERCENT_ENCODING", raising=False)
+    settings = Settings(_env_file=None, query_database_dialect="inceptor",
+                        sit_fact_table="ads_report.sil_ai_cnnctr")
+    assert settings.fact_percent_rule is None
+
+
+def test_fact_percent_rule_can_be_overridden_in_backend_env(tmp_path, monkeypatch):
+    monkeypatch.delenv("SIT_FACT_PERCENT_ENCODING", raising=False)
+    env_file = tmp_path / "backend.env"
+    env_file.write_text('SIT_FACT_PERCENT_ENCODING={"local.metric_facts":"percent"}\n')
+    settings = Settings(_env_file=env_file, query_database_dialect="inceptor",
+                        sit_fact_table="local.metric_facts")
+    assert settings.fact_percent_rule == ("local.metric_facts", "percent")
+
+
 def test_nacos_null_values_disable_fact_columns_until_keys_are_removed(monkeypatch, tmp_path):
     key = b"0123456789abcdef"
     key_file = tmp_path / "sm4.key"
@@ -52,6 +88,8 @@ def test_nacos_null_values_disable_fact_columns_until_keys_are_removed(monkeypat
     baseline = f"app_database_url: '{encrypt_config_value('sqlite://', key)}'\n"
     new_fact_config = (
         "sit_fact_table: ads_report.sil_ai_cnnctr\n"
+        "query_database_dialect: inceptor\n"
+        "sit_fact_percent_encoding:\n  ads_report.sil_ai_cnnctr: percent\n"
         "sit_fact_increment_field: null\n"
         "sit_batch_order: null\n"
     )
@@ -72,12 +110,14 @@ def test_nacos_null_values_disable_fact_columns_until_keys_are_removed(monkeypat
 
     settings = bootstrap.load_settings(validate_business_configuration=False)
     assert settings.sit_fact_table == "ads_report.sil_ai_cnnctr"
+    assert settings.fact_percent_rule == ("ads_report.sil_ai_cnnctr", "percent")
     assert settings.sit_fact_increment_field is None
     assert settings.sit_batch_order is None
 
     documents[DATASOURCE_DATA_ID] = baseline
     restored = bootstrap.load_settings(validate_business_configuration=False)
     assert restored.sit_fact_table == "ads_lake.adm_rmt_pub_gnrl_drv_indcr_tab"
+    assert restored.fact_percent_rule is None
     assert restored.sit_fact_increment_field == "indcvl_incrrng"
     assert restored.sit_batch_order == "etl_date DESC, btch_seq_no DESC"
 

@@ -80,6 +80,7 @@ class QueryExecutionApplicationService:
         organization_scope_provider: OrganizationScopeProvider | None = None,
         actor_validator: Callable[[ActorContext], None] | None = None,
         running_stale_after: timedelta = timedelta(minutes=10),
+        percentage_metadata: Callable | None = None,
     ) -> None:
         self.planner = planner
         self.data_source = data_source
@@ -94,6 +95,7 @@ class QueryExecutionApplicationService:
         self.actor_validator = actor_validator
         # 超过该时长仍为 running 的执行视为进程中断，由同一任务的下一次执行请求回收。
         self.running_stale_after = running_stale_after
+        self.percentage_metadata = percentage_metadata
 
     def execute(self, command: ExecuteQueryCommand) -> QueryExecutionResult:
         """先登记执行，再只读查询，最后持久化结果；跨数据库不假定是同一事务。"""
@@ -382,7 +384,8 @@ class QueryExecutionApplicationService:
                 ),
             },
             query_shape=plan.shape.value,
-            columns=list(rows[0]) if rows else [],
+            columns=[key for key in rows[0] if key not in {"value_encoding", "comparison_role"}]
+            if rows else [],
             rows=rows,
             comparisons=comparisons,
             row_count=len(rows),
@@ -820,12 +823,20 @@ class QueryExecutionApplicationService:
             ],
             business_date=business_date,
         )
+        selected = [item for item in metric_catalog if item.code in dsl.metrics]
+        percent_codes = [item.code for item in selected
+                         if item.unit in {"%", "％"} or item.catalog_percent_unit]
+        ratio_metadata = (self.percentage_metadata(metric_catalog, percent_codes, actor)
+                          if self.percentage_metadata and percent_codes else {})
         plan.catalog = {
             "metrics": [
                 {"code": item.code, "name": item.name, "unit": item.unit,
                  "source_metric_code": item.source_metric_code, "value_basis": item.value_basis,
-                 **({"value_policy": item.value_policy} if item.value_policy == "source_raw_v1" else {})}
-                for item in metric_catalog if item.code in dsl.metrics
+                 **({"value_policy": item.value_policy}
+                    if item.value_policy == "source_raw_v1" and item.code not in ratio_metadata
+                    else {}),
+                 **ratio_metadata.get(item.code, {})}
+                for item in selected
             ],
             "organizations": [
                 {"code": item.code, "name": item.name}
