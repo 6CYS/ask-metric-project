@@ -12,13 +12,11 @@ import type {
 import { businessDate } from "../../business-context/resolvers.js";
 import { hasInputEvidence } from "../../business-context/inputEvidence.js";
 import { currentTurnMessages } from "../../tools/turnContract.js";
-import type { SelectedReportPlan } from "../reportFormat.js";
 import {
   attributionRequestSchema,
   inquiryAttributionSource,
   currentInquiryTarget,
   inquiryDateCalendarSchema,
-  readInquiryTargetSnapshot,
 } from "../target.js";
 import { readKnowledgePlan, type KnowledgePlan } from "./knowledge.js";
 import { record, records, string, topicEvidenceView } from "./view.js";
@@ -108,7 +106,7 @@ export function createTopicQueryTool(
           minLength: 1,
           maxLength: 200,
           description:
-            "报告首次用all_banks时，只摘录本轮问题中指代成员行集合的名称，如“各家银行”。保留范围限定，省略指标、查询动作和报告名称。只要求某行排名时，须保留该行为主体。",
+            "首次用 all_banks 时摘录本轮要求比较的完整集合名称，如“各家银行”，保留范围限定。只要求某行排名时须保留该行为主体。",
         }),
       ),
       date: Type.String({
@@ -215,22 +213,13 @@ export function createTopicQueryTool(
         topic.version, matched.map(item => [item.code, item.name, item.unit, item.metadata_version]),
       ])).digest("hex");
       let verifiedCohort: FieldResolution | undefined;
-      if (topic.report_layout && input.scope === "all_banks" && !currentCohort) {
-        const source = input.scope_source;
-        if (!source)
-          return declined(
-            "TOPIC_SCOPE_REQUIRED",
-            "请摘录本轮用户指定成员行集合的原话；用户未指定机构时省略scope。",
-            [],
-            "topic_query",
-          );
+      if (input.scope === "all_banks" && !currentCohort) {
+        const source = input.scope_source ?? request.originalMessage;
         try {
           verifiedCohort = await request.backend.resolveOrganizationScope(
             {
-              kind: "authorized_cohort",
-              cohort: "rural_commercial_banks",
-              sourceText: source,
-              verifySourceQuestion: request.originalMessage,
+              kind: "authorized_cohort", cohort: "rural_commercial_banks",
+              sourceText: source, verifySourceQuestion: request.originalMessage,
             },
             { signal: context.abortSignal },
           );
@@ -243,50 +232,20 @@ export function createTopicQueryTool(
           verifiedCohort?.status !== "resolved" ||
           verifiedCohort.metadata?.cohort_source_verified !== true
         ) {
+          // 候选只定位集合名称，原问也可能限定某家银行或仅要求该行的排名。
           const candidate = verifiedCohort?.metadata?.cohort_source_candidate;
-          if (typeof candidate === "string" && request.originalMessage.includes(candidate))
+          if (typeof candidate === "string" && candidate !== source && request.originalMessage.includes(candidate))
             return declined("TOPIC_SCOPE_REQUIRED",
-              `本轮原文中的集合名称为“${candidate}”。若用户确实要比较该集合，保留其他参数，将scope_source原样改为“${candidate}”；未指定机构则省略scope。`,
+              `本轮原文中的集合名称为“${candidate}”。请结合完整问题确认：明确要求比较整个集合时将 scope_source 填为“${candidate}”；点名时保留主体，未指定机构时省略 scope。`,
               [], "topic_query");
           return declined(
             "TOPIC_SCOPE_REQUIRED",
-            "该片段未核实为成员行集合。未指定机构时省略scope；如本轮确实要求跨行排名或筛选，请先用普通问数声明实际目标和比较范围并完成所需查询，再沿用已确认范围生成报告。",
+            "该片段未核实为成员行集合。未指定机构时省略scope；如本轮确实要求跨行排名或筛选，请先用普通问数声明实际目标和比较范围并完成所需查询，再沿用已确认范围执行方案。",
             [],
             "topic_query",
           );
         }
       }
-      const reportPlan = (
-        evidence: Record<string, unknown>,
-        executedTarget = evidence.inquiry_target_snapshot,
-      ) => {
-        // 定位某行的全辖排名时，比较样本可覆盖全辖，但方案主体取自本次执行确认的目标。
-        const target = allBanks ? readInquiryTargetSnapshot(executedTarget) : undefined;
-        const orgCodes =
-          target?.operationId === request.operationId
-            ? target.organizations.codes
-            : Array.isArray(evidence.org_codes)
-              ? evidence.org_codes.filter(
-                  (code): code is string => typeof code === "string" && !!code,
-                )
-              : [];
-        if (!topic.report_layout || !orgCodes.length) return {};
-        // 固定本次执行所选布局与真实机构，后续配置或补查不能改写已产生的快照。
-        const snapshot: SelectedReportPlan = structuredClone({
-          id: topic.id,
-          version: topic.version,
-          text: topic.text,
-          report_layout: topic.report_layout,
-          org_codes: orgCodes,
-        });
-        return {
-          report_plan: snapshot,
-          report_delivery:
-            "使用analysis_answer.report交付：plan_id填report_plan.id，overview选取不同经营方面的关键变化，每项附本轮主体的事实或判断引用；各节引用相应指标。" +
-            "sections按report_layout.sections顺序提交section_id与分析text；核查建议可写在相应sections[].recommendations，方案中的建议章节亦可用text。标题和正式事实表由系统生成；" +
-            "补查沿用本方案，不替换章节或机构范围。",
-        };
-      };
       let namedScope: FieldResolution | undefined;
       let singleOrg = !allBanks && !inherited?.scope && orgNames.length === 1;
       if (topic.single_org_date_policy && !input.selection && !inherited && input.scope === "named" && orgNames.length > 1) {
@@ -338,12 +297,10 @@ export function createTopicQueryTool(
         const source = sources.find(
           (source) => string(record(source.evidence).run_ref) === receipt.run_ref,
         );
-        const priorExecution = record(receipt.topic_execution);
-        const scope = source
-          ? record(source.evidence)
-          : {
-              org_codes: receipt.org_codes ?? record(priorExecution.report_plan).org_codes,
-            };
+        const priorExecution = { ...record(receipt.topic_execution) };
+        // 升级前的同轮回执仍可复用其取数身份与缺口。
+        delete priorExecution.report_plan;
+        delete priorExecution.report_delivery;
         const body = {
           kind: "inquiry_query_reuse",
           status: "succeeded",
@@ -352,8 +309,7 @@ export function createTopicQueryTool(
           run_ref: receipt.run_ref,
           evidence_ref: source?.ref,
           topic_execution: {
-            ...priorExecution,
-            ...reportPlan(scope, receipt.inquiry_target_snapshot),
+            ...priorExecution, analysis_guidance: topic.text,
           },
           notice:
             "完整主题已执行，本次未取数或重复注入证据；使用原事实引用组织回答。缺数是已完成查询的结果，不是重试理由。",
@@ -513,10 +469,6 @@ export function createTopicQueryTool(
       const result = await query.execute(id, queryInput, update, request, invocation, context);
       const details = record(result.details);
       if (details.kind === "inquiry_query_reuse") {
-        const sources = (await request.answerEvidence?.()) ?? [];
-        const source = sources.find(
-          (source) => record(source.evidence).run_ref === details.run_ref,
-        );
         const body = {
           ...details,
           topic_execution: {
@@ -525,7 +477,7 @@ export function createTopicQueryTool(
             topic_name: topic.title,
             version,
             completed: true,
-            ...reportPlan(record(source?.evidence), details.inquiry_target_snapshot),
+            analysis_guidance: topic.text,
           },
           notice: "主题所需证据已在本轮取得；复用原引用，不重复注入结果或重新取数。",
         };
@@ -561,7 +513,7 @@ export function createTopicQueryTool(
         ...(input.selection && selectedDate ? {
           date_notice: "该日期为全部指标共同有记录的最近统计日；若实际查询有缺项，无法确认最近的全部指标有效日。",
         } : {}),
-        ...reportPlan(details),
+        analysis_guidance: topic.text,
       };
       const body = topicEvidenceView(details, `e${offset + 1}`, topic, execution);
       return {

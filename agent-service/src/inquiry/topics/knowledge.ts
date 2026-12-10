@@ -1,6 +1,5 @@
 import { Type } from "@earendil-works/pi-ai";
 import { Check } from "typebox/value";
-import { reportLayoutSchema, validReportLayout } from "../reportFormat.js";
 
 const datePolicy = Type.Union([Type.Literal("per_metric_latest"), Type.Literal("common_core_snapshot")]);
 const code = Type.String({ minLength: 1, maxLength: 150 });
@@ -21,17 +20,14 @@ const planSchema = Type.Object({
     text: Type.String({ minLength: 1, maxLength: 8000 }),
     enabled: Type.Literal(true),
     batch_query_enabled: Type.Literal(true),
-    report_layout: Type.Optional(reportLayoutSchema),
     metric_codes: Type.Array(code, { minItems: 1, maxItems: 24, uniqueItems: true }),
     query_policy: Type.Optional(Type.Union([queryPolicy, Type.Null()])),
   }),
 });
 
 export function readKnowledgePlan(value: unknown, id: string) {
-  if (
-    !Check(planSchema, value) || value.entry.id !== id ||
-    (value.entry.report_layout !== undefined && !validReportLayout(value.entry.report_layout))
-  ) throw new Error("INVALID_KNOWLEDGE_ANALYSIS_PLAN");
+  if (!Check(planSchema, value) || value.entry.id !== id)
+    throw new Error("INVALID_KNOWLEDGE_ANALYSIS_PLAN");
   const { entry } = value;
   const policy = entry.query_policy;
   if (policy && (
@@ -40,7 +36,10 @@ export function readKnowledgePlan(value: unknown, id: string) {
     policy.compare_pairs.some(([left, right]) => left === right)
   )) throw new Error("INVALID_KNOWLEDGE_ANALYSIS_PLAN");
   return {
-    ...entry,
+    id: entry.id,
+    title: entry.title,
+    text: entry.text,
+    metric_codes: entry.metric_codes,
     version: value.version,
     date_policy: policy?.date_policy ?? "per_metric_latest",
     single_org_date_policy: policy?.single_org_date_policy,

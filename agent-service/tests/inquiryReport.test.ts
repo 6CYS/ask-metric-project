@@ -10,7 +10,6 @@ import {
   createInquiryReportTool,
   executeInquiryReport,
   createInquiryReportPreview,
-  compileInquiryReportDraft,
 } from "../src/inquiry/reportTool.js";
 import {
   MAX_INVESTIGATION_CALLS,
@@ -126,38 +125,6 @@ const failedAnswer: AgentMessage = {
 };
 
 describe("已执行查询方案的结构报告", () => {
-  it("本轮方案报告使用通用报告类型并保留正式标题", async () => {
-    const test = harness();
-    const section = {id: "profit", title: "盈利", metric_codes: ["P"], table: true};
-    const plan = {id: "finance", version: "v1", text: "说明", org_codes: ["A"],
-      report_layout: {title: "经营简报", sections: [section]}};
-    const user: AgentMessage = {role: "user", content: "出一份经营报告", timestamp: 0};
-    test.request.turnMessages = async () => [user, {role: "toolResult", toolName: "topic_query",
-      toolCallId: "topic", timestamp: 1, content: [], isError: false,
-      details: {topic_execution: {completed: true, report_plan: plan}}}];
-    const input = {report: {plan_id: "finance", overview: "结果{{e1.v1}}。",
-      sections: [{section_id: "profit", text: "利润{{e1.v1}}。"}]}, charts: []};
-    const summary = "# 经营简报\n\n## 经营摘要\n\n结果。\n\n## 盈利\n\n利润。";
-    const reply = {kind: "business_report", status: "succeeded", public_answer: summary,
-      partial_analysis: false, report: {summary, presentation: {scope: "甲行"}}};
-    test.analysisReport.mockResolvedValue(reply);
-    expect((await executeInquiryReport(input, test.request)).details).toHaveProperty(
-      "report.presentation", {scope: "甲行", document_kind: "report", document_title: "经营简报"});
-    await executeInquiryReport({...input, charts: [{type: "lineage", evidence_refs: ["e1.v1"]}]}, test.request);
-    expect(test.analysisReport.mock.lastCall?.[0]).not.toHaveProperty("lineage_ref");
-    for (const changed of [{partial_analysis: true}, {narrative_repaired: true},
-      {report: {...reply.report, summary: "筛选结果。"}}]) {
-      test.analysisReport.mockResolvedValueOnce({...reply, ...changed});
-      expect((await executeInquiryReport(input, test.request)).details)
-        .toHaveProperty("report.presentation.document_kind", "answer");
-    }
-    expect((await executeInquiryReport(input, test.request, undefined, true)).details)
-      .toHaveProperty("report.presentation.document_kind", "answer");
-    test.request.turnMessages = async () => [user];
-    const body = "# 经营简报\n\n## 经营摘要\n\n结果{{e1.v1}}。";
-    expect((await executeInquiryReport({body}, test.request)).details)
-      .toHaveProperty("report.presentation.document_kind", "answer");
-  });
   it.each(["body", "diagnosis"] as const)("无预设方案的专题报告 %s 以同一回执核验正文及标题", async (field) => {
     const test = harness();
     const body = field === "body" ? "# 盈利专题\n本期利润{{e1.v1}}。"
@@ -217,64 +184,23 @@ describe("已执行查询方案的结构报告", () => {
     for (const [payload] of test.analysisReport.mock.calls)
       expect(payload).toMatchObject({summary: body.replace("e1.v1", "run-1.f1"), presentation: {document_kind: "report"}});
   });
-  it("流式与正式交付编译相同章节和带单位的事实引用，且普通body不借上轮布局", async () => {
+  it("沿用既有方案回执时普通回答只交付本轮正文和引用", async () => {
     const test = harness();
-    const user: AgentMessage = { role: "user", content: "比较甲乙", timestamp: 1 };
-    const receipt: AgentMessage = {
-      role: "toolResult",
-      toolName: "topic_query",
-      toolCallId: "topic",
-      timestamp: 2,
-      content: [],
-      isError: false,
-      details: {
-        topic_execution: {
-          completed: true,
-          report_plan: {
-            id: "finance",
-            version: "v1",
-            text: "方案说明",
-            org_codes: ["A", "B"],
-            report_layout: {
-              title: "经营对比",
-              sections: [
-                { id: "profit", title: "盈利分析", metric_codes: ["P"], table: true },
-                { id: "advice", title: "经营建议", metric_codes: [], table: false },
-              ],
-            },
-          },
-        },
-      },
-    };
-    test.request.turnMessages = () => Promise.resolve([user, receipt]);
-    const input = {
-      report: {
-        plan_id: "finance",
-        overview: "利润需要关注。",
-        sections: [
-          { section_id: "profit", text: "甲行变化{{e1.v1}}。" },
-          { section_id: "advice", text: "建议核实变动原因。" },
-        ],
-      },
-      charts: [],
-    };
-    const draft = await compileInquiryReportDraft(input, test.request, false);
-    expect(draft).toContain("| 净利润较同期 | 2026-08-27 | {{run-1.f1}} | {{run-1.f2}} |");
-    const final = await compileInquiryReportDraft(input, test.request, true);
-    await executeInquiryReport(input, test.request);
-    expect(test.analysisReport.mock.calls[0]?.[0].summary).toBe(
-      final?.replace("{{e1.v1}}", "{{run-1.f1}}"),
-    );
-    expect(test.analysisReport.mock.calls[0]?.[0].summary).not.toContain("丙行");
-    test.request.answerEvidence = () => Promise.resolve([{ref: "e1", evidence: {...source(), ...receipt.details as object}}]);
-    const unsupported = "全省汇总净利润同比改善{{e1.v1}}。";
-    test.analysisReport.mockResolvedValueOnce({kind: "analysis_report_preview", status: "succeeded", preview_text: "经核验的正文"});
-    await createInquiryReportPreview()(unsupported, test.request, undefined, false);
-    expect(test.analysisReport.mock.calls.at(-1)?.[0].summary).not.toContain("全省汇总");
-    expect(test.analysisReport.mock.calls.at(-1)?.[0].summary).toContain("run-1.f1|signed");
-    test.request.turnMessages = () => Promise.resolve([user, receipt, user]);
-    await executeInquiryReport({ body: "甲行{{e1.v1}}。", charts: [] }, test.request);
-    expect(test.analysisReport.mock.calls.at(-1)?.[0].summary).toBe("甲行{{run-1.f1}}。");
+    const receipt: AgentMessage = {role: "toolResult", toolName: "topic_query", toolCallId: "topic",
+      timestamp: 1, content: [], isError: false, details: {topic_execution: {completed: true,
+        report_plan: {id: "finance", version: "v1", text: "历史方案", org_codes: ["A"], report_layout: {
+          title: "历史经营报告", sections: [{id: "s1", title: "旧章节", metric_codes: ["P"], table: true}],
+        }},
+      }}};
+    test.request.turnMessages = async () => [{role: "user", content: "利润多少", timestamp: 0}, receipt];
+    test.request.answerEvidence = async () => [{ref: "e1", evidence: {...source(), ...receipt.details as object}}];
+    const body = "利润{{e1.v1}}。";
+    await executeInquiryReport({body, charts: []}, test.request);
+    test.analysisReport.mockResolvedValueOnce({kind: "analysis_report_preview", status: "succeeded", preview_text: "利润。"});
+    await createInquiryReportPreview()(body, test.request, undefined, false);
+    expect(test.analysisReport.mock.calls.map(([payload]) => payload.summary)).toEqual([
+      "利润{{run-1.f1}}。", "利润{{run-1.f1}}。",
+    ]);
   });
 });
 

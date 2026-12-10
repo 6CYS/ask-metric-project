@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { BackendApiError, type BackendClient } from "../src/backendClient.js";
-import { createInquiryReportPreview, executeInquiryReport } from "../src/inquiry/reportTool.js";
-import { MemoryCommandBridge, testRequestContext } from "../src/tools/testUtils.js";
+import { createInquiryReportPreview, createInquiryReportTool, executeInquiryReport } from "../src/inquiry/reportTool.js";
+import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
 
 function fixture(comparison = false) {
   const evidence = {
@@ -170,6 +170,33 @@ describe("已核验预览图表", () => {
     const test = fixture();
     test.analysisReport.mockResolvedValue(response("M1", "规模"));
     expect(await test.preview(first, test.request, undefined, false)).toEqual(response("M1", "规模").preview_text);
+  });
+
+  it.each(["none", "auto"] as const)("专题正文未指定 charts 时，预览和正式交付同样遵守本轮配图偏好 %s", async preference => {
+    const test = fixture();
+    test.request.turnMessages = () => Promise.resolve([{
+      role: "toolResult", toolName: "metric_query", toolCallId: "query", timestamp: 1, isError: false, content: [],
+      details: {
+        inquiry_chart_preference: preference,
+        inquiry_target_snapshot: {
+          version: 1, ref: "target:op-1", operationId: "op-1", sourceQuestion: "比较两家银行", topic: "规模",
+          organizations: {codes: ["A", "B"], names: ["甲", "乙"]},
+          time: {date_selection: "exact", start: "2026-08-31", end: "2026-08-31"},
+        },
+      },
+    }]);
+    const body = first.replace("## 规模", "# 规模");
+    const verified = {...response("M1", "规模"), preview_text: "# 规模\n\n甲1.2500元，乙1.2500元。"};
+    test.analysisReport.mockResolvedValueOnce(verified).mockResolvedValueOnce({
+      kind: "business_report", status: "succeeded", public_answer: verified.preview_text, partial_analysis: false,
+      report: {summary: verified.preview_text, body_evidence: verified.body_evidence},
+    });
+    const preview = await test.preview(body, test.request, undefined, true, "report_body");
+    expect(typeof preview === "string" ? preview : preview?.text).toBe(verified.preview_text);
+    const charts = typeof preview === "object" ? preview?.charts ?? [] : [];
+    expect(charts).toHaveLength(preference === "none" ? 0 : 1);
+    const result: unknown = await runTool(createInquiryReportTool(), {body, document_kind: "report"}, test.request);
+    expect(result).toHaveProperty("details.report.charts", charts);
   });
 
   it("首个章节核验后即可配图，未进入正文的指标不提前展示", async () => {

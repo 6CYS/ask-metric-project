@@ -16,7 +16,7 @@ import { NativeSemanticTaskStore } from "./semantic-task/store.js";
 import { normalizeAnswerInput, type ClickAnswerInput } from "./semantic-task/questions.js";
 import { projectEntries, projectSnapshot, projectWatchEvent, projectBusinessTasks, projectQuestionStates, projectedModelFailure, type ProjectedMessage } from "./sessionProjection.js";
 import {AnswerStreamProjector} from "./answerStream.js";
-import { compileInquiryReportDraft, createInquiryReportPreview } from "./inquiry/reportTool.js";
+import { createInquiryReportPreview } from "./inquiry/reportTool.js";
 import { receiptDelivery } from "./runtime/delivery.js";
 import {emptyAnalysisFailure, historySources, resolveHistoryOrganizationScopes, type HistoryQuestionReader} from "./historySources.js";
 import {isCalendarDate} from "./tools/shared.js";
@@ -383,15 +383,11 @@ export function createApp(
       const previewReport = createInquiryReportPreview();
       const projector = new AnswerStreamProjector((type, data) => {
         if (!stream.aborted) void send(type, data).catch(() => {});
-      }, (body, signal, automaticCharts, form, planId) => {
+      }, (body, signal, automaticCharts, form) => {
         const activeRequest = hosted.activeRequest;
         if (!activeRequest || activeRequest.operationId !== observedOperationId) return Promise.resolve(undefined);
         // 只借用本轮证据，重连的读取权限由本次认证身份与客户端重新核验。
-        return previewReport(body, { ...activeRequest, actor: user, backend }, signal, automaticCharts, form, planId);
-      }, (args, ended) => {
-        const activeRequest = hosted.activeRequest;
-        if (!activeRequest || activeRequest.operationId !== observedOperationId) return Promise.resolve(undefined);
-        return compileInquiryReportDraft(args, { ...activeRequest, actor: user, backend }, ended);
+        return previewReport(body, { ...activeRequest, actor: user, backend }, signal, automaticCharts, form);
       });
       let watch = await host.watch(hosted);
       let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -563,8 +559,7 @@ export function createApp(
       const previewReport = createInquiryReportPreview();
       const projector = new AnswerStreamProjector((type, data) => {
         if (store.cluster || !stream.aborted) void send(type, data).catch(() => {});
-      }, (body, signal, automaticCharts, form, planId) => previewReport(body, admitted.request, signal, automaticCharts, form, planId),
-      (args, ended) => compileInquiryReportDraft(args, admitted.request, ended));
+      }, (body, signal, automaticCharts, form) => previewReport(body, admitted.request, signal, automaticCharts, form));
 
       // 观察与驱动分离：浏览器断线只取消观察，不中止执行
       const watch = await host.watch(hosted);

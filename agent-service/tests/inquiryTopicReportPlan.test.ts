@@ -2,9 +2,8 @@ import { Type } from "@earendil-works/pi-ai";
 import type { AgentHarnessTool, AgentMessage } from "@earendil-works/pi-agent-core";
 import { describe, expect, it, vi } from "vitest";
 import { currentTurnEvidence } from "../src/answerEvidence.js";
-import type { BackendClient } from "../src/backendClient.js";
+import { BackendApiError, type BackendClient } from "../src/backendClient.js";
 import type { AskMetricRequestContext } from "../src/requestContext.js";
-import { selectedReportPlan, type SelectedReportPlan } from "../src/inquiry/reportFormat.js";
 import { readKnowledgePlan } from "../src/inquiry/topics/knowledge.js";
 import { createTopicQueryTool } from "../src/inquiry/topics/tool.js";
 import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
@@ -41,7 +40,7 @@ interface TopicResult {
     code?: string;
     org_codes?: string[];
     notice?: string;
-    topic_execution: { report_plan?: SelectedReportPlan; report_delivery?: string };
+    topic_execution: { key: string; version: string; analysis_guidance: string };
   };
 }
 
@@ -57,7 +56,7 @@ function fixture(
     entry: {
       id: "finance",
       title: "报告",
-      text: "按方案逐节分析。",
+      text: "比较规模变化，指出数据覆盖期间。",
       enabled: true,
       batch_query_enabled: true,
       metric_codes: ["P"],
@@ -213,6 +212,46 @@ describe("主题报告方案执行快照", () => {
     });
   });
 
+  it.each([false, true])("未填摘录时返回候选，模型确认原文后才查询（旧布局 %s）", async layout => {
+    const f = fixture({ layout });
+    f.request.originalMessage = "给我比较各行近期贷款规模";
+    const broad = { ...args, scope: "all_banks", org_names: [] };
+    f.backend.resolveOrganizationScope
+      .mockResolvedValueOnce({ status: "needs_confirmation", metadata: { cohort_source_candidate: "各行" } })
+      .mockResolvedValueOnce({ status: "resolved", metadata: { cohort_source_verified: true } });
+    const pending = await run(f, broad);
+    expect(pending.details).toMatchObject({ code: "TOPIC_SCOPE_REQUIRED", notice: expect.stringContaining("各行") });
+    expect(f.execute).not.toHaveBeenCalled();
+    const confirmed = await run(f, { ...broad, scope_source: "各行" });
+    expect(confirmed.details.kind).toBe("analysis_evidence");
+    expect(f.backend.resolveOrganizationScope.mock.calls).toMatchObject([
+      [{ sourceText: f.request.originalMessage, verifySourceQuestion: f.request.originalMessage }, {}],
+      [{ sourceText: "各行", verifySourceQuestion: f.request.originalMessage }, {}],
+    ]);
+    expect(f.execute).toHaveBeenCalledOnce();
+  });
+
+  it.each(["只看甲行，不比较各家银行", "各家银行中仅看甲行和乙行"])("候选集合不能替代原问的机构限定：%s", async question => {
+    const f = fixture({ layout: false });
+    f.request.originalMessage = question;
+    f.backend.resolveOrganizationScope.mockResolvedValueOnce({
+      status: "needs_confirmation", metadata: { cohort_source_candidate: "各家银行" },
+    }).mockResolvedValue({ status: "resolved", metadata: { cohort_source_verified: true } });
+    const result = await run(f, { ...args, scope: "all_banks", org_names: [] });
+    expect(result.details.code).toBe("TOPIC_SCOPE_REQUIRED");
+    expect(f.backend.resolveOrganizationScope).toHaveBeenCalledOnce();
+    expect(f.execute).not.toHaveBeenCalled();
+  });
+
+  it("已给出集合原文但账号无权限时停止取数", async () => {
+    const f = fixture();
+    f.request.originalMessage = "给我比较各行近期贷款规模";
+    const forbidden = new BackendApiError(403, "无法确认当前账号的机构权限", "PERMISSION_DENIED");
+    f.backend.resolveOrganizationScope.mockRejectedValue(forbidden);
+    await expect(run(f, { ...args, scope: "all_banks", org_names: [], scope_source: "各行" })).rejects.toBe(forbidden);
+    expect(f.execute).not.toHaveBeenCalled();
+  });
+
   it("摘录错位时返回唯一的原文集合名称供修正，不据此直接查询", async () => {
     const f = fixture();
     f.request.originalMessage = "请按最近一期数据对比全辖各家农商行的经营情况，生成一份经营对比报告。";
@@ -225,7 +264,7 @@ describe("主题报告方案执行快照", () => {
     expect(f.execute).not.toHaveBeenCalled();
   });
 
-  it("旧后端仅返回授权机构不构成范围依据；普通无布局主题保留原有接口", async () => {
+  it("未确认的全辖范围不能因查询方案有无旧布局而放行", async () => {
     const f = fixture();
     f.request.originalMessage = "各行经营报告";
     f.backend.resolveOrganizationScope.mockResolvedValue({
@@ -241,7 +280,7 @@ describe("主题报告方案执行快照", () => {
     expect(f.execute).not.toHaveBeenCalled();
     const regular = fixture({ layout: false });
     await run(regular, cohort);
-    expect(regular.execute).toHaveBeenCalledOnce();
+    expect(regular.execute).not.toHaveBeenCalled();
   });
 
   it("首次查询确认全集后同一请求复用原回执", async () => {
@@ -275,7 +314,7 @@ describe("主题报告方案执行快照", () => {
     expect(f.execute).toHaveBeenCalledOnce();
   });
 
-  it("已有主体的全辖排名只用成员作对照，报告方案快照仍绑定本轮主体", async () => {
+  it("已有主体的全辖排名只用成员作对照，保留本轮核实的查询主体", async () => {
     const f = fixture();
     f.request.originalMessage = "甲行在各行中排第几？";
     f.backend.resolveOrganizationScope.mockResolvedValue({
@@ -299,7 +338,7 @@ describe("主题报告方案执行快照", () => {
     );
     const r = await run(f, { ...args, scope: "all_banks", org_names: [], scope_source: "各行" });
     expect(r.details.org_codes).toEqual(["A", "B"]);
-    expect(r.details.topic_execution.report_plan?.org_codes).toEqual(["A"]);
+    expect(r.details).toMatchObject({ inquiry_target_snapshot: target });
   });
 
   it("明确沿用机构的追问只更新期间，不覆盖已确定的机构条件", async () => {
@@ -342,36 +381,24 @@ describe("主题报告方案执行快照", () => {
     expect(query[1]).not.toHaveProperty("target_change");
   });
 
-  it("正式方案读取布局但不扩展基础指标，并拒绝非法章节身份", () => {
+  it("旧方案中的章节配置不影响正式指标绑定", () => {
     const f = fixture();
+    f.plan.entry.report_layout!.sections[1]!.id = "balance";
     const plan = readKnowledgePlan(f.plan, "finance");
-    expect(plan.report_layout).toEqual(layout());
+    expect(plan).not.toHaveProperty("report_layout");
     expect(plan.metric_codes).toEqual(["P"]);
-    const invalid = structuredClone(f.plan);
-    invalid.entry.report_layout!.sections[1]!.id = "balance";
-    expect(() => readKnowledgePlan(invalid, "finance")).toThrow("INVALID_KNOWLEDGE_ANALYSIS_PLAN");
+    expect(plan.version).toBe(f.plan.version);
   });
 
-  it.each([false, true])("正常和有界投影均公开固定布局及报告引导：bounded=%s", async (bounded) => {
-    const f = fixture({ bounded });
+  it.each([false, true])("取数回执提供方案说明和可用指标：bounded=%s", async (bounded) => {
+    const f = fixture({bounded});
     const result = await run(f);
     const body = JSON.parse(result.content[0].text) as TopicResult["details"];
-    const snapshot = result.details.topic_execution.report_plan!;
-    expect(snapshot).toEqual({
-      id: "finance",
-      version: f.plan.version,
-      text: "按方案逐节分析。",
-      report_layout: layout(),
-      org_codes: ["A", "B"],
-    });
-    expect(body.topic_execution.report_plan).toEqual(snapshot);
-    expect(body.topic_execution.report_delivery).toContain("analysis_answer.report");
-    expect(body.topic_execution.report_delivery).toContain("section_id");
+    expect(body.topic_execution.analysis_guidance).toBe(f.plan.entry.text);
+    expect(body.topic_execution).not.toHaveProperty("report_plan");
+    expect(body.topic_execution).not.toHaveProperty("report_delivery");
+    expect(f.backend.analysisBindMetrics.mock.calls[0]?.[0]).toEqual(["P"]);
     if (bounded) expect(body.notice).toContain("模型展示超过预算");
-    f.plan.entry.report_layout!.sections[0]!.title = "后续配置";
-    f.source.org_codes.push("C");
-    expect(snapshot.report_layout.sections[0]?.title).toBe("规模");
-    expect(snapshot.org_codes).toEqual(["A", "B"]);
   });
 
   it("跨行结果超限时仍展示全范围正式排名和有效家数，含重点机构以外的指标", async () => {
@@ -405,26 +432,13 @@ describe("主题报告方案执行快照", () => {
     expect(Buffer.byteLength(result.content[0].text)).toBeLessThan(64_000);
   });
 
-  it("管理方案保留后端条目版本，补查码不进入正式绑定请求", async () => {
-    const f = fixture();
-    const result = await run(f);
-    expect(result.details.topic_execution.report_plan?.version).toBe(f.plan.version);
-    expect(f.backend.analysisBindMetrics.mock.calls[0]?.[0]).toEqual(["P"]);
-  });
-
-  it("主题重复执行沿用本轮原快照和实际机构，即使无需重新注入证据", async () => {
+  it("同轮已完成的查询沿用原回执和方案说明", async () => {
     const f = fixture();
     const first = await run(f);
     f.messages.push(message(first.details));
     const reused = await run(f);
     expect(reused.details.kind).toBe("inquiry_query_reuse");
-    expect(reused.details.topic_execution.report_plan).toEqual(
-      first.details.topic_execution.report_plan,
-    );
-    expect(selectedReportPlan([...f.messages, message(reused.details)])?.org_codes).toEqual([
-      "A",
-      "B",
-    ]);
+    expect(reused.details.topic_execution).toEqual(first.details.topic_execution);
     expect(f.execute).toHaveBeenCalledTimes(1);
   });
 
@@ -455,32 +469,19 @@ describe("主题报告方案执行快照", () => {
     expect(f.execute).toHaveBeenCalledTimes(2);
   });
 
-  it("底层查询复用仍从真实来源取得机构范围和本次布局", async () => {
+  it("复用已核验结果时保留本次方案说明", async () => {
     const f = fixture({ reuse: true });
     const result = await run(f);
-    expect(result.details.topic_execution.report_plan?.org_codes).toEqual(["A", "B"]);
-    expect(result.details.topic_execution.report_plan?.report_layout).toEqual(layout());
+    expect(result.details.topic_execution.analysis_guidance).toBe(f.plan.entry.text);
+    expect(result.details.topic_execution).not.toHaveProperty("report_plan");
   });
 
   it("上一用户轮的相同主题回执不能自动成为当前轮已完成方案", async () => {
     const f = fixture();
     const first = await run(f);
     f.messages.push(message(first.details), user());
-    expect(selectedReportPlan(f.messages)).toBeUndefined();
     await run(f);
     expect(f.execute).toHaveBeenCalledTimes(2);
-  });
-
-  it("无布局补查保持原回执，不覆盖已选主报告", async () => {
-    const main = fixture();
-    const first = await run(main);
-    const supplement = fixture({ layout: false });
-    const second = await run(supplement);
-    expect(second.details.topic_execution).not.toHaveProperty("report_plan");
-    expect(second.details.topic_execution).not.toHaveProperty("report_delivery");
-    expect(selectedReportPlan([user(), message(first.details), message(second.details)])).toEqual(
-      first.details.topic_execution.report_plan,
-    );
   });
 });
 

@@ -2266,12 +2266,25 @@ describe("普通追问的执行目标绑定", () => {
       );
       if (!legacy) f.request.inquiryTargetContext = {version: 1, time_contract: 3};
       f.request.originalMessage = `${orgs.join("和") || "各家银行"}${date === "latest" ? "近期" : date}贷款质量`;
+      if (scope === "all_banks") {
+        const cohort = {
+          status: "resolved",
+          value: {
+            codes: ["甲行", "乙行"], names: ["甲行", "乙行"],
+            scope: { kind: "authorized_cohort", cohort: "rural_commercial_banks" },
+            scope_fingerprint: "scope-token",
+          },
+          metadata: { cohort_source_verified: true },
+        };
+        Object.assign(f.backend, { resolveOrganizationScope: vi.fn().mockResolvedValue(cohort) });
+      }
       const queryTool = createInquiryQueryTools().find((tool) => tool.name === "metric_query")!;
       const result = (await runTool(
         createTopicQueryTool(queryTool),
         {
           topic_id: entry.id,
           scope,
+          ...(scope === "all_banks" ? { scope_source: "各家银行" } : {}),
           org_names: orgs,
           date,
           ...(common ? {selection: "latest_common"} : {}),
@@ -2301,6 +2314,10 @@ describe("普通追问的执行目标绑定", () => {
       expect(f.backend.analysisExecute).toHaveBeenCalledOnce();
       expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({
         date_selection: selection,
+        ...(scope === "all_banks" ? {
+          organization_scope: { kind: "authorized_cohort", cohort: "rural_commercial_banks" },
+          scope_fingerprint: "scope-token", org_codes: [],
+        } : {}),
         ...(selection === "exact" ? { start: exactDate, end: exactDate } : {}),
       });
     },

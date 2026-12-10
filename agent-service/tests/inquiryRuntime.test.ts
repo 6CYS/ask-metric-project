@@ -37,7 +37,7 @@ describe("正文交付通道提示", () => {
       const prompt = inquirySystemPrompt("2026-10-28", targetContext, true);
       expect(prompt).toContain("普通取值和比较用body");
       expect(prompt).toContain("要求解释原因或贡献时用diagnosis");
-      expect(prompt).toContain("report_layout");
+      expect(prompt).not.toContain("report_layout");
       expect(prompt).toContain("charts");
       expect(prompt).not.toContain("不把全文封装成工具参数");
       expect(prompt.includes("普通问数参考资料中的current_target")).toBe(targetContext);

@@ -326,54 +326,19 @@ function groupedChart(values: Point[]): BusinessGroupedChart | undefined {
     source_refs: sourceRefs, categories: [...metrics.values()], series};
 }
 
-/** 按报告章节组合可比指标；单机构比较指标，多机构继续核对完整矩形。 */
-export function reportChartSectionCharts(sources: Source[],
-  sections: readonly {title: string; metric_codes: readonly string[]}[], orgCodes: readonly string[],
-  narrativeRefs?: readonly string[], presentations?: unknown): Array<BusinessSeriesChart | BusinessGroupedChart> {
-  const available = candidates(sources);
-  const values = available && automaticPoints(available, narrativeRefs);
-  if (!values) return [];
-  const primaryRefs = new Set(sources.filter(source => record(source.evidence).inquiry_scope_role !== "reference")
-    .flatMap(source => rows(record(source.evidence).evidence_items).map(atom => text(atom.ref))));
-  // 以已选报告范围判定，不能把多机构缺数当成单机构报告。
-  const singleOrganization = new Set(orgCodes).size === 1;
-  const formats = record(presentations), converted = new Set<string>();
-  const scoped = values.filter(item => orgCodes.includes(item.org) && primaryRefs.has(item.ref)).map(item => {
-    if (!singleOrganization || !item.raw) return item;
-    const format = record(formats[item.ref]);
-    // 金额类别由服务端依据正式指标确认。绘图使用未舍入的换算值，标签使用报告展示文本。
-    if (format.verified_amount !== true || format.kind !== "money" || !hasChartValue(format)) return item;
-    converted.add(item.ref);
-    return {...item, raw: false, unit: format.unit, value: format.value, display: format.display};
-  });
-  return sections.flatMap(section => {
-    const groups = new Map<string, Point[]>();
-    for (const code of section.metric_codes) {
-      for (const item of scoped.filter(item => item.metric === code)) {
-        const key = JSON.stringify([item.date, item.unit, item.period]);
-        const group = groups.get(key) ?? [];
-        group.push(item); groups.set(key, group);
-      }
-    }
-    const amountCharts: Array<{chart: BusinessSeriesChart | BusinessGroupedChart; change: boolean}> = [];
-    const charts = [...groups.values()].flatMap(group => {
-      const distinct = distinctPoints(group);
-      const chart = distinct && (singleOrganization
-        ? seriesChart(distinct, {type: "bar", evidence_refs: distinct.map(item => item.ref)})
-        : groupedChart(distinct));
-      const basis = distinct && unique(distinct, "valueBasis").size === 1 ? distinct[0]?.valueBasis : "";
-      if (!chart) return [];
-      const comparison = basis === "较同期" ? "同比变化" : basis === "较上月" ? "环比变化" : "";
-      const titled = {...chart, title: `${section.title}${comparison ? ` · ${comparison}` : ""}`};
-      if (!chart.source_refs.some(ref => converted.has(ref))) return [titled];
-      amountCharts.push({chart: titled, change: !!comparison});
-      return [];
-    });
-    // 明细表已列出各期金额；新增的单机构金额比较每节保留一张，优先变化、其次较新时点。
-    const preferred = amountCharts.sort((a, b) => Number(b.change) - Number(a.change)
-      || b.chart.dates[0]!.localeCompare(a.chart.dates[0]!))[0];
-    return preferred ? [...charts, preferred.chart] : charts;
-  });
+/** 跨指标的原值只有全部得到正式金额展示单位后，才能按选点共用坐标轴。 */
+function selectedAmounts(points: Point[], presentations: unknown): Point[] {
+  if (!points.some(point => point.raw) || unique(points, "metric").size < 2) return points;
+  if (unique(points, "valueBasis").size !== 1) return points;
+  const formats = record(presentations);
+  const converted: Point[] = [];
+  for (const point of points) {
+    const format = record(formats[point.ref]);
+    if (format.verified_amount !== true || format.kind !== "money" || !hasChartValue(format)
+      || (converted.length && converted[0]!.unit !== format.unit)) return points;
+    converted.push({...point, raw: false, unit: format.unit, value: format.value, display: format.display});
+  }
+  return converted;
 }
 
 /** 主题来自正式指标描述，不按用户问句或指标名猜测组成关系。 */
@@ -431,7 +396,8 @@ function automaticCompositionCharts(values: Point[], topic: Row): BusinessPieCha
 }
 
 /** 调用方先核验回执归属、权限与事实；此处只从这些回执选点，不接收模型数值。 */
-export function buildReportChart(sources: Source[], selection?: ReportChartSelection, narrativeRefs?: readonly string[], topic?: Row):
+export function buildReportChart(sources: Source[], selection?: ReportChartSelection, narrativeRefs?: readonly string[], topic?: Row,
+  valuePresentations?: unknown):
   {charts: BusinessReportChart[]; notice?: string} {
   const fail = () => ({charts: [], ...(selection ? {
     notice: `所选数据的机构、日期、单位或比较口径不一致，暂未绘制${chartNames[selection.type]}。`,
@@ -443,12 +409,14 @@ export function buildReportChart(sources: Source[], selection?: ReportChartSelec
     : automaticPoints(available, narrativeRefs);
   if (!selected || selection && (new Set(selection.evidence_refs).size !== selection.evidence_refs.length
     || selected.some(item => !item))) return fail();
+  const points = selected as Point[];
+  const distinct = selection ? distinctPoints(points) : points;
+  if (!distinct) return fail();
   if (selection?.type === "grouped_bar") {
-    const chart = groupedChart(selected as Point[]);
+    const chart = groupedChart(selectedAmounts(points, valuePresentations));
     return chart ? {charts: [chart]} : fail();
   }
-  const values = selection ? distinctPoints(selected as Point[]) : selected as Point[];
-  if (!values) return fail();
+  const values = selection?.type === "bar" ? selectedAmounts(distinct, valuePresentations) : distinct;
   if (selection?.type === "pie") return compositionChart(values, topic);
   if (!selection) {
     const rankings = rankingComparisons(sources);

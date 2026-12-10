@@ -4,9 +4,8 @@ import {BackendApiError} from "../backendClient.js";
 import type {EvidenceReference} from "../answerEvidence.js";
 import type {AnalysisEvidence} from "../analysis/tools.js";
 import {analysisEvidenceAliases} from "../analysis/verifiedFindings.js";
-import {buildReportChart, reportChartSchema, reportChartTopic, reportChartCompositionSelections, reportChartSectionCharts, type ReportChartSelection} from "../analysis/reportCharts.js";
+import {buildReportChart, reportChartSchema, reportChartTopic, reportChartCompositionSelections, type ReportChartSelection} from "../analysis/reportCharts.js";
 import {currentTurnMessages} from "../tools/turnContract.js";
-import {selectedReportPlan, type SelectedReportPlan} from "./reportFormat.js";
 
 export interface InquiryChartSelection {
   kind: "inquiry_chart";
@@ -44,8 +43,7 @@ export function inquiryCharts(messages: AgentMessage[]): InquiryChartSelection[]
 
 /** 比较与趋势直接按事实维度成图；仅结构候选读取正式组成关系，不额外取数。 */
 export async function buildInquiryChart(sources: Parameters<typeof buildReportChart>[0], selection: ReportChartSelection | undefined,
-  request: AskMetricRequestContext, narrativeRefs?: readonly string[], signal?: AbortSignal,
-  reportPlan?: SelectedReportPlan | null, valuePresentations?: unknown) {
+  request: AskMetricRequestContext, narrativeRefs?: readonly string[], signal?: AbortSignal, valuePresentations?: unknown) {
   signal?.throwIfAborted();
   const topics = new Map<string, Record<string, unknown> | undefined>();
   async function readTopic(id: string) {
@@ -67,17 +65,8 @@ export async function buildInquiryChart(sources: Parameters<typeof buildReportCh
     if (id && !topic) return {charts: [], notice: "暂时无法读取组成关系，已保留查询结果，本次未生成饼图。"};
     return buildReportChart(sources, selection, narrativeRefs, topic);
   }
-  const result = buildReportChart(sources, selection, narrativeRefs);
+  const result = buildReportChart(sources, selection, narrativeRefs, undefined, valuePresentations);
   if (selection) return result;
-  // 报告准备阶段可显式传入已解析结果；null 不再为选图回读无关历史。
-  const plan = reportPlan === undefined ? selectedReportPlan((await request.turnMessages?.()) ?? []) : reportPlan;
-  if (plan) {
-    const sectionCharts = reportChartSectionCharts(sources, plan.report_layout.sections.filter(section => section.table),
-      plan.org_codes, narrativeRefs, valuePresentations);
-    const covered = new Set(sectionCharts.flatMap(chart => chart.source_refs));
-    result.charts = [...sectionCharts, ...result.charts.filter(chart =>
-      chart.type !== "bar" || !chart.source_refs.every(ref => covered.has(ref)))];
-  }
   for (const candidate of reportChartCompositionSelections(sources, narrativeRefs)) {
     const topic = await readTopic(candidate.topic);
     if (!topic) continue;
