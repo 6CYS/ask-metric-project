@@ -407,6 +407,84 @@ def two_period_attribution():
     return source, service, request
 
 
+@pytest.mark.parametrize(("retail_month", "company_month", "monthly_leader"), [
+    (100, 10, "个人存款余额"),
+    (10, 100, "对公存款余额"),
+    (55, 55, None),
+])
+def test_independent_diagnosis_compares_observed_children_for_each_period(
+    retail_month, company_month, monthly_leader,
+):
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    source, service, request = two_period_attribution()
+    request.attribution_refs = []
+    request.lineage_ref = None
+    amounts = {
+        "total-mom": 110, "retail-mom": retail_month, "company-mom": company_month,
+        "total-yoy": 132, "retail-yoy": 110, "company-yoy": 22,
+    }
+    changes = [fact for fact in source["evidence_items"] if fact["metric_code"] in amounts]
+    for fact in changes:
+        value = str(amounts[fact["metric_code"]])
+        fact.update(value=value, display=value + "元")
+    source["evidence_items"] = changes
+    request.summary = "。".join("{{" + fact["ref"] + "|change}}" for fact in changes)
+    report = compose_analysis_report(service, object(), request)["report"]
+
+    paragraphs = report["summary"].split("\n\n")
+    for period, leader in (("mom", monthly_leader), ("yoy", "个人存款余额")):
+        refs = {fact["ref"] for fact in changes if fact["metric_code"].endswith("-" + period)}
+        conclusion = " ".join(paragraphs[item["paragraph"] - 1] for item in report["body_evidence"]
+                              if set(item["evidence_refs"]) == refs)
+        assert conclusion
+        if leader:
+            assert leader + "增量最大" in conclusion
+        else:
+            assert "增量最大" not in conclusion
+    assert report["summary"].count("原因") == 1
+    assert "贡献" not in report["summary"] and "导致" not in report["summary"]
+
+
+@pytest.mark.parametrize(("other", "same_classification"), [("company", True), ("term", False)])
+def test_independent_diagnosis_compares_normalized_amounts_within_one_classification(
+    other, same_classification,
+):
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    source, service, request = report_source("classification")
+    original = service.semantics(None)
+    catalog = [item.model_copy(update={"unit": "万元"}) if item.source_metric_code == "retail" else item
+               for item in original.items.values()]
+    catalog.extend(item.model_copy(update={
+        "code": item.code.replace("company", "term"), "source_metric_code": "term",
+        "base_name": "定期存款余额", "name": "定期存款余额" + item.value_basis,
+    }) for item in original.items.values() if item.source_metric_code == "company")
+    customer_split = original.extensions["relations"][0]
+    term_split = {**customer_split, "id": "by-term", "children": ["term"]}
+    sem = MetricSemantics(catalog, actor_id="user", secret="unit-test-secret", topics={},
+                          extensions_document={"relations": [customer_split, term_split]})
+    service.semantics = lambda actor: sem
+    descriptors = [sem.descriptor(item.code) for item in catalog]
+    source["metric_descriptors"] = [{**d, "binding_ref": sem.binding(d, d["code"])} for d in descriptors]
+    source["plan"]["steps"][0]["metric_refs"] = [d["binding_ref"] for d in source["metric_descriptors"]]
+    sample = source["evidence_items"][0]
+    changes = []
+    for code, value in (("total-mom", "18000"), ("retail-mom", "1"), (other + "-mom", "8000")):
+        item = sem.items[code]
+        changes.append({**sample, "ref": code, "metric_code": code, "metric_name": item.name,
+                        "date": "2026-08-31", "value": value, "unit": item.unit, "display": value + item.unit})
+    source["evidence_items"] = changes
+    request.lineage_ref = None
+    request.summary = "。".join("{{" + fact["ref"] + "|change}}" for fact in changes)
+    summary = compose_analysis_report(service, object(), request)["report"]["summary"]
+    assert "个人存款余额" in summary and sem.items[other].base_name in summary
+    if same_classification:
+        assert "个人存款余额增量最大" in summary  # 1 万元大于 8000 元。
+    else:
+        assert "最大" not in summary
+
+
 @pytest.mark.parametrize("with_chart", [False, True])
 @pytest.mark.parametrize("compare_balance", [False, True])
 def test_diagnosis_with_a_gap_explains_only_the_period_with_observed_children(with_chart, compare_balance):

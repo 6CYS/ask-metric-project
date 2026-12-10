@@ -1482,7 +1482,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     selected.remove(ref)
         conclusions = []
         for (org, day, _), facts in groups.items():
-            if classification := classified_change_note(semantics, facts, metrics):
+            if classification := classified_change_note(semantics, facts, metrics, presentations):
                 text, refs = classification
                 if len(org_names) > 1 or len(source_dates) > 1:
                     text = f"{day}，{org_names[org]}的{text}"
@@ -1490,6 +1490,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         for text, refs in conclusions or [(default_note, default_refs)]:
             paragraphs.append(text)
             body_evidence.append({"paragraph": len(paragraphs), "evidence_refs": sorted(refs), "chart_refs": []})
+        if conclusions:
+            paragraphs[-1] += "具体业务原因仍需结合同期明细核实。"
 
     if value_refs:
         selected = set(value_refs)

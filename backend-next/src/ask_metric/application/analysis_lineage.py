@@ -1,5 +1,6 @@
 """从本轮已核验的正式差额及下钻关系编排归因图。"""
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal, localcontext
@@ -46,8 +47,31 @@ def _unexplained_change(total_direction: str, observed_directions: set[str]) -> 
     return ""
 
 
+def _change_amount(fact: dict, metric: dict, presentations: dict) -> Decimal | None:
+    unit = metric.get("unit")
+    if unit in MONEY_UNIT_SCALES:
+        return _yuan(fact, unit)
+    # 只用指标定义或已核验的未舍入金额。展示文本和未明单位的原值不能比较大小。
+    amount = presentations.get(fact["ref"], {})
+    if (amount.get("verified_amount") is True and amount.get("kind") == "money"
+            and amount.get("unit") in MONEY_UNIT_SCALES):
+        return _yuan(amount, amount["unit"])
+    return None
+
+
+def _leading_child(parent: str, children: Collection[str], amounts: dict[str, Decimal]) -> str | None:
+    if len(children) < 2 or parent not in amounts or not all(code in amounts for code in children):
+        return None
+    total = amounts[parent]
+    first, second = sorted(children, key=amounts.__getitem__, reverse=total > 0)[:2]
+    if amounts[first] == amounts[second]:
+        return None
+    return first if (total > 0 and amounts[first] > 0 or total < 0 and amounts[first] < 0) else None
+
+
 def classified_change_note(
     semantics: MetricSemantics, facts: list[dict], metrics: dict[str, dict],
+    presentations: dict | None = None,
 ) -> tuple[str, set[str]] | None:
     """仅概括同一比较下实际引用的直接分项；分类关系不能证明金额构成。"""
     scopes = {(a["org_code"], a["date"], metrics[a["metric_code"]]["value_basis"]) for a in facts}
@@ -64,6 +88,7 @@ def classified_change_note(
     if len(by_base) < 2:
         return None
     groups: dict[str, set[str]] = {}
+    comparable_groups = []
     for relation in semantics.discovery_relations():
         parent = relation["parent"]
         if parent not in by_base or relation.get("kind", "classification") not in {"classification", "composition"}:
@@ -71,6 +96,9 @@ def classified_change_note(
         children = by_base.keys() & (set(relation["children"]) - {parent})
         if children:
             groups.setdefault(parent, set()).update(children)
+            # 宽泛的导航关系允许描述方向；比较大小须有同一专题拆分或已审核的分组。
+            if relation.get("origin") == "topic" or relation.get("status") == "approved":
+                comparable_groups.append(children)
     if len(groups) != 1:
         return None
     parent, children = next(iter(groups.items()))
@@ -78,10 +106,17 @@ def classified_change_note(
     total_metric = metrics[total["metric_code"]]
     total_direction = comparison_direction(Decimal(str(total["value"])))
     movements: dict[str, list[str]] = {}
+    amounts = {}
     refs = {total["ref"]}
     for code, fact in by_base.items():
-        if code in children:
-            name = metrics[fact["metric_code"]]["base_name"]
+        if code != parent and code not in children:
+            continue
+        metric = metrics[fact["metric_code"]]
+        amount = _change_amount(fact, metric, presentations or {})
+        if amount is not None:
+            amounts[code] = amount
+        if code != parent:
+            name = metric["base_name"]
             direction = comparison_direction(Decimal(str(fact["value"])))
             movements.setdefault(direction, []).append(name)
             refs.add(fact["ref"])
@@ -91,9 +126,13 @@ def classified_change_note(
         names = movements[direction]
         qualifier = "均" if len(names) > 1 else ("也" if direction == total_direction else "则")
         details.append("、".join(names) + qualifier + direction)
+    leader = _leading_child(parent, children, amounts) if children in comparable_groups else None
+    if leader:
+        name = metrics[by_base[leader]["metric_code"]]["base_name"]
+        label = "增量最大" if amounts[parent] > 0 else "减少金额最大"
+        details.append(f"其中{name}{label}")
     text = total_label + "。从已查分项看，" + "，".join(details) + "。"
-    limit = _unexplained_change(total_direction, set(movements))
-    return text + (limit or "具体业务原因仍需结合同期明细核实。"), refs
+    return text + _unexplained_change(total_direction, set(movements)), refs
 
 
 def _display(atom, descriptor, unit, presentations, *, signed: bool) -> str:
@@ -297,14 +336,9 @@ def report_lineage_evidence(
         difference = facts_by_key[binding["code"], actual_date]
         change_unit, base_unit = binding.get("unit"), base_metric.get("unit")
         changes[code] = difference["ref"]
-        if change_unit in MONEY_UNIT_SCALES:
-            amounts[code] = _yuan(difference, change_unit)
-        else:
-            # 签发的金额保留未舍入的 value。仅用于比较分项，贡献占比仍需核实两期余额。
-            amount = presentations.get(difference["ref"], {})
-            if (amount.get("verified_amount") is True and amount.get("kind") == "money"
-                    and amount.get("unit") in MONEY_UNIT_SCALES):
-                amounts[code] = _yuan(amount, amount["unit"])
+        amount = _change_amount(difference, binding, presentations)
+        if amount is not None:
+            amounts[code] = amount
         node = {"metric_code": code,
                 "metric_name": base_metric.get("base_name") or base_metric["name"],
                 "change_raw": str(difference["value"]),
@@ -333,24 +367,17 @@ def report_lineage_evidence(
         comparison_direction(Decimal(graph["parent"]["change_raw"])),
         {comparison_direction(Decimal(child["change_raw"])) for child in graph["children"]},
     )
-    leading_child = None
     compared = [code for code in candidates if code != parent]
-    if len(compared) > 1 and all(code in amounts for code in candidates):
-        parent_amount = amounts[parent]
-        ordered = sorted(compared, key=amounts.__getitem__, reverse=parent_amount > 0)
-        first, second = ordered[:2]
-        same_direction = (parent_amount > 0 and amounts[first] > 0
-                          or parent_amount < 0 and amounts[first] < 0)
-        if same_direction and amounts[first] != amounts[second]:
-            leading_child = first
-            label = "增量最大" if parent_amount > 0 else "减少金额最大"
-            comparison_note = f'已查分项中，{nodes[first]["metric_name"]}{label}。'
-            opposite = [nodes[code]["metric_name"] for code in compared
-                        if amounts[code] and (amounts[code] > 0) != (parent_amount > 0)]
-            if opposite:
-                direction = "减少" if parent_amount > 0 else "增加"
-                comparison_note = (f'已查分项中，{nodes[first]["metric_name"]}{label}，'
-                                   f'{"、".join(opposite)}则逆向{direction}。')
+    leading_child = _leading_child(parent, compared, amounts)
+    if leading_child:
+        label = "增量最大" if amounts[parent] > 0 else "减少金额最大"
+        comparison_note = f'已查分项中，{nodes[leading_child]["metric_name"]}{label}'
+        opposite = [nodes[code]["metric_name"] for code in compared
+                    if amounts[code] and (amounts[code] > 0) != (amounts[parent] > 0)]
+        if opposite:
+            direction = "减少" if amounts[parent] > 0 else "增加"
+            comparison_note += f'，{"、".join(opposite)}则逆向{direction}'
+        comparison_note += "。"
     return LineageEvidence(
         graph, changes, comparison_note, anchor["org_code"], amounts, leading_child,
     )
