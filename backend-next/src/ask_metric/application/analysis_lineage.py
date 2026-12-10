@@ -69,10 +69,43 @@ def _leading_child(parent: str, children: Collection[str], amounts: dict[str, De
     return first if (total > 0 and amounts[first] > 0 or total < 0 and amounts[first] < 0) else None
 
 
+@dataclass(frozen=True)
+class ClassifiedChange:
+    parent_code: str
+    parent_name: str
+    direction: str
+    children: tuple[tuple[str, str, str], ...]
+    leader: str | None
+
+    def describe(self, periods: list[str]) -> str:
+        movements: dict[str, list[str]] = {}
+        names = {}
+        for code, name, direction in self.children:
+            movements.setdefault(direction, []).append(name)
+            names[code] = name
+        details = []
+        if self.leader and len(movements) == 1:
+            label = "增量最大" if self.direction == "增加" else "减少金额最大"
+            details.append(names[self.leader] + label)
+            others = [name for code, name, _ in self.children if code != self.leader]
+            details.append("、".join(others) + ("也" if len(others) == 1 else "均") + self.direction)
+        else:
+            for direction in sorted(movements, key=lambda change: change != self.direction):
+                group = movements[direction]
+                qualifier = "均" if len(group) > 1 else ("也" if direction == self.direction else "则")
+                details.append("、".join(group) + qualifier + direction)
+            if self.leader:
+                label = "增量最大" if self.direction == "增加" else "减少金额最大"
+                details.append("其中" + names[self.leader] + label)
+        bases = "、".join(periods) + ("均" if len(periods) > 1 else "")
+        return (f"{self.parent_name}{bases}{self.direction}。从已查分项看，" + "，".join(details) + "。"
+                + _unexplained_change(self.direction, set(movements)))
+
+
 def classified_change_note(
     semantics: MetricSemantics, facts: list[dict], metrics: dict[str, dict],
     presentations: dict | None = None,
-) -> tuple[str, set[str]] | None:
+) -> tuple[ClassifiedChange, set[str]] | None:
     """仅概括同一比较下实际引用的直接分项；分类关系不能证明金额构成。"""
     scopes = {(a["org_code"], a["date"], metrics[a["metric_code"]]["value_basis"]) for a in facts}
     if len(facts) < 2 or len(scopes) != 1:
@@ -105,7 +138,7 @@ def classified_change_note(
     total = by_base[parent]
     total_metric = metrics[total["metric_code"]]
     total_direction = comparison_direction(Decimal(str(total["value"])))
-    movements: dict[str, list[str]] = {}
+    movements = []
     amounts = {}
     refs = {total["ref"]}
     for code, fact in by_base.items():
@@ -118,21 +151,11 @@ def classified_change_note(
         if code != parent:
             name = metric["base_name"]
             direction = comparison_direction(Decimal(str(fact["value"])))
-            movements.setdefault(direction, []).append(name)
+            movements.append((code, name, direction))
             refs.add(fact["ref"])
-    total_label = f'{total_metric["base_name"]}{total_metric["value_basis"]}{total_direction}'
-    details = []
-    for direction in sorted(movements, key=lambda change: change != total_direction):
-        names = movements[direction]
-        qualifier = "均" if len(names) > 1 else ("也" if direction == total_direction else "则")
-        details.append("、".join(names) + qualifier + direction)
     leader = _leading_child(parent, children, amounts) if children in comparable_groups else None
-    if leader:
-        name = metrics[by_base[leader]["metric_code"]]["base_name"]
-        label = "增量最大" if amounts[parent] > 0 else "减少金额最大"
-        details.append(f"其中{name}{label}")
-    text = total_label + "。从已查分项看，" + "，".join(details) + "。"
-    return text + _unexplained_change(total_direction, set(movements)), refs
+    return ClassifiedChange(parent, total_metric["base_name"], total_direction,
+                            tuple(sorted(movements)), leader), refs
 
 
 def _display(atom, descriptor, unit, presentations, *, signed: bool) -> str:
