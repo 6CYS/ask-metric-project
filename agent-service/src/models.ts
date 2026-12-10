@@ -272,7 +272,7 @@ function normalizeProviderResponse(
       if (finished) return;
       lastMessage = event.type === "error" ? event.error : event.type === "done" ? event.message : event.partial;
       watch.progress(event);
-      if (executionCall && hasOutputProgress(event)) execution?.modelProgress(executionCall);
+      // 有效输出仍用于原有超时看门狗；它可能是思考或工具参数，不能等同于最终回答交付。
       if (event.type === "error") {
         const error = normalize(event.error);
         output.push({...event, error, reason: error.stopReason === "aborted" ? "aborted" : "error"});

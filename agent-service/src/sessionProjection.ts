@@ -17,6 +17,8 @@ import {factualReceiptAnswer, lastReceiptDelivery, receiptDelivery, RUNTIME_INCO
 import {LEGACY_OPERATION_INTERRUPTED_MESSAGE} from "./inquiry/legacyRecovery.js";
 import {AUTHENTICATION_REQUIRED, authenticationFailure} from "./runtime/authentication.js";
 import {isConversationRouteCorrection} from "./tools/turnContract.js";
+import {isAnswerDeliveryTool} from "./executionPresentation.js";
+import type {RoundExecutionSnapshot} from "./roundExecution.js";
 
 /** 同一正式回执同时投影任务状态和结果表；不从模型正文重建业务结果。 */
 function browserToolDetails(details: unknown, isError = false, content?: unknown): unknown {
@@ -377,7 +379,9 @@ export function projectWatchEvent(event: {
   errorMessage?: string;
   finalError?: string;
   success?: boolean;
-}): ProjectedEvent | null {
+}, execution?: RoundExecutionSnapshot): ProjectedEvent | null {
+  // 原生账本仍记录全部调用；冻结前端的 running tool 优先于阶段，不能让内部收尾覆盖交付/终态。
+  if (typeof execution?.ended_at === "number" && ["tool_start", "retry_scheduled", "retry_start", "retry_end"].includes(event.type)) return null;
   if (["retry_scheduled", "retry_start", "retry_end"].includes(event.type)) {
     const attempt = Math.max(1, (event.attempt ?? 2) - 1);
     const interrupted = event.type === "retry_end" && !event.success
@@ -398,6 +402,7 @@ export function projectWatchEvent(event: {
 
   if (isConversationRouteCorrection(event.toolName, event.toolCallId)) return null;
   if (event.type === "tool_start") {
+    if (isAnswerDeliveryTool(event.toolName) || execution?.model_phase === "streaming") return null;
     return { type: "tool_start", tool: event.toolName ?? "", tool_call_id: event.toolCallId ?? "" };
   }
   if (event.type === "tool_end") {

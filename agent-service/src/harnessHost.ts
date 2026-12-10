@@ -70,6 +70,7 @@ import type { ConfigurationVersions } from "./configurationVersions.js";
 import { modelUsage } from "./modelUsage.js";
 import { activeDiagnostic, diagnosticAddress, diagnosticWarning, errorCode, errorFields, RoundDiagnostics, withDiagnostic } from "./inquiryDiagnostics.js";
 import {RoundExecution, observeRoundExecution, type RoundExecutionSnapshot} from "./roundExecution.js";
+import {receiptDelivery} from "./runtime/delivery.js";
 import { modelFailure } from "./modelFailure.js";
 import { readFileSync } from "node:fs";
 import { NativeSessionStore } from "./nativeSessions.js";
@@ -192,6 +193,7 @@ export interface HostedSession {
   activeRequest?: AskMetricRequestContext;
   /** 本地重连可以在恢复驱动创建 activeRequest 前开始观察。 */
   modelWaitObservers?: Set<(operationId: string, phase: ModelWaitPhase | null) => void>;
+  executionObservers?: Set<(operationId: string, execution: RoundExecutionSnapshot) => void>;
   readOnlyReason?: "LEGACY_QUERY_REQUIRES_NEW_TURN";
   /** 共享库只读观察句柄不能接纳、续跑或修改原生状态。 */
   observer?: boolean;
@@ -290,6 +292,7 @@ async function normalizePromptAnswers(
 }
 
 export class HarnessHost {
+  private readonly executionWrites = new WeakMap<RoundExecution, Promise<void>>();
   /** 同会话打开 Promise 去重：并发请求共享同一次打开，不重复打开同一 Session */
   private readonly live = new Map<string, Promise<HostedSession>>();
   /** 会话级授权状态：撤权后该会话的后续模型请求（含压缩）在 provider 边界被拒 */
@@ -800,6 +803,8 @@ export class HarnessHost {
     harness.events.on("tool_end", (event, context) => {
       const request = requireRequestContext(context);
       invalidateAnswerStream(request);
+      if (receiptDelivery({isError: event.isError, details: event.result.details}) !== undefined)
+        request.execution?.markFinalAnswer();
       if (
         !authenticationFailure(event.result.details) &&
         !inquiryPermissionDenied(event.result.details)
@@ -1509,10 +1514,19 @@ export class HarnessHost {
   }
 
   private observeDrive<T>(hosted: HostedSession, request: AskMetricRequestContext, drive: () => T): T {
+    let checkpointKey: string | undefined;
     if (request.execution) request.execution.onChange = snapshot => {
+      hosted.executionObservers?.forEach(notify => notify(request.operationId, snapshot));
       if (request.reportExecution) request.reportExecution(snapshot);
       else if (this.store.cluster) this.store.cluster.publish(hosted.ownerUserId, hosted.sessionId, request.operationId,
         "execution", {execution: snapshot}).catch(() => {});
+      // 只保存阶段/真实超时的变化，不按输出片段写库；串行收尾防止旧检查点覆盖最终快照。
+      const phase = snapshot.answer_started || snapshot.model_phase === "retry_wait" ? snapshot.model_phase : "processing";
+      const key = JSON.stringify([phase, snapshot.answer_started, snapshot.ended_at, snapshot.timeouts]);
+      if (key !== checkpointKey) {
+        checkpointKey = key;
+        this.checkpointExecution(hosted, request, snapshot);
+      }
     };
     return observeRoundExecution(request.execution, () => withDiagnostic(request.diagnostics, () => observeModelWait(phase => {
       if (hosted.activeRequest !== request) return;
@@ -1570,6 +1584,7 @@ export class HarnessHost {
     hosted: HostedSession,
     request: AskMetricRequestContext,
   ): Promise<void> {
+    if (request.execution) await this.executionWrites.get(request.execution);
     const timings = request.timings;
     if (!timings) return;
     const stored = await hosted.session.getValue(
@@ -1603,6 +1618,19 @@ export class HarnessHost {
         timings_ms: summary,
       }),
     );
+  }
+
+  private checkpointExecution(hosted: HostedSession, request: AskMetricRequestContext, snapshot: RoundExecutionSnapshot) {
+    const execution = request.execution;
+    if (!execution) return;
+    const pending = (this.executionWrites.get(execution) ?? Promise.resolve()).then(async () => {
+      await hosted.session.mutate(async (tx, context) => {
+        const stored = await tx.getValue(requestValue(request.requestId), context);
+        if (!stored || stored.value.operationId !== snapshot.operation_id || typeof stored.value.execution?.ended_at === "number") return;
+        await tx.commit([setValue(requestValue(request.requestId), {...stored.value, execution: snapshot})], context);
+      }, BACKGROUND_CONTEXT);
+    }).catch(() => diagnosticWarning(hosted.sessionId, request.requestId, "EXECUTION_CHECKPOINT_PERSIST_FAILED"));
+    this.executionWrites.set(execution, pending);
   }
 
   /** 同一 request 的最终统计供详情、快照和完成事件共用；不按消息时间推算。 */

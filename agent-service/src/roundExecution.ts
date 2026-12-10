@@ -22,6 +22,8 @@ export interface RoundExecutionSnapshot {
   slow_phase: ModelWaitPhase | null;
   timeouts: ModelTimeoutRecord[];
   capture_complete: boolean;
+  /** 后端恢复标记；旧 streaming 曾包含工具参数，缺少此标记不能视为已开始最终交付。 */
+  answer_started?: boolean;
 }
 type Interval = { start: number; end: number };
 const timeoutCodes = new Set([
@@ -39,7 +41,7 @@ export const observeRoundExecution = <T>(
 /** 按实际调用和退避区间取并集；独立于诊断开关，不依赖 usage 或 after_response。 */
 export class RoundExecution {
   onChange?: (snapshot: RoundExecutionSnapshot) => void;
-  private readonly calls = new Map<string, { start: number; output: boolean }>();
+  private readonly calls = new Map<string, { start: number }>();
   private readonly waits = new Map<string, number>();
   private readonly intervals: Interval[] = [];
   private readonly timeouts: ModelTimeoutRecord[];
@@ -51,6 +53,11 @@ export class RoundExecution {
   private readonly start: number;
   private readonly baseModel: number;
   private readonly clock: () => number;
+  /** 已经开始最终交付后保持单向阶段，避免模型结束/工具收尾时回退到查询阶段。 */
+  private finalAnswerStarted: boolean;
+  /** 自动重试期间不显示“正在生成回答”，直到重试本身再次进入最终交付。 */
+  private retrying = false;
+  private resumedPhase: "waiting" | "retry_wait" | null;
 
   constructor(
     private readonly identity: { request_id: string; operation_id: string },
@@ -72,6 +79,17 @@ export class RoundExecution {
       : previous.ended_at !== null && previous.capture_complete;
     this.totalKnown = previous ? previous.total_ms !== null : !recovering;
     this.baseModel = previous?.model_ms ?? 0;
+    this.finalAnswerStarted = previous?.answer_started === true;
+    this.retrying =
+      previous?.ended_at === null &&
+      (previous.model_phase === "retry_wait" ||
+        (this.finalAnswerStarted && previous.model_phase === "waiting"));
+    this.resumedPhase =
+      previous?.ended_at === null && previous.model_phase && previous.model_phase !== "streaming"
+        ? previous.model_phase === "retry_wait"
+          ? "retry_wait"
+          : "waiting"
+        : null;
   }
   private changed() {
     this.onChange?.(this.snapshot());
@@ -79,15 +97,18 @@ export class RoundExecution {
   startModel(): string {
     const id = randomUUID();
     if (this.ended !== null) return id;
-    this.calls.set(id, { start: this.clock(), output: false });
+    this.resumedPhase = null;
+    this.calls.set(id, { start: this.clock() });
     this.count++;
     this.changed();
     return id;
   }
-  modelProgress(id: string) {
-    const call = this.calls.get(id);
-    if (!call || call.output) return;
-    call.output = true;
+  /** 只接受已核验正文开始交付的通知；模型原始增量、工具意图及校验草稿均不能推进阶段。 */
+  markFinalAnswer() {
+    if (this.ended !== null || (this.finalAnswerStarted && !this.retrying)) return;
+    this.finalAnswerStarted = true;
+    this.retrying = false;
+    this.resumedPhase = null;
     this.changed();
   }
   endModel(id: string, code?: string | null) {
@@ -97,12 +118,14 @@ export class RoundExecution {
     this.intervals.push({ start: call.start, end });
     this.calls.delete(id);
     this.slow = null;
+    if (code) this.retrying = true;
     if (code && timeoutCodes.has(code))
       this.timeouts.push({ id, code, occurred_at: Math.round(end), recovery: "unrecovered" });
     this.changed();
   }
   retryScheduled(step: string) {
     if (this.ended !== null || this.waits.has(step)) return;
+    this.retrying = true;
     this.waits.set(step, this.clock());
     for (const item of this.timeouts)
       if (item.recovery === "unrecovered") item.recovery = "retrying";
@@ -113,16 +136,18 @@ export class RoundExecution {
     if (start === undefined || this.ended !== null) return;
     this.intervals.push({ start, end: this.clock() });
     this.waits.delete(step);
+    this.retrying = true;
     this.changed();
   }
   retryEnded(success: boolean) {
     if (this.ended !== null) return;
+    // 模型恢复不等于最终正文恢复；由下一份已核验正文恢复交付阶段。
     for (const item of this.timeouts)
       if (item.recovery === "retrying") item.recovery = success ? "recovered" : "unrecovered";
     this.changed();
   }
   setSlow(phase: ModelWaitPhase | null) {
-    if (this.ended !== null) return;
+    if (this.ended !== null || this.slow === phase) return;
     this.slow = phase;
     this.changed();
   }
@@ -135,6 +160,7 @@ export class RoundExecution {
     this.calls.clear();
     this.waits.clear();
     this.slow = null;
+    this.retrying = false;
     for (const item of this.timeouts)
       if (item.recovery === "retrying") item.recovery = "unrecovered";
     this.changed();
@@ -164,16 +190,24 @@ export class RoundExecution {
       total_ms: this.totalKnown ? total : null,
       model_ms: this.complete ? Math.min(total, Math.round(model)) : null,
       model_calls: this.count,
-      model_phase: this.calls.size
-        ? [...this.calls.values()].some((call) => call.output)
-          ? "streaming"
-          : "waiting"
-        : this.waits.size
-          ? "retry_wait"
-          : null,
-      slow_phase: this.slow,
+      model_phase:
+        this.ended !== null
+          ? null
+          : this.waits.size
+            ? "retry_wait"
+            : (this.resumedPhase ??
+              (this.retrying
+                ? "waiting"
+                : this.finalAnswerStarted
+                  ? "streaming"
+                  : this.calls.size
+                    ? "waiting"
+                    : null)),
+      // 正文已开始交付后，瞬时等待不再把公开阶段拉回前置状态；真实超时仍保留在 timeouts。
+      slow_phase: this.finalAnswerStarted && !this.retrying ? null : this.slow,
       timeouts: structuredClone(this.timeouts),
       capture_complete: this.complete,
+      answer_started: this.finalAnswerStarted,
     };
   }
 }

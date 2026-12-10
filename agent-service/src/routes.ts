@@ -29,6 +29,8 @@ import { createQueryLogRoutes, createQueryLogReader } from "./queryLogs.js";
 import type { ConfigurationVersions } from "./configurationVersions.js";
 import { createModelDiagnosticRoutes } from "./modelDiagnostics.js";
 import { createDiagnosticRoutes } from "./diagnosticRoutes.js";
+import type {RoundExecution, RoundExecutionSnapshot} from "./roundExecution.js";
+import {isAnswerDeliveryTool} from "./executionPresentation.js";
 
 type Variables = { user: BackendUser; token: string; startedAt: number; receivedAt: number; authMs: number };
 
@@ -290,7 +292,8 @@ export function createApp(
         data: JSON.stringify({protocol_version: 3, session_id: sessionId, ...data,
           ...(type === "run_terminal" && observedOperationId ? {operation_id: observedOperationId} : {})}),
       }), messages => projectQuestionStates(messages, new NativeSemanticTaskStore(historyView.session)),
-        () => host.requestExecutions(historyView));
+        () => host.requestExecutions(historyView), () => hosted.activeRequest?.operationId === observedOperationId
+          ? hosted.activeRequest?.execution : undefined);
       if (store.cluster) {
         try {
           if (!hosted.observer && hosted.open.length) void host.resumeOpenOperations(hosted, {actor: user, backend})
@@ -395,8 +398,13 @@ export function createApp(
         if (!stream.aborted && operationId === observedOperationId)
           void send("model_wait", { phase }).catch(() => {});
       };
+      const onExecution = (operationId: string, execution: RoundExecutionSnapshot) => {
+        if (!stream.aborted && operationId === observedOperationId)
+          void send("execution", {execution}).catch(() => {});
+      };
       const closeObservation = () => {
         hosted.modelWaitObservers?.delete(onModelWait);
+        hosted.executionObservers?.delete(onExecution);
         projector.close();
         clearInterval(heartbeat);
         watch.unsubscribe();
@@ -413,7 +421,10 @@ export function createApp(
         observedOperationId = active?.id;
         const snapshot = projectSnapshot(watch.snapshot, await storedOperationResults(hosted));
         // 在快照入队前同步订阅，避免快照授权期间漏掉恢复事件。
-        if (active && !stream.aborted) (hosted.modelWaitObservers ??= new Set()).add(onModelWait);
+        if (active && !stream.aborted) {
+          (hosted.modelWaitObservers ??= new Set()).add(onModelWait);
+          (hosted.executionObservers ??= new Set()).add(onExecution);
+        }
         await send("snapshot", { ...snapshot,
           answer_stream: answerStreamIdentity(hosted, active?.id, answerStreaming),
           model_wait: activeModelWait(hosted, active?.id) });
@@ -450,7 +461,8 @@ export function createApp(
               projector.close();
               clearInterval(heartbeat);
             }
-            const projected = projectWatchEvent(event);
+            const projected = projectWatchEvent(event, hosted.activeRequest?.operationId === observedOperationId
+              ? hosted.activeRequest?.execution?.snapshot() : undefined);
             if (projected) {
               const answer = streamedToolAnswer(projected);
               if (answer) projector.close();
@@ -555,7 +567,7 @@ export function createApp(
             call_seq: data.call_seq, ...(type === "answer_reset" ? {reason: data.reason} : {mode: data.mode})}));
         }
       }, messages => projectQuestionStates(messages, new NativeSemanticTaskStore(hosted.session)),
-        () => host.requestExecutions(hosted));
+        () => host.requestExecutions(hosted), () => admitted.request.execution);
       const previewReport = createInquiryReportPreview();
       const projector = new AnswerStreamProjector((type, data) => {
         if (store.cluster || !stream.aborted) void send(type, data).catch(() => {});
@@ -577,7 +589,7 @@ export function createApp(
       else watch.start((event) => {
         if (stream.aborted && !store.cluster) return;
         if (event.type === "run_end") projector.close();
-        const projected = projectWatchEvent(event);
+        const projected = projectWatchEvent(event, admitted.request.execution?.snapshot());
         if (projected) {
           const answer = streamedToolAnswer(projected);
           if (answer) projector.close();
@@ -904,19 +916,50 @@ const finalSnapshot = (messages: ProjectedMessage[]) => ({
 function authorizedSender(authorize: (messages: ProjectedMessage[]) => Promise<void>,
   emit: (type: string, data: Record<string, unknown>) => Promise<unknown>,
   readQuestionStates?: (messages: ProjectedMessage[]) => ReturnType<typeof projectQuestionStates>,
-  readExecutions?: () => ReturnType<HarnessHost["requestExecutions"]>) {
+  readExecutions?: () => ReturnType<HarnessHost["requestExecutions"]>,
+  activeExecution?: () => RoundExecution | undefined) {
+  let terminalPublished = false;
+  let terminalEventPublished = false;
+  let observedOperation: string | undefined;
+  const executionVersions = new Map<string, RoundExecutionSnapshot>();
+  const rememberExecution = (execution: RoundExecutionSnapshot) => {
+    const previous = executionVersions.get(execution.operation_id);
+    if (previous && (previous.ended_at !== null || previous.observed_at > execution.observed_at)) return false;
+    if (previous && JSON.stringify(previous) === JSON.stringify(execution)) return false;
+    executionVersions.set(execution.operation_id, execution);
+    return true;
+  };
   const write = async (type: string, data: Record<string, unknown>) => {
+    if (terminalPublished && type !== "run_terminal") return;
+    if (type === "run_terminal" && terminalEventPublished) return;
+    if (["execution", "progress"].includes(type) && object(data.execution)?.schema_version === 1) {
+      const execution = data.execution as RoundExecutionSnapshot;
+      if (observedOperation && observedOperation !== execution.operation_id || !rememberExecution(execution)) return;
+    }
+    const current = observedOperation ? executionVersions.get(observedOperation) : undefined;
+    if (type === "tool_start" && (isAnswerDeliveryTool(String(data.tool)) || current?.model_phase === "streaming" || typeof current?.ended_at === "number")) return;
+    if (type === "model_wait" && (current?.model_phase === "streaming" || typeof current?.ended_at === "number")) return;
+    // 正文已通过现有来源/权限核验，才推进冻结前端所识别的 streaming 阶段。
+    if (!restriction && ["answer_delta", "message_done"].includes(type) && typeof data.text === "string" && data.text.trim())
+      activeExecution?.()?.markFinalAnswer();
     if (readExecutions && ["snapshot", "accepted", "run_terminal"].includes(type)) {
       const executions = await readExecutions();
+      const snapshot = object(data.snapshot);
+      const operation = data.operation_id ?? snapshot?.operation_id;
+      if (typeof operation === "string") observedOperation = operation;
+      for (const execution of executions) rememberExecution(execution);
       data = type === "accepted" && object(data.snapshot)
         ? {...data, snapshot: {...object(data.snapshot), executions}} : {...data, executions};
     }
+    if (type === "run_terminal" || type === "snapshot" && data.running === false) terminalPublished = true;
+    if (type === "run_terminal") terminalEventPublished = true;
     return emit(type, data);
   };
   let pending: Promise<unknown> = Promise.resolve();
   let restriction: HistoryAuthorizationError | undefined;
   return (type: string, data: Record<string, unknown>, bodySources?: ProjectedMessage[]): Promise<unknown> => {
     pending = pending.then(async () => {
+      if (terminalPublished && type !== "run_terminal") return;
       if (restriction) {
         if (type === "snapshot" && data.running === false) {
           const all = Array.isArray(data.messages) ? data.messages as ProjectedMessage[] : [];

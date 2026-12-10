@@ -2,6 +2,12 @@
 export type ExecutionDisplayStatus =
   "success" | "failed" | "cancelled" | "waiting_user" | "running" | "unknown";
 
+/** 交付工具开始只是核验草稿，不能据此向用户宣告正文已经生成。 */
+export function isAnswerDeliveryTool(tool: string | undefined): boolean {
+  return ["analysis_answer", "respond_without_business_action", "business_report_present",
+    "analysis_report_present", "analysis_partial_present"].includes(tool ?? "");
+}
+
 export function terminalDisplayStatus(outcome: string | undefined): ExecutionDisplayStatus {
   switch (outcome) {
     case "completed":
