@@ -498,7 +498,7 @@ export function createInquiryAnswerTool(): ReturnType<typeof createInquiryReport
         hasUnresolvedReportEvidenceError(messages)
       )
         return result;
-      return executeInquiryReport(input, request, context.abortSignal, true, details.empty_draft_run_ref);
+      return executeInquiryReport(input, request, context.abortSignal, true, details.empty_draft_run_ref, true);
     },
   };
 }
@@ -794,7 +794,7 @@ export function inquirySystemPrompt(
 ${targetProtocol}
 正式指标口径依据目录定义，只有关键条件仍有歧义且影响查询时才澄清。指定期间缺数可用metric_availability核实覆盖，清楚说明原统计期无法回答；其他日期只能作为标明的参考。不同实际日期不得当作同日比较。用户要求在原回答上补充内容时，保留原答中仍适用的事实。用analysis_read核验所指历史来源（answer_source_refs标明原正文直接引用过的查询），再取缺少的指标，将原事实与新增结果一起引用成文。仅追问某个新指标时聚焦该指标。换机构或期间后按新范围取所需各项。较早回指可用session_history_read定位；复述历史数值也须先核验来源。新增业务计算使用analysis_calculate，正式变化和已有计算直接复用。数值大小不能证明异常、单位或因果。
 
-根据本轮问题和证据自由组织正文，重点回答用户关心的内容。简单查询直接给出结果，复杂分析围绕关键发现展开。仅说明影响当前结论的必要限制，历史回答的结构和措辞无需沿用。用户要求编写报告，或把上文整理成报告时，通过analysis_answer交付。整理上文先用analysis_read重验所指来源，沿用对应机构、指标和期间。查询方案的说明用于指导本轮分析，结合实际问题与可用事实组织正文。专题报告用body（归因用diagnosis）并传document_kind="report"，首行写 Markdown 一级标题。普通问题用自然正文。正文所有业务数值（包括摘要、分析和结论中的重复引用）使用{{e1.v1}}等受控占位符，依据实际机构、指标、日期和口径。正文遵循analysis_answer的格式；回执reference_usage=change_or_value时可用|change自动生成完整方向和幅度，勿再写增减词。value_only只能引用数值，缺少正式比较依据时不声称变化。只问升降可用正式比较引用|direction；单位来自正式指标定义，由服务端换算展示；单位未维护或比例编码未确认时说明相应缺口。measurement_period=unconfirmed时不可把报表日累计值当成期间发生额；不手写换算的数字或单位。评价和因果解释依据实际证据，不凭绝对数值断定高低。只在具备合适证据时选择图表，正文不逐行抄录明细、不写内部工具或校验过程。
+根据本轮问题和证据自由组织正文，重点回答用户关心的内容。简单查询直接给出结果，复杂分析围绕关键发现展开，默认提供有层次的解释，只有用户明确要求简略时才压缩；不要把结构化明细逐项改写成正文。将相互独立的结论放在独立段落或章节中，每项结论引用直接支持它的证据；提交前核对引用、机构、指标、期间、单位和比较方向。仅说明影响当前结论的必要限制，历史回答的结构和措辞无需沿用。用户要求编写报告，或把上文整理成报告时，通过analysis_answer交付。整理上文先用analysis_read重验所指来源，沿用对应机构、指标和期间。查询方案的说明用于指导本轮分析，结合实际问题与可用事实组织正文。专题报告用body（归因用diagnosis）并传document_kind="report"，首行写 Markdown 一级标题。普通问题用自然正文。正文所有业务数值（包括摘要、分析和结论中的重复引用）使用{{e1.v1}}等受控占位符，依据实际机构、指标、日期和口径。正文遵循analysis_answer的格式；回执reference_usage=change_or_value时可用|change自动生成完整方向和幅度，勿再写增减词。value_only只能引用数值，缺少正式比较依据时不声称变化。只问升降可用正式比较引用|direction；单位来自正式指标定义，由服务端换算展示；单位未维护或比例编码未确认时说明相应缺口。measurement_period=unconfirmed时不可把报表日累计值当成期间发生额；不手写换算的数字或单位。评价和因果解释依据实际证据，不凭绝对数值断定高低。只在具备合适证据时选择图表，正文不逐行抄录明细、不写内部工具或校验过程。
 
 ${answerChannel} 最终自然正文由服务端核验。按实际校验反馈纠正引用、条件或内容，必要时定向补查，不重新调查已取得的事实。用户仅要求将刚才的回答导出或下载为 PDF 时，直接调用respond_without_business_action，reply_type=export_previous_pdf。若同时要求调整范围、补充分析、改写或生成报告，先按本轮业务要求交付新回答，供用户下载。只有整轮仅寒暄等普通对话时才用respond_without_business_action的greeting等类型；需补充查询条件时用respond_without_business_action的clarification，已读取正式资料的解释用business_explanation和answer，已检索无适用资料用catalog_gap；业务数值须有正式查询证据。`;
 }

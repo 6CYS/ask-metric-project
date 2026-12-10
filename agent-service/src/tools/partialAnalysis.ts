@@ -136,7 +136,7 @@ const parameters = Type.Object({reason: Type.Union([
   Type.Literal("model_failure"), Type.Literal("model_timeout"),
 ])}, {additionalProperties: false});
 const notices = {
-  corrections_exhausted: "本轮未能完成分析回答，以下仅列出已核验的数据，暂不作完整分析结论。",
+  corrections_exhausted: "部分分析结论未通过事实核验，已省略；其余已核实内容仍予保留。",
   tool_budget: "本轮分析达到执行次数上限，仅交付已经取得并重新核验的部分数据；原问题尚未完整分析，未完成的主题和补查不作结论。",
   action_incomplete: "本轮未能完成后续分析动作，仅交付已经取得并重新核验的部分数据；原问题尚未完整分析，未完成的主题和补查不作结论。",
   model_failure: "后续模型响应失败，未能完成分析，本轮仅交付已经取得并重新核验的部分数据；原问题尚未完整分析，未完成的主题和文字分析不作结论。",
@@ -155,10 +155,15 @@ export function markPartialAnalysisReport(details: Record<string, unknown>, reas
   const body = details.public_answer as string;
   const report = details.report as {summary?: string; sections?: Array<{title: string; text: string}>;
     body_evidence?: Array<{paragraph: number; evidence_refs: string[]}>} | undefined;
-  const gaps = [...new Set([notice, ...(details.gaps as string[] ?? [])])];
+  const alreadyExplainsTimeout = reason === "model_timeout"
+    && [body, report?.summary ?? ""].some(text => text.includes("模型响应超时"));
+  const gaps = [...new Set([...(alreadyExplainsTimeout ? [] : [notice]), ...(details.gaps as string[] ?? [])])];
   if (reason === "model_timeout") {
-    return {...details, public_answer: [body, notice].filter(Boolean).join("\n\n"),
-      report: {...report, summary: [report?.summary ?? body, notice].filter(Boolean).join("\n\n")},
+    return {...details,
+      public_answer: alreadyExplainsTimeout ? body : [body, notice].filter(Boolean).join("\n\n"),
+      report: {...report, summary: alreadyExplainsTimeout
+        ? report?.summary ?? body
+        : [report?.summary ?? body, notice].filter(Boolean).join("\n\n")},
       gaps, partial_analysis: true, fallback_reason: reason};
   }
   const publicAnswer = appendMissingNotices([notice, body].join("\n\n"), gaps);
@@ -217,7 +222,7 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
           // 恢复仍核验本轮查询或追问已绑定的范围，不铺开上一轮整个经营报告。
           const gaps = [...inquiryBatchGaps(messages, request.operationId), ...inquirySourceGaps(sources)];
           const details = await request.backend.analysisReport({
-            ...focused, fallback: true,
+            ...focused, fallback: true, concise_incomplete: true,
             ...(input.reason === "model_timeout" ? {fallback_summary: true} : {}),
             ...(gaps.length ? { planning_gaps: gaps } : {}),
           }, {signal: context.abortSignal});
@@ -239,7 +244,10 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
           } else {
             const source = item.evidence as unknown as {run_ref: string};
             // 后端按保存的run重新校验用户、会话范围与每个基础任务，不信任传入正文。
-            const report = await request.backend.analysisReport({run_refs: [source.run_ref], summary: "", sections: [], fallback: true}, {signal: context.abortSignal});
+            const report = await request.backend.analysisReport({
+              run_refs: [source.run_ref], summary: "", sections: [], fallback: true,
+              concise_incomplete: true,
+            }, {signal: context.abortSignal});
             if (report.kind !== "business_report" || report.status !== "succeeded" || typeof report.public_answer !== "string") throw new Error("INVALID_ANALYSIS_REPORT");
             reports.push(report);
           }

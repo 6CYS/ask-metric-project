@@ -250,9 +250,14 @@ function reportHeading(markdown: string): string | undefined {
 async function prepareInquiryReport(
   input: Static<typeof parameters>,
   request: AskMetricRequestContext,
-  options: { fallback?: boolean; preview?: boolean; emptyDraftRun?: string | undefined } = {},
+  options: {
+    fallback?: boolean;
+    preview?: boolean;
+    emptyDraftRun?: string | undefined;
+    preserveValidConclusions?: boolean;
+  } = {},
 ) {
-  const { fallback = false, preview = false } = options;
+  const { fallback = false, preview = false, preserveValidConclusions = false } = options;
   const topicalReport = input.document_kind === "report";
   if (!input.diagnosis?.trim() && !input.body?.trim())
     throw new BackendApiError(422, "请提交完整回答正文。", "ANALYSIS_REPORT_SUMMARY");
@@ -591,7 +596,9 @@ async function prepareInquiryReport(
     ...(!preview && parentRefs.length ? {attribution_refs: parentRefs} : {}),
     ...(!preview && lineageRef ? {lineage_ref: lineageRef} : {}),
     // 旧 cite 可紧随手写金额。保留邻接关系供后端复核，恢复正文只从签发事实重建。
-    summary: !fallback || hasCitation ? summary : hasDirection ? [...fallbackTokens].join("\n") : "",
+    summary: !fallback || preserveValidConclusions || hasCitation
+      ? summary
+      : hasDirection ? [...fallbackTokens].join("\n") : "",
     fact_bindings: factBindings,
     explicit_comparison_values: true,
     ...(valueOnly ? {value_refs: refs} : {}),
@@ -803,6 +810,7 @@ export async function executeInquiryReport(
   signal?: AbortSignal,
   fallback = false,
   emptyDraftRun?: string,
+  preserveValidConclusions = false,
 ) {
   try {
     const {
@@ -814,10 +822,42 @@ export async function executeInquiryReport(
       automaticCharts,
       runRefs,
       targetCoverage,
-    } = await prepareInquiryReport(input, request, { fallback, emptyDraftRun });
+    } = await prepareInquiryReport(input, request, { fallback, emptyDraftRun, preserveValidConclusions });
+    const verifiedSourceRefs = new Set(
+      [
+        ...usable.flatMap(({ evidence }) =>
+          evidence.evidence_items?.map(({ ref }) => ref) ?? [],
+        ),
+        ...calculationAtomRefs,
+      ],
+    );
     let details = await request.backend.analysisReport(
       fallback
-        ? { ...payload, sections: [], fact_bindings: [], fallback: true }
+        ? preserveValidConclusions
+          ? {
+              ...payload,
+              fact_bindings: payload.fact_bindings.filter(({ref}) =>
+                verifiedSourceRefs.has(ref),
+              ),
+              ...(payload.value_refs
+                ? {value_refs: payload.value_refs.filter((ref) =>
+                    verifiedSourceRefs.has(ref),
+                  )}
+                : {}),
+              ...(payload.value_formats
+                ? {
+                    value_formats: payload.value_formats.filter(({ref}) =>
+                      verifiedSourceRefs.has(ref),
+                    ),
+                  }
+                : {}),
+              fallback: true,
+              preserve_valid_conclusions: true,
+            }
+          : {
+              ...payload, summary: "", sections: [], fact_bindings: [], fallback: true,
+              concise_incomplete: true,
+            }
         : payload,
       { signal },
     );
@@ -914,7 +954,12 @@ export async function executeInquiryReport(
         ...(notice ? { summary: `${reportSummary}\n\n${notice}` } : {}),
       },
     };
-    if (fallback) details = markPartialAnalysisReport(details, "corrections_exhausted");
+    if (fallback && preserveValidConclusions) {
+      if (details.partial_analysis === true)
+        details = {...details, fallback_reason: "corrections_exhausted"};
+    } else if (fallback) {
+      details = markPartialAnalysisReport(details, "corrections_exhausted");
+    }
     const finalReport = details.report as Record<string, unknown>;
     const presentation = finalReport.presentation;
     if (presentation && typeof presentation === "object" && !Array.isArray(presentation)) {
