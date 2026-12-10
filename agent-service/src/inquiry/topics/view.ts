@@ -295,7 +295,9 @@ export function topicEvidenceView(
     distribution,
     global_patterns: globalPatterns,
     interpretation:
-      "change_direction是程序用原始十进制值确认的方向，解释须沿用该方向。direction_only 只用 |direction 表示升降，change_or_value 可用 |change 表示方向和幅度。同比/环比金额不是增幅或下降比例，各项排名依据对应指标的同日数值。当前值与变化额属于不同正式指标，不可交给analysis_calculate反推同比增速；本题无需增速也可回答，不为表达重算、反复尝试或重复取数。不同日期不得合并归因，规模小不等于经营差；收入、费用或减值的并列变化只能作为解释线索，不能称已证明的唯一或主要原因。",
+      "change_direction是程序用原始十进制值确认的方向，解释须沿用该方向。direction_only 只用 |direction 表示升降，change_or_value 可用 |change 表示方向和幅度。同比/环比金额不是增幅或下降比例，各项排名依据对应指标的同日数值。" +
+      "回答需要增幅时，优先读取所问期间的正式增幅指标。需要计算时，使用同一机构、同一指标、同口径的本期与对应基期实际值，基期须为正。当前值和变化额不能作为两期实际值；增幅缺少依据时说明缺口。" +
+      "不同日期不得合并归因，规模小不等于经营差；收入、费用或减值的并列变化只能作为解释线索，不能称已证明的唯一或主要原因。",
   };
   if (!execution) return body;
   const full = {...body, topic_execution: execution,

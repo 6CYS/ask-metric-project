@@ -401,6 +401,16 @@ describe("主题报告方案执行快照", () => {
     if (bounded) expect(body.notice).toContain("模型展示超过预算");
   });
 
+  it("用户同时问变化额和增幅时，方案回执保留增幅取数指引", async () => {
+    const f = fixture();
+    f.request.originalMessage = "甲行和乙行的余额分别同比增加多少元、增长百分之几？";
+    const result = await run(f);
+    const { interpretation } = JSON.parse(result.content[0].text);
+    expect(interpretation).not.toContain("无需增速");
+    expect(interpretation).toContain("正式增幅指标");
+    expect(f.backend.analysisBindMetrics).toHaveBeenCalledWith(["P"], expect.anything());
+  });
+
   it("跨行结果超限时仍展示全范围正式排名和有效家数，含重点机构以外的指标", async () => {
     const f = fixture();
     const orgs = Array.from({length: 24}, (_, i) => `org-${i}`);
