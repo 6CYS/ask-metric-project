@@ -28,6 +28,7 @@ from ask_metric.application.analysis_lineage import (
 from ask_metric.application.analysis_report_view import (
     NarrativeCoverage,
     NarrativeParagraph,
+    calculation_paragraph,
     fact_narrative,
     focused_sources,
     report_rows,
@@ -470,6 +471,8 @@ def _empty_inquiry_narrative(service, actor, sources, coverages):
                            else "未取得可用数值")
             paragraphs.append(f"{scope}的{names}在{dates}{result_note}。")
             read_tasks.add(task["task_id"])
+        if has_issues and not source["gaps"]:
+            paragraphs.append("部分取数未完成，对应范围是否有记录尚未核实。")
     for coverage in coverages:
         for group in coverage["groups"]:
             if group.get("latest"):
@@ -703,17 +706,10 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         and source["plan"]["steps"] and all(step["method"] == "observe" for step in source["plan"]["steps"])
         for source in (coverage_sources or sources)
     )
-    if request.fallback and not selective_recovery:
-        chosen = list(dict.fromkeys(request.focus_refs))
-    else:
-        try:
-            chosen = list(dict.fromkeys(prose_refs(request.summary)))
-        except ApplicationError:
-            if not selective_recovery:
-                raise
-            chosen = []
+    # 恢复用已核验的焦点配置取值格式，草稿的坏引用由各段分别处理。
+    chosen = list(dict.fromkeys(request.focus_refs if request.fallback else prose_refs(request.summary)))
     if diagnostic and direct_observation and not value_refs:
-        if not chosen and validate_draft:
+        if not chosen and not request.fallback:
             raise ApplicationError("ANALYSIS_REPORT_REFERENCE", "请引用本轮已核验的观察值。", status_code=422,
                                    details={"reason": "missing_body_reference"})
         if all(ref in atoms and atoms[ref]["type"] == "fact" and atoms[ref].get("value") is not None for ref in chosen):
@@ -1424,8 +1420,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         for source in sources
     )
     empty_inquiry = (
-        not execution_uncertain
-        and (has_fact_conflicts or strict_reference or verified_empty_scope)
+        (execution_uncertain or has_fact_conflicts or strict_reference or verified_empty_scope)
         and any(source.get("execution_mode") == "inquiry" for source in sources)
         and not any(atom.get("type") in {"fact", "calculation"} for atom in atoms.values())
     )
@@ -1577,24 +1572,14 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     # 没有可用事实且存在冲突或取数异常时，按原始任务区分已查空和未完成。
     has_compound_filter_table = False
     attributed_graphs = {}
-    if selective_recovery and strict_reference and not request.summary and not request.sections:
+    concise_incomplete = request.concise_incomplete and not empty_inquiry
+    if selective_recovery and strict_reference and not empty_inquiry:
         summary = "当前数据无法满足同日比较条件，暂不形成比较结论；已核实结果保留在下方数据明细中。"
         sections = []
         body_evidence = [{"paragraph": 1, "evidence_refs": []}]
         delivery_recovery_incomplete = True
-    elif request.concise_incomplete and not empty_inquiry:
-        if request.fallback_summary:
-            summary = "模型响应超时，未能完成分析回答；已核实结果保留在下方数据明细中。"
-        elif execution_uncertain or any(source.get("complete") is False for source in sources):
-            summary = (
-                "本轮查询未能全部完成，已取得的结果保留在下方数据明细中；"
-                "未完成范围见下方说明。"
-            )
-        else:
-            summary = "本轮未能形成经过事实核验的分析结论，已取得的结果保留在下方数据明细中。"
-        sections = []
-        body_evidence = [{"paragraph": 1, "evidence_refs": []}]
-        delivery_recovery_incomplete = True
+    elif concise_incomplete and not filter_sources:
+        summary, sections = "", []
     elif filter_sources and not (empty_inquiry and (has_fact_conflicts or execution_uncertain)):
         paragraphs = projected_opening("指标筛选")
         sections = []
@@ -1612,7 +1597,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             )
             for item in detail:
                 # 超时摘要保留筛选结论和依据，逐行名单由同一批明细呈现。
-                if compact_fallback and any(report_table_rows(item["text"])):
+                if (compact_fallback or concise_incomplete) and any(report_table_rows(item["text"])):
                     continue
                 paragraphs.append(item["text"])
                 summary_refs.update(item["evidence_refs"])
@@ -1662,10 +1647,11 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 view["plan"] = {**view["plan"], "steps": [
                     step for step in view["plan"]["steps"] if step["method"] != "ranking"
                 ]}
-            supplemental = fact_narrative(views)["paragraphs"]
-            if supplemental:
-                supplemental[0]["text"] = "补充取值\n" + supplemental[0]["text"]
-            append_factual_paragraphs(paragraphs, supplemental)
+            if not concise_incomplete:
+                supplemental = fact_narrative(views)["paragraphs"]
+                if supplemental:
+                    supplemental[0]["text"] = "补充取值\n" + supplemental[0]["text"]
+                append_factual_paragraphs(paragraphs, supplemental)
         summary = "\n\n".join(paragraphs)
     elif observations_only and not empty_inquiry and not selective_recovery:
         # 已签发的方向判断只说明相对某一基期的变化。其他类型的归因或计算保留原有交付。
@@ -1973,13 +1959,18 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             source.get("execution_mode") == "inquiry" for source in sources
         )
         paragraphs = []
+        draft_summary = request.summary
+        if selective_recovery and topic_report:
+            # 标题可与首段只有一个换行，恢复时统一使用已核实指标或中性标题。
+            paragraphs = projected_opening("指标")
+            draft_summary = draft_summary.lstrip().partition("\n")[2].lstrip("\r\n")
         previous_scope = None
-        for paragraph in re.split(r"\n\s*\n", request.summary):
+        for paragraph_number, paragraph in enumerate(re.split(r"\n\s*\n", draft_summary), 1):
             if not paragraph.strip():
                 continue
             failure_count = len(failures)
             paragraph_refs: set[str] = set()
-            location = f"正文第{len(paragraphs) + 1}段"
+            location = f"正文第{paragraph_number}段"
             try:
                 if selective_recovery:
                     if not prose_refs(paragraph):
@@ -2022,10 +2013,10 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         ):
             failures.extend(omitted_tables)
         sections = []
-        for section in request.sections:
+        for section_number, section in enumerate(request.sections, 1):
             failure_count = len(failures)
             section_refs: set[str] = set()
-            section_location = f"章节第{len(sections) + 1}项"
+            section_location = f"章节第{section_number}项"
             try:
                 if selective_recovery:
                     validate_references(section.title)
@@ -2089,6 +2080,31 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             else:
                 summary = note
                 body_evidence = [{"paragraph": 1, "evidence_refs": []}]
+    if concise_incomplete:
+        paragraphs = summary.split("\n\n") if summary else []
+        # 明细保存输入观测值，所选计算须连同其比较对象与期间单独交付。
+        if not strict_reference:
+            for ref in dict.fromkeys(request.focus_refs):
+                atom = atoms.get(ref)
+                if atom and atom["type"] == "calculation" and ref not in unconfirmed_refs:
+                    item = calculation_paragraph(
+                        atom, atoms, metrics.get(atom.get("metric_code"), {}), org_names.get(atom.get("org_code"), ""),
+                    )
+                    append_factual_paragraphs(paragraphs, [item])
+        if request.fallback_summary:
+            note = "模型响应超时，后续分析暂未完成。"
+            if not paragraphs:
+                note += "已核实结果保留在下方数据明细中。"
+        elif execution_uncertain or any(source.get("complete") is False for source in sources):
+            note = "本轮查询未能全部完成，未完成范围见下方说明。"
+        elif paragraphs:
+            note = "后续分析暂未完成。"
+        else:
+            note = "本轮未能形成经过事实核验的分析结论，已取得的结果保留在下方数据明细中。"
+        paragraphs.append(note)
+        body_evidence.append({"paragraph": len(paragraphs), "evidence_refs": []})
+        summary = "\n\n".join(paragraphs)
+        delivery_recovery_incomplete = True
     dates = sorted({day for source in sources for day in source["actual_dates"]})
     # 文案先通过原事实校验，再精简共同时点；不同截至日不能相互替代。
     if not strict_reference:

@@ -2472,6 +2472,20 @@ describe("普通取值按逐项格式交付", () => {
     }
   });
 
+  it.each(["{{unknown}}", "{{e1.v2|wrong}}"])("局部恢复保留有效事实，坏引用 %s 不触发按原值展示", async bad => {
+    const receipt = source();
+    Object.assign(receipt.metric_descriptors[0]!, {
+      value_basis: "较同期增幅", value_policy: "source_raw_v1", source_value_encoding: null,
+    });
+    const test = harness([{ref: "e1", evidence: receipt}]);
+    const body = `需核验${bad}。\n\n指标为{{e1.v1}}。`;
+    await executeInquiryReport({body}, test.request, undefined, true, undefined, true);
+    const payload = test.analysisReport.mock.calls[0]![0];
+    expect(payload).toMatchObject({summary: "指标为{{run-1.f1}}。", focus_refs: ["run-1.f1"]});
+    expect(payload).not.toHaveProperty("value_refs");
+    expect(payload).not.toHaveProperty("value_formats");
+  });
+
   it.each([
     {value_basis: "较同期增幅", source_value_encoding: "ratio"},
     {value_basis: "当日数", source_value_encoding: null},

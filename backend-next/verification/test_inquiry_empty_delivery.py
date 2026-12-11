@@ -51,6 +51,28 @@ def test_inquiry_empty_delivery_uses_authorized_zero_rows_and_verified_available
     service.tasks.get_task_result.assert_called_once_with("task-1", actor, limit=1)
 
 
+@pytest.mark.parametrize(("fallback", "gaps"), [(False, ["机构取数未完成。"]), (True, [])])
+def test_unsuccessful_query_cannot_deliver_draft_as_a_verified_empty_result(fallback, gaps):
+    source, service, request, _ = empty_delivery()
+    source.update(tasks=[{"task_id": "task-1", "status": "failed"}],
+                  inquiry_issues=[{"stage": "query", "status": "unfinished"}],
+                  gaps=gaps, complete=False)
+    request.availability_requests = []
+    request.fallback = fallback
+    request.concise_incomplete = fallback
+    request.summary = "该机构没有任何存款记录。"
+
+    result = compose_analysis_report(service, object(), request)
+
+    assert request.summary not in result["public_answer"]
+    assert "未完成" in result["public_answer"]
+    if gaps:
+        assert gaps[0] in result["public_answer"]
+    assert result["data_availability"]["status"] == "unknown"
+    assert result["partial_analysis"] is True
+    service.tasks.get_task_result.assert_not_called()
+
+
 def test_value_query_distinguishes_returned_null_and_missing_coordinate():
     _, _, _, snapshot = empty_delivery()
     day = "2026-04-30"

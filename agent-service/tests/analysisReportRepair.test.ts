@@ -85,15 +85,13 @@ describe("inquiry 报告修正保留真实来源和失败原因", () => {
       "details.public_answer",
       expect.stringContaining(test.final.public_answer),
     );
-    expect(result).toHaveProperty("details.gaps", [
-      expect.stringContaining("本轮未能完成分析回答"),
-    ]);
+    expect(result).toHaveProperty("details.gaps", test.final.gaps);
+    expect(result).toHaveProperty("details.fallback_reason", "corrections_exhausted");
     expect(test.analysisReport).toHaveBeenCalledTimes(3);
     expect(test.analysisReport.mock.calls[2]![0]).toEqual({
       ...test.analysisReport.mock.calls[1]![0],
-      summary: "",
-      sections: [],
       fallback: true,
+      preserve_valid_conclusions: true,
     });
   });
 
@@ -237,7 +235,7 @@ describe("inquiry 报告修正保留真实来源和失败原因", () => {
       expect(partial).toMatchObject({ details: { status: "succeeded", partial_analysis: true } });
       expect(test.analysisReport).toHaveBeenCalledTimes(1);
       expect(test.analysisReport.mock.calls[0]![0]).toEqual({
-        run_refs: ["run-1"], summary: "", sections: [], fallback: true,
+        run_refs: ["run-1"], summary: "", sections: [], fallback: true, concise_incomplete: true,
       });
     } else {
       expect(partial).toMatchObject({ details: { status: "failed" } });
@@ -261,6 +259,94 @@ describe("inquiry 报告修正保留真实来源和失败原因", () => {
     expect(result).toMatchObject({details:{status:"succeeded"}});
     expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({run_refs:["run-1"], summary:"", fallback:true});
     expect(JSON.stringify(test.analysisReport.mock.calls)).not.toContain("unknown.fact");
+  });
+
+  it.each([false, true])("同段含有不可核验的引用时整段省略（另有有效段落=%s）", async keepParagraph => {
+    const test = setup();
+    const sources = await test.request.answerEvidence!();
+    const current = sources.map(item => ({
+      ...item, evidence: {...item.evidence, evidence_items: [
+        {ref:"run-1.personal",type:"fact",value:"60"},
+        {ref:"run-1.corporate",type:"fact",value:"40"},
+      ]},
+    }));
+    test.request.answerEvidence = async () => [...current, {
+      ref: "e2",
+      evidence: {
+        kind: "metric_calculate", status: "succeeded", execution_turn_id: "op-1",
+        ...{
+          calculation_ref: {task_id: "task", calculation_id: "calc"},
+          run_refs: ["run-1"], limitations: [],
+          inputs: {current: {task_id: "task", fact_id: "personal"}, base: {task_id: "task", fact_id: "corporate"}},
+          evidence_items: [{
+            ref: "calc.difference", type: "calculation", name: "difference", value: "20", unit: "元",
+            display: "20元", input_refs: ["run-1.personal", "run-1.corporate"],
+          }],
+        },
+      },
+    }];
+    const good = "个人存款余额为{{e1.v1}}。";
+    const mixed = "对公余额为{{e1.v2}}，差额为{{calc.difference}}，同比变化999万元{{unknown.fact|cite}}。";
+    const draft = {body: keepParagraph ? [mixed, good].join("\n\n") : mixed};
+    test.remember(await runTool(createInquiryAnswerTool(), draft, test.request));
+    const result = await runTool(createInquiryAnswerTool(), draft, test.request);
+    expect(result).toMatchObject({terminate:true});
+    expect(test.analysisReport).toHaveBeenCalledOnce();
+    const payload = test.analysisReport.mock.calls[0]![0];
+    expect(payload).toMatchObject({
+      summary: keepParagraph ? "个人存款余额为{{run-1.personal}}。" : "",
+      focus_refs: keepParagraph ? ["run-1.personal"] : [],
+      fallback: true,
+      planning_gaps: [expect.stringContaining("依据无法核验")],
+      ...(keepParagraph ? {preserve_valid_conclusions:true} : {concise_incomplete:true}),
+    });
+    expect(JSON.stringify(payload)).not.toContain("unknown.fact");
+    expect(payload).not.toHaveProperty("calculation_refs");
+  });
+
+  it.each([
+    {heading: "# 净增999万元{{unknown}}", bad: "", gap: "\n"},
+    {heading: "# 净增999万元", bad: "贷款增幅{{unknown}}。", gap: "\n"},
+    {heading: "# 净增999万元", bad: "贷款增幅{{unknown}}。", gap: "\r\n\r\n"},
+    {heading: "", bad: "变化为{{unknown\n\nfact}}。", gap: ""},
+    {heading: "", bad: "变化为{{e1.v2|wrong}}。", gap: ""},
+    {heading: "", bad: "变化为{{e1.v2。", gap: ""},
+  ])("末次回答按标题和独立正文恢复已知引用 %#", async ({heading, bad, gap}) => {
+    const test = setup();
+    const sources = await test.request.answerEvidence!();
+    test.request.answerEvidence = async () => sources.map(item => ({
+      ...item, evidence: {...item.evidence, evidence_items: [
+        {ref: "r.personal", type: "fact", value: "60"},
+        {ref: "r.corporate", type: "fact", value: "40"},
+      ]},
+    }));
+    const good = "个人存款余额为{{e1.v1}}。";
+    const input = {
+      body: heading + gap + (bad ? bad + "\n\n" : "") + good,
+      ...(heading ? {document_kind: "report" as const} : {}),
+    };
+    const first = await runTool(createInquiryAnswerTool(), input, test.request);
+    expect(first).toMatchObject({details: {status: "ARGUMENT_ERROR"}});
+    expect(test.analysisReport).not.toHaveBeenCalled();
+    test.remember(first);
+    const recovered = await runTool(createInquiryAnswerTool(), input, test.request);
+    expect(recovered).toMatchObject({terminate: true, details: {kind: "business_report"}});
+    expect(test.analysisReport).toHaveBeenCalledOnce();
+    const request = test.analysisReport.mock.calls[0]![0];
+    expect(request).toMatchObject({
+      summary: (heading ? "# 指标分析报告\n\n" : "") + "个人存款余额为{{r.personal}}。",
+      focus_refs: ["r.personal"], fallback: true, preserve_valid_conclusions: true,
+      planning_gaps: [expect.stringContaining("依据无法核验")],
+    });
+  });
+
+  it("只有残缺占位符而无独立有效段落时保持校验失败", async () => {
+    const test = setup();
+    const input = {body: "变化{{unclosed。"};
+    test.remember(await runTool(createInquiryAnswerTool(), input, test.request));
+    const result = await runTool(createInquiryAnswerTool(), input, test.request);
+    expect(result).toMatchObject({details: {status: "ARGUMENT_ERROR", error_code: "ANALYSIS_REPORT_FORMAT"}});
+    expect(test.analysisReport).not.toHaveBeenCalled();
   });
 
   it("空运行的草稿修正不能把后来取得的其他运行替换进报告", async () => {

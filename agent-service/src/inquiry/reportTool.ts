@@ -246,6 +246,15 @@ function reportHeading(markdown: string): string | undefined {
   return /^# [ \t]*([^\s][^\r\n]*)\r?\n(?=\s*\S)/u.exec(markdown)?.[1]?.trim();
 }
 
+function readDraftParagraph(text: string, rawRef: (ref: string) => string) {
+  try {
+    return {text, refs: narrativeEvidenceRefs(text).map(rawRef)};
+  } catch (error) {
+    if (!(error instanceof NarrativeReferenceError)) throw error;
+    return {text, refs: [], error};
+  }
+}
+
 /** 正式交付和预览共享来源、引用及计算身份转换，数值仍由后端统一核验。 */
 async function prepareInquiryReport(
   input: Static<typeof parameters>,
@@ -326,9 +335,25 @@ async function prepareInquiryReport(
   );
   const rawRef = (ref: string) => aliases.get(ref) ?? ref;
   const narrative = normalizeReportNarrative({ body });
-  if (topicalReport && !preview && !fallback && !reportHeading(narrative.summary))
+  const heading = topicalReport ? reportHeading(narrative.summary) : undefined;
+  if (topicalReport && !preview && !fallback && !heading)
     throw new NarrativeReferenceError("专题报告首行使用“# 标题”，换行后填写报告正文。");
-  let refs = [...new Set(narrativeEvidenceRefs(narrative.summary).map(rawRef))];
+  // 专题首行是标题，单换行后的首段与后续段落都应独立核验证据。
+  const bodyStart = heading ? narrative.summary.indexOf("\n") + 1 : 0;
+  const paragraphs = narrative.summary.slice(bodyStart).split(/\n\s*\n/u)
+    .filter(text => text.trim()).map(text => readDraftParagraph(text, rawRef));
+  const blocks = heading ? [readDraftParagraph(heading, rawRef), ...paragraphs] : paragraphs;
+  const formatError = blocks.find(block => block.error)?.error;
+  const verifiedParagraphs = paragraphs.filter(block => !block.error && block.refs.every(ref => known.has(ref)));
+  const recoverDraft = fallback && preserveValidConclusions;
+  if (formatError) {
+    if (!verifiedParagraphs.some(block => block.refs.length)) throw formatError;
+    if (!recoverDraft) {
+      throw new BackendApiError(422, formatError.message, "ANALYSIS_REPORT_FORMAT",
+        {reason: "malformed_draft_reference"});
+    }
+  }
+  let refs = [...new Set(blocks.flatMap(block => block.refs))];
   let unknownDraftRefs = refs.filter((ref) => !known.has(ref));
   const explicitSelections = chartPreference === "none"
     ? [] : input.charts ?? (input.chart ? [input.chart] : undefined);
@@ -378,6 +403,14 @@ async function prepareInquiryReport(
         },
       );
     }
+  }
+  const omittedDraftRefs = Boolean(formatError || unknownDraftRefs.length);
+  if (recoverDraft && (heading || omittedDraftRefs)) {
+    // 仅保留正文实际使用的来源，原标题的断言与引用不能带进恢复结果。
+    refs = [...new Set(verifiedParagraphs.flatMap(block => block.refs))];
+    const retained = verifiedParagraphs.map(block => block.text);
+    if (heading) retained.unshift("# 指标分析报告");
+    narrative.summary = refs.length ? retained.join("\n\n") : "";
   }
   // 无效选图只影响自身；有效图独有的来源仍必须进入最终后端鉴权。
   // 全部已读取来源只有缺数原子时，可直接说明缺数；不能因此自动带入旧金额。
@@ -454,7 +487,7 @@ async function prepareInquiryReport(
     return token;
   });
   const directObservation = !usesAnalysisModifier
-    && !unknownDraftRefs.length && !selectedCalculations.length && refs.every(ref => {
+    && !omittedDraftRefs && !selectedCalculations.length && refs.every(ref => {
       const atom = known.get(ref);
       return atom?.type === "fact" && atom.value !== undefined && atom.value !== null;
     })
@@ -584,7 +617,7 @@ async function prepareInquiryReport(
     ...(request.businessSkillUnavailable ? [
       "业务 Skill 暂不可用，已按正式指标和查询证据作答，依赖该方法的结论待核对。",
     ] : []),
-    ...(unknownDraftRefs.length ? [
+    ...(omittedDraftRefs ? [
       "原回答中有依据无法核验，已省略对应内容，仅展示可核验的数据。",
     ] : []),
   ];
@@ -833,7 +866,7 @@ export async function executeInquiryReport(
     );
     let details = await request.backend.analysisReport(
       fallback
-        ? preserveValidConclusions
+        ? preserveValidConclusions && payload.summary.trim()
           ? {
               ...payload,
               fact_bindings: payload.fact_bindings.filter(({ref}) =>
@@ -1027,9 +1060,10 @@ export async function executeInquiryReport(
           ? { validation_stage: "prerequisite", target_coverage: error.details }
           : {}),
         ...(error instanceof BackendApiError &&
-          error.code === "ANALYSIS_REPORT_REFERENCE" &&
           typeof error.details === "object" && error.details !== null &&
-          "reason" in error.details && error.details.reason === "unknown_draft_reference"
+          "reason" in error.details &&
+          (error.code === "ANALYSIS_REPORT_REFERENCE" && error.details.reason === "unknown_draft_reference" ||
+           error.code === "ANALYSIS_REPORT_FORMAT" && error.details.reason === "malformed_draft_reference")
           ? { draft_reference_error: true,
               ...("empty_draft_run_ref" in error.details && typeof error.details.empty_draft_run_ref === "string"
                 ? {empty_draft_run_ref: error.details.empty_draft_run_ref} : {}) } : {}),

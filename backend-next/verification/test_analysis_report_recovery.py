@@ -5,12 +5,42 @@ from types import SimpleNamespace
 
 import pytest
 from test_analysis_report_claims import evidence, report
+from test_analysis_report_sources import setup_report_sources
 from test_analysis_report_tables import ranking_source
 
 from ask_metric.application.analysis_report import AnalysisReportRequest, compose_analysis_report
 from ask_metric.application.metric_semantics import MetricSemantics
 from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.semantics import MetricCatalogItem
+
+
+@pytest.mark.parametrize("heading", ["各项存款余额当日数分析报告", "该行存款大增999亿元"])
+@pytest.mark.parametrize("separator", ["\n", "\n\n"])
+def test_selective_recovery_uses_verified_report_title_and_keeps_body(heading, separator):
+    _, service, payload = setup_report_sources(1, "final")
+    draft = f"# {heading}{separator}{payload['summary']}\n\n余额为{{{{run-1.total}}}}（999元）。"
+    request = AnalysisReportRequest(**{
+        **payload, "summary": draft, "presentation": {"document_kind": "report"},
+        "fallback": True, "preserve_valid_conclusions": True,
+    })
+    result = compose_analysis_report(service, object(), request)
+    rendered = result["report"]
+    assert rendered["summary"].startswith("# 各项存款余额当日数分析报告\n\n测试机构1存款余额为1元。")
+    assert rendered["presentation"]["document_title"] == "各项存款余额当日数分析报告"
+    assert "999" not in rendered["summary"] and "无法核实" not in rendered["summary"]
+    assert result["partial_analysis"] is True
+
+
+@pytest.mark.parametrize("invalid", ["{{absent}}", "{{absent"])
+def test_diagnostic_recovery_rejects_only_the_unverified_paragraph(invalid):
+    _, service, payload = setup_report_sources(1, "final")
+    result = compose_analysis_report(service, object(), AnalysisReportRequest(**{
+        **payload, "summary": payload["summary"] + "\n\n错误判断" + invalid,
+        "presentation": {"profile": "diagnostic"}, "focus_refs": ["run-1.total"],
+        "fallback": True, "preserve_valid_conclusions": True,
+    }))
+    assert "测试机构1存款余额为小于0.01万元。" in result["public_answer"]
+    assert "错误判断" not in result["public_answer"] and result["partial_analysis"]
 
 
 def test_recovery_rebuilds_facts_without_orphaned_explanations_or_subjective_claims():

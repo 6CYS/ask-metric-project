@@ -91,15 +91,19 @@ def test_single_filter_delivers_executed_members_with_their_values(fallback):
 
 
 @pytest.mark.parametrize("outcome", ["matched", "no_match", "unverified"])
-def test_timeout_summary_distinguishes_filter_outcomes(outcome):
+@pytest.mark.parametrize("concise", [False, True])
+def test_timeout_summary_distinguishes_filter_outcomes(outcome, concise):
     source = filtered_source(with_result=outcome != "unverified")
     if outcome == "no_match":
         observation = source["observations"][0]
         observation["criteria"][0]["value"] = "30"
         observation.update(count=0, matched_org_codes=[], text="具备完整数据的2家机构中，0家满足存款余额超过30元。")
         source["evidence_items"][-1]["display"] = observation["text"]
-    result = report("", source=source, fallback=True, fallback_summary=True)
+    result = report("", source=source, fallback=True, fallback_summary=True, concise_incomplete=concise)
     summary = result["report"]["summary"]
+    assert [row["org_name"] for row in result["rows"]] == (["甲行"] if outcome == "matched" else [])
+    if concise:
+        assert "模型响应超时" in summary and result["partial_analysis"]
     if outcome == "unverified":
         assert "无法确定达标机构和家数" in summary and source["gaps"][0] in summary
     else:

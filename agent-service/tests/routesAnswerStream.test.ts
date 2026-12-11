@@ -13,11 +13,11 @@ import { BackendApiError, BackendClient } from "../src/backendClient.js";
 import { RoundExecution } from "../src/roundExecution.js";
 import { loadConfig } from "../src/config.js";
 import {createSessionEvaluationClient} from "../src/evaluation/sessionClient.js";
-import type {
-  AdmitOutcome,
-  DriveOutcomeResult,
+import {
+  type AdmitOutcome,
+  type DriveOutcomeResult,
   HarnessHost,
-  HostedSession,
+  type HostedSession,
 } from "../src/harnessHost.js";
 import type { NativeSessionStore } from "../src/nativeSessions.js";
 import type { AskMetricRequestContext } from "../src/requestContext.js";
@@ -148,8 +148,8 @@ function fixture(snapshotAnswer = false) {
     drivePrompt,
     resumeOpenOperations,
     abort,
+    requestExecutions: HarnessHost.prototype.requestExecutions,
     recordRequestTiming: () => Promise.resolve(),
-    requestExecutions: () => Promise.resolve(request.execution ? [request.execution.snapshot()] : []),
   } as unknown as HarnessHost;
   const config = loadConfig({
     AGENT_MODEL_API_KEY: "unused",
@@ -277,8 +277,8 @@ describe("正文 SSE 的观察边界", () => {
       const progress = text.split("\n\n").filter(frame => frame.startsWith("event: progress\n"))
         .map(frame => JSON.parse(frame.split("\ndata: ")[1] ?? "null") as Record<string, unknown>);
       expect(progress).toHaveLength(10);
-      expect(progress[0]).toMatchObject({ execution: { operation_id: "op-1", total_ms: 15_000 } });
-      expect(progress.at(-1)).toMatchObject({ execution: { operation_id: "op-1", total_ms: 150_000 } });
+      expect(progress[0]).toEqual({ protocol_version: 3, session_id: "session-1", execution: expect.objectContaining({ operation_id: "op-1", total_ms: 15_000 }), model_wait: null });
+      expect(progress.at(-1)).toEqual({ protocol_version: 3, session_id: "session-1", execution: expect.objectContaining({ operation_id: "op-1", total_ms: 150_000 }), model_wait: null });
       expect(text).not.toContain("event: run_terminal");
       expect(test.admitPrompt).not.toHaveBeenCalled();
       expect(test.drivePrompt).not.toHaveBeenCalled();
@@ -314,6 +314,43 @@ describe("正文 SSE 的观察边界", () => {
     expect(test.hosted.modelWaitObservers?.size).toBe(0);
     expect(text).not.toContain("event: progress");
   });
+
+  it.each(["live", "snapshot", "recovery", "unbound-end", "other-operation", "denied"] as const)(
+    "单实例提问断开后，重连收到 %s 预览时按来源和权限更新阶段", async source => {
+      const test = fixture(source === "snapshot");
+      const execution = new RoundExecution({request_id: test.request.requestId, operation_id: test.request.operationId}, Date.now());
+      test.request.execution = execution;
+      execution.startModel();
+      if (source === "denied") preview.mockRejectedValue(new BackendApiError(403, "来源权限已撤销"));
+      const post = await test.open("POST");
+      const reader = post.body!.getReader();
+      await reader.read();
+      await vi.waitFor(() => expect(test.drivePrompt).toHaveBeenCalledOnce());
+      await reader.cancel();
+      await vi.waitFor(() => expect(test.unsubscribe).toHaveBeenCalledOnce());
+      const get = await test.open("GET");
+      let text = "";
+      const decoder = new TextDecoder();
+      const consumed = get.body!.pipeTo(new WritableStream<Uint8Array>({
+        write(chunk) { text += decoder.decode(chunk); },
+      }));
+      try {
+        await vi.waitFor(() => expect(test.resumeOpenOperations).toHaveBeenCalledOnce());
+        if (source === "unbound-end") await test.emit({type: "message_end", lane: "main", message});
+        else if (source !== "snapshot") await test.emit({...update, runId: source === "other-operation" ? "other-op" : "op-1",
+          ...(source === "recovery" ? {recovery: true} : {})});
+        if (source === "denied") await vi.waitFor(() => expect(preview).toHaveBeenCalledOnce());
+        if (source !== "denied" && source !== "other-operation")
+          await vi.waitFor(() => expect(text).toContain("已核验的公开正文。"));
+        expect(execution.snapshot().model_phase).toBe(source === "live" ? "streaming" : "waiting");
+      } finally {
+        await test.finish();
+        await consumed;
+      }
+      if (source === "denied" || source === "other-operation") expect(text).not.toContain("event: answer_delta");
+      expect(test.drivePrompt).toHaveBeenCalledOnce();
+    },
+  );
 
   it("GET 断开释放心跳且不中止活动操作", async () => {
     vi.useFakeTimers();
@@ -459,6 +496,7 @@ describe("正文 SSE 的观察边界", () => {
 
   it("正式正文到达后关闭预览，迟到的校验结果不能插入正式交付", async () => {
     const test = fixture();
+    test.request.execution = new RoundExecution({ request_id: test.request.requestId, operation_id: test.request.operationId }, Date.now());
     const late = deferred<string | undefined>();
     preview.mockImplementation(() => late.promise);
     const response = await test.open("POST");
@@ -495,6 +533,7 @@ describe("正文 SSE 的观察边界", () => {
     const text = await body;
     expect(text).toContain("event: message_done");
     expect(text).toContain("正式正文");
+    expect(test.request.execution.snapshot().model_phase).toBe("streaming");
     expect(text).not.toContain("迟到预览");
   });
 

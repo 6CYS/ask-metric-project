@@ -299,6 +299,29 @@ def unconfirmed_ratio(metric: dict) -> bool:
             and metric.get("value_encoding") not in {"ratio", "percent"})
 
 
+def calculation_paragraph(atom: dict, atoms: dict, metric: dict, org_name: str) -> NarrativeParagraph:
+    """按已核验的运算与输入标明结果的机构、日期和口径。"""
+    reference = "{{" + atom["ref"] + "|signed}}"
+    label = atom.get("metric_name") or atom.get("label") or "已核验计算"
+    inputs = [atoms.get(ref, {}) for ref in atom.get("input_refs", [])]
+    operation = {"current-base": "取值差额", "(current-base)/base": "相对差异率"}.get(atom.get("formula"))
+    if operation and len(inputs) == 2 and all(item.get("type") == "fact" for item in inputs):
+        current, base = inputs
+        text = (
+            f"{current['org_name']}（{current['date']}）相对"
+            f"{base['org_name']}（{base['date']}）的{label}{operation}为{reference}。"
+        )
+    else:
+        day = atom.get("date")
+        scope = f"{day}，" if day and day not in atom["display"] else ""
+        comparison = analysis_comparison(atom, metric)
+        if comparison:
+            period, role = comparison
+            label += " " + PERIODS[period] + ("差额" if role == "difference" else "增幅")
+        text = f"{scope}{org_name} {label}：{reference}。"
+    return {"text": text, "evidence_refs": [atom["ref"]]}
+
+
 def fact_narrative(
     sources: list[dict], *, exact_run_refs: Collection[str] = (), ranking_preview_limit: int | None = None,
 ) -> FactNarrative:
@@ -483,37 +506,11 @@ def fact_narrative(
             ):
                 continue
             org = organizations.get(atom.get("org_code"), "")
-            reference = "{{" + atom["ref"] + "}}"
             if atom.get("judgment_kind"):
-                text = (f"{org}：" if org else "") + reference
+                text = (f"{org}：" if org else "") + "{{" + atom["ref"] + "}}"
+                paragraphs.append({"text": text, "evidence_refs": [atom["ref"]]})
             else:
-                reference = "{{" + atom["ref"] + "|signed}}"
-                label = atom.get("metric_name") or atom.get("label") or "已核验计算"
-                input_refs = atom.get("input_refs", [])
-                operation = {
-                    "current-base": "取值差额",
-                    "(current-base)/base": "相对差异率",
-                }.get(atom.get("formula"))
-                if operation and len(input_refs) == 2 and all(
-                    ref in atoms and atoms[ref].get("type") == "fact" for ref in input_refs
-                ):
-                    current, base = [atoms[ref] for ref in input_refs]
-                    # 比较双方与运算只取已核验回执，不能把差额或增幅写成原指标观测值。
-                    text = (
-                        f"{current['org_name']}（{current['date']}）相对"
-                        f"{base['org_name']}（{base['date']}）的{label}{operation}为{reference}。"
-                    )
-                    paragraphs.append({"text": text, "evidence_refs": [atom["ref"]]})
-                    references.append(atom["ref"])
-                    continue
-                day = atom.get("date")
-                scope = f"{day}，" if day and day not in atom["display"] else ""
-                comparison = analysis_comparison(atom, metrics.get(atom.get("metric_code"), {}))
-                if comparison:
-                    period, role = comparison
-                    label += " " + PERIODS[period] + ("差额" if role == "difference" else "增幅")
-                text = f"{scope}{org} {label}：{reference}。"
-            paragraphs.append({"text": text, "evidence_refs": [atom["ref"]]})
+                paragraphs.append(calculation_paragraph(atom, atoms, metrics.get(atom.get("metric_code"), {}), org))
             references.append(atom["ref"])
     coverage = []
     multiple_dates = len({group["day"] for group in groups.values()}) > 1

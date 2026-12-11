@@ -465,13 +465,19 @@ def test_timeout_summary_uses_the_requested_ranking_order(position, first_name):
     assert "数据明细" in result["report"]["summary"]
 
 
-def test_timeout_summary_preserves_verified_cross_bank_difference():
+@pytest.mark.parametrize("concise", [False, True])
+def test_timeout_summary_preserves_verified_cross_bank_difference(concise):
     service, actor, _, calculated, request = fallback_calculation()
     request.fallback_summary = True
+    request.concise_incomplete = concise
     result = compose_analysis_report(service, actor, request)
     ref = calculated["evidence_items"][0]["ref"]
     assert any(ref in item["evidence_refs"] for item in result["report"]["body_evidence"])
     assert "取值差额为20.00元" in result["report"]["summary"]
+    if concise:
+        assert "模型响应超时" in result["report"]["summary"] and result["partial_analysis"]
+        assert "120.00元" not in result["report"]["summary"]
+        assert {row["metric_value"] for row in result["rows"]} == {"120.00元", "100.00元"}
 
 
 def test_timeout_summary_limits_plain_observations_and_retains_authorized_rows():

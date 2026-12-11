@@ -292,8 +292,7 @@ export function createApp(
         data: JSON.stringify({protocol_version: 3, session_id: sessionId, ...data,
           ...(type === "run_terminal" && observedOperationId ? {operation_id: observedOperationId} : {})}),
       }), messages => projectQuestionStates(messages, new NativeSemanticTaskStore(historyView.session)),
-        () => host.requestExecutions(historyView), () => hosted.activeRequest?.operationId === observedOperationId
-          ? hosted.activeRequest?.execution : undefined);
+        () => host.requestExecutions(historyView));
       if (store.cluster) {
         try {
           if (!hosted.observer && hosted.open.length) void host.resumeOpenOperations(hosted, {actor: user, backend})
@@ -391,6 +390,12 @@ export function createApp(
         if (!activeRequest || activeRequest.operationId !== observedOperationId) return Promise.resolve(undefined);
         // 只借用本轮证据，重连的读取权限由本次认证身份与客户端重新核验。
         return previewReport(body, { ...activeRequest, actor: user, backend }, signal, automaticCharts, form);
+      }, (type, data) => {
+        if (!stream.aborted) void send(type, data, undefined, () => {
+          const current = activeAnswerStream(hosted, observedOperationId);
+          return !stream.aborted && current?.callSeq === data.call_seq && current.mode !== "none"
+            ? hosted.activeRequest?.execution : undefined;
+        }).catch(() => {});
       });
       let watch = await host.watch(hosted);
       let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -435,7 +440,7 @@ export function createApp(
         }
         if (stream.aborted) return;
         if (answerStreaming && active.streamingMessage) {
-          projector.onWatchEvent({ type: "message_update", lane: watch.snapshot.lane, runId: active.id,
+          projector.onWatchEvent({ type: "message_update", lane: watch.snapshot.lane, runId: active.id, recovery: true,
             message: active.streamingMessage, event: { type: "text_delta", contentIndex: 0, delta: "", partial: active.streamingMessage } },
           activeAnswerStream(hosted, observedOperationId));
         }
@@ -456,7 +461,7 @@ export function createApp(
               model_wait: activeModelWait(hosted, observedOperationId) }).catch(() => {});
           }, 15_000);
           watch.start((event) => {
-            if (stream.aborted) return;
+            if (stream.aborted || ("runId" in event && event.runId !== observedOperationId)) return;
             if (event.type === "run_end") {
               projector.close();
               clearInterval(heartbeat);
@@ -567,7 +572,7 @@ export function createApp(
             call_seq: data.call_seq, ...(type === "answer_reset" ? {reason: data.reason} : {mode: data.mode})}));
         }
       }, messages => projectQuestionStates(messages, new NativeSemanticTaskStore(hosted.session)),
-        () => host.requestExecutions(hosted), () => admitted.request.execution);
+        () => host.requestExecutions(hosted), admitted.request.execution);
       const previewReport = createInquiryReportPreview();
       const projector = new AnswerStreamProjector((type, data) => {
         if (store.cluster || !stream.aborted) void send(type, data).catch(() => {});
@@ -917,7 +922,7 @@ function authorizedSender(authorize: (messages: ProjectedMessage[]) => Promise<v
   emit: (type: string, data: Record<string, unknown>) => Promise<unknown>,
   readQuestionStates?: (messages: ProjectedMessage[]) => ReturnType<typeof projectQuestionStates>,
   readExecutions?: () => ReturnType<HarnessHost["requestExecutions"]>,
-  activeExecution?: () => RoundExecution | undefined) {
+  promptExecution?: RoundExecution) {
   let terminalPublished = false;
   let terminalEventPublished = false;
   let observedOperation: string | undefined;
@@ -929,7 +934,7 @@ function authorizedSender(authorize: (messages: ProjectedMessage[]) => Promise<v
     executionVersions.set(execution.operation_id, execution);
     return true;
   };
-  const write = async (type: string, data: Record<string, unknown>) => {
+  const write = async (type: string, data: Record<string, unknown>, execution = promptExecution) => {
     if (terminalPublished && type !== "run_terminal") return;
     if (type === "run_terminal" && terminalEventPublished) return;
     if (["execution", "progress"].includes(type) && object(data.execution)?.schema_version === 1) {
@@ -939,9 +944,9 @@ function authorizedSender(authorize: (messages: ProjectedMessage[]) => Promise<v
     const current = observedOperation ? executionVersions.get(observedOperation) : undefined;
     if (type === "tool_start" && (isAnswerDeliveryTool(String(data.tool)) || current?.model_phase === "streaming" || typeof current?.ended_at === "number")) return;
     if (type === "model_wait" && (current?.model_phase === "streaming" || typeof current?.ended_at === "number")) return;
-    // 正文已通过现有来源/权限核验，才推进冻结前端所识别的 streaming 阶段。
+    // 提问流与本机新预览共用已授权正文的交付阶段；恢复或共享日志中的旧正文只展示。
     if (!restriction && ["answer_delta", "message_done"].includes(type) && typeof data.text === "string" && data.text.trim())
-      activeExecution?.()?.markFinalAnswer();
+      execution?.markFinalAnswer();
     if (readExecutions && ["snapshot", "accepted", "run_terminal"].includes(type)) {
       const executions = await readExecutions();
       const snapshot = object(data.snapshot);
@@ -957,7 +962,7 @@ function authorizedSender(authorize: (messages: ProjectedMessage[]) => Promise<v
   };
   let pending: Promise<unknown> = Promise.resolve();
   let restriction: HistoryAuthorizationError | undefined;
-  return (type: string, data: Record<string, unknown>, bodySources?: ProjectedMessage[]): Promise<unknown> => {
+  return (type: string, data: Record<string, unknown>, bodySources?: ProjectedMessage[], liveExecution?: () => RoundExecution | undefined): Promise<unknown> => {
     pending = pending.then(async () => {
       if (terminalPublished && type !== "run_terminal") return;
       if (restriction) {
@@ -1020,7 +1025,7 @@ function authorizedSender(authorize: (messages: ProjectedMessage[]) => Promise<v
         }
         return;
       }
-      await write(type, data);
+      await write(type, data, liveExecution?.());
     });
     return pending;
   };

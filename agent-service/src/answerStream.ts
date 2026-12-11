@@ -66,6 +66,7 @@ export class AnswerStreamProjector {
   private stream: AnswerStreamMode | undefined;
   private source = "";
   private pending = "";
+  private pendingLivePreview = false;
   private automaticCharts = false;
   private form: AnswerPreviewForm = "body";
   private processed = "";
@@ -87,6 +88,7 @@ export class AnswerStreamProjector {
       automaticCharts: boolean,
       form: AnswerPreviewForm,
     ) => Promise<AnswerStreamPreview | null | undefined>,
+    private readonly sendLivePreview = send,
   ) {}
 
   onWatchEvent(event: HarnessEvent | LaneWatchEvent, stream: AnswerStreamMode | undefined): void {
@@ -148,10 +150,10 @@ export class AnswerStreamProjector {
     const document = call.arguments.document_kind === "report";
     const form = diagnosis === undefined ? (document ? "report_body" : "body")
       : (document ? "report_diagnosis" : "diagnosis");
-    this.acceptBody(body, ended, automaticCharts, form);
+    this.acceptBody(body, ended, automaticCharts, form, !event.recovery && !!event.runId);
   }
 
-  private acceptBody(body: string, ended: boolean, automaticCharts: boolean, form: AnswerPreviewForm): void {
+  private acceptBody(body: string, ended: boolean, automaticCharts: boolean, form: AnswerPreviewForm, livePreview: boolean): void {
     const prefix = completeAnswerPrefix(body, ended, true);
     if (
       this.pending &&
@@ -178,6 +180,7 @@ export class AnswerStreamProjector {
     )
       return;
     this.pending = prefix;
+    this.pendingLivePreview = livePreview;
     this.scheduleFlush();
   }
 
@@ -229,6 +232,8 @@ export class AnswerStreamProjector {
     )
       return;
     const mode = this.stream.mode;
+    // 核验期间可能又收到新段落；发布沿用当前前缀的来源。
+    const publishPreview = this.pendingLivePreview ? this.sendLivePreview : this.send;
     const body = this.pending,
       generation = this.generation,
       stream = this.stream;
@@ -256,7 +261,7 @@ export class AnswerStreamProjector {
         if (this.pending === body || this.pending.startsWith(body + "\n\n"))
           this.processed = this.pending;
       } else if (text !== this.sent || chartIdentity !== this.sentCharts) {
-        this.send("answer_delta", {
+        publishPreview("answer_delta", {
           call_seq: stream.callSeq,
           mode,
           text,

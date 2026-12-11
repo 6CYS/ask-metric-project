@@ -93,6 +93,23 @@ describe("专题与归因的流式正文", () => {
 });
 
 describe("回答完整片段", () => {
+  it("快照核验时到达本轮新段落，先展示旧正文，再以新正文推进阶段", async () => {
+    const snapshot = "余额为{{e1.v1}}。";
+    const appended = snapshot + "\n\n增量为{{e1.v2}}。";
+    let verifySnapshot!: (text: string) => void;
+    const snapshotResult = new Promise<string>(resolve => { verifySnapshot = resolve; });
+    const render = vi.fn(async (text: string) => text === snapshot ? snapshotResult : text);
+    const replay = vi.fn(), live = vi.fn();
+    const projector = new AnswerStreamProjector(replay, render, live);
+    projector.onWatchEvent({...draft(snapshot), recovery: true} as HarnessEvent, mode);
+    projector.onWatchEvent(draft(appended), mode);
+    verifySnapshot(snapshot);
+    await vi.waitFor(() => expect(live).toHaveBeenCalledOnce());
+    expect(replay.mock.calls).toEqual([["answer_delta", {call_seq: 1, mode: "text", text: snapshot}]]);
+    expect(live.mock.calls).toEqual([["answer_delta", {call_seq: 1, mode: "text", text: appended}]]);
+    projector.close();
+  });
+
   it("前句已有依据时也等待下一句的尾随出处，避免提前发出相反方向", async () => {
     const send = vi.fn();
     const render = vi.fn((body: string) => Promise.resolve(body));
