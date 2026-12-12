@@ -743,7 +743,8 @@ export class HarnessHost {
       return undefined;
     });
     harness.events.on("retry_scheduled", (event, context) => {
-      requireRequestContext(context).execution?.retryScheduled(event.step);
+      const code = errorCode(event.errorMessage) ?? modelFailure(event.errorMessage ?? "").code;
+      requireRequestContext(context).execution?.retryScheduled(event.step, code);
       activeDiagnostic()?.record("retry.scheduled",{step:event.step,attempt:event.attempt,max_attempts:event.maxAttempts,delay_ms:event.delayMs,error_code:errorCode(event.errorMessage)},"warning");
     });
     harness.events.on("retry_start", (event, context) => {

@@ -2,6 +2,7 @@ import {describe, expect, it} from "vitest";
 import type {Entry, LaneSnapshot, OperationResultRecord} from "@earendil-works/pi-agent-core";
 import type {AssistantMessage} from "@earendil-works/pi-ai";
 import {MODEL_FIRST_RESPONSE_TIMEOUT} from "../src/models.js";
+import {RoundExecution} from "../src/roundExecution.js";
 import {projectEntries, projectSnapshot, projectWatchEvent} from "../src/sessionProjection.js";
 
 const usage = {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
@@ -34,7 +35,24 @@ function delivery(parentId = "recovered"): Entry {
 }
 
 describe("同轮模型重试的历史投影", () => {
+  it("超时恢复只随对应调用的重试更新，后续限流重试不改写已有记录", () => {
+    const round = new RoundExecution({request_id: "req", operation_id: "operation"}, Date.now());
+    round.endModel(round.startModel(), MODEL_FIRST_RESPONSE_TIMEOUT);
+    round.retryScheduled("first", MODEL_FIRST_RESPONSE_TIMEOUT);
+    expect(round.snapshot().timeouts[0]?.recovery).toBe("retrying");
+    round.retryStarted("first");
+    round.retryEnded(false);
+    round.endModel(round.startModel(), "MODEL_RATE_LIMITED");
+    round.retryScheduled("second", "MODEL_RATE_LIMITED");
+    expect(round.snapshot().model_phase).toBe("retry_wait");
+    expect(round.snapshot().timeouts[0]?.recovery).toBe("unrecovered");
+    round.retryStarted("second");
+    round.retryEnded(true);
+    expect(round.snapshot().timeouts[0]?.recovery).toBe("unrecovered");
+  });
   it.each([
+    ["MODEL_FIRST_RESPONSE_TIMEOUT: upstream stalled", "MODEL_FIRST_RESPONSE_TIMEOUT", true, "响应超时，本轮未能生成完整回答。"],
+    ["MODEL_STREAM_IDLE_EXCEEDED: upstream stalled", "MODEL_STREAM_IDLE_EXCEEDED", true, "响应超时，本轮未能生成完整回答。"],
     ["BUSINESS_BATCH_ARGUMENTS_INVALID", "BUSINESS_BATCH_ARGUMENTS_INVALID", true, "业务参数"],
     ["CONTEXT_ACCESS_CHANGED", "CONTEXT_ACCESS_CHANGED", false, "访问权限"],
     ['429 {"error":{"code":"rate_limit_exceeded","message":"QPM limited private-gateway"}}', "MODEL_RATE_LIMITED", true, "请求较多"],

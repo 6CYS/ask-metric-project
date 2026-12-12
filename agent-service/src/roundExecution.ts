@@ -123,12 +123,14 @@ export class RoundExecution {
       this.timeouts.push({ id, code, occurred_at: Math.round(end), recovery: "unrecovered" });
     this.changed();
   }
-  retryScheduled(step: string) {
+  retryScheduled(step: string, code?: string | null) {
     if (this.ended !== null || this.waits.has(step)) return;
     this.retrying = true;
     this.waits.set(step, this.clock());
-    for (const item of this.timeouts)
-      if (item.recovery === "unrecovered") item.recovery = "retrying";
+    // 后续独立调用也可能因限流等原因重试，此时历史超时应保持原有结果。
+    const timeout = this.timeouts.at(-1);
+    if (timeout && timeout.code === code && timeout.recovery === "unrecovered")
+      timeout.recovery = "retrying";
     this.changed();
   }
   retryStarted(step: string) {
