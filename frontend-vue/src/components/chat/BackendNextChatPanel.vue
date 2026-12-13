@@ -59,29 +59,15 @@ import { archiveClarificationResponse, archiveTimeVariantsResponse } from "@/lib
 import { formatConversationDate, mergeConversationHistory, sameConversation } from "@/lib/conversationHistory"
 import { composeQuestion, selectedClarificationAnswer, type ComposerEntity } from "@/lib/composerEntities"
 import { friendlyQueryError, withFailureNotice } from "@/lib/queryErrors"
-import { toolCallLabel, toolCallSummary, type ToolCallSummary } from "@/lib/toolCallSummary"
+import type { ToolCallSummary } from "@/lib/toolCallSummary"
+import { projectToolReceipt, type ToolCallDisplay } from "@/lib/chatToolProgress"
 import type {RoundExecutionSnapshot} from "@/types/roundExecution"
 
 /**
  * 指标问数面板：问答数据链路走 agent-service（pi harness）的 SSE 事件流，
  * 模型经受治理接口取数；页面骨架、样式与交互约定保持与既有问数页一致。
  * 会话由 agent-service 持久化（重启可恢复），历史消息含工具明细，可还原结果表与历史澄清记录。
- */
-type ToolCallDisplay = {
-  occurredAt?: number
-  id: string
-  tool: string
-  status: "running" | "done" | "error" | "interrupted" | "unknown"
-  elapsedMs?: number
-  /** 实时流中的开始时刻，用于在工具结束时计算步骤耗时。 */
-  startedAt?: number
-  /** 步骤结果摘要：已确定条件与一句结果说明。 */
-  summary?: ToolCallSummary
-  /** 回执已换成查询结果时的步骤名称，见 toolCallLabel。 */
-  label?: string
-}
-
-/** 理解问题阶段的非工具步骤；只来自实时流，历史记录不保存。 */
+ * 理解问题阶段的非工具步骤；只来自实时流，历史记录不保存。 */
 type ActivityDisplay = {
   id: string
   label: string
@@ -111,7 +97,6 @@ type DisplayMessage = {
   activities?: ActivityDisplay[]
   taskIds?: string[]
   querySqlReferences?: QuerySqlReference[]
-  elapsedMs?: number
   modelWait?: ModelWaitPhase | null
   /** run_terminal 携带的 agent-service 侧耗时：鉴权、各次模型调用与工具处理（重连流无此数据） */
   runTimings?: { auth_ms?: number; total_ms?: number; model_ms?: number[]; tool_ms?: number[];
@@ -156,28 +141,6 @@ type DisplayConversation = {
   activeOperationId?: string | null
   /** 服务端投影的当前状态；缺失时不能从历史题目推断为 open。 */
   questionStates: QuestionState[]
-}
-
-const toolLabels: Record<string, string> = {
-  business_skill_read: "确认查询方法",
-  business_capability_explain: "说明当前能力",
-  answer_evidence_check: "核验回答依据",
-  answer_present: "交付回答",
-  data_availability: "查看数据覆盖",
-  metric_ask: "指标问数",
-  resolve_business_turn: "解析查询条件",
-  business_context_read: "读取查询历史",
-  execute_business_frame: "执行指标查询",
-  read_business_result: "读取历史结果",
-  metric_query_structured: "指标结构化查询",
-  metric_calculate: "可靠计算工具",
-  catalog: "目录查询",
-  read: "读取任务、结果与历史",
-  metric_catalog_search: "指标目录检索",
-  metric_catalog_overview: "可查询指标总览",
-  metric_read: "结果回读",
-  session_history_read: "会话历史回读",
-  org_catalog_search: "机构目录检索",
 }
 
 const props = withDefaults(defineProps<{ initialMessage?: string }>(), { initialMessage: "" })
@@ -273,7 +236,7 @@ function chooseTimeVariant(chatMessage: DisplayMessage, variant: TimeVariant) {
     ...item,
     response: archiveTimeVariantsResponse(item.response),
   }))
-  void runQuestion(conversation.id, label, "time_override", input)
+  return runQuestion(conversation.id, label, "time_override", input)
 }
 
 const activeClarificationMessage = computed(() => {
@@ -360,11 +323,11 @@ watch(() => props.initialMessage, (value) => {
 })
 
 watch(() => auth.user.value?.id ?? null, (userId) => {
-  void synchronizeAuthenticatedUser(userId)
+  return synchronizeAuthenticatedUser(userId)
 })
 
 onMounted(() => {
-  void synchronizeAuthenticatedUser(auth.user.value?.id ?? null)
+  return synchronizeAuthenticatedUser(auth.user.value?.id ?? null)
 })
 onBeforeUnmount(() => {
   if (managementNoticeTimer) clearTimeout(managementNoticeTimer)
@@ -376,7 +339,7 @@ onBeforeUnmount(() => {
 })
 
 onActivated(() => {
-  void activateAuthenticatedUser()
+  return activateAuthenticatedUser()
 })
 
 function activateAuthenticatedUser() {
@@ -404,6 +367,8 @@ function resetChatSessionState() {
   for (const controller of abortControllers.values()) controller.abort()
   abortControllers.clear()
   pendingSessionCreations.clear()
+  pendingPrompts.clear()
+  resultLoads.clear()
   isHistoryLoading.value = false
   isConversationLoading.value = false
   isHistoryLoadingMore.value = false
@@ -427,10 +392,6 @@ function createId() {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`
 }
 
-function toolLabel(tool: string) {
-  return toolLabels[tool] ?? tool
-}
-
 function executionStatus(chatMessage: DisplayMessage) {
   if (chatMessage.status === "error") {
     return {
@@ -449,13 +410,7 @@ function executionStatus(chatMessage: DisplayMessage) {
   if (chatMessage.status === "done") {
     return { kind: "success", title: "", titleClass: "" }
   }
-  const runningTool = chatMessage.toolCalls?.find((call) => call.status === "running")
-  return {
-    kind: "running",
-    title: "正在处理，请稍候",
-    detail: runningTool ? `正在查询：${toolLabel(runningTool.tool)}` : "正在等待模型回答",
-    titleClass: "",
-  }
+  return { kind: "running", title: "", titleClass: "" }
 }
 
 function createConversation(id = createId()): DisplayConversation {
@@ -471,8 +426,9 @@ function persistActiveConversation() {
 function loadTitleOverrides() {
   try {
     const raw = localStorage.getItem(titleStorageKey.value)
-    const parsed = raw ? JSON.parse(raw) : {}
-    return parsed && typeof parsed === "object" ? parsed as Record<string, string> : {}
+    const parsed: unknown = raw ? JSON.parse(raw) : {}
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {}
+    return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string"))
   } catch {
     return {}
   }
@@ -586,22 +542,6 @@ function historyTimestamp(value: number | null | undefined) {
   return typeof value === "number" && Number.isFinite(value) ? new Date(value).toISOString() : undefined
 }
 
-/** 展开批次证据时保留批次字段及完整 semantic_task，不能用空壳协议标记覆盖正式反馈。 */
-function expandSemanticResultDetails(details: unknown): unknown[] | undefined {
-  if (!details || typeof details !== "object") return undefined
-  const bundle = details as Record<string, unknown>
-  if (bundle.kind !== "semantic_results" || !Array.isArray(bundle.results)) return undefined
-  const { results, ...published } = bundle
-  return results.map(result => {
-    const value = result && typeof result === "object" ? result as Record<string, unknown> : {}
-    return {
-      ...published,
-      ...value,
-      semantic_task: published.semantic_task ?? value.semantic_task ?? { protocol_version: 2 },
-    }
-  })
-}
-
 function mergeQuestionSnapshots(current: PendingQuestion[] | undefined, incoming: PendingQuestion[]) {
   const merged = [...(current ?? [])]
   for (const question of incoming) {
@@ -624,8 +564,7 @@ function mergeAnswerReceipts(current: AnswerReceipt[] | undefined, incoming: Ans
   return merged
 }
 
-function withQuestionFeedback(chatMessage: DisplayMessage, details: unknown): DisplayMessage {
-  const feedback = semanticQuestionFeedback(details)
+function withQuestionFeedback(chatMessage: DisplayMessage, feedback: ReturnType<typeof semanticQuestionFeedback>): DisplayMessage {
   if (!feedback.pendingQuestions.length && !feedback.answerReceipts.length) return chatMessage
   return {
     ...chatMessage,
@@ -655,24 +594,10 @@ function statesAfterQuestionFeedback(current: QuestionState[], feedback: ReturnT
   return states
 }
 
-function applyRealtimeQuestionFeedback(conversationId: string, assistantId: string, details: unknown) {
-  const feedback = semanticQuestionFeedback(details)
-  if (!feedback.pendingQuestions.length && !feedback.answerReceipts.length) return
-  updateAssistantMessage(conversationId, assistantId, item => withQuestionFeedback(item, details))
-  updateConversation(conversationId, item => ({
-    ...item,
-    questionStates: statesAfterQuestionFeedback(item.questionStates ?? [], feedback),
-  }))
-}
-
 /** 还原历史消息：连续的助手片段合并为一个气泡，其后的工具明细还原结果表与只读澄清记录。 */
 function conversationFromDetail(detail: AgentSessionDetail): Pick<DisplayConversation, "messages"> {
   const messages: DisplayMessage[] = []
-  const expanded = detail.messages.flatMap(item => {
-    const details = item.role === "tool" && "details" in item ? expandSemanticResultDetails(item.details) : undefined
-    return details ? details.map(expandedDetails => ({...item, details: expandedDetails})) : [item]
-  })
-  for (const item of expanded) {
+  for (const item of detail.messages) {
     if (item.role === "user") {
       const text = "text" in item ? item.text ?? "" : ""
       if (!text.trim()) continue
@@ -725,24 +650,16 @@ function conversationFromDetail(detail: AgentSessionDetail): Pick<DisplayConvers
     }
     if (item.role === "tool" && "details" in item) {
       const assistant = messages[messages.length - 1]
-      if (assistant?.role === "assistant") {
-        const calls = assistant.toolCalls ?? []
-        const index = calls.findIndex(call => item.tool_call_id ? call.id === item.tool_call_id : call.tool === item.tool && call.status === "unknown")
-        const summary = toolCallSummary(item.details, item.is_error)
-        const call: ToolCallDisplay = {
-          id: item.tool_call_id || calls[index]?.id || createId(), tool: item.tool,
-          status: item.is_error || summary?.failed ? "error" : "done", elapsedMs: item.elapsed_ms,
-          ...(typeof item.timestamp === "number" ? {occurredAt: item.timestamp} : {}),
-          summary, label: toolCallLabel(item.tool, item.details),
-        }
-        if (index >= 0) calls[index] = call
-        else calls.push(call)
-        assistant.toolCalls = calls
-        // 历史只保存当时发布的题目/回执快照；当前 open 状态由 detail.question_states 单独恢复。
-        Object.assign(assistant, withQuestionFeedback(assistant, item.details))
-      }
       if (assistant?.role !== "assistant") continue
-      Object.assign(assistant, applyChatToolResult(assistant, item.details))
+      const receipt = projectToolReceipt(assistant.toolCalls ?? [], {
+        ...item, isError: item.is_error, occurred_at: item.timestamp ?? undefined,
+      }, createId)
+      if (!receipt) continue
+      assistant.toolCalls = receipt.toolCalls
+      // 历史只还原发布时的快照，当前题目状态由 detail.question_states 恢复。
+      for (const details of receipt.details) {
+        Object.assign(assistant, applyChatToolResult(withQuestionFeedback(assistant, semanticQuestionFeedback(details)), details))
+      }
       // 历史澄清保持只读；当前待回答状态由会话快照恢复。
       if (assistant.metricAskClarification) {
         const clarification = assistant.metricAskClarification
@@ -840,7 +757,8 @@ async function selectConversation(conversationId: string) {
   persistActiveConversation()
   const conversation = conversations.value.find((item) => item.id === conversationId)
   if (!conversation || conversation.loaded || !conversation.serverId) {
-    if (conversation?.running && conversation.serverId) void reconnectConversation(conversationId)
+    isConversationLoading.value = false
+    if (conversation?.running && conversation.serverId) observeConversation(conversationId)
     scrollToBottom()
     return
   }
@@ -867,8 +785,8 @@ async function selectConversation(conversationId: string) {
     conversations.value = conversations.value.map((item) => item.id === conversationId ? loaded : item)
     scrollToBottom()
     // 历史会话的结果表同样只从后端快照回填
-    void hydrateResultTables(conversationId)
-    if (detail.running) void reconnectConversation(conversationId)
+    restoreTables(conversationId)
+    if (detail.running) observeConversation(conversationId)
   } catch (error) {
     if (!selectionIsCurrent()) return
     if (error instanceof AgentSessionNotFoundError) {
@@ -1044,7 +962,7 @@ function handleSubmit(text: string, entities: ComposerEntity[] = []) {
     }))
   }
   message.value = ""
-  void runQuestion(conversation.id, label, kind, input)
+  return runQuestion(conversation.id, label, kind, input)
 }
 
 async function runQuestion(conversationId: string, question: string, kind: string, input: AgentPromptInput) {
@@ -1071,6 +989,7 @@ async function runQuestion(conversationId: string, question: string, kind: strin
     if (controller.signal.aborted) throw new DOMException("已停止生成", "AbortError")
     await streamPrompt(conversationId, serverId, input, assistantId, controller)
   } catch (error) {
+    if (abortControllers.get(conversationId) !== controller) return
     const cancelFailure = pendingPrompts.get(conversationId)?.cancelFailure
     // 404 不自动新建会话并重发：输入保留在消息里，由用户决定下一步
     if (cancelFailure) failMessage(conversationId, assistantId, cancelFailure)
@@ -1087,16 +1006,23 @@ async function runQuestion(conversationId: string, question: string, kind: strin
     if (stuck?.status === "pending" && !controller.signal.aborted) {
       const serverId = conversations.value.find(item => item.id === conversationId)?.serverId
       try {
-        if (serverId) applyAgentSnapshot(conversationId, await getAgentSession(serverId), assistantId)
+        if (serverId) {
+          const snapshot = await getAgentSession(serverId)
+          if (abortControllers.get(conversationId) === controller) applyAgentSnapshot(conversationId, snapshot, assistantId)
+        }
       } catch {
-        historyError.value = "连接暂时中断，当前执行状态尚未确认。重新打开此会话可查看最终结果。"
+        if (abortControllers.get(conversationId) === controller && activeConversationId.value === conversationId) {
+          historyError.value = "连接暂时中断，当前执行状态尚未确认。重新打开此会话可查看最终结果。"
+        }
       }
     }
-    abortControllers.delete(conversationId)
-    pendingPrompts.delete(conversationId)
-    markConversationSending(conversationId, false)
-    persistActiveConversation()
-    scrollToBottom(false, conversationId)
+    if (abortControllers.get(conversationId) === controller) {
+      abortControllers.delete(conversationId)
+      pendingPrompts.delete(conversationId)
+      markConversationSending(conversationId, false)
+      persistActiveConversation()
+      scrollToBottom(false, conversationId)
+    }
   }
 }
 
@@ -1146,7 +1072,7 @@ async function streamPrompt(conversationId: string, serverId: string, input: Age
 }
 
 /** 终态只收拢尚未结束的动作；动态等待提示失效，已取得的条件和已完成步骤原样保留。 */
-function finishRunningStep<T extends { status: string; summary?: ToolCallSummary }>(step: T, status: "done" | "interrupted"): T {
+function finishRunningStep<T extends { status: string; summary?: ToolCallSummary }>(step: T, status: "unknown" | "done" | "interrupted"): T {
   if (step.status !== "running") return step
   return { ...step, status, ...(step.summary ? { summary: { ...step.summary, note: undefined } } : {}) }
 }
@@ -1172,14 +1098,6 @@ function handleStreamEvent(conversationId: string, assistantId: string, event: A
   }
   // 撤回、快照与正式交付必须越过帧队列，不能被迟到的预览覆盖。
   if (event.type !== "activity" && event.type !== "progress") answerFrames.flush(conversationId, assistantId)
-  if (event.type === "tool_end") {
-    const expanded = expandSemanticResultDetails(event.details)
-    if (expanded) {
-      for (const details of expanded) handleStreamEvent(conversationId, assistantId, {...event, details})
-      return
-    }
-    applyRealtimeQuestionFeedback(conversationId, assistantId, event.details)
-  }
   if (event.type === "answer_reset") {
     updateAssistantMessage(conversationId, assistantId, item => applyProvisionalAnswer(item, event))
     scrollToBottom(false, conversationId)
@@ -1190,6 +1108,7 @@ function handleStreamEvent(conversationId: string, assistantId: string, event: A
   }
   if (event.type === "snapshot") {
     applyAgentSnapshot(conversationId, event, assistantId)
+    scrollToBottom(false, conversationId)
     return
   }
   if (event.type === "accepted") {
@@ -1201,10 +1120,9 @@ function handleStreamEvent(conversationId: string, assistantId: string, event: A
     return
   }
   if (event.type === "progress") {
-    // 心跳只表示服务端仍在执行，不改状态；用于刷新已等待时长。
+    // 不用心跳时间推算最终耗时。
     updateAssistantMessage(conversationId, assistantId, item => item.status === "pending" ? {
       ...item,
-      ...(typeof event.elapsed_ms === "number" ? { elapsedMs: event.elapsed_ms } : {}),
       ...(event.model_wait !== undefined ? { modelWait: event.model_wait } : {}),
       ...(event.execution?.request_id === item.requestId ? {execution: event.execution} : {}),
     } : item)
@@ -1243,7 +1161,7 @@ function handleStreamEvent(conversationId: string, assistantId: string, event: A
         retryable: event.retryable ?? item.retryable,
         runTimings: event.timings_ms ?? item.runTimings,
         execution: event.executions?.find(execution => execution.request_id === item.requestId) ?? item.execution,
-        toolCalls: item.toolCalls?.map((call) => finishRunningStep(call, unfinishedStatus)),
+        toolCalls: item.toolCalls?.map((call) => finishRunningStep(call, unfinishedStatus === "done" ? "unknown" : unfinishedStatus)),
         activities: item.activities?.map((activity) => finishRunningStep(activity, unfinishedStatus)),
       }
     })
@@ -1254,11 +1172,12 @@ function handleStreamEvent(conversationId: string, assistantId: string, event: A
       autoOpenClarificationId.value = finished.clarification.id
     }
     updateConversation(conversationId, (item) => ({ ...item, preview: finished?.content ?? item.preview, running: false, activeOperationId: null }))
-    void hydrateResultTables(conversationId)
+    restoreTables(conversationId)
     scrollToBottom(false, conversationId)
     return
   }
-  updateAssistantMessage(conversationId, assistantId, (item) => {
+  const updates: ReturnType<typeof semanticQuestionFeedback>[] = []
+  const changed = updateAssistantMessage(conversationId, assistantId, (item) => {
     if (event.type === "text_delta") {
       // 工具轮次前的纯空白增量不累积，避免气泡开头出现大片空行
       if (!item.content.trim() && !event.delta.trim()) return item
@@ -1266,28 +1185,36 @@ function handleStreamEvent(conversationId: string, assistantId: string, event: A
     }
     if (event.type === "message_done") return { ...clearProvisionalAnswer(item), answerStreaming: false, content: event.text || item.content }
     if (event.type === "tool_start") {
-      return { ...item, answerStreaming: false, toolCalls: [...(item.toolCalls ?? []), { id: event.tool_call_id || createId(), tool: event.tool, status: "running" as const, startedAt: Date.now() }] }
+      const toolCalls = [...(item.toolCalls ?? [])]
+      const index = event.tool_call_id ? toolCalls.findIndex(call => call.id === event.tool_call_id) : -1
+      if (index >= 0 && toolCalls[index]?.status !== "unknown") return item
+      const started: ToolCallDisplay = {
+        id: event.tool_call_id || createId(), tool: event.tool, status: "running", startedAt: Date.now(),
+      }
+      if (index >= 0) toolCalls[index] = started
+      else toolCalls.push(started)
+      return { ...item, answerStreaming: false, toolCalls }
     }
-    // tool_end：结束对应进度，记录 metric_ask 明细供收尾时构造结果表或澄清卡片。
-    const toolCalls = [...(item.toolCalls ?? [])]
-    const targetIndex = toolCalls.findIndex(call => event.tool_call_id ? call.id === event.tool_call_id : call.tool === event.tool && call.status === "running")
-    const summary = toolCallSummary(event.details, event.isError)
-    const ended = {
-      ...(typeof event.occurred_at === "number" ? {occurredAt: event.occurred_at} : {}),
-      status: event.isError || summary?.failed ? "error" as const : "done" as const,
-      summary, label: toolCallLabel(event.tool, event.details),
+    const receipt = projectToolReceipt(item.toolCalls ?? [], event, createId)
+    if (!receipt) return item
+    let updated: DisplayMessage = { ...item, toolCalls: receipt.toolCalls }
+    for (const details of receipt.details) {
+      const feedback = semanticQuestionFeedback(details)
+      updated = applyChatToolResult(withQuestionFeedback(updated, feedback), details)
+      if (feedback.pendingQuestions.length || feedback.answerReceipts.length) {
+        updates.push(feedback)
+      }
     }
-    if (targetIndex >= 0) {
-      const started = toolCalls[targetIndex]!
-      toolCalls[targetIndex] = { ...started, ...ended, ...(started.startedAt ? { elapsedMs: Date.now() - started.startedAt } : {}) }
-    } else {
-      toolCalls.push({ id: event.tool_call_id || createId(), tool: event.tool, ...ended })
-    }
-    const updated = applyChatToolResult({ ...item, toolCalls }, event.details)
     return updated.metricAskDetails !== item.metricAskDetails
       ? finalizeAssistantMessage(updated) : updated
   })
-  if (event.type === "tool_end") void hydrateResultTables(conversationId)
+  if (!changed) return
+  if (updates.length) {
+    updateConversation(conversationId, item => ({
+      ...item, questionStates: updates.reduce(statesAfterQuestionFeedback, item.questionStates),
+    }))
+  }
+  if (event.type === "tool_end") restoreTables(conversationId)
   scrollToBottom(false, conversationId)
 }
 
@@ -1346,7 +1273,13 @@ function applyAgentSnapshot(conversationId: string, snapshot: AgentSnapshot, ass
       questionStates: snapshot.question_states ?? [],
     }
   })
-  void hydrateResultTables(conversationId)
+  restoreTables(conversationId)
+}
+
+function observeConversation(conversationId: string) {
+  reconnectConversation(conversationId).catch(() => {
+    if (conversationId === activeConversationId.value) historyError.value = "会话进度恢复失败，请重新打开会话。"
+  })
 }
 
 async function reconnectConversation(conversationId: string, assistantId?: string, existingController?: AbortController) {
@@ -1377,9 +1310,9 @@ async function reconnectConversation(conversationId: string, assistantId?: strin
       }
     }
   } catch (error) {
-    if (!isAgentAbortError(error)) historyError.value = "连接暂时中断，后台任务可能仍在执行。重新打开此会话可继续查看。"
+    if (!isAgentAbortError(error) && conversationId === activeConversationId.value) historyError.value = "连接暂时中断，后台任务可能仍在执行。重新打开此会话可继续查看。"
   } finally {
-    if (!existingController) {
+    if (!existingController && abortControllers.get(conversationId) === controller) {
       abortControllers.delete(conversationId)
       markConversationSending(conversationId, false)
     }
@@ -1413,24 +1346,36 @@ function failMessage(conversationId: string, messageId: string, error: unknown) 
 /** 结果表数据只从后端不可变快照读取：工具明细只带引用，行数据按 task_id 拉取后回填。 */
 const resultLoads = new Map<string, ReturnType<typeof getBackendTaskResult>>()
 
+function restoreTables(conversationId: string) {
+  hydrateResultTables(conversationId).catch(() => {
+    if (conversationId === activeConversationId.value) historyError.value = "部分数据明细暂时无法读取。"
+  })
+}
+
+function loadResultPage(taskId: string) {
+  const pending = resultLoads.get(taskId)
+  if (pending) return pending
+  const request = getBackendTaskResult(taskId, 0, 100).finally(() => {
+    if (resultLoads.get(taskId) === request) resultLoads.delete(taskId)
+  })
+  resultLoads.set(taskId, request)
+  return request
+}
+
 async function hydrateResultTables(conversationId: string) {
   const conversation = conversations.value.find((item) => item.id === conversationId)
   if (!conversation) return
+  const userId = auth.user.value?.id
   for (const chatMessage of conversation.messages) {
+    if (presentationDisposed || userId !== auth.user.value?.id) return
     const response = chatMessage.response
     const taskId = typeof response?.debug?.task_id === "string" ? response.debug.task_id : null
     const rowCount = typeof response?.debug?.row_count === "number" ? response.debug.row_count : 0
     if (!taskId || !response || response.result || rowCount <= 0 || rowCount > 100) continue
     try {
-      let pending = resultLoads.get(taskId)
-      if (!pending) {
-        pending = getBackendTaskResult(taskId, 0, 100)
-        resultLoads.set(taskId, pending)
-        void pending.finally(() => resultLoads.delete(taskId)).catch(() => {})
-      }
-      const page = await pending
+      const page = await loadResultPage(taskId)
       updateAssistantMessage(conversationId, chatMessage.id, (item) => {
-        if (!item.response || item.response.result) return item
+        if (item.response?.debug?.task_id !== taskId || item.response.result) return item
         return {
           ...item,
           response: {
@@ -1440,17 +1385,20 @@ async function hydrateResultTables(conversationId: string) {
         }
       })
     } catch {
-      // 结果拉取失败不阻断正文；用户可通过导出或重新提问获取明细
+      if (userId === auth.user.value?.id && conversationId === activeConversationId.value) historyError.value = "部分数据明细暂时无法读取。"
     }
   }
   // 复合任务逐项回填正式快照，不能只恢复最后一个目标的表格。
   for (const chatMessage of conversation.messages) for (const result of chatMessage.queryResults ?? []) {
+    if (presentationDisposed || userId !== auth.user.value?.id) return
     if (!result.task_id || result.rows || !result.row_count || result.row_count > 100) continue
     try {
-      const page = await getBackendTaskResult(result.task_id, 0, 100)
+      const page = await loadResultPage(result.task_id)
       updateAssistantMessage(conversationId, chatMessage.id, item => ({...item, queryResults: item.queryResults?.map(previous =>
         previous.task_id === result.task_id ? {...previous, rows: page.rows, columns: page.columns} : previous)}))
-    } catch { /* 保留可核验正文及独立目标身份，读取失败不伪造空表。 */ }
+    } catch {
+      if (userId === auth.user.value?.id && conversationId === activeConversationId.value) historyError.value = "部分数据明细暂时无法读取。"
+    }
   }
 }
 
@@ -1483,6 +1431,11 @@ async function stopActiveConversation() {
 
 function scrollToBottom(force = true, conversationId = activeConversationId.value) {
   if (!presentationDisposed && conversationId === activeConversationId.value) scrollFollow.request(force)
+}
+
+// 已核验报告随工具回执到达，正文可先于本轮终态切换，导出和耗时仍等待终态。
+function isBodyPending(chatMessage: DisplayMessage) {
+  return chatMessage.status === "pending" && !chatMessage.response?.analysis_report
 }
 
 function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
@@ -1584,13 +1537,13 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
                     <span class="text-xs" :class="executionStatus(chatMessage).titleClass">{{ executionStatus(chatMessage).title }}</span>
                   </template>
                 </div>
-                <AgentMessageDiagnostics :question="questionForMessage(chatMessage)" :task-ids="chatMessage.taskIds ?? []" :pending="chatMessage.status === 'pending'" :has-answer="Boolean(chatMessage.provisionalContent || chatMessage.answerStreaming)" :started-at="chatMessage.createdAt" :elapsed-ms="chatMessage.elapsedMs" :tools="chatMessage.toolCalls ?? []" :activities="chatMessage.activities ?? []" :run-timings="chatMessage.runTimings" :execution="chatMessage.execution" :model-wait="chatMessage.modelWait" />
-                <div v-if="chatMessage.status === 'pending' && chatMessage.response?.result" class="mt-2">
+                <AgentMessageDiagnostics :question="questionForMessage(chatMessage)" :task-ids="chatMessage.taskIds ?? []" :pending="chatMessage.status === 'pending'" :has-answer="Boolean(chatMessage.provisionalContent || chatMessage.answerStreaming)" :tools="chatMessage.toolCalls ?? []" :activities="chatMessage.activities ?? []" :run-timings="chatMessage.runTimings" :execution="chatMessage.execution" :model-wait="chatMessage.modelWait" />
+                <div v-if="isBodyPending(chatMessage) && chatMessage.response?.result" class="mt-2">
                   <p class="mb-2 text-xs text-muted-foreground">已取得步骤结果，正在继续处理本轮问题…</p>
                   <ChatResultContent :response="{ ...chatMessage.response, answer: '', answer_blocks: undefined }" :question="questionForMessage(chatMessage)" />
                 </div>
                 <CalculationResult v-for="(calculation, index) in chatMessage.calculations" :key="calculation.calculation_id ?? index" :calculation="calculation" />
-                <ChatResultContent :response="chatMessage.response" :report-export-enabled="chatMessage.status === 'done' && !chatMessage.clarification && chatMessage.exportSourceRequestId === undefined" :pending="chatMessage.status === 'pending'" :provisional-text="pendingAnswer(chatMessage)" :provisional-charts="chatMessage.provisionalCharts" :fallback-text="chatMessage.content" :show-data-details="!showIndividualResults(chatMessage) && (chatMessage.metricAskDetails?.fallback_reason === 'model_timeout' || !chatMessage.calculations?.some(item => item.status === 'succeeded'))" :clarification-resolved="!chatMessage.clarification" :question="questionForMessage(chatMessage)">
+                <ChatResultContent :response="chatMessage.response" :report-export-enabled="chatMessage.status === 'done' && !chatMessage.clarification && chatMessage.exportSourceRequestId === undefined" :pending="isBodyPending(chatMessage)" :provisional-text="pendingAnswer(chatMessage)" :provisional-charts="chatMessage.provisionalCharts" :fallback-text="chatMessage.content" :show-data-details="!showIndividualResults(chatMessage) && (chatMessage.metricAskDetails?.fallback_reason === 'model_timeout' || !chatMessage.calculations?.some(item => item.status === 'succeeded'))" :clarification-resolved="!chatMessage.clarification" :question="questionForMessage(chatMessage)">
                   <template v-if="chatMessage.status !== 'pending' && chatMessage.querySqlReferences?.length" #actions>
                     <QuerySqlButton :references="chatMessage.querySqlReferences" />
                   </template>

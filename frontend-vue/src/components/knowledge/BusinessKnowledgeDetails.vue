@@ -1,6 +1,9 @@
 <script setup lang="ts">
-import { computed } from "vue"
+import { computed, onDeactivated } from "vue"
 import { RouterLink } from "vue-router"
+import BaseSelect from "@/components/ui/BaseSelect.vue"
+import { useKnowledgeHistory } from "@/composables/useKnowledgeHistory"
+import type { KnowledgeDraft } from "@/lib/businessKnowledge"
 import BaseBadge from "@/components/ui/BaseBadge.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
@@ -12,16 +15,23 @@ const props = withDefaults(
   defineProps<{
     item: BusinessKnowledgeItem | null
     metrics: MetricItem[]
+    revision: string
     busy?: boolean
   }>(),
   { busy: false },
 )
-const emit = defineEmits<{ close: []; edit: [item: BusinessKnowledgeItem] }>()
-const isPlan = computed(() => props.item?.batch_query_enabled === true)
+const emit = defineEmits<{
+  close: []
+  edit: [item: BusinessKnowledgeItem, draft?: KnowledgeDraft]
+}>()
+const { history, selected, options, draft, item, differentKind, loading, error, load, reset } =
+  useKnowledgeHistory(props)
+onDeactivated(reset)
+const isPlan = computed(() => item.value?.batch_query_enabled === true)
 const metricByCode = computed(
   () => new Map(props.metrics.map((metric) => [metric.metric_code, metric])),
 )
-const policy = computed(() => props.item?.query_policy ?? copyQueryPolicy())
+const policy = computed(() => item.value?.query_policy ?? copyQueryPolicy())
 const metricName = (code: string) => metricByCode.value.get(code)?.metric_name || code
 </script>
 
@@ -42,6 +52,35 @@ const metricName = (code: string) => metricByCode.value.get(code)?.metric_name |
     "
   >
     <div class="space-y-5">
+      <div class="space-y-2 text-sm">
+        <BaseButton
+          v-if="!history"
+          variant="outline"
+          size="sm"
+          :disabled="loading || busy"
+          @click="load"
+        >
+          {{ loading ? "读取中…" : error ? "重试读取历史版本" : "查看历史版本" }}
+        </BaseButton>
+        <p v-if="error" role="alert" class="text-destructive">{{ error }}</p>
+        <template v-if="history">
+          <p v-if="!history.available" class="text-muted-foreground">文件存储只保留当前内容。</p>
+          <template v-else>
+            <label v-if="history.items.length" class="form-field"
+              >最近 20 次配置中的不同版本
+              <BaseSelect v-model="selected" :options="options" :disabled="busy" />
+            </label>
+            <p v-else class="text-muted-foreground">最近 20 次配置中未找到其他可查看版本。</p>
+            <p v-if="history.skipped" role="status">
+              已跳过 {{ history.skipped }} 个格式不兼容的配置版本。
+            </p>
+          </template>
+          <p v-if="differentKind" role="status">条目类型已变化，此版本仅供查看。</p>
+          <p v-else-if="draft" class="text-muted-foreground" role="status">
+            正在查看历史内容。载入后保留当前启停状态，手动保存才会生效。
+          </p>
+        </template>
+      </div>
       <div class="space-y-2">
         <h3 class="break-words font-medium">{{ item.title }}</h3>
         <BaseBadge :variant="item.enabled ? 'success' : 'secondary'">{{
@@ -123,9 +162,12 @@ const metricName = (code: string) => metricByCode.value.get(code)?.metric_name |
     </div>
     <template #footer>
       <BaseButton variant="outline" :disabled="busy" @click="emit('close')">关闭</BaseButton>
-      <BaseButton :disabled="busy" @click="emit('edit', item)">{{
-        isPlan ? "编辑方案" : "编辑知识"
-      }}</BaseButton>
+      <BaseButton
+        v-if="props.item"
+        :disabled="busy || differentKind"
+        @click="emit('edit', props.item, draft)"
+        >{{ draft ? "载入草稿" : isPlan ? "编辑方案" : "编辑知识" }}</BaseButton
+      >
     </template>
   </BaseModal>
 </template>

@@ -22,23 +22,28 @@ import {
 type MetricReference = Pick<AnalysisCandidate,
   "code" | "name" | "binding_ref" | "unit" | "value_basis" | "value_encoding" | "source_value_encoding" | "value_policy"
 >;
-type ComparisonMetricReference = MetricReference & {
-  base_metric_code: string;
+type RelatedMetric = MetricReference & { base_metric_code: string };
+type ComparisonMetricReference = RelatedMetric & {
   comparison_period: "yoy" | "mom" | "ytd";
 };
 type QuestionMetric = MetricReference & {
   text: string;
   comparisons?: Array<MetricReference & { period: "yoy" | "mom" | "ytd" }>;
+  growth_rates?: Array<Omit<MetricReference, "code" | "name">>;
 };
 const questionMetrics = new WeakMap<AskMetricRequestContext, Map<string, Promise<QuestionMetric[]>>>();
 
 /** 自动绑定没有独立回执，使用稳定编码并保留该指标自己的单位、取值口径和编码。 */
-function questionMetricReference({code, name, unit, value_basis, value_encoding, source_value_encoding, value_policy}: MetricReference): MetricReference {
-  return {code, name, binding_ref: code,
+function questionValueReference({code, unit, value_basis, value_encoding, source_value_encoding, value_policy}: MetricReference) {
+  return {binding_ref: code,
     ...(unit !== undefined && {unit}), ...(value_basis && {value_basis}),
     ...(value_encoding && {value_encoding}), ...(source_value_encoding && {source_value_encoding}),
     ...(value_policy && {value_policy}),
   };
+}
+
+function questionMetricReference(item: MetricReference): MetricReference {
+  return {code: item.code, name: item.name, ...questionValueReference(item)};
 }
 
 /** 原文匹配只提供正式候选，是否查询仍取决于用户的要求与排除条件。 */
@@ -60,31 +65,39 @@ function questionMetricReferences(request: AskMetricRequestContext, question: st
       if (matches.size >= PLAN_METRIC_LIMIT) break;
     }
     if (!matches.size) return [];
-    const bound = await request.backend.analysisBindMetrics([...matches.keys()], { signal, includeComparisons: true });
+    const bound = await request.backend.analysisBindMetrics([...matches.keys()], {
+      signal, includeComparisons: true, includeGrowthRates: true,
+    });
     if (!Array.isArray(bound.items)) return [];
     const items = bound.items.filter((item: unknown) =>
       !!item && typeof item === "object" && "code" in item
         && typeof item.code === "string" && matches.has(item.code),
     );
-    const comparisons = (Array.isArray(bound.comparison_items) ? bound.comparison_items : []).filter(
-      (item: unknown): item is ComparisonMetricReference =>
+    const view = catalogBindingView(request, items) as MetricReference[];
+    const bases = new Set(view.map(item => item.code));
+    const relatedMetrics = (values: unknown): RelatedMetric[] => (Array.isArray(values) ? values : []).filter(
+      (item: unknown): item is RelatedMetric =>
         !!item && typeof item === "object"
-          && "base_metric_code" in item && typeof item.base_metric_code === "string" && matches.has(item.base_metric_code)
-          && "comparison_period" in item && ["yoy", "mom", "ytd"].some(period => period === item.comparison_period)
+          && "base_metric_code" in item && typeof item.base_metric_code === "string" && bases.has(item.base_metric_code)
           && "code" in item && typeof item.code === "string"
           && "name" in item && typeof item.name === "string"
-          && "binding_ref" in item && typeof item.binding_ref === "string",
+          && "binding_ref" in item && typeof item.binding_ref === "string" && !!item.binding_ref.trim(),
     );
-    const view = catalogBindingView(request, items) as MetricReference[];
-    catalogBindingView(request, comparisons);
+    const comparisons = relatedMetrics(bound.comparison_items).filter((item): item is ComparisonMetricReference =>
+      "comparison_period" in item && ["yoy", "mom", "ytd"].some(period => period === item.comparison_period));
+    const rates = relatedMetrics(bound.growth_rate_items).filter(item => item.value_basis && !bases.has(item.code));
+    catalogBindingView(request, [...comparisons, ...rates]);
     return view.flatMap(metric => {
       if (!metric.code || !metric.name || !metric.binding_ref) return [];
       const text = matches.get(metric.code);
       const related = comparisons.filter(item => item.base_metric_code === metric.code).map(item => ({
         period: item.comparison_period, ...questionMetricReference(item),
       }));
+      // 同源增幅只需指明口径和引用，避免重复基础名称或把季度口径当作 compare 参数。
+      const growthRates = rates.filter(item => item.base_metric_code === metric.code).map(questionValueReference);
       return text === undefined ? [] : [{ text, ...questionMetricReference(metric),
         ...(related.length ? { comparisons: related } : {}),
+        ...(growthRates.length ? { growth_rates: growthRates } : {}),
       }];
     });
   })().catch((error: unknown) => {

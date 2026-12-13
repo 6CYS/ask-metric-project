@@ -11,6 +11,7 @@ import {currentTurnMessages} from "../tools/turnContract.js";
 export interface InquiryCalculation extends BusinessEvidence {
   kind: "metric_calculate";
   calculation_ref: {task_id: string; calculation_id: string};
+  calculation_key?: string;
   run_refs: string[];
   evidence_items: Array<{ref: string; type: "calculation"; name: string; value: string; unit: string | null;
     display: string; input_refs: string[]; formula?: string}>;
@@ -22,7 +23,8 @@ export function isInquiryCalculation(value: unknown): value is InquiryCalculatio
   if (!record(value) || value.kind !== "metric_calculate" || value.status !== "succeeded"
     || !record(value.calculation_ref) || typeof value.calculation_ref.task_id !== "string"
     || typeof value.calculation_ref.calculation_id !== "string" || !record(value.inputs)
-    || ![value.inputs.current, value.inputs.base].every(fact => record(fact)
+    || !record(value.inputs.current) || !record(value.inputs.base)
+    || !Object.values(value.inputs).every(fact => record(fact)
       && typeof fact.task_id === "string" && typeof fact.fact_id === "string")
     || !Array.isArray(value.run_refs) || !value.run_refs.every(ref => typeof ref === "string")
     || !Array.isArray(value.limitations) || !value.limitations.every(item => typeof item === "string")
@@ -34,9 +36,25 @@ export function isInquiryCalculation(value: unknown): value is InquiryCalculatio
 }
 
 const parameters = Type.Object({
-  current_ref: Type.String({minLength: 1, maxLength: 200, description: "被比较的原始事实引用，如e1.v1；须与base_ref为同一正式指标。"}),
-  base_ref: Type.String({minLength: 1, maxLength: 200, description: "同一正式指标的参照事实引用，差额按被比较值减参照值计算。"}),
+  operation: Type.Optional(Type.Union([
+    Type.Literal("compare"), Type.Literal("amount_difference"),
+    Type.Literal("amount_ratio"), Type.Literal("reconcile"),
+  ])),
+  current_ref: Type.String({minLength: 1, maxLength: 200, description: "原始事实引用，如e1.v1。"}),
+  base_ref: Type.String({minLength: 1, maxLength: 200, description: "相减的减数或相除的分母。"}),
+  check_ref: Type.Optional(Type.String({minLength: 1, maxLength: 200, description: "仅对账时提供的第三项事实。"})),
 }, {additionalProperties: false});
+
+/** 跨指标回执须与本次已授权来源和运算顺序一致，核对项也必须有独立的事实身份。 */
+function matchesAmountRequest(result: InquiryCalculation, operation: string, refs: string[], runs: string[]) {
+  const roles = operation === "reconcile" ? ["current", "base", "check"] : ["current", "base"];
+  const [atom] = result.evidence_items;
+  return result.evidence_items.length === 1 && atom?.name === operation
+    && result.run_refs.length === runs.length && runs.every(run => result.run_refs.includes(run))
+    && roles.length === refs.length && Object.keys(result.inputs).length === roles.length
+    && atom.input_refs.length === refs.length
+    && roles.every((role, index) => result.inputs[role]?.ref === refs[index] && atom.input_refs[index] === refs[index]);
+}
 
 function factConditions(value: unknown): Record<string, string> {
   if (!record(value)) return {};
@@ -46,7 +64,7 @@ function factConditions(value: unknown): Record<string, string> {
 
 export function createInquiryCalculationTool(): AgentHarnessTool<AskMetricRequestContext, typeof parameters> {
   return {name: "analysis_calculate", label: "计算已有结果", parameters,
-    description: "复用已查询或本轮已鉴权读取的两条同指标、同正式口径事实，计算差额及支持的相对变化，不重复取数。同机构可以比较不同日期，同日可以比较不同机构；两者同时变化须先对齐。不同类别的余额可直接描述规模结构，已有正式占比直接引用；本工具不计算跨指标差额或占比。source_raw_v1按原值计算差额，正基期可计算相对变化，未知比例编码不妨碍这两类运算，但不得将原值或差额换算为百分数、百分点；派生变化率不代表原指标编码。正式目录缺少源单位或百分比编码时，按服务端返回的计算限制说明缺口；零、负基期及名次指标不提供相对增幅。输入和结果都有正式引用，不能把差额称为机构贡献或业务原因。",
+    description: "复用已查询或已鉴权读取的原始事实。默认compare仅比较同指标同口径，同日跨机构或同机构跨期，返回差额及支持的相对变化（change_rate为差额除以基数，不能当作两值之比）。不同指标限同机构同日、同单位同取值口径的正式金额：amount_difference算current-base，amount_ratio算current/base（正分母），reconcile核对current-base-check。计算均按未舍入原值；跨指标结果标明测算，不替代正式指标，也不证明组成或原因。原值口径source_raw_v1不推断比例编码，不转百分点。",
     execute: async (_id, input, _update, request, _invocation, context) => {
       let calculationKey: string | undefined;
       let inputs: Record<string, Record<string, string>> = {};
@@ -57,7 +75,9 @@ export function createInquiryCalculationTool(): AgentHarnessTool<AskMetricReques
         const aliases = new Map(sources.flatMap(item => [...analysisEvidenceAliases(item.ref, item.evidence.evidence_items ?? [])]));
         const currentRef = aliases.get(input.current_ref) ?? input.current_ref;
         const baseRef = aliases.get(input.base_ref) ?? input.base_ref;
-        const selected = [currentRef, baseRef].flatMap(ref => {
+        const checkRef = input.check_ref && (aliases.get(input.check_ref) ?? input.check_ref);
+        const requested = checkRef ? [currentRef, baseRef, checkRef] : [currentRef, baseRef];
+        const selected = requested.flatMap(ref => {
           const source = sources.find(item => item.evidence.evidence_items?.some(atom => atom.ref === ref));
           return source ? [source] : [];
         });
@@ -66,9 +86,12 @@ export function createInquiryCalculationTool(): AgentHarnessTool<AskMetricReques
         inputs = {
           current: factConditions(atoms.find(atom => atom.ref === currentRef)),
           base: factConditions(atoms.find(atom => atom.ref === baseRef)),
+          ...(checkRef ? {check: factConditions(atoms.find(atom => atom.ref === checkRef))} : {}),
         };
         const payload = {conversation_id: conversationId, run_refs: [...new Set(selected.map(item => item.evidence.run_ref))],
           current_ref: currentRef, base_ref: baseRef,
+          ...(input.operation && input.operation !== "compare" ? {operation: input.operation} : {}),
+          ...(checkRef ? {check_ref: checkRef} : {}),
           calculation_context: {scope_id: request.operationId, user_question: request.originalMessage}};
         calculationKey = commandKey({owner: request.actor.id, session: request.sessionId, request: request.requestId,
           action: "inquiry-comparison", payload});
@@ -81,18 +104,30 @@ export function createInquiryCalculationTool(): AgentHarnessTool<AskMetricReques
           const failure = {...previous.details, inputs, repeated_failure: true};
           return {isError: true, content: [{type: "text", text: JSON.stringify(failure)}], details: failure};
         }
-        if (!conversationId || selected.length !== 2)
+        if (!conversationId || selected.length !== requested.length)
           throw new BackendApiError(422, "请先查询或读取所需事实，再使用本轮回执的引用计算。", "ANALYSIS_CALCULATION_SOURCE");
-        const result = await request.backend.analysisCalculate({...payload, conversation_id: conversationId}, calculationKey, {signal: context.abortSignal});
-        if (!isInquiryCalculation(result)) throw new Error("INVALID_CALCULATION_RECEIPT");
-        const evidenceRef = `e${evidence.length + 1}`;
+        // 同轮相同有序输入只保留一个签发结果。复用提示不生成新证据，正式报告仍会重验来源。
+        const previousSuccess = evidence.find((item): item is {ref: string; evidence: InquiryCalculation} =>
+          isInquiryCalculation(item.evidence) && item.evidence.execution_turn_id === request.operationId &&
+          item.evidence.calculation_key === calculationKey);
+        const result = previousSuccess?.evidence ?? await request.backend.analysisCalculate(
+          {...payload, conversation_id: conversationId}, calculationKey, {signal: context.abortSignal});
+        if (!isInquiryCalculation(result) || (input.operation && input.operation !== "compare"
+          && !matchesAmountRequest(result, input.operation, requested, payload.run_refs)))
+          throw new Error("INVALID_CALCULATION_RECEIPT");
+        const evidenceRef = previousSuccess?.ref ?? `e${evidence.length + 1}`;
         const outputRefs = new Map([...analysisEvidenceAliases(evidenceRef, result.evidence_items)].map(([alias, ref]) => [ref, alias]));
         const view = {status: result.status, inputs: Object.fromEntries(Object.entries(result.inputs).map(([name, fact]) =>
-          [name, Object.fromEntries(["metric_name", "org_name", "date", "display"].map(field => [field, fact[field]]))])),
+          [name, Object.fromEntries(["metric_name", "org_name", "date", "value", "unit", "display"].map(field => [field, fact[field]]))])),
         calculations: result.evidence_items.map(atom => ({ref: outputRefs.get(atom.ref), name: atom.name,
-          display: atom.display, formula: atom.formula})), limitations: result.limitations};
+          display: atom.display, formula: atom.formula,
+          ...(atom.name === "change_rate" ? {usage: "只表示相对基数增减的百分比。只问差额时用 difference 即可，不能把增减百分比写成倍数或占比。"} : {})})), limitations: result.limitations,
+        ...(previousSuccess ? {reused: true, notice: "本轮相同运算已有结果，直接引用；不同结论请核对运算和输入顺序。"} : {})};
         return {content: [{type: "text", text: JSON.stringify(view)}],
-          details: {...result, execution_turn_id: request.operationId}};
+          details: previousSuccess
+            ? {kind: "inquiry_calculation_reuse", status: "succeeded", no_new_evidence: true,
+              evidence_ref: evidenceRef, execution_turn_id: request.operationId}
+            : {...result, calculation_key: calculationKey, execution_turn_id: request.operationId}};
       } catch (error) {
         if (context.abortSignal?.aborted || error instanceof BackendApiError && [401, 403].includes(error.status)) throw error;
         // 参数或口径错误需要改变输入，重复执行不会恢复；重试语义同时提供给模型和宿主。

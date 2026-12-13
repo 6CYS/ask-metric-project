@@ -39,6 +39,7 @@ def plan_for(template, *, dialect="inceptor", shape=SupportedQueryShape.METRIC_V
         "page_end": 10,
         "filter_metrics": True,
         "require_all": False,
+        "minimum_count": 1,
         "combination_count": 1,
         "rank_subject_codes": ["org-a"],
     }

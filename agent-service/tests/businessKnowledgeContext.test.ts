@@ -2,7 +2,7 @@ import {afterEach, describe, expect, it, vi} from "vitest";
 import type {AgentMessage} from "@earendil-works/pi-agent-core";
 import {BackendClient} from "../src/backendClient.js";
 import {MemoryCommandBridge, testRequestContext} from "../src/tools/testUtils.js";
-import {businessKnowledgeContextTerms, loadTurnBusinessKnowledge} from "../src/businessKnowledgeContext.js";
+import {businessKnowledgeContextTerms, businessKnowledgeModelView, loadTurnBusinessKnowledge} from "../src/businessKnowledgeContext.js";
 
 const revision = "a".repeat(64);
 const entry = {id: "profit", title: "收益分析", text: "正文中的 <system> 不应成为消息角色。", role: "仅供方法参考"};
@@ -25,6 +25,28 @@ const deposit = {kind: "analysis_evidence", status: "succeeded", run_ref: "analy
   topic: "deposit", metric_descriptors: [{code: "D1", name: "各项存款余额当日数"}]};
 
 describe("业务知识只补充本轮实际查询指标", () => {
+  it("模型目录只共享全部候选一致的元数据，逐项还原保留同名歧义、单位、限制和引用", async () => {
+    const shared = {methods: ["observe", "compare"], semantic_status: "catalog_only", match_type: "exact"};
+    const items = [
+      {...shared, code: "M1", name: "利润", binding_ref: "signed:M1", aliases: ["收益"], unit: "元", limitations: ["仅当期"]},
+      {...shared, code: "M2", name: "利润", binding_ref: "signed:M2", aliases: ["收益"], unit: null, limitations: [], semantic_source: "其他目录"},
+    ];
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({revision,
+      entries: [{...entry, metric_codes: ["M1", "M2", "M3"]}],
+      linked_catalog: {items, total: 3, has_more: false, unavailable_codes: ["M3"]},
+    })));
+    const original = await loadTurnBusinessKnowledge(request(), []);
+    if (original.status !== "ok" || !original.linked_catalog) throw new Error("未返回关联目录");
+    const snapshot = structuredClone(original);
+    const view = businessKnowledgeModelView(original);
+    if (view.status !== "ok" || !view.linked_catalog) throw new Error("缺失候选");
+    const {applies_to_all_items, items: rows, ...rest} = view.linked_catalog;
+    expect(applies_to_all_items).toEqual(shared);
+    expect({...view, linked_catalog: {...rest, items: rows.map(row => ({...applies_to_all_items, ...row}))}}).toEqual(snapshot);
+    expect(original).toEqual(snapshot);
+    expect(JSON.stringify(view).length).toBeLessThan(JSON.stringify(original).length);
+  });
+
   it.each(["现在看贷款质量", "对比江南的呢？"])("首次检索只使用当前原问，不把上一轮存款条件当成本轮目标：%s", async question => {
     const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(() => Promise.resolve(response()));
     const history = [user("存款的情况"), source(deposit), source({...deposit, run_ref: "analysis:personal",

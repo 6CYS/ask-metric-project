@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BackendUser } from "../src/backendClient.js";
 import { loadConfig } from "../src/config.js";
 import type { EvaluationService } from "../src/evaluation/service.js";
-import type { HarnessHost, HostedSession } from "../src/harnessHost.js";
+import { HarnessHost, type HostedSession } from "../src/harnessHost.js";
 import type { NativeSessionStore } from "../src/nativeSessions.js";
 import { createApp } from "../src/routes.js";
 
@@ -67,6 +67,9 @@ describe("测评与原会话路由的集成边界", () => {
       sessionTitle,
       isRunning: () => Promise.resolve(false),
       readOnlyReason: () => Promise.resolve(undefined),
+      requestExecutions(this: HarnessHost, session: HostedSession) {
+        return HarnessHost.prototype.requestExecutions.call(this, session);
+      },
     } as unknown as HarnessHost;
     const list = vi.fn(() =>
       Promise.resolve([
@@ -103,6 +106,7 @@ describe("测评与原会话路由的集成边界", () => {
       running: true,
       operation_id: "unfinished-operation",
       messages: [],
+      executions: [],
     });
     expect(test.resumeOpenOperations).not.toHaveBeenCalled();
 

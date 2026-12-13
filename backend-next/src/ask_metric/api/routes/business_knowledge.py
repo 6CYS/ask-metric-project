@@ -133,6 +133,12 @@ def import_workbook(
     )
 
 
+@router.get("/{entry_id}/versions")
+def knowledge_versions(entry_id: str, request: Request, response: Response) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    return knowledge_store(request).versions(entry_id)
+
+
 @router.post("", status_code=201)
 def create_knowledge(
     payload: KnowledgeWrite, request: Request,

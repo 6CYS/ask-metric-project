@@ -110,7 +110,7 @@ describe("剩余统一输入控件集成", () => {
     expect(html).not.toContain("evaluation-metadata")
   })
 
-  it("模型配置统一七个数值输入，保留小数、空值、整数与边界", async () => {
+  it("只显示启用的辅助模型参数，保留小数、空值、整数与边界", async () => {
     const app = createSSRApp(LlmView as Component)
     app.mixin({
       created(this: ComponentPublicInstance) {
@@ -123,12 +123,14 @@ describe("剩余统一输入控件集成", () => {
     })
     const html = await renderToString(app)
     const fields = html.match(/<input\b[^>]*role="spinbutton"[^>]*>/g) ?? []
-    expect(fields).toHaveLength(7)
-    expect(fields.filter((field) => field.includes('aria-valuemax="600"'))).toHaveLength(3)
+    expect(fields).toHaveLength(3)
+    expect(html).not.toContain("向量维度")
+    expect(html).not.toContain("Rerank Top N")
+    expect(fields.filter((field) => field.includes('aria-valuemax="600"'))).toHaveLength(1)
     const temperature = fields.find((field) => field.includes('aria-label="Temperature"'))
     expect(temperature).toContain('aria-valuenow="0.15"')
     expect(temperature).toContain('value="0.15"')
-    const optional = fields.find((field) => field.includes('aria-label="向量维度（可留空）"'))
+    const optional = fields.find((field) => field.includes('aria-label="Max tokens"'))
     expect(optional).toMatch(/\bvalue(?:="")?\s/)
     expect(optional).not.toContain("aria-valuenow")
     expect(html).toContain('aria-label="增加"')

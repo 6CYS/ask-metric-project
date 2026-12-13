@@ -360,8 +360,9 @@ export class BackendClient {
     return this.request(`/api/v1/business-skills/runtime${versionId ? `/${encodeURIComponent(versionId)}` : ""}`);
   }
 
-  agentRuntimeSnapshot(versionId?: string, options?: CallOptions): Promise<unknown> {
-    return this.request(`/api/v1/runtime-config/agent-runtime${versionId ? `/${encodeURIComponent(versionId)}` : ""}`, {}, options);
+  agentRuntimeSnapshot(versionId?: string, options?: CallOptions, promptVersion?: string): Promise<unknown> {
+    const query = promptVersion ? `?prompt_version=${encodeURIComponent(promptVersion)}` : "";
+    return this.request(`/api/v1/runtime-config/agent-runtime${versionId ? `/${encodeURIComponent(versionId)}` : ""}${query}`, {}, options);
   }
 
   businessSkillList(): Promise<unknown> {
@@ -406,8 +407,12 @@ export class BackendClient {
   analysisMethods(options?: CallOptions): Promise<Record<string, unknown>> {
     return this.request("/api/v1/analysis/methods", {}, options);
   }
-  analysisBindMetrics(metricCodes: readonly string[], options?: CallOptions & { includeComparisons?: boolean }): Promise<Record<string, unknown>> {
-    return this.request("/api/v1/analysis/catalog/bind", {
+  analysisBindMetrics(metricCodes: readonly string[], options?: CallOptions & {
+    includeComparisons?: boolean; includeGrowthRates?: boolean;
+  }): Promise<Record<string, unknown>> {
+    // 旧后端严格限制请求体字段，查询参数可在分批升级时安全忽略。
+    const query = options?.includeGrowthRates ? "?include_growth_rates=true" : "";
+    return this.request(`/api/v1/analysis/catalog/bind${query}`, {
       method: "POST", body: JSON.stringify({metric_codes: metricCodes,
         ...(options?.includeComparisons ? {include_comparisons: true} : {})}),
     }, options);

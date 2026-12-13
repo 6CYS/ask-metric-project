@@ -57,7 +57,8 @@ async function main(): Promise<void> {
     store,
     [...createAskMetricTools({ topicsEnabled: databaseSkills || (config.topicQueryEnabled ?? false) }), createBusinessSkillReadTool(skills)],
     databaseSkills ? { getSkillSnapshot: databaseBusinessSkillSnapshot,
-      getRuntimeSnapshot: databaseAgentRuntimeSnapshot }
+      getRuntimeSnapshot: (backend, version, prompt) =>
+        databaseAgentRuntimeSnapshot(backend, version, undefined, prompt) }
       : { getSkills: () => {
         if (!skillStore) throw new BackendApiError(503, "业务 Skill 配置不可用，请联系管理员修复", "SKILL_CONFIG_UNAVAILABLE");
         return skillStore.snapshot();
@@ -78,9 +79,10 @@ async function main(): Promise<void> {
     evaluations = new EvaluationService(evaluationStore, evaluationClient, config, databaseSkills ? {
       configuration: async (token) => {
         const backend = new BackendClient(config.backendBaseUrl, token, config.backendTimeoutMs);
-        const [runtime, skills] = await Promise.all([databaseAgentRuntimeSnapshot(backend), databaseBusinessSkillSnapshot(backend)]);
+        const [runtime, skills] = await Promise.all([databaseAgentRuntimeSnapshot(backend, undefined, undefined, "current"), databaseBusinessSkillSnapshot(backend)]);
         return { config: materializeAgentRuntime(config, runtime.document), versions: {
           agentRuntimeVersion: runtime.version_id, businessSkillVersion: skills.version_id,
+          ...(runtime.inquiryPrompt ? { inquiryPromptVersion: runtime.inquiryPrompt.version_id } : {}),
         } };
       },
     } : {});

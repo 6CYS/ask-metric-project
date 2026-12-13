@@ -444,8 +444,10 @@ async function streamAgentSession(sessionId: string, input: AgentPromptInput | u
       const { done, value } = await readWithIdleTimeout(reader, STREAM_IDLE_TIMEOUT_MS)
       if (options.signal?.aborted) throw new DOMException("已停止观察", "AbortError")
       if (done) break
-      // 统一 CRLF，按空行切分事件块。
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n")
+      // CR 和 LF 可能分属两个网络块，只需拼回跨块的行尾。
+      const chunk = decoder.decode(value, { stream: true })
+      if (buffer.endsWith("\r") && chunk.startsWith("\n")) buffer = buffer.slice(0, -1)
+      buffer += chunk.replace(/\r\n/g, "\n")
       let boundary = buffer.indexOf("\n\n")
       while (boundary >= 0) {
         // 取消与数据读取可能在同一帧完成，已缓冲事件也必须遵守观察生命周期。

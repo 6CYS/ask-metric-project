@@ -9,8 +9,8 @@ import {
   inquiryResponse,
   inquiryToolAdmission,
 } from "../src/inquiry/runtime.js";
-import { CONVERSATION_REPLY } from "../src/tools/turnContract.js";
-import { MemoryCommandBridge, testRequestContext } from "../src/tools/testUtils.js";
+import { CONVERSATION_REPLY, createConversationReplyTool } from "../src/tools/turnContract.js";
+import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
 
 type Call = { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown> };
 
@@ -192,7 +192,7 @@ describe("并行调查尾部拒绝与正文交付预算分开", () => {
     });
   });
 
-  it("关闭阶段SDK参数失败和不同的前置拒绝共用两次交付尝试，不无限变换参数", () => {
+  it("关闭阶段SDK参数失败和不同的前置拒绝共用两次交付尝试，不无限变换参数", async () => {
     const messages = investigationWithParallelTail();
     const first = { ...draft("schema-failure"), arguments: { body: "" } };
     messages.push(assistant([first]), receipt(first, undefined, true));
@@ -213,15 +213,23 @@ describe("并行调查尾部拒绝与正文交付预算分开", () => {
     );
     expect(inquiryAnswerAttempts(messages)).toBe(0);
     expect(inquiryBudgetExhausted(messages)).toBe(true);
-    expect(
-      inquiryResponse(assistant([draft("third-answer")]), request, messages).content,
-    ).toMatchObject([
-      {
-        type: "toolCall",
-        name: CONVERSATION_REPLY,
-        arguments: { answer: "本次未能完成回答，请稍后重试。" },
-      },
+    const id = `inquiry-recovery-${request.operationId}`;
+    const args = { reply_type: "runtime_recovery" };
+    expect(inquiryResponse(assistant([draft("third-answer")]), request, messages).content).toEqual([
+      { type: "toolCall", id, name: CONVERSATION_REPLY, arguments: args },
     ]);
+    expect(request.conversationReplyRecovery).toEqual({ toolCallId: id, reason: "incomplete" });
+    const result: unknown = await runTool(
+      createConversationReplyTool(),
+      args,
+      request,
+      undefined,
+      id,
+    );
+    expect(result).toMatchObject({
+      terminate: true,
+      details: { answer: "本次未能完成回答，请稍后重试。" },
+    });
   });
 
   it("未达到调查边界时，重复交付无进展仍在两批后收敛", () => {

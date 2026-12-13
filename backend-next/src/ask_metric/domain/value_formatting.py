@@ -9,18 +9,21 @@ from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
 
 CountUnit = Literal["个", "户", "人", "笔", "家", "张", "台", "次", "天"]
+MoneyUnit = Literal["元", "万元", "亿元"]
 
 
 class ValueFormat(BaseModel):
     model_config = ConfigDict(extra="forbid")
     ref: str = Field(min_length=1, max_length=200)
     kind: Literal["money", "count", "ranking", "ratio", "number", "raw"]
-    unit: CountUnit | None = None
+    unit: CountUnit | MoneyUnit | None = None
 
     @model_validator(mode="after")
     def validate_unit(self):
-        if self.unit is not None and self.kind != "count":
-            raise ValueError("只有计数格式可指定量词；金额和比例单位由服务端确定")
+        if self.unit is not None:
+            expected = "money" if self.unit in MONEY_UNIT_SCALES else "count"
+            if self.kind != expected:
+                raise ValueError("金额格式只能指定元、万元或亿元，计数量词仅适用于计数格式")
         return self
 
 
@@ -37,7 +40,7 @@ def _compact(value: Decimal, *, grouping=True) -> str:
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
-def _display(value: Decimal, places: int, unit: str, *, prefix="", notice="") -> dict:
+def _display(value: Decimal, places: int, unit: str, *, prefix="", notice="", fixed=False) -> dict:
     quantum = Decimal(1).scaleb(-places)
     rounded = value.quantize(quantum, rounding=ROUND_HALF_UP)
     changed = rounded != value
@@ -45,7 +48,8 @@ def _display(value: Decimal, places: int, unit: str, *, prefix="", notice="") ->
         # 非零不能伪装为零，也不展开无限小数；正负方向始终保留。
         number = ("负值，绝对值" if value < 0 else "") + "小于" + _compact(quantum)
     else:
-        number = _compact(abs(rounded) if not rounded else rounded)
+        rounded = rounded if rounded else abs(rounded)
+        number = format(rounded, ",f") if fixed else _compact(rounded)
     return {
         "value": format(value, "f"),
         "display": prefix + number + unit + notice,
@@ -64,7 +68,38 @@ def _ranking_judgment(atom: dict) -> bool:
     )
 
 
-def format_value(atom: dict, metric: dict, spec: ValueFormat | None, *, user_display: bool = False) -> dict | None:
+def _confirmed_amount(atom: dict, metric: dict) -> bool:
+    if any(
+        item.get("value_policy") == "source_raw_v1"
+        or item.get("quantity_kind") in {"ratio", "ranking", "count"}
+        or item.get("value_encoding") in {"ratio", "percent"}
+        or item.get("source_value_encoding") in {"ratio", "percent"}
+        for item in (atom, metric)
+    ):
+        return False
+    # 跨指标差额没有单一指标定义，单位由已重验的计算回执签发。
+    if atom.get("type") == "calculation":
+        if atom.get("name") in {"amount_difference", "reconcile"}:
+            return (atom.get("value_policy") == "derived_v1"
+                    and atom.get("unit") in MONEY_UNIT_SCALES)
+        if atom.get("name") != "difference" or not atom.get("unit"):
+            return False
+    elif atom.get("type") != "fact":
+        return False
+    unit = metric.get("unit")
+    return unit in MONEY_UNIT_SCALES and atom.get("unit", unit) == unit
+
+
+def format_value(
+    atom: dict, metric: dict, spec: ValueFormat | None, *, user_display: bool = False,
+) -> dict | None:
+    target = spec.unit if spec and spec.kind == "money" else None
+    if target and not _confirmed_amount(atom, metric):
+        raise ApplicationError(
+            "ANALYSIS_REPORT_FORMAT",
+            "仅已核实单位的金额事实或金额差额可指定展示单位，请移除该引用的金额单位。",
+            status_code=422,
+        )
     # 排名是执行器产生的结论，不是金额事实；只展示已授权的名次，报告仍核验比较依据。
     if _ranking_judgment(atom):
         return (
@@ -77,7 +112,7 @@ def format_value(atom: dict, metric: dict, spec: ValueFormat | None, *, user_dis
         return None
     raw = atom.get("value_policy", metric.get("value_policy")) == "source_raw_v1"
     # 来源事实以签发时锁定的指标定义为准；派生量使用计算器给出的量纲。
-    unit = None if raw else atom.get("unit", metric.get("unit"))
+    unit = "" if raw else atom.get("unit", metric.get("unit")) or ""
     encoding = (metric.get("source_value_encoding") if raw else
                 atom.get("value_encoding") or metric.get("value_encoding"))
     if spec and spec.kind == "raw":
@@ -109,7 +144,9 @@ def format_value(atom: dict, metric: dict, spec: ValueFormat | None, *, user_dis
     with localcontext() as precision:
         precision.prec = max(60, len(value.as_tuple().digits) + abs(value.adjusted()) + 20)
         if kind == "money":
-            result = _display(value * MONEY_UNIT_SCALES[unit] / MONEY_UNIT_SCALES["万元"], 2, "万元")
+            display_unit = target or "万元"
+            amount = value * MONEY_UNIT_SCALES[unit] / MONEY_UNIT_SCALES[display_unit]
+            result = _display(amount, 2, display_unit, fixed=target is not None)
         elif kind in {"count", "ranking"}:
             if value != value.to_integral_value():
                 result = _display(value, 4, "", prefix="原值", notice="（数量/名次口径待确认）")
@@ -173,10 +210,10 @@ def value_presentations(
                 if _ranking_judgment(atom)
                 else (metric.get("code"), metric.get("binding_ref"), derived_percent)
             )
-    # 原值只绑定用户选中的源事实，不把同一指标的派生计算重新标成源值。
+    # 原值和指定金额单位仅绑定选中的引用，不改变同一指标的其他事实或计算。
     for spec in formats:
-        if spec.kind == "raw" and spec.ref in identities:
-            identities[spec.ref] = ("raw", spec.ref)
+        if spec.ref in identities and (spec.kind == "raw" or spec.kind == "money" and spec.unit):
+            identities[spec.ref] = ("explicit", spec.ref)
     selected: dict[tuple, ValueFormat] = {}
     for spec in formats:
         if spec.ref not in atoms or (
@@ -189,7 +226,8 @@ def value_presentations(
         identity = identities[spec.ref]
         previous = selected.get(identity)
         metric = metrics[spec.ref]
-        if previous and previous.kind == spec.kind == "count" and not (previous.unit and spec.unit):
+        if (previous and previous.kind == spec.kind and spec.kind in {"count", "money"}
+                and not (previous.unit and spec.unit)):
             spec = spec.model_copy(update={"unit": spec.unit or previous.unit})
         if (
             previous
@@ -212,13 +250,13 @@ def value_presentations(
         selected[identity] = spec
     resolved: dict[str, ValueFormat | None] = {}
     for ref, identity in identities.items():
-        spec = selected.get(identity)
+        choice = selected.get(identity)
         if ref in amount_facts:
-            if spec and spec.kind in {"ratio", "count", "ranking"}:
+            if choice and choice.kind in {"ratio", "count", "ranking"}:
                 name = metrics[ref].get("name") or metrics[ref]["code"]
                 guidance = (
                     "需要增幅时，请查询正式增幅指标或按可比基数计算。"
-                    if spec.kind == "ratio"
+                    if choice.kind == "ratio"
                     else "需要数量或名次时，请引用对应的数量事实或排名结果。"
                 )
                 raise ApplicationError(
@@ -226,15 +264,22 @@ def value_presentations(
                     f"「{name}」是金额，请按金额或原数值展示。{guidance}",
                     status_code=422,
                 )
-            if spec is None and (user_display or default_amount_refs and ref in default_amount_refs):
-                spec = ValueFormat(ref=ref, kind="money")
-        resolved[ref] = spec
+            if not choice and (user_display or default_amount_refs and ref in default_amount_refs):
+                choice = ValueFormat(ref=ref, kind="money")
+        resolved[ref] = choice
     if formats_by_ref is not None:
         formats_by_ref.update(resolved)
     presentations = {}
     for ref, atom in atoms.items():
-        if not resolved[ref] and (not formats and not user_display or atom.get("type") == "calculation"):
-            continue
+        if not resolved[ref]:
+            if not formats and not user_display:
+                continue
+            # 金额计算和来源事实都从原值换算，避免把已舍入的亿元展示串再次换成万元。
+            if atom.get("type") == "calculation" and not (
+                user_display and atom.get("unit") in MONEY_UNIT_SCALES
+                and atom.get("value_policy") != "source_raw_v1"
+            ):
+                continue
         result = format_value(atom, metrics[ref], resolved[ref], user_display=user_display)
         if result:
             # 图表使用已签发的金额单位确定可比性。

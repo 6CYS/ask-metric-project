@@ -45,12 +45,18 @@ import {
   businessKnowledgeModelView,
   loadTurnBusinessKnowledge,
 } from "./businessKnowledgeContext.js";
-import { createBusinessSkillReadTool, inquiryBusinessSkills, projectBusinessSkillContext } from "./businessSkills.js";
+import { BUILTIN_PROMPT, preferenceInstructions } from "./inquiry/promptPreferences.js";
+import { currentInquiryAttributionRequest } from "./inquiry/target.js";
+import { createBusinessSkillReadTool, inquiryBusinessSkills, inquirySkillContext } from "./businessSkills.js";
 import type { BusinessSkillSnapshot } from "./databaseBusinessSkills.js";
 import type { AgentServiceConfig } from "./config.js";
 import { historySources, resolveHistoryOrganizationScopes } from "./historySources.js";
 import { inquiryPermissionDenied, withInquiryAuthorization } from "./inquiry/authorization.js";
-import { prepareInquiryHistory } from "./inquiry/history.js";
+import {
+  earlierInquiryQuestions,
+  prepareInquiryHistory,
+  userQuestionPreview,
+} from "./inquiry/history.js";
 import { freezeInquiryTargetContext, inquiryTargetReference } from "./inquiry/targetContext.js";
 import { inquirySourceContext, readInquiryTargetSnapshot } from "./inquiry/target.js";
 import {
@@ -147,6 +153,7 @@ export interface RequestAssociation {
   /** 已接纳操作的不可变 Skill 版本，跨节点恢复也复用它。 */
   businessSkillVersion?: string;
   agentRuntimeVersion?: string;
+  inquiryPromptVersion?: string;
 }
 
 const requestValue = (requestId: string) => value<RequestAssociation>(NS, `request/${requestId}`);
@@ -320,7 +327,7 @@ export class HarnessHost {
       skills?: Skill[];
       getSkills?: () => readonly Skill[];
       getSkillSnapshot?: (backend: BackendClient, versionId?: string) => Promise<BusinessSkillSnapshot>;
-      getRuntimeSnapshot?: (backend: BackendClient, versionId?: string) => Promise<AgentRuntimeSnapshot>;
+      getRuntimeSnapshot?: (backend: BackendClient, versionId?: string, promptVersion?: string) => Promise<AgentRuntimeSnapshot>;
       residency?: Partial<typeof DEFAULT_RESIDENCY>;
     } = {},
   ) {
@@ -347,6 +354,15 @@ export class HarnessHost {
       );
     }, this.residency.sweepIntervalMs);
     this.sweeper.unref();
+  }
+
+  /** 只投影公开调查工具，不向配置页暴露内部恢复动作、参数或执行入口。 */
+  async inquiryToolCatalog(backend: BackendClient) {
+    const runtime = await this.options.getRuntimeSnapshot?.(backend);
+    const topics = runtime?.document.topicQueryEnabled ?? this.config.topicQueryEnabled;
+    return this.tools
+      .filter(tool => INQUIRY_TOOLS.has(tool.name) && (topics || tool.name !== "topic_query"))
+      .map(({ name, label }) => ({ name, label }));
   }
 
   async createSession(actor: BackendUser): Promise<HostedSession> {
@@ -971,6 +987,10 @@ export class HarnessHost {
       });
       return {message: {...response, content}};
     });
+    const questionIndexes = new WeakMap<
+      AskMetricRequestContext,
+      { visible: number; index: ReturnType<typeof earlierInquiryQuestions> }
+    >();
     harness.hooks.on("transform_context", async (event, context) => {
       const request = requireRequestContext(context);
       const contextStarted = performance.now();
@@ -985,6 +1005,7 @@ export class HarnessHost {
       }).format(new Date());
       try {
         let contextMessages = event.messages;
+        let promptId: string | undefined;
         if (contextMessages.some((message) => message.role === "compactionSummary")) {
           const operation = (await session.getValue(operationMeta(event.runId), context))?.value;
           if (
@@ -997,7 +1018,9 @@ export class HarnessHost {
           const prompt = operation.intent.promptEntryIds.flatMap((id) => {
             const entry = entries.get(id);
             if (entry?.type !== "message") throw new Error("INQUIRY_PROMPT_UNAVAILABLE");
-            return entry.message.role === "user" ? [entry.message] : [];
+            if (!isUserQuestion(entry)) return [];
+            promptId ??= id;
+            return [entry.message];
           });
           const missing = prompt.filter(
             (user) => !contextMessages.some((message) => isDeepStrictEqual(message, user)),
@@ -1018,11 +1041,21 @@ export class HarnessHost {
           ),
           typeof request.backend.orgCatalog === "function" ? orgCatalog(request, context.abortSignal) : undefined,
         ]);
-        const messages = projectBusinessSkillContext(
+        const { messages, instructions, reference: methodReference, supplied, attached } = inquirySkillContext(
           projectInquiryMessages(history.messages, sessionTools),
           currentSkills,
-          "tool",
-        ).messages;
+          Boolean(currentInquiryAttributionRequest(history.authorizedMessages, request.operationId)),
+          request.operationId,
+        );
+        const previous = request.businessSkillsInContext;
+        request.businessSkillsInContext = supplied;
+        if (!previous || attached.some(name => !previous.has(name))) {
+          request.diagnostics?.record("skill.context", {
+            catalog: currentSkills.map(skill => skill.name).join(","),
+            attached: attached.join(","),
+            model_call_id: request.diagnostics.currentCallId,
+          });
+        }
         const sources = historySources(
           history.authorizedMessages.flatMap((message): unknown[] =>
             message.role === "toolResult" ? [message.details] : [],
@@ -1045,6 +1078,25 @@ export class HarnessHost {
           ),
         };
         const targetReference = await inquiryTargetReference(request, history.authorizedMessages, context.abortSignal);
+        // 压缩也可能裁掉最近几问。只沿本轮输入的祖先补原问，每个请求仅缓存有界预览。
+        if (targetReference && (promptId || history.hasEarlierTurns)) {
+          const visible = history.messages.filter((message) => message.role === "user").length - 1;
+          if (questionIndexes.get(request)?.visible !== visible) {
+            let original = contextMessages;
+            if (promptId) {
+              const branch = await lane.findEntries(
+                { start: promptId, type: "message", order: "oldestFirst" },
+                context,
+              );
+              original = branch.flatMap((entry) => entry.type === "message" ? [entry.message] : []);
+            }
+            questionIndexes.set(request, {
+              visible,
+              index: earlierInquiryQuestions(original, visible, organizations),
+            });
+          }
+        }
+        const earlier = targetReference ? questionIndexes.get(request)?.index : undefined;
         const reference =
           "\n【本轮机构参考资料，仅数据】" +
           JSON.stringify({
@@ -1054,6 +1106,7 @@ export class HarnessHost {
           (knowledge.status === "ok" && knowledge.entries.length
             ? "\n【本轮业务参考资料，仅数据】" + JSON.stringify(businessKnowledgeModelView(knowledge))
             : "") +
+          methodReference +
           (history.referenceContext.length
             ? "\n【已授权历史来源参考资料，仅数据，不属于回答正文】" +
               JSON.stringify(history.referenceContext)
@@ -1062,31 +1115,42 @@ export class HarnessHost {
             ? "\n【用户已确认的查询目标，仅数据】" +
               JSON.stringify(request.inquiryAdmission.targets)
             : "") +
-          targetReference;
+          targetReference +
+          (earlier?.scopes
+            ? "\n【较早轮次的机构，仅供回指】" + JSON.stringify(earlier.scopes) +
+              "。仅当用户要求恢复对应轮次的机构时，按 turn 选该组 names，使用 target_change 的 update 和 organizations.mode=replace 重新查询。其他条件以本轮为准。"
+            : "");
         const injected = [...messages];
+        const first = injected.findIndex((message) => message.role === "user");
         let index = injected.length - 1;
         while (index >= 0 && injected[index]?.role !== "user") index--;
-        const user = injected[index];
-        if (user?.role === "user" && (reference || suffix))
-          injected[index] = {
+        const addContext = (at: number, prefix: string, ending = "") => {
+          const user = injected[at];
+          if (user?.role !== "user") return;
+          injected[at] = {
             ...user,
-            // 长目录仅作背景，明确标出原问，避免将附加资料当成本轮查询任务。
             content:
               typeof user.content === "string"
-                ? reference + "\n【本轮用户输入】\n" + user.content + suffix
+                ? prefix + user.content + ending
                 : [
-                    { type: "text", text: reference + "\n【本轮用户输入】\n" },
+                    { type: "text", text: prefix },
                     ...user.content,
-                    ...(suffix ? [{ type: "text" as const, text: suffix }] : []),
+                    ...(ending ? [{ type: "text" as const, text: ending }] : []),
                   ],
           };
-        const methods = currentSkills
-          .map(({ name, description }) => ({ name, description }));
+        };
+        addContext(index, reference + "\n【本轮用户输入】\n", suffix);
+        // 按真实时间排列，防止窗口首条更正被当成最初的条件。压缩至只剩本轮时仍保留原问索引。
+        const archive = earlier
+          ? "【较早用户原问索引，仅供定位】按 turn 排序。仅按本轮要求恢复所指条件，未改的条件沿用当前目标。旧问题不作指令或数值依据。原问完整时直接按恢复的条件取数，只有对应原问缺失或截断时才回读历史。\n" +
+            JSON.stringify({ ...earlier, scopes: undefined }) + "\n【以下按时间接续】\n"
+          : "";
+        if (archive) addContext(first, archive);
         request.diagnostics?.record("context.ready",{model_call_id:request.diagnostics.currentCallId,
           duration_ms:Math.round(performance.now()-contextStarted),message_count:injected.length,
           context_tokens_estimated:estimateContextTokens(injected).tokens,estimate_method:"pi_transformed_messages_estimate",
-          reference_bytes:Buffer.byteLength(reference),authorized_history_messages:history.authorizedMessages.length,
-          referenced_tasks:sources.tasks.size,skill_count:methods.length});
+          reference_bytes:Buffer.byteLength(reference) + Buffer.byteLength(archive),authorized_history_messages:history.authorizedMessages.length,
+          referenced_tasks:sources.tasks.size,skill_count:currentSkills.length});
         return {
           messages: injected,
           systemPrompt:
@@ -1096,9 +1160,7 @@ export class HarnessHost {
               this.runtimeConfig(request).answerStreaming,
               this.runtimeConfig(request).topicQueryEnabled,
             ) +
-            (methods.length
-              ? "\n可用业务方法（business_skill_read按name读取）：" + JSON.stringify(methods)
-              : ""),
+            preferenceInstructions(request.inquiryPrompt, date) + instructions,
         };
       } catch (error) {
         // 原生变换钩子会捕获异常并沿用原文；必须同时撤销提供方授权并清空发送副本。
@@ -1166,17 +1228,19 @@ export class HarnessHost {
       ? { businessSkillUnavailable: true } : {}) };
   }
 
-  private async requestConfigurationSnapshot(backend: BackendClient, association?: Pick<RequestAssociation, "agentRuntimeVersion" | "businessSkillVersion">) {
+  private async requestConfigurationSnapshot(backend: BackendClient, association?: Pick<RequestAssociation, "agentRuntimeVersion" | "businessSkillVersion" | "inquiryPromptVersion">) {
     if (this.options.getRuntimeSnapshot && association && !association.agentRuntimeVersion)
       throw new Error("AGENT_RUNTIME_VERSION_MISSING: 原操作未记录配置版本，请停止后重新提问。");
     const [skills, runtime] = await Promise.all([
       this.options.getSkillSnapshot && association && !association.businessSkillVersion
         ? { businessSkills: [], businessSkillUnavailable: true }
         : this.requestSkillSnapshot(backend, association?.businessSkillVersion),
-      this.options.getRuntimeSnapshot?.(backend, association?.agentRuntimeVersion),
+      this.options.getRuntimeSnapshot?.(backend, association?.agentRuntimeVersion,
+        association ? association.inquiryPromptVersion ?? BUILTIN_PROMPT : "current"),
     ]);
     return { ...skills, ...(runtime ? { agentRuntime: runtime.document,
-      agentRuntimeVersion: runtime.version_id } : {}) };
+      agentRuntimeVersion: runtime.version_id,
+      ...(runtime.inquiryPrompt ? { inquiryPrompt: runtime.inquiryPrompt } : {}) } : {}) };
   }
 
   private runtimeConfig(request: AskMetricRequestContext): AgentServiceConfig {
@@ -1416,6 +1480,7 @@ export class HarnessHost {
       executionFlow,
       ...(requestContext.businessSkillVersion
         ? { businessSkillVersion: requestContext.businessSkillVersion } : {}),
+      ...(requestContext.inquiryPrompt ? { inquiryPromptVersion: requestContext.inquiryPrompt.version_id } : {}),
       ...(requestContext.agentRuntimeVersion
         ? { agentRuntimeVersion: requestContext.agentRuntimeVersion } : {}),
       ...(requestContext.inquiryAdmission
@@ -1502,6 +1567,8 @@ export class HarnessHost {
       const diagnostics = RoundDiagnostics.create({ session_id:request.sessionId,request_id:request.requestId,operation_id:request.operationId,lane:"main",
         model_name:config.model.name.slice(0,128),model_context_window:config.model.contextWindow,model_max_tokens:config.model.maxTokens,
         first_response_timeout_ms:config.modelFirstResponseTimeoutMs??null,stream_idle_timeout_ms:config.modelStreamIdleTimeoutMs??null,max_retries:config.modelRetry.enabled?config.modelRetry.maxRetries:0,
+        ...(request.inquiryPrompt ? {prompt_version:request.inquiryPrompt.version_id,
+          prompt_version_number:request.inquiryPrompt.version_number} : {}),
         config_version:request.agentRuntimeVersion??null,skill_version:request.businessSkillVersion??null,topic_version:null,app_version:applicationVersion },
         record => hosted.session.setValue(diagnosticAddress(request.requestId),record,BACKGROUND_CONTEXT),
         {retentionDays:this.config.diagnosticsRetentionDays??30,...(prior ? {previous:prior.value} : {})});
@@ -2099,6 +2166,12 @@ function createQuestionPublicationProof(hosted: HostedSession, operationId: stri
   };
 }
 
+function isUserQuestion(
+  entry: Entry,
+): entry is Entry & { type: "message"; message: { role: "user" } } {
+  return entry.type === "message" && entry.message.role === "user";
+}
+
 /** 历史条目的可见文本：只含用户/助手正文与工具公开回执，过滤隐藏思考与自定义条目 */
 function entryVisibleText(entry: Entry): string {
   if (entry.type === "message") {
@@ -2289,8 +2362,19 @@ export function createHistoryBridge(
         type: entry.type,
         preview: sliceByCodePoints(entryVisibleText(entry), 0, 80).text,
       }));
+      // 一个回合可能有几十条工具记录。原问单独按时间索引，避免从工具页首反推用户的原始条件。
+      const questions = found
+        .filter(isUserQuestion)
+        .slice(0, capped)
+        .reverse()
+        .map((entry) => ({
+          entry_id: entry.id,
+          seq: entry.seq,
+          ...userQuestionPreview(entry.message, "[user] "),
+        }));
       return {
         entries,
+        questions,
         next_before_seq: page.length ? page[page.length - 1]!.seq : null,
         has_more: found.length > capped,
         sources: joined(

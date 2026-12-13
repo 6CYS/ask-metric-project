@@ -52,6 +52,22 @@ describe("筛选条件对应各自的原文与已核实条件", () => {
     expect(check("日期不变", [deposit], [deposit, rate])).toBe(false);
     expect(check("日期不变", [{ ...deposit, operator: "lt" }, rate], [deposit, rate])).toBe(false);
   });
+  it("沿用摘录只认已执行父条件及其原文，不用历史门槛覆盖本次修改", () => {
+    const parent = "存款超过5亿元且贷款超过5亿元，不良率低于2%";
+    const executed = [[{...deposit, value: "500000000", unit: "元"}, rate]];
+    const quote = (excerpt: string) => ({...deposit, source: {kind: "inherit" as const, excerpt}});
+    const inherited = quote("存款超过5亿元");
+    const text = "把不良率上限调至百分之三，剩余不动";
+    const next = {...rate, value: "3", source: {kind: "quantity" as const, excerpt: "不良率上限调至百分之三"}};
+    const plan = (item: typeof inherited, source?: string) =>
+      planFilterCriteria([item, next], text, executed, false, names, undefined, undefined, source);
+    expect(plan(inherited, parent)).toEqual([[deposit, {...rate, value: "3"}]]);
+    expect(plan(inherited)).toBeUndefined();
+    for (const item of [quote("贷款超过5亿元"), quote("存款高于5亿元"), quote("不良率低于2%"),
+      {...inherited, operator: "gte" as const}, {...inherited, value: "5.01"}, {...inherited, unit: "万元"}])
+      expect(plan(item, parent)).toBeUndefined();
+    expect(planFilterCriteria([inherited, rate], "存款门槛改为7亿元", executed, false, names, undefined, undefined, parent)).toBeUndefined();
+  });
   it("只改上限时，同一指标已核实的下限仍有效", () => {
     const upper: AnalysisCriterion = { ...deposit, value: "30", operator: "lt" };
     const prior = [deposit, upper];

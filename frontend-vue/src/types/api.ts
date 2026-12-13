@@ -1,6 +1,23 @@
 import type { AssistantBlock } from "@/lib/assistantText"
 
+export type InquiryPromptDocument = { behavior: string; style: string }
+export type InquiryPromptVersion = {
+  version_id: string
+  version_number: number
+  created_ms?: number
+  created_by?: string
+  action?: "import" | "rollback" | "publish"
+  document: InquiryPromptDocument
+}
+export type InquiryPromptHistory = {
+  current: InquiryPromptVersion
+  revision: string
+  history: InquiryPromptVersion[]
+}
+
 export type BusinessSkillItem = {
+  version_id?: string
+  version_number?: number
   name: string
   display_name: string
   description: string

@@ -11,6 +11,7 @@ import {
   copyQueryPolicy,
   knowledgePayload,
   type BusinessKnowledgeForm,
+  type KnowledgeDraft,
 } from "@/lib/businessKnowledge"
 import type {
   BusinessKnowledgeItem,
@@ -60,6 +61,7 @@ export function useKnowledgeManagement(api: KnowledgeApi = defaultApi) {
   const formError = ref("")
   const editorOpen = ref(false)
   const editorVersion = ref(0)
+  const draftVersion = ref<number | null>(null)
   const notice = ref<KnowledgeNotice | null>(null)
   const editingId = ref<string | null>(null)
   const form = ref<BusinessKnowledgeForm>(emptyForm())
@@ -99,6 +101,7 @@ export function useKnowledgeManagement(api: KnowledgeApi = defaultApi) {
     kind: "knowledge" | "plan" = "knowledge",
   ) {
     if (!hasLoaded.value || isMutating.value) return
+    draftVersion.value = null
     editingId.value = item?.id ?? null
     form.value = item
       ? {
@@ -125,6 +128,24 @@ export function useKnowledgeManagement(api: KnowledgeApi = defaultApi) {
     editorVersion.value += 1
     notice.value = null
     editorOpen.value = true
+  }
+
+  function openEdit(item: BusinessKnowledgeItem, draft?: KnowledgeDraft) {
+    if (!draft) return openEditor(item)
+    const current = items.value.find((entry) => entry.id === item.id)
+    if (
+      !current ||
+      isRefreshing.value ||
+      isMutating.value ||
+      editorOpen.value ||
+      draft.revision !== revision.value ||
+      draft.item.id !== current.id ||
+      Boolean(draft.item.batch_query_enabled) !== Boolean(current.batch_query_enabled)
+    )
+      return
+    openEditor({ ...draft.item, enabled: current.enabled })
+    if (current.batch_query_enabled && !draft.item.query_policy) form.value.query_policy = null
+    draftVersion.value = draft.version_number
   }
 
   function beginMutation() {
@@ -271,6 +292,7 @@ export function useKnowledgeManagement(api: KnowledgeApi = defaultApi) {
     formError,
     editorOpen,
     editorVersion,
+    draftVersion,
     editingId,
     form,
     hasConflict,
@@ -282,6 +304,6 @@ export function useKnowledgeManagement(api: KnowledgeApi = defaultApi) {
     linkMetric,
     openCreate: (metricCodes: string[] = [], kind: "knowledge" | "plan" = "knowledge") =>
       openEditor(undefined, metricCodes, kind),
-    openEdit: (item: BusinessKnowledgeItem) => openEditor(item),
+    openEdit,
   }
 }

@@ -1,6 +1,7 @@
 import { Type, type Static } from "@earendil-works/pi-ai";
 import { Check } from "typebox/value";
 import { BackendApiError, type BackendClient } from "./backendClient.js";
+import { BUILTIN_PROMPT, validateInquiryPrompt, type InquiryPrompt } from "./inquiry/promptPreferences.js";
 import type { AgentServiceConfig } from "./config.js";
 
 const positive = Type.Integer({ minimum: 1 });
@@ -21,7 +22,7 @@ const schema = Type.Object({
 }, { additionalProperties: false });
 
 export type AgentRuntimeDocument = Static<typeof schema>;
-export interface AgentRuntimeSnapshot { version_id: string; document: AgentRuntimeDocument }
+export interface AgentRuntimeSnapshot { version_id: string; document: AgentRuntimeDocument; inquiryPrompt?: InquiryPrompt }
 
 export function validateAgentRuntime(document: unknown): AgentRuntimeDocument {
   if (!Check(schema, document) || document.model.maxTokens >= document.model.contextWindow ||
@@ -35,12 +36,19 @@ export function validateAgentRuntime(document: unknown): AgentRuntimeDocument {
   return structuredClone(document);
 }
 
-export async function databaseAgentRuntimeSnapshot(backend: BackendClient, versionId?: string, signal?: AbortSignal): Promise<AgentRuntimeSnapshot> {
-  const value = await backend.agentRuntimeSnapshot(versionId, {signal});
+export async function databaseAgentRuntimeSnapshot(backend: BackendClient, versionId?: string, signal?: AbortSignal, promptVersion?: string): Promise<AgentRuntimeSnapshot> {
+  const value = await backend.agentRuntimeSnapshot(versionId, {signal}, promptVersion);
   if (!value || typeof value !== "object" || !("version_id" in value) ||
     typeof value.version_id !== "string" || !value.version_id || (versionId && value.version_id !== versionId) || !("document" in value))
     throw new BackendApiError(503, "Agent 运行配置响应无效", "AGENT_RUNTIME_INVALID");
-  return { version_id: value.version_id, document: validateAgentRuntime(value.document) };
+  // 滚动升级期间旧后端只有内置规范。绑定了已发布版本的操作不可降级。
+  if (promptVersion && !("inquiry_prompt" in value) &&
+      (promptVersion === "current" || promptVersion === BUILTIN_PROMPT))
+    return { version_id: value.version_id, document: validateAgentRuntime(value.document) };
+  return { version_id: value.version_id, document: validateAgentRuntime(value.document),
+    ...(promptVersion ? { inquiryPrompt: validateInquiryPrompt(
+      "inquiry_prompt" in value ? value.inquiry_prompt : undefined, promptVersion,
+    ) } : {}) };
 }
 
 /** 只有启动安全配置提供密钥；轮次正文从数据库取得，不写回环境或本机文件。 */

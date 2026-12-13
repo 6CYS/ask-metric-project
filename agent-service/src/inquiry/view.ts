@@ -136,6 +136,7 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
   codes.forEach((code, index) => {if (names[index]) organizations[code] = names[index];});
   const tables = new Map<string, EvidenceTable>(), missing = new Map<string, UnavailableMetric>();
   const calculations: Row[] = [];
+  const sourceValues: Record<string, string> = {};
   const unknownRawScale = new Set<string>(), directionOnly = new Set<string>();
   for (const atom of numericAtoms) {
     const {metric, unit, encoding} = metadata(atom), org = text(atom.org_code), ref = text(atom.ref);
@@ -195,7 +196,11 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
       group.row_count++; missing.set(id, group); continue;
     }
     const table = tables.get(key) ?? {...header, columns: ["ref", "org", "value"], rows: [], step_ids: []} as EvidenceTable;
-    table.rows.push([aliases.get(ref) ?? ref, org, text(atom.display)]);
+    const alias = aliases.get(ref) ?? ref;
+    table.rows.push([alias, org, text(atom.display)]);
+    // 表内为已换算的展示值。小批量事实同时提供原始十进制串，避免以舍入结果反推原值。
+    if (atom.type === "fact" && numericAtoms.length <= 12 && text(atom.display) !== text(atom.value))
+      sourceValues[alias] = text(atom.value);
     table.step_ids = [...new Set([...table.step_ids, ...strings(atom.step_ids)])]; tables.set(key, table);
     if (atom.type === "calculation") calculations.push({ref: aliases.get(ref) ?? ref,
       ...pick(atom, ["calculation", "formula", "method"]), input_refs: inputs(atom).map(input => aliases.get(input) ?? input)});
@@ -217,9 +222,10 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
         const ref = aliases.get(text(subject.ref)) ?? text(subject.ref);
         if (!rankingOrder.has(ref)) rankingOrder.set(ref, rankingOrder.size);
       }
+      // 每行保留排名对象，避免模型沿用首行名次。依据列表仍只展示该行对应的事实引用。
       return {ref: aliases.get(text(atom.ref)) ?? text(atom.ref),
         ...pick(atom, ["judgment_kind", "display", "rank", "position", "org_code", "date", "step_ids",
-          "higher_count", "lower_count", "equal_count"]),
+          "higher_count", "lower_count", "equal_count", "mean", "difference_from_mean"]),
         ...(subject ? {metric_code: subject.metric_code} : pick(atom, ["metric_code"])),
         input_refs: (subject ? [text(subject.ref)] : refs).map(ref => aliases.get(ref) ?? ref)};
     });
@@ -247,8 +253,25 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
   // 后续指标是目录入口而非已查询数值；仅发送本回执注册过的短引用描述。
   const followupMetrics = rows(evidence.candidate_map).filter(metric => followupCodes.has(text(metric.code))).map(compactInquiryMetric);
   const recovery = [...new Set([...missing.values()].map(metric => unavailableRecovery(metric.reason, metric.data_status)))];
+  // 两期观测缺基数时，余额的日期覆盖不能代替正式增量。仅提示本次比较期间对应的可查候选。
+  const periods = new Set(record(evidence.plan) ? rows(evidence.plan.steps)
+    .flatMap(step => step.method === "compare" ? strings(step.comparisons) : []) : []);
+  if (periods.size && evidence.result_completeness === "partial") {
+    const queried = new Set(numericAtoms.map(atom => text(atom.metric_code)));
+    const alternatives = followupMetrics.flatMap(metric => {
+      const hint = record(metric.analysis_hint) ? metric.analysis_hint : undefined;
+      return hint?.comparison_role === "difference" && periods.has(text(hint.comparison))
+        && queried.has(text(metric.source_metric_code)) && !queried.has(text(metric.code)) && text(metric.binding_ref)
+        ? [text(metric.binding_ref)] : [];
+    });
+    if (alternatives.length)
+      recovery.push(`两期观测未能完整比较。若需回答变动额，先用 observe 核验对应正式增量 ${alternatives.join("、")}。不能仅凭余额缺少基期记录断定没有增量；增量不能代替增幅。`);
+  }
   if ([...tables.values()].some(table => table.measurement_period === "unconfirmed"))
-    recovery.push("measurement_period=unconfirmed 表示只核实了报表日和指标值，是否为期间累计尚未确认。普通查值可直接回答；报表所属季度可按日期确定。回答期间发生额须有覆盖该期间的正式指标，或用起算口径一致的累计值减去该期间开始前的期末基数。缺少依据时说明所问期间的金额无法确定。");
+    recovery.push("measurement_period=unconfirmed 表示不能从报表日推断累计区间。普通查值可直接回答；报表所属季度可按日期确定。即使报表日在季度首月，全年累计也不能直接当作季内发生额。回答期间发生额须有覆盖该期间的正式指标，或用起算口径一致的累计值减去该期间开始前的期末基数。缺少依据时说明所问期间的金额无法确定。");
+  else if (!periods.size && evidence.result_completeness === "complete" && [...tables.values()].some(table => table.basis === "当日数" && table.semantic_status === "catalog_only"
+      && table.frequency === null && !table.quantity_kind))
+    recovery.push("报表日和累计区间须分别核实。核对目录描述是否明确起算日，缺少区间定义时仅报告时点值。年内累计不能直接当作季内或单月发生额，须有对应区间的正式指标或同口径期初前基数。");
   if (evidence.common_date_status === "missing" || evidence.common_date_status === "unverified")
     recovery.push("当前没有已核实的整组共同日。各自最新取值仅供参考，须使用各自实际统计日。");
   if (evidence.organization_alignment === "per_metric" && !atoms.some(atom => atom.judgment_kind === "organization_comparison" && !inputs(atom).some(ref => unavailable.has(ref))))
@@ -262,13 +285,34 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
       });
       recovery.push("本次查询已核实所查范围没有共同统计日。用 analysis_answer 引用对应 gap_ref 说明无法给出同日数值；其他独立问题仍可继续查。");
     } else {
+      // 缺数也是可引用的事实。仅将完整回执中的原子与已核实的缺口一一对应，整批编号不能用作数值引用。
+      if (evidence.date_selection !== "latest_common" && queryExecution.data_status === "no_values" &&
+          !evidence.has_fact_conflicts && !rows(evidence.inquiry_issues).length) {
+        const reasons = new Set(strings(evidence.gaps));
+        const gaps = atoms.flatMap(atom => {
+          const ref = aliases.get(text(atom.ref));
+          const display = text(atom.display);
+          return ref && atom.type === "gap" && display && reasons.has(display)
+            ? [{gap_ref: ref, display}] : [];
+        });
+        if (gaps.length) {
+          queryExecution.gaps = executionTables(gaps);
+          recovery.push("说明缺数时直接在 analysis_answer 中引用 gap_ref。evidence_ref 仅标识整批查询，不能放入正文占位符。");
+        }
+      }
       recovery.push("查询已执行，本次已查范围没有数值；据实说明机构、指标和期间的缺口，不把缺数当服务失败重试，不更换用户指定的期间。其他尚未查询的必要部分仍可继续取数。");
     }
   }
   const availability = record(evidence.data_availability) ? evidence.data_availability : undefined;
   const missingScopes = rows(availability?.queries).flatMap(query=>rows(query.missing));
   // 原始缺数范围仍在回执；模型仅接收有界摘要，避免缺数名单挤占上下文。
-  return {...scope, ...(availability ? {data_availability:{status:availability.status,
+  const money = [...tables.values()].find(table => table.unit === "元" && table.value_policy !== "source_raw_v1"
+    && table.rows[0]?.[0] && sourceValues[table.rows[0][0]])?.rows[0]?.[0];
+  if (money)
+    recovery.push(`金额展示按题意选单位。例如要求亿元时用 {{${money}|format=money|unit=亿元}}，普通引用默认万元。明确要求两位小数也使用 money，单位可选元、万元、亿元。`);
+  if (Object.keys(sourceValues).length)
+    recovery.push("source_values 是未换算的原值。回答原值请用 {{引用|format=raw}}，普通引用只显示换算值，不得代替原值或反推存储编码。");
+  return {...(Object.keys(sourceValues).length ? {source_values: sourceValues} : {}),...scope, ...(availability ? {data_availability:{status:availability.status,
       missing_scope:missingScopes.slice(0,12),missing_scope_truncated:missingScopes.length>12 || rows(availability.queries).some(q=>q.missing_scope_truncated===true)}} : {}),
     result_completeness:evidence.result_completeness ?? (evidence.complete === true ? "complete" : evidence.complete === false ? "partial" : "unknown"),
     query_execution: queryExecution, ...(boundary ? {finding_boundary: boundary} : {}),

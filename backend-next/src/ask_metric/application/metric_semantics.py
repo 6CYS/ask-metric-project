@@ -29,6 +29,9 @@ CONFIG_DIR = runtime_config_dir()
 METHOD_VERSION = "general-analysis-v1"
 DISCOVERY_RELATION_LIMIT = 8
 DISCOVERY_RELATED_METRIC_LIMIT = 24
+GROWTH_RATE_PERIODS = {
+    "较同期增幅": "yoy", "较上月增幅": "mom", "较年初增幅": "ytd", "较上季增幅": "qoq",
+}
 
 
 class MetricExtension(BaseModel):
@@ -372,6 +375,44 @@ class MetricSemantics:
                     "base_metric_code": base_code, "comparison_period": period,
                 })
         return hints
+
+    def bind_growth_rates(self, codes: list[str]) -> list[dict]:
+        """原问候选只关联同源且唯一的正式增幅，不能混入归因使用的差额。"""
+        bases = {}
+        for code in codes:
+            item = self.items.get(code)
+            if not item or item.value_basis != "当日数":
+                continue
+            if not (item.source_metric_code or "").strip() or not (item.base_name or "").strip():
+                continue
+            key = (item.source_metric_code, item.base_name)
+            if self.source_bases.get(key) == [code]:
+                bases[key] = code
+        if not bases:
+            return []
+        groups = defaultdict(list)
+        for item in self.items.values():
+            if item.value_basis not in GROWTH_RATE_PERIODS:
+                continue
+            base = bases.get((item.source_metric_code, item.base_name))
+            if base:
+                groups[base, item.value_basis].append(item)
+
+        rates = []
+        for (base, basis), items in groups.items():
+            if len(items) != 1 or items[0].unit not in {None, "", "%", "％"}:
+                continue
+            descriptor = self.descriptor(items[0].code)
+            hint = descriptor.get("analysis_hint") or {}
+            period = GROWTH_RATE_PERIODS[basis]
+            if (hint.get("comparison_role", "rate") != "rate"
+                    or hint.get("comparison", period) != period):
+                continue
+            rates.append({
+                **descriptor, "binding_ref": self.binding(descriptor, descriptor["code"]),
+                "base_metric_code": base,
+            })
+        return rates
 
     def binding(self, descriptor: dict, keyword: str) -> str:
         # 短引用降低模型抄写长JSON签名时的差错；128位MAC仍绑定用户、指标和版本。

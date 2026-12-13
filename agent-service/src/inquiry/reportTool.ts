@@ -55,7 +55,7 @@ const parameters = Type.Object(
         minLength: 1,
         maxLength: 24000,
         description:
-          "自然回答原问题。数值使用回执引用{{e1.v1}}，单位和换算由服务端根据正式指标定义确定，无需填写格式或量词。用户要求原值、原单位或需引用受限指标的原始记录时，使用{{e1.v1|format=raw}}。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。只问升降时用正式比较事实{{e1.v1|direction}}；问幅度时用{{e1.v1|change}}生成方向和幅度，或用{{e1.v1|signed}}展示有符号值。{{e1.v1|cite}}关联与回执展示一致的数值。排名计数用{{e1.j1|higher_count}}、{{e1.j1|lower_count}}、{{e1.j1|equal_count}}（相同值家数含该机构）；直接引用已核验筛选结论{{e1.j1}}。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
+          "自然回答原问题。数值使用回执引用。未指定单位时用{{e1.v1}}，服务端按正式定义展示。明确指定金额展示单位或保留两位小数时用{{e1.v1|format=money|unit=亿元}}，unit按题意用元、万元或亿元，未指定时选万元。要求未经换算的精确原值才用{{e1.v1|format=raw}}。同一数值只报一次。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。只问升降时用正式比较事实{{e1.v1|direction}}；问幅度时用{{e1.v1|change}}生成方向和幅度，或用{{e1.v1|signed}}展示有符号值。{{e1.v1|cite}}关联与回执展示一致的数值。按每行事实的 input_refs 找到对应的排名引用，例如{{e1.j1|format=ranking}}（已含第和名）。仅在问及均值且金额排名回执有mean时，用{{e1.j1|mean}}引用同日有数机构均值（含本机构），用{{e1.j1|difference_from_mean}}表示“本机构减均值”的有符号差额，避免重复写高低方向，不能用单家差额代替。排名计数用{{e1.j1|higher_count}}、{{e1.j1|lower_count}}、{{e1.j1|equal_count}}（相同值家数含该机构）；直接引用已核验筛选结论{{e1.j1}}。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
       }),
     ),
     chart: Type.Optional(reportChartSchema),
@@ -461,10 +461,7 @@ async function prepareInquiryReport(
     metric_code: string;
     date: string;
   }> = [];
-  const legacyFormats = new Map<string, string>();
-  const fallbackTokens = new Set<string>();
-  let hasDirection = false;
-  let hasCitation = false;
+  const requestedFormats = new Map<string, NonNullable<ReturnType<typeof parseNarrativeReference>["format"]>>();
   let usesAnalysisModifier = false;
   const summary = narrative.summary.replace(/\{\{([^{}]+)\}\}/gu, (_full, value: string) => {
     const { ref, citation, binding, format, comparison } = parseNarrativeReference(value);
@@ -472,18 +469,15 @@ async function prepareInquiryReport(
     if (comparison && comparison !== "signed" && comparison !== "change") usesAnalysisModifier = true;
     const canonicalRef = rawRef(ref);
     if (binding) factBindings.push({ ...binding, ref: canonicalRef });
-    if (format) legacyFormats.set(canonicalRef, format.kind);
+    if (format) {
+      const previous = requestedFormats.get(canonicalRef);
+      if (previous && (previous.unit || format.unit) && (previous.kind !== format.kind || previous.unit !== format.unit))
+        throw new NarrativeReferenceError("同一数值只指定一种展示单位，保留用户要求的单位后再提交。");
+      requestedFormats.set(canonicalRef, format);
+    }
     const modifier = citation ? "cite" : comparison;
     const token = `{{${canonicalRef}${modifier ? "|" + modifier : ""}}}`;
-    if (fallback) {
-      const atom = known.get(canonicalRef);
-      if (!atom) return "〔引用不可核验〕";
-      fallbackTokens.add(token);
-      if (citation) hasCitation = true;
-      if (comparison === "direction" || (!modifier && "judgment_kind" in atom &&
-          (atom.judgment_kind === "comparison_direction" || atom.judgment_kind === "baseline_divergence")))
-        hasDirection = true;
-    }
+    if (fallback && !known.has(canonicalRef)) return "〔引用不可核验〕";
     return token;
   });
   const directObservation = !usesAnalysisModifier
@@ -508,10 +502,12 @@ async function prepareInquiryReport(
       if (raw) rawFacts.set(atom.ref, metric);
     }
   }
-  // 目录事实的源单位与展示格式由服务端确定。只兼容旧回执的原值展示与已核验排名。
+  // 模型只选择展示单位。是否为已确认金额、换算和舍入均由服务端依来源核验。
   const formats = refs.flatMap(ref => {
     const metric = rawFacts.get(ref);
-    const requested = legacyFormats.get(ref);
+    const spec = requestedFormats.get(ref);
+    const requested = spec?.kind;
+    if (spec?.kind === "money" && spec.unit) return [{ref, kind: spec.kind, unit: spec.unit}];
     const atom = known.get(ref);
     if (requested === "raw" && atom?.type === "fact") return [{ref, kind: "raw"}];
     if (metric) {
@@ -628,10 +624,8 @@ async function prepareInquiryReport(
     focus_refs: reuseOnly ? focusRefs : fallbackFocus,
     ...(!preview && parentRefs.length ? {attribution_refs: parentRefs} : {}),
     ...(!preview && lineageRef ? {lineage_ref: lineageRef} : {}),
-    // 旧 cite 可紧随手写金额。保留邻接关系供后端复核，恢复正文只从签发事实重建。
-    summary: !fallback || preserveValidConclusions || hasCitation
-      ? summary
-      : hasDirection ? [...fallbackTokens].join("\n") : "",
+    // 保留正文与引用的邻接关系供后端复核，简短收尾在发送时统一清空草稿。
+    summary,
     fact_bindings: factBindings,
     explicit_comparison_values: true,
     ...(valueOnly ? {value_refs: refs} : {}),

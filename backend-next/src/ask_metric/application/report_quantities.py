@@ -23,6 +23,9 @@ def normalize_amount_literals(text: str) -> str:
             value = Decimal(number.replace(",", "").replace("，", ""))
         except InvalidOperation:
             return match[0]
+        # 小额示例和单位基数不能在整段换算后丢失精度。引用值已经按正式展示口径处理。
+        if unit == "元" and abs(value) < 10000:
+            return match[0]
         with localcontext() as context:
             context.prec = max(60, len(value.as_tuple().digits) + abs(value.adjusted()) + 20)
             amount = value * scales[unit]

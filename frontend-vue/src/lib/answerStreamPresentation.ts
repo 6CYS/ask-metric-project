@@ -1,5 +1,5 @@
 import type { AgentSnapshot, AgentStreamEvent } from "./agentApi"
-import { clearProvisionalAnswer, type ProvisionalAnswer } from "./provisionalAnswer"
+import { clearProvisionalAnswer, isEarlierPrefix, type ProvisionalAnswer } from "./provisionalAnswer"
 
 type AnswerDelta = Extract<AgentStreamEvent, { type: "answer_delta" }>
 
@@ -48,6 +48,7 @@ export function createProvisionalAnswerScheduler(
       const key = JSON.stringify([conversationId, messageId])
       const previous = pending.get(key)
       if (previous && event.call_seq < previous.event.call_seq) return
+      if (previous?.event.call_seq === event.call_seq && isEarlierPrefix(previous.event.text, event.text)) return
       // answer_delta 是累计全文；同帧只需要最新一次，不能拼接成重复正文。
       const merged =
         previous?.event.call_seq === event.call_seq &&
@@ -93,7 +94,7 @@ export function createChatScrollFollow(getContainer: () => ScrollContainer | nul
         frame = null
         if (!following) return
         const container = getContainer()
-        if (container) {
+        if (container && container.scrollHeight - container.clientHeight - container.scrollTop > 1) {
           container.scrollTop = container.scrollHeight
           lastScrollTop = container.scrollTop
         }
@@ -105,7 +106,8 @@ export function createChatScrollFollow(getContainer: () => ScrollContainer | nul
       // 向上阅读立即停止跟随，即使只上翻少量像素；回到底部后恢复。
       // 撤回正文会缩短页面并自动压低 scrollTop，仍在底部时不能误判为上翻。
       const remaining = container.scrollHeight - container.clientHeight - container.scrollTop
-      following = remaining <= 1 || (container.scrollTop >= lastScrollTop && remaining <= 48)
+      // 程序滚底的事件可能在下一批内容到达后才回调，相同位置不代表用户上翻。
+      following = remaining <= 1 || (following && container.scrollTop === lastScrollTop)
       lastScrollTop = container.scrollTop
       if (!following) cancelFrame()
     },

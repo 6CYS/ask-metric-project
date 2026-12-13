@@ -1,4 +1,22 @@
-import type { BusinessKnowledgePayload, QueryPlanDatePolicy, QueryPlanPolicy } from "@/types/api"
+import type {
+  BusinessKnowledgeItem,
+  BusinessKnowledgePayload,
+  QueryPlanDatePolicy,
+  QueryPlanPolicy,
+} from "@/types/api"
+
+export type KnowledgeDraft = {
+  revision: string
+  version_number: number
+  item: BusinessKnowledgeItem
+}
+
+export type KnowledgeHistory = {
+  available: boolean
+  revision: string
+  skipped: number
+  items: Array<Omit<KnowledgeDraft, "revision"> & { created_ms: number }>
+}
 
 export type BusinessKnowledgeForm = Omit<BusinessKnowledgePayload, "revision" | "metric_codes"> & {
   metric_codes: string[]
@@ -70,6 +88,7 @@ export function knowledgePayload(
       ? { batch_query_enabled: form.batch_query_enabled }
       : {}),
     metric_codes: codes,
-    ...(policy ? { query_policy: policy } : {}),
+    // 旧方案无规则时显式清空；省略该字段会保留当前版本的规则。
+    ...(isPlan && form.query_policy !== undefined ? { query_policy: policy } : {}),
   }
 }

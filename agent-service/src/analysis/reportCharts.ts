@@ -41,6 +41,8 @@ export interface BusinessGroupedChart {
 export type BusinessReportChart = BusinessPieChart | BusinessSeriesChart | BusinessGroupedChart;
 
 function hasChartValue(format: Row): format is Row & {value: string; display: string; unit: string} {
+  // 正文原值可能是源比值，即使目录单位仍为 %。整图沿用已按编码归一的点值和标签。
+  if (format.kind === "raw" && (format.unit === "%" || format.unit === "％")) return false;
   return typeof format.value === "string" && numeric.test(format.value) && Number.isFinite(Number(format.value))
     && typeof format.display === "string" && !!format.display && typeof format.unit === "string" && !!format.unit;
 }
@@ -107,7 +109,8 @@ function point(source: Row, atom: Row): Point | undefined {
   const name = baseLabel && comparisonLabel ? `${baseLabel}${comparisonLabel}${parts[2] === "rate" ? "增幅" : "增减额"}`
     : text(atom.metric_name) || text(atom.label) || text(descriptor.name);
   const metric = text(atom.metric_code) || (overview ? parts[0] ?? "" : "");
-  const unit = text(atom.unit), raw = text(atom.value), date = text(atom.date), display = text(atom.display);
+  const unit = atom.unit === "％" ? "%" : text(atom.unit);
+  const raw = text(atom.value), date = text(atom.date), display = text(atom.display);
   const period = overview ? parts.slice(1).join(".") : JSON.stringify([
     atom.comparison ?? hint.comparison ?? descriptor.value_basis ?? "current",
     atom.comparison_role ?? hint.comparison_role ?? atom.name ?? "value",

@@ -14,11 +14,13 @@ def metric(code, basis, **overrides):
     })
 
 
-def bind(items, metric_codes, **options):
+def bind(items, metric_codes, *, include_growth_rates=False, **options):
     semantics = MetricSemantics(items, secret="test-secret", actor_id="user", topics={})
     service = SimpleNamespace(semantics=lambda actor: semantics)
     request = CatalogBindingRequest(metric_codes=metric_codes, **options)
-    return semantics, bind_catalog_metrics(request, object(), service)
+    return semantics, bind_catalog_metrics(
+        request, object(), service, include_growth_rates=include_growth_rates,
+    )
 
 
 def test_comparison_hints_require_opt_in_and_sign_full_catalog_descriptors():
@@ -96,3 +98,46 @@ def test_source_raw_ambiguous_base_or_period_is_not_a_comparison_binding():
         semantics, result = bind([base, diff, duplicate], ["base"], include_comparisons=True)
         assert not result["comparison_items"]
         assert not semantics.comparison_candidates(result["items"])
+
+
+def test_question_growth_rates_keep_separate_signed_units_and_preserve_raw_values():
+    items = [
+        metric("base", "当日数"), metric("change", "较同期"),
+        metric("annual", "较同期增幅", unit="%"),
+        metric("quarter", "较上季增幅", unit=None),
+        metric("month", "较上月增幅", unit="％"),
+        metric("year-start", "较年初增幅", unit=None, value_policy="source_raw_v1"),
+    ]
+    _, previous = bind(items, ["base"], include_comparisons=True)
+    semantics, result = bind(
+        items, ["base"], include_comparisons=True, include_growth_rates=True,
+    )
+    rates = {item["code"]: item for item in result.pop("growth_rate_items")}
+    assert result == previous
+    assert [row["code"] for row in result["comparison_items"]] == ["change"]
+    assert set(rates) == {"annual", "quarter", "month", "year-start"}
+    for code, rate in rates.items():
+        assert rate["base_metric_code"] == "base"
+        assert semantics.resolve(rate["binding_ref"])["code"] == code
+        assert rate["value_encoding"] is None
+    assert rates["quarter"]["unit"] is None
+    assert rates["annual"]["unit"] == "%"
+    assert rates["year-start"]["value_policy"] == "source_raw_v1"
+    assert semantics.comparison_candidates(result["items"]) == result["comparison_items"]
+
+
+def test_growth_rates_exclude_ambiguous_or_mismatched_catalog_records():
+    base = metric("base", "当日数")
+    rate = metric("quarter", "较上季增幅", unit="%")
+    items = [
+        base, rate, metric("other-annual", "较同期增幅", source_metric_code="other", unit="%"),
+        metric("other-month", "较上月增幅", base_name="其他费用", unit="%"),
+        metric("wrong-unit", "较年初增幅"), metric("rank", "较同期增幅排名", unit="名"),
+    ]
+    _, result = bind(items, ["base"], include_growth_rates=True)
+    assert [item["code"] for item in result["growth_rate_items"]] == ["quarter"]
+    for duplicate in [metric("another", "当日数"), metric("extra", "较上季增幅", unit=None)]:
+        _, ambiguous = bind([*items, duplicate], ["base"], include_growth_rates=True)
+        assert not ambiguous["growth_rate_items"]
+    _, standalone = bind(items, ["quarter", "missing"], include_growth_rates=True)
+    assert not standalone["growth_rate_items"]

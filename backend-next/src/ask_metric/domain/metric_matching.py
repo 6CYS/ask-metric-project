@@ -6,6 +6,8 @@ import re
 import unicodedata
 
 _STRIPPED = r"[\s,，。！？?：:；;、（）()【】\[\]「」『』“”\"'`]"
+# 仅在中文指标名中把口径分隔符视为标点，机构和编码仍走原有匹配规则。
+_METRIC_SEPARATOR = re.compile(r"(?<=[\u3400-\u9fff])[_＿](?=[\u3400-\u9fff])")
 
 
 def normalize_semantic_text(text: str) -> str:
@@ -24,3 +26,12 @@ def _normalize_with_index(text: str) -> tuple[str, list[int]]:
             normalized_chars.append(normalized_character)
             index_map.append(index)
     return "".join(normalized_chars), index_map
+
+
+def normalize_metric_name(text: str) -> str:
+    return normalize_semantic_text(_METRIC_SEPARATOR.sub(" ", text))
+
+
+def normalize_metric_question(text: str) -> tuple[str, list[int]]:
+    # 用等长空格保留原问中的位置，供口径冲突校验和候选回显使用。
+    return _normalize_with_index(_METRIC_SEPARATOR.sub(" ", text))

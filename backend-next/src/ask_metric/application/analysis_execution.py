@@ -57,7 +57,12 @@ from ask_metric.domain.metric_value_semantics import (
 )
 from ask_metric.domain.organization_scope import OrganizationScopeSpec
 from ask_metric.domain.query_execution import MAX_ORG_CODES, MAX_TARGET_DATES
-from ask_metric.domain.value_presentation import display_number, source_difference_value
+from ask_metric.domain.value_formatting import format_value
+from ask_metric.domain.value_presentation import (
+    MONEY_UNIT_SCALES,
+    display_number,
+    source_difference_value,
+)
 from ask_metric.infrastructure.db.models import ChatConversation, ChatMessage
 
 
@@ -1235,12 +1240,7 @@ class GeneralAnalysisService:
                     reverse = step.position == "top"
                     if is_ordinal_metric(metric):
                         reverse = not reverse
-                    # 同值始终按机构编码升序；不随榜单方向反转，保证重复查询稳定。
-                    ranked = sorted(
-                        sorted(rows, key=lambda fact: fact["org_code"]),
-                        key=lambda fact: Decimal(fact["value"]),
-                        reverse=reverse,
-                    )[: step.top_n]
+                    ranked = _ranked_facts(rows, reverse)[: step.top_n]
                     for index, fact in enumerate(ranked, 1):
                         result["observations"].append(
                             {
@@ -1926,24 +1926,85 @@ def _with_calculated_percent_encoding(evidence, state):
     ]}
 
 
+def _ranked_facts(rows, reverse):
+    # 同值始终按机构编码升序，不随榜单方向反转。
+    return sorted(
+        sorted(rows, key=lambda fact: fact["org_code"]),
+        key=lambda fact: Decimal(fact["value"]),
+        reverse=reverse,
+    )
+
+
+def _ranking_amounts(evidence, row, group, values) -> dict[str, tuple[int, dict]]:
+    """按本次实际参评的全部机构求均值，榜单截取的名额不改变分母。"""
+    step_id = row.get("step_id")
+    steps = evidence.get("plan", {}).get("steps", [])
+    metrics = evidence.get("metric_descriptors", [])
+    step: dict = next((s for s in steps if s["id"] == step_id), {})
+    metric: dict = next((m for m in metrics if m["code"] == row["metric"]), {})
+    unit = metric.get("unit")
+    if (
+        step.get("method") != "ranking"
+        or step.get("position") not in {"top", "bottom"}
+        or step["position"] != row.get("position")
+        or type(step.get("top_n")) is not int or step["top_n"] < 1
+        or metric.get("binding_ref") not in step.get("metric_refs", [])
+        or unit not in MONEY_UNIT_SCALES
+        or metric.get("value_policy") == "source_raw_v1"
+        or any(f.get("unit") != unit or f.get("value_policy") == "source_raw_v1" for f in group)
+    ):
+        return {}
+    # 比较集合和排名步骤的全部有效事实须一一对应；缺数机构不按零计入。
+    participants = {
+        fact["ref"] for fact in evidence["evidence_items"]
+        if fact["type"] == "fact" and step_id in fact.get("step_ids", [])
+        and fact.get("metric_code") == row["metric"] and fact.get("date") == row["date"]
+        and fact.get("value") is not None
+    }
+    if participants != {f["ref"] for f in group}:
+        return {}
+
+    def display(value):
+        shown = format_value({"type": "calculation", "unit": unit, "value": value}, {}, None)
+        return shown["display"] if shown else None
+
+    with localcontext() as context:
+        context.prec = 60
+        mean = sum(values, Decimal(0)) / len(values)
+        mean_display = display(mean)
+        ranked = _ranked_facts(group, step["position"] == "top")[:step["top_n"]]
+        return {
+            fact["fact_id"]: (rank, {
+                "mean": mean_display,
+                "difference_from_mean": display(Decimal(fact["value"]) - mean),
+            })
+            for rank, fact in enumerate(ranked, 1)
+        }
+
+
 def _with_ranking_counts(evidence):
-    """用已签发排名的原始比较集合计算严格大小与同值家数，兼容历史回执。"""
+    """用已鉴权的完整比较集合计算严格大小、同值家数和金额均值，兼容历史回执。"""
     rankings = [o for o in evidence.get("observations", []) if o["type"] == "ranking"
-                and o.get("metric") and o.get("comparison_fact_refs") and o.get("fact_refs")
-                and "higher_count" not in o]
-    if not rankings:
+                and o.get("metric") and o.get("comparison_fact_refs") and o.get("fact_refs")]
+    if not rankings and not any(
+        "mean" in item or "difference_from_mean" in item
+        for item in evidence.get("evidence_items", [])
+    ):
         return evidence
     atoms = {a["ref"]: a for a in evidence["evidence_items"]}
     facts = {a["fact_id"]: a for a in atoms.values() if a.get("fact_id") and a["type"] == "fact"}
     distributions: dict[
-        tuple[str, str, tuple[str, ...]], tuple[list[Decimal], set[str]] | None
+        tuple[str, str, str, tuple[str, ...]],
+        tuple[list[Decimal], set[str], dict[str, tuple[int, dict]]] | None,
     ] = {}
     counts = {}
     for row in rankings:
-        key = (row["metric"], row["date"], tuple(row["comparison_fact_refs"]))
+        key = (
+            row.get("step_id", ""), row["metric"], row["date"], tuple(row["comparison_fact_refs"])
+        )
         atom = atoms.get(row["ref"], {})
         if key not in distributions:
-            metric, day, ids = key
+            _, metric, day, ids = key
             group = [facts[i] for i in ids if i in facts]
             # 旧记录只有在该日指标的查询完整且原值能逐行还原时才补签比较。
             tasks = []
@@ -1960,18 +2021,20 @@ def _with_ranking_counts(evidence):
                     and all(t.get("status") == "succeeded" and t.get("truncated") is False
                             for t in tasks)
                     and len(group) == len(ids) == len({f["org_code"] for f in group})
+                    and all(f["org_code"] in target for f in group)
                     and all(f["metric_code"] == metric and f["date"] == day for f in group)):
                 try:
                     values = [Decimal(f["value"]) for f in group]
                 except (InvalidOperation, ValueError, TypeError):
                     values = []
                 if values and all(v.is_finite() for v in values):
-                    distributions[key] = sorted(values), {f["ref"] for f in group}
+                    amounts = _ranking_amounts(evidence, row, group, values)
+                    distributions[key] = sorted(values), {f["ref"] for f in group}, amounts
             distributions.setdefault(key, None)
         distribution = distributions[key]
         if not distribution or len(row["fact_refs"]) != 1:
             continue
-        values, refs = distribution
+        values, refs, amounts = distribution
         fact = facts.get(row["fact_refs"][0], {})
         if (atom.get("judgment_kind") != "ranking" or set(atom.get("input_refs", [])) != refs
                 or fact.get("ref") not in refs or fact["org_code"] != row["org_code"]):
@@ -1980,11 +2043,23 @@ def _with_ranking_counts(evidence):
         lo, hi = bisect_left(values, value), bisect_right(values, value)
         counts[row["ref"]] = {"higher_count": len(values) - hi, "lower_count": lo,
                               "equal_count": hi - lo}
-    if not counts:
-        return evidence
+        amount = amounts.get(fact["fact_id"])
+        if (amount and amount[0] == atom.get("rank") == row.get("rank")
+                and atom.get("org_code") == row["org_code"] and atom.get("date") == row["date"]
+                and atom.get("position") == row.get("position")):
+            counts[row["ref"]].update(amount[1])
+
+    def refreshed(item):
+        if item.get("type") != "ranking" and item.get("judgment_kind") != "ranking":
+            return item
+        # 历史展示串不能代替重验，组内任一依据缺失时撤下旧均值。
+        row = item.copy()
+        row.pop("mean", None)
+        row.pop("difference_from_mean", None)
+        return {**row, **counts.get(item["ref"], {})}
+
     return {**evidence, **{
-        field: [{**item, **counts[item["ref"]]} if item["ref"] in counts else item
-                for item in evidence[field]]
+        field: [refreshed(item) for item in evidence[field]]
         for field in ("observations", "evidence_items")
     }}
 

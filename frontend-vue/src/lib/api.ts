@@ -1,3 +1,4 @@
+import type { KnowledgeHistory } from "@/lib/businessKnowledge"
 import { clearCatalogCaches, metricCatalogCache, organizationCatalogCache } from "@/lib/catalogCache"
 import { agentApiBase, backendApiBase as backendNextBase } from "@/lib/apiBase"
 import type {
@@ -24,6 +25,8 @@ import type {
   KnowledgeWorkbookKind,
   KnowledgeWorkbookPreview,
   BusinessSkillItem,
+  InquiryPromptDocument,
+  InquiryPromptHistory,
   ConfigurationSetupStatus,
   AgentRuntimeSnapshot,
   AgentRuntimeDocument,
@@ -256,6 +259,34 @@ export function getSmartConfig() {
   return request<SmartConfigResponse>(apiUrl(backendNextBase, "/api/v1/model-config"))
 }
 
+const inquiryPromptPath = "/api/v1/runtime-config/inquiry-prompt"
+
+export function getInquiryPrompt(signal?: AbortSignal) {
+  return request<InquiryPromptHistory>(apiUrl(backendNextBase, inquiryPromptPath), {
+    cache: "no-store",
+    ...(signal ? { signal } : {}),
+  })
+}
+
+export function publishInquiryPrompt(
+  revision: string,
+  change: { document: InquiryPromptDocument } | { rollback_version_id: string },
+  adminToken: string,
+) {
+  return request<InquiryPromptHistory>(apiUrl(backendNextBase, inquiryPromptPath), {
+    method: "PUT",
+    headers: configAdminHeaders(adminToken),
+    body: JSON.stringify({ revision, ...change }),
+  })
+}
+
+export function listInquiryTools(signal: AbortSignal) {
+  return request<{ items: { name: string; label: string }[] }>(`${agentApiBase}/skills/tools`, {
+    cache: "no-store",
+    signal,
+  })
+}
+
 export function listBusinessSkills(signal?: AbortSignal) {
   return request<{ items: BusinessSkillItem[] }>(`${agentApiBase}/skills`, { cache: "no-store", ...(signal ? { signal } : {}) })
 }
@@ -389,6 +420,13 @@ export function importKnowledgeWorkbook(kind: KnowledgeWorkbookKind, file: File,
 export function listBusinessKnowledge(metricCode?: string) {
   const suffix = metricCode ? `?metric_code=${encodeURIComponent(metricCode)}` : ""
   return request<BusinessKnowledgeList>(apiUrl(backendNextBase, businessKnowledgePath + suffix), { cache: "no-store" })
+}
+
+export function listBusinessKnowledgeVersions(id: string, signal: AbortSignal) {
+  return request<KnowledgeHistory>(
+    apiUrl(backendNextBase, `${businessKnowledgePath}/${encodeURIComponent(id)}/versions`),
+    { signal, cache: "no-store" },
+  )
 }
 
 export function createBusinessKnowledge(payload: BusinessKnowledgePayload) {

@@ -817,3 +817,16 @@ describe("图文原子预览事件", () => {
     projector.close();
   });
 });
+
+it("临时失败时使用在途期间已收到的最新完整前缀，连续两次失败即停止", async () => {
+  const send = vi.fn();
+  const render = vi.fn<(body: string) => Promise<never>>().mockRejectedValue(new Error("offline"));
+  const projector = new AnswerStreamProjector(send, render);
+  projector.onWatchEvent(draft("第一句。第二"), mode);
+  projector.onWatchEvent(draft("第一句。第二句。第三"), mode);
+  await tick();
+  projector.onWatchEvent(draft("第一句。第二句。第三句。第四"), mode);
+  await tick();
+  expect(render.mock.calls.map(call => call[0])).toEqual(["第一句。", "第一句。第二句。"]);
+  expect(send).not.toHaveBeenCalled();
+});

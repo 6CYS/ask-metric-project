@@ -7,6 +7,43 @@ from ask_metric.application.verified_findings import attach_analysis_findings
 from ask_metric.core.errors import ApplicationError
 
 
+@pytest.mark.parametrize("preview", [False, True])
+@pytest.mark.parametrize("unit,expected", [
+    ("亿元", "1,234.50亿元"), ("元", "123,450,000,000.01元"), ("万元", "12,345,000.00万元"),
+])
+def test_explicit_money_display_survives_prose_normalization(preview, unit, expected):
+    source = evidence()
+    source["execution_mode"] = "inquiry"
+    source["metric_descriptors"][0].update(unit="元")
+    source["evidence_items"][0].update(unit="元", value="123450000000.005", display="1,234.5亿元")
+    result = report(
+        "余额为**{{total}}**" + unit + "，单位换算示例为1亿元。",
+        source=source, preview=preview, explicit_comparison_values=True,
+        value_formats=[{"ref": "total", "kind": "money", "unit": unit}],
+    )
+    text = result["preview_text"] if preview else result["report"]["summary"]
+    assert text == f"余额为**{expected}**，单位换算示例为10,000万元。"
+    assert result["value_presentations"]["total"]["display"] == expected
+
+
+def test_explicit_money_display_owns_duplicate_literal_and_change_unit():
+    source = evidence("-123450000000")
+    source["execution_mode"] = "inquiry"
+    for item in source["metric_descriptors"][:2]:
+        item.update(unit="元")
+    source["evidence_items"][0].update(value="123450000000", display="1,234.5亿元")
+    options = dict(
+        source=source, explicit_comparison_values=True,
+        value_formats=[
+            {"ref": ref, "kind": "money", "unit": "亿元"} for ref in ("total", "total_mom")
+        ],
+    )
+    result = report("余额1,234.5亿元（{{total}}），较上月{{total_mom|change}}。", **options)
+    assert result["report"]["summary"] == "余额1,234.50亿元，较上月减少1,234.50亿元。"
+    with pytest.raises(ApplicationError, match="冲突"):
+        report("余额{{total}}万元。", **options)
+
+
 @pytest.mark.parametrize(
     ("body", "expected"),
     [
@@ -21,6 +58,32 @@ def test_reference_and_equal_literal_are_one_value_before_expansion(body, expect
     result = report(body)
     assert result["report"]["summary"] == expected
     assert "total" in result["report"]["body_evidence"][0]["evidence_refs"]
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_calculated_percentage_change_cannot_be_rendered_as_a_multiple(preview):
+    source = evidence()
+    source["execution_mode"] = "inquiry"
+    source["evidence_items"].append({
+        "ref": "rate", "type": "calculation", "name": "change_rate",
+        "formula": "(current-base)/base", "unit": "%", "value_policy": "derived_v1",
+        "value_encoding": "ratio", "value": "2.52108", "display": "252.11%",
+    })
+    for template in ("{{rate}}倍（比较）", "**{{rate}}** 倍左右"):
+        with pytest.raises(ApplicationError, match="变化率") as error:
+            report(template, source=source, preview=preview)
+        assert error.value.code == "ANALYSIS_REPORT_FORMAT"
+    result = report("相对变化率为{{rate}}。", source=source, preview=preview)
+    text = result["preview_text"] if preview else result["report"]["summary"]
+    assert text == "相对变化率为252.11%。"
+
+
+def test_untyped_raw_value_does_not_acquire_a_percentage_encoding():
+    source = evidence()
+    source["execution_mode"] = "inquiry"
+    source["metric_descriptors"][0].update(value_policy="source_raw_v1", unit=None)
+    source["evidence_items"][0].update(value_policy="source_raw_v1", display="100")
+    assert report("原值{{total}}倍。", source=source)["report"]["summary"] == "原值100倍。"
 
 
 @pytest.mark.parametrize(
@@ -557,6 +620,43 @@ def test_chart_values_require_displayed_numbers_bound_to_their_facts():
     assert result["report"]["body_evidence"][0]["chart_refs"] == ["personal"]
 
 
+@pytest.mark.parametrize("status", ["missing", "unverified"])
+def test_common_date_preview_rebuilds_each_latest_value_once(status):
+    source = evidence()
+    source.update(execution_mode="inquiry", common_date_status=status)
+    source["actual_dates"].append("2026-07-31")
+    personal = next(atom for atom in source["evidence_items"] if atom["ref"] == "personal")
+    personal["date"] = "2026-07-31"
+    first = "各项存款{{total}}。"
+    complete = first + "\n\n个人存款{{personal}}。"
+    initial = report(first, source=source, preview=True)
+    preview = report(complete, source=source, preview=True)
+    assert initial.get("requires_full_summary") and preview.get("requires_full_summary")
+    assert initial["preview_text"] == preview["preview_text"]
+    assert preview["preview_text"] == report(complete, source=source)["report"]["summary"]
+    assert preview["preview_text"].count("截至2026-07-31") == 1
+    assert preview["preview_text"].count("截至2026-08-27") == 1
+    assert set(preview["body_evidence"][1]["evidence_refs"]) == {
+        "total", "total_mom", "personal", "corporate",
+    }
+
+
+def test_empty_result_preview_is_one_authorized_disclosure():
+    from test_inquiry_empty_delivery import empty_delivery
+
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    _, service, request, _ = empty_delivery()
+    request.fallback = False
+    request.preview = True
+    request.summary = "没有存款。"
+    result = compose_analysis_report(service, object(), request)
+    assert result.get("requires_full_summary")
+    assert request.summary not in result["preview_text"]
+    assert "未取得可用数值" in result["preview_text"]
+    service.tasks.get_task_result.assert_called_once()
+
+
 def test_diagnostic_with_verified_direction_and_no_value_refs_only_delivers_observations():
     source = evidence("-31")
     finding = source["verified_findings"]["items"][0]["ref"]
@@ -588,7 +688,9 @@ def test_projected_topic_document_keeps_only_supported_observations_and_a_neutra
     assert "无法确认具体原因" in result["summary"]
     assert result["body_evidence"][0]["evidence_refs"] == []
     assert result["body_evidence"][1]["evidence_refs"]
-    assert result["summary"].startswith(report(draft, preview=True, **options)["preview_text"])
+    preview = report(draft, preview=True, **options)
+    assert preview.get("requires_full_summary")
+    assert result["summary"].startswith(preview["preview_text"])
 
 
 def test_recovered_document_does_not_reissue_a_requested_report_title():

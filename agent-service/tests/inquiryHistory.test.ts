@@ -4,7 +4,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { BackendApiError, type BackendClient } from "../src/backendClient.js";
 import { selectAttributionConclusions } from "../src/inquiry/attributionQuery.js";
 import { getPriorComparisonConclusions } from "../src/inquiry/comparisonConclusions.js";
-import { prepareInquiryHistory } from "../src/inquiry/history.js";
+import { earlierInquiryQuestions, prepareInquiryHistory } from "../src/inquiry/history.js";
 import { catalogBindingState, restoreAnalysisDiscovery } from "../src/analysis/bindings.js";
 import { MemoryCommandBridge, testRequestContext } from "../src/tools/testUtils.js";
 
@@ -405,10 +405,54 @@ describe("inquiry 历史问答投影", () => {
       assistant([{ type: "text", text: `回答${index}` }]),
     ]).flat();
     const result = await prepareInquiryHistory(request(), [...messages, user("当前问题")]);
+    expect(result.hasEarlierTurns).toBe(true);
+    const recent = await prepareInquiryHistory(request(), [...messages.slice(-6), user("当前问题")]);
+    expect(recent.hasEarlierTurns).toBe(false);
     expect(
       result.messages.filter((item) => item.role === "user").map((item) => item.content),
     ).toEqual(["旧问题2", "旧问题3", "旧问题4", "当前问题"]);
   });
+  it("前三轮不附原问索引，第四个历史轮次只补最初原问，不引入旧来源或回答", async () => {
+    const recent = [user("换成丙行"), user("比较口径"), user("对齐日期"), user("机构还原")];
+    expect(earlierInquiryQuestions(recent)).toBeUndefined();
+    const messages = [...prior(), ...recent];
+    expect(earlierInquiryQuestions(messages)).toEqual({
+      prior_turns: 4,
+      omitted: 0,
+      questions: [{ turn: 1, preview: "我行活期存款情况", truncated: false }],
+    });
+    const result = await prepareInquiryHistory(request(false), messages);
+    expect(result.authorizedMessages).toEqual(recent);
+    expect(result.referenceContext).toEqual([]);
+  });
+
+  it("长历史保留首轮和最近移出窗口的轮次，按字符截断，不混入图片或点击记录", () => {
+    const first = {
+      role: "user" as const,
+      content: [
+        { type: "text" as const, text: "甲".repeat(239) + "📋尾部" },
+        { type: "image" as const, data: "private-image", mimeType: "image/png" },
+      ],
+      displayText: "点击记录",
+      timestamp: 0,
+    };
+    const messages = [
+      first,
+      ...Array.from({ length: 99 }, (_, i) => user(`条件${i + 2}`)),
+      user("当前"),
+    ];
+    const index = earlierInquiryQuestions(messages);
+    expect(index?.prior_turns).toBe(100);
+    expect(index?.omitted).toBe(89);
+    expect(index?.questions.map((item) => item.turn)).toEqual([1, 91, 92, 93, 94, 95, 96, 97]);
+    expect(index?.questions[0]).toEqual({
+      turn: 1,
+      preview: "甲".repeat(239) + "📋",
+      truncated: true,
+    });
+    expect(index?.questions.at(-1)?.preview).toBe("条件97");
+  });
+
   it("重新鉴权服务失败时不回退到未经核验的历史", async () => {
     const context = request();
     vi.spyOn(context.backend, "resolveBusinessField").mockRejectedValue(

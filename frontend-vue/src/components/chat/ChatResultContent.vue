@@ -2,7 +2,7 @@
 import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import { stripInternalDisplayHints } from "@/lib/replyPresentation"
 import { Bug, ChartColumn, Check, Copy, Download, LoaderCircle, Search, Table2 } from "@lucide/vue"
-import { computed, defineAsyncComponent, onBeforeUnmount, ref, useId, watch } from "vue"
+import { computed, defineAsyncComponent, ref, useId, watch } from "vue"
 
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
@@ -43,14 +43,13 @@ const props = withDefaults(defineProps<{
   question?: string
   clarificationResolved?: boolean
   showDebugButton?: boolean
-  streamAnswer?: boolean
   showDataDetails?: boolean
   reportExportEnabled?: boolean
-}>(), { pending: false, fallbackText: "", question: "", clarificationResolved: false, showDebugButton: false, streamAnswer: false, showDataDetails: true })
+}>(), { pending: false, fallbackText: "", question: "", clarificationResolved: false, showDebugButton: false, showDataDetails: true })
 // 预览和终态共用正文实例；附件只在正式交付后进入此处，不构造缺失的业务结果。
 const response = computed<Partial<ChatResponse>>(() => props.pending ? {} : props.response ?? {})
 const emptyVisualization: VisualizationDecision = { defaultView: "table", allowedViews: ["table"], points: [], reason: "" }
-const emit = defineEmits<{ debug: []; answerStreamComplete: [] }>()
+const emit = defineEmits<{ debug: [] }>()
 const visualization = computed(() => !props.pending && props.response
   ? resolveResultVisualization(props.response, props.question) : emptyVisualization)
 const selectedResultView = ref<ResultView | null>(null)
@@ -110,56 +109,18 @@ const answerSource = computed(() => props.response ? stripInternalDisplayHints(r
 // 服务端给出的结构化回答块；非空时渲染与复制都优先使用它
 const responseBlocks = computed(() => response.value.answer_blocks?.length ? response.value.answer_blocks : null)
 const displayAnswer = computed(() => responseBlocks.value ? flattenAssistantBlocks(responseBlocks.value) : answerSource.value)
-const renderedAnswer = ref("")
-const answerStreamComplete = ref(true)
-let answerFrame = 0
-
-function stopAnswerStream() {
-  if (answerFrame) window.cancelAnimationFrame(answerFrame)
-  answerFrame = 0
-}
-
-function renderAnswer(answer: string) {
-  stopAnswerStream()
-  if (!props.streamAnswer || response.value.clarification || answer.length < 2 || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-    renderedAnswer.value = answer
-    answerStreamComplete.value = true
-    return
-  }
-  renderedAnswer.value = ""
-  answerStreamComplete.value = false
-  const startedAt = performance.now()
-  const duration = Math.min(2400, Math.max(500, answer.length * 20))
-  const renderFrame = (now: number) => {
-    const progress = Math.min(1, (now - startedAt) / duration)
-    const length = Math.max(1, Math.ceil(answer.length * progress))
-    renderedAnswer.value = answer.slice(0, length)
-    if (progress < 1) {
-      answerFrame = window.requestAnimationFrame(renderFrame)
-      return
-    }
-    answerFrame = 0
-    answerStreamComplete.value = true
-    emit("answerStreamComplete")
-  }
-  answerFrame = window.requestAnimationFrame(renderFrame)
-}
-
-watch(answerSource, renderAnswer, { immediate: true })
-onBeforeUnmount(stopAnswerStream)
-
-// 流式结束后优先使用服务端结构化块；统一转成 markdown 交给同一渲染管线
-const answerMarkdown = computed(() => answerStreamComplete.value && responseBlocks.value
+// 实时预览直接使用服务端累计正文，终态只展示正式交付的结构化块或正文。
+const answerMarkdown = computed(() => responseBlocks.value
   ? blocksToMarkdown(responseBlocks.value)
-  : renderedAnswer.value.trim())
+  : answerSource.value.trim())
 const resultRows = computed(() => getResultDetailRows(response.value.result?.table?.rows ?? []))
 const resultRowCount = computed(() => resultRows.value.length)
 const hasResultRows = computed(() => resultRowCount.value > 0)
-const hasDataToolbar = computed(() => props.showDataDetails && answerStreamComplete.value
+const hasDataToolbar = computed(() => props.showDataDetails
   && Boolean(response.value.result?.table) && hasResultRows.value)
 // 版本化报告按语义区块展示；旧消息与普通查数仍沿用原来的正文路径。
-const analysisReport = computed(() => answerStreamComplete.value ? response.value.analysis_report : undefined)
-const canDownloadAnswer = computed(() => props.reportExportEnabled && !props.pending && answerStreamComplete.value
+const analysisReport = computed(() => response.value.analysis_report)
+const canDownloadAnswer = computed(() => props.reportExportEnabled && !props.pending
   && showAnswer.value && Boolean(displayAnswer.value.trim() || analysisReport.value || response.value.result || response.value.download))
 const reportContent = computed(() => props.pending && props.provisionalText
   ? layoutReportCharts({ summary: props.provisionalText, sections: [], charts: props.provisionalCharts })
@@ -185,7 +146,7 @@ const bodyClass = computed(() => analysisReport.value
     : props.response ? "group/answer relative space-y-1.5 break-words leading-7 pr-9" : "leading-6")
 // 自然报告的复制与明细入口共享一行，避免空正文容器撑开间距、悬浮按钮压到入口上。
 const copyInDataToolbar = computed(() => narrativeReport.value && showAnswer.value
-  && props.showDataDetails && answerStreamComplete.value && hasResultRows.value && Boolean(response.value.result?.table))
+  && props.showDataDetails && hasResultRows.value && Boolean(response.value.result?.table))
 const defaultReportLayout = ["summary", "data", "analysis"] as const
 type ReportBlock = typeof defaultReportLayout[number]
 function reportBlockStyle(block: ReportBlock) {
@@ -310,15 +271,15 @@ async function copyAnswer() {
       </template>
       <ChatMarkdown v-else :source="bodyMarkdown" :class="!pending && !props.response && 'leading-6'" />
       <InquiryLineageGraph v-if="analysisReport?.lineage" :key="response.message_id" :lineage="analysisReport.lineage" />
-      <span v-if="pending && provisionalText || !answerStreamComplete" class="inline-block h-4 w-0.5 animate-pulse rounded-full bg-[#52789C] align-middle" aria-hidden="true" />
-      <BaseTooltip v-if="!pending && props.response && !analysisReport && answerStreamComplete && answerMarkdown" :content="isAnswerCopied ? '已复制' : '复制回答'"><button type="button" class="absolute -top-1 right-0 flex size-7 items-center justify-center rounded-md text-muted-foreground opacity-40 transition-all hover:bg-muted hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30" :aria-label="isAnswerCopied ? '回答已复制' : '复制回答'" @click="copyAnswer"><Check v-if="isAnswerCopied" class="size-3.5 text-emerald-600" /><Copy v-else class="size-3.5" /></button></BaseTooltip>
+      <span v-if="pending && provisionalText" class="inline-block h-4 w-0.5 animate-pulse rounded-full bg-[#52789C] align-middle" aria-hidden="true" />
+      <BaseTooltip v-if="!pending && props.response && !analysisReport && answerMarkdown" :content="isAnswerCopied ? '已复制' : '复制回答'"><button type="button" class="absolute -top-1 right-0 flex size-7 items-center justify-center rounded-md text-muted-foreground opacity-40 transition-all hover:bg-muted hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30" :aria-label="isAnswerCopied ? '回答已复制' : '复制回答'" @click="copyAnswer"><Check v-if="isAnswerCopied" class="size-3.5 text-emerald-600" /><Copy v-else class="size-3.5" /></button></BaseTooltip>
     </section>
-    <div data-answer-pdf v-if="answerStreamComplete && response.metric_definition" class="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-border/70 pt-2 text-xs text-muted-foreground">
+    <div data-answer-pdf v-if="response.metric_definition" class="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-border/70 pt-2 text-xs text-muted-foreground">
       <span>指标依据：{{ response.metric_definition.metric_name }}</span>
       <span v-if="response.metric_definition.unit">· {{ response.metric_definition.unit }}</span>
     </div>
 
-    <div v-if="showDataDetails && answerStreamComplete && response.result?.table" :style="reportBlockStyle('data')" class="flex min-w-0 flex-col gap-2">
+    <div v-if="showDataDetails && response.result?.table" :style="reportBlockStyle('data')" class="flex min-w-0 flex-col gap-2">
       <h3 data-answer-pdf v-if="analysisReport && !narrativeReport && hasResultRows" class="font-semibold">{{ reportLabel('data', '关键数据') }}</h3>
       <div v-if="hasChartView" class="flex flex-wrap justify-end gap-1" role="group" aria-label="结果展示方式">
         <BaseButton size="sm" :variant="resultMode === 'table' ? 'secondary' : 'ghost'" class="h-7" @click="selectResultView('table')"><Table2 />表格</BaseButton>
@@ -360,7 +321,7 @@ async function copyAnswer() {
       </BaseDisclosure>
     </div>
 
-    <div v-else-if="answerStreamComplete && response.download" class="border-y border-border/70 py-3">
+    <div v-else-if="response.download" class="border-y border-border/70 py-3">
       <p data-answer-pdf class="font-medium">查询结果共 {{ response.download.row_count }} 条</p>
       <p data-answer-pdf class="mt-1 text-sm text-muted-foreground">数据量较大，完整明细请下载 Excel 查看。</p>
       <BaseButton class="mt-2" variant="ghost" size="sm" :disabled="isDownloading" @click="downloadResult"><LoaderCircle v-if="isDownloading" class="animate-spin" /><Download v-else />{{ isDownloading ? "正在生成..." : "下载 Excel" }}</BaseButton>
@@ -381,10 +342,10 @@ async function copyAnswer() {
           :report="chart" data-report-block="chart" />
         <!-- 必要限制由正文说明；来源、分析依据与完成状态保留在回执中，不额外渲染卡片。 -->
       </template>
-      <BaseTooltip v-if="answerStreamComplete && answerMarkdown && !copyInDataToolbar" :content="isAnswerCopied ? '已复制' : '复制回答'"><button type="button" class="absolute -top-1 right-0 flex size-7 items-center justify-center rounded-md text-muted-foreground opacity-40 transition-all hover:bg-muted hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30" :aria-label="isAnswerCopied ? '回答已复制' : '复制回答'" @click="copyAnswer"><Check v-if="isAnswerCopied" class="size-3.5 text-emerald-600" /><Copy v-else class="size-3.5" /></button></BaseTooltip>
+      <BaseTooltip v-if="answerMarkdown && !copyInDataToolbar" :content="isAnswerCopied ? '已复制' : '复制回答'"><button type="button" class="absolute -top-1 right-0 flex size-7 items-center justify-center rounded-md text-muted-foreground opacity-40 transition-all hover:bg-muted hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30" :aria-label="isAnswerCopied ? '回答已复制' : '复制回答'" @click="copyAnswer"><Check v-if="isAnswerCopied" class="size-3.5 text-emerald-600" /><Copy v-else class="size-3.5" /></button></BaseTooltip>
     </div>
     <p v-if="answerCopyError" class="text-xs text-[#78663E]">{{ answerCopyError }}</p>
-    <div v-if="!pending && answerStreamComplete && !hasDataToolbar && ($slots.actions || canDownloadAnswer)" class="order-last flex flex-wrap items-center gap-3 text-xs">
+    <div v-if="!pending && !hasDataToolbar && ($slots.actions || canDownloadAnswer)" class="order-last flex flex-wrap items-center gap-3 text-xs">
       <slot name="actions" />
       <ReportDownloadButton v-if="canDownloadAnswer" :title="analysisReport?.document_title || question" :scope="analysisReport?.scope" />
     </div>

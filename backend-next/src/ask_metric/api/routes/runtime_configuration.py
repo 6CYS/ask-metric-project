@@ -16,6 +16,12 @@ from ask_metric.application.configuration_setup import (
     initialize_management_configuration,
     missing_resources,
 )
+from ask_metric.application.inquiry_prompt import (
+    InquiryPromptChange,
+    change_prompt,
+    prompt_history,
+    runtime_prompt,
+)
 from ask_metric.application.requests import ActorContext
 from ask_metric.core.config import PROJECT_DIR
 from ask_metric.core.errors import ApplicationError
@@ -85,9 +91,46 @@ def initialize_configuration(
 
 @router.get("/agent-runtime")
 @router.get("/agent-runtime/{version_id}")
-def agent_runtime(request: Request, response: Response, version_id: str | None = None) -> dict:
+def agent_runtime(
+    request: Request,
+    response: Response,
+    version_id: str | None = None,
+    prompt_version: str | None = None,
+) -> dict:
     response.headers["Cache-Control"] = "no-store"
     _require_database(request)
+    result = _agent_model(request, version_id)
+    # 普通模型管理及旧版调用不请求提示词，避免改变其契约。
+    if prompt_version:
+        result["inquiry_prompt"] = runtime_prompt(shared_configuration(request), prompt_version)
+    return result
+
+
+@router.get("/inquiry-prompt")
+def inquiry_prompt(
+    request: Request,
+    response: Response,
+    actor: Annotated[ActorContext, Depends(require_actor)],
+) -> dict:
+    _require_config_read(actor)
+    _require_database(request)
+    response.headers["Cache-Control"] = "no-store"
+    return prompt_history(shared_configuration(request))
+
+
+@router.put("/inquiry-prompt")
+def update_inquiry_prompt(
+    body: InquiryPromptChange,
+    request: Request,
+    actor: Annotated[ActorContext, Depends(require_actor)],
+    admin_token: Annotated[str | None, Header(alias="X-Model-Admin-Token")] = None,
+) -> dict:
+    _require_config_write(request.app.state.settings, actor, admin_token)
+    _require_database(request)
+    return change_prompt(shared_configuration(request), body, actor.user_id or actor.subject)
+
+
+def _agent_model(request: Request, version_id: str | None) -> dict:
     settings = request.app.state.settings
     if settings.model_configuration_storage == "file":
         document, revision = read_agent_model_file(

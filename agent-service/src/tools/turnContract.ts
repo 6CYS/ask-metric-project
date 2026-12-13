@@ -68,7 +68,7 @@ const replyParameters = Type.Object({
   ], {description: "只有整轮没有业务请求时才用前四类。需要用户补充条件用clarification；已检索无适用资料用catalog_gap；已读正式资料的解释用business_explanation。仅要求原样导出上一条回答为PDF时用export_previous_pdf，不传正文或标识。runtime_recovery由服务端使用。"}),
   missing: Type.Optional(Type.Array(Type.Union([
     Type.Literal("metric"), Type.Literal("organization"), Type.Literal("period"), Type.Literal("definition"),
-  ]), {minItems: 1, maxItems: 4, description: "仅用于clarification，列出真正需要用户补充的条件。"})),
+  ]), {minItems: 1, maxItems: 4, description: "仅用于clarification，按用户约定顺序列出仍需补充的条件。用户分步提供时，待条件补齐再取数。"})),
   metric_choices: Type.Optional(Type.Array(Type.String({minLength: 1, maxLength: 128}), {
     minItems: 2, maxItems: 4,
     description: "仅用于clarification。多个指标或口径待选择时，传入本轮正式候选的binding_ref，由服务端显示名称。",
@@ -90,7 +90,6 @@ function businessReplySource(receipt: AgentMessage) {
   if (receipt.role !== "toolResult" || receipt.isError) return false;
   const details = receipt.details as {
     kind?: string; status?: string; candidate_map?: unknown[]; entries?: unknown[];
-    history_sources?: {tasks?: unknown[]};
   } | undefined;
   switch (details?.kind) {
     case "catalog":
@@ -103,8 +102,6 @@ function businessReplySource(receipt: AgentMessage) {
       return details.status === "ok" || details.status === "succeeded";
     case "business_context":
       return details.status === "succeeded";
-    case "session_history_read":
-      return details.status === "ok" && Boolean(details.history_sources?.tasks?.length);
     default:
       return false;
   }
@@ -155,7 +152,9 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
           const candidate = candidates.find(item => item.binding_ref === ref);
           return candidate && !publicTextProblem(candidate.name) ? [candidate.name] : [];
         }))];
-        const question = `请确认本次查询的${fields.join("、")}。`;
+        const question = fields.length > 1
+          ? `可以分开提供。请先确认${fields[0]}，再补充${fields.slice(1).join("、")}。`
+          : `请确认本次查询的${fields[0]}。`;
         const answer = choices.length > 1 ? `${question} 已找到这些候选指标：${choices.join("、")}。` : question;
         return delivery(answer, request);
       }
@@ -201,7 +200,7 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
         return replyNeedsEvidence("请先检索正式指标或业务知识，再根据实际检索结果说明缺口。");
       }
       if (!turnReceipts.some(businessReplySource) || !params.answer?.trim())
-        return replyNeedsEvidence("业务说明需要本轮读取的正式资料。请读取对应资料，或在缺少查询条件时选择澄清。");
+        return replyNeedsEvidence("业务说明需要本轮读取的正式资料。历史列表与原文仅供定位，请用analysis_read核验历史数值，条件变化后重新取数。缺少必要条件时可澄清。");
       const answer = missingCatalogDefinitionAnswer(turnReceipts, params.answer) ?? params.answer.trim();
       const problem = publicTextProblem(answer);
       if (problem) return replyNeedsEvidence(`${problem}。请根据正式资料说明，业务目标使用对应工具执行。`);

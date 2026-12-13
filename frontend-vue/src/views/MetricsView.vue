@@ -5,6 +5,7 @@ import { TabsContent, TabsList, TabsRoot, TabsTrigger } from "reka-ui"
 import {
   ArrowLeft,
   ChevronRight,
+  Download,
   LoaderCircle,
   Pencil,
   Power,
@@ -28,7 +29,7 @@ import MetricCatalogDirectory from "@/components/metrics/MetricCatalogDirectory.
 import MetricCatalogText from "@/components/metrics/MetricCatalogText.vue"
 import MetricDerivationsPanel from "@/components/metrics/MetricDerivationsPanel.vue"
 import { baseLabel, catalogKind, catalogOwner } from "@/lib/metricCatalog"
-import { createMetric, deleteMetric, listMetrics, updateMetric } from "@/lib/api"
+import { createMetric, deleteMetric, downloadBlob, listMetrics, updateMetric } from "@/lib/api"
 import type { MetricItem, MetricPayload } from "@/types/api"
 
 const route = useRoute()
@@ -222,6 +223,15 @@ async function refreshWorkspace() {
   }
 }
 
+function exportCatalog() {
+  if (!canManage.value || workspaceBusy.value) return
+  const data = { format: "ask-metric.metric-catalog.v1", items: resource.items.value }
+  downloadBlob(
+    new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }),
+    "指标定义与衍生指标.json",
+  )
+}
+
 function openCreateDialog() {
   if (!canManage.value || workspaceBusy.value) return
   formError.value = ""
@@ -351,6 +361,15 @@ onActivated(async () => {
   <AppShell>
     <PageHeader title="指标管理" description="查找指标，维护它的业务定义、关系和知识。">
       <template #actions>
+        <BaseButton
+          v-if="canManage"
+          variant="outline"
+          :disabled="
+            workspaceBusy || !resource.items.value.length || Boolean(resource.loadError.value)
+          "
+          @click="exportCatalog"
+          ><Download />导出全部定义与衍生指标</BaseButton
+        >
         <BaseButton
           variant="outline"
           :disabled="workspaceBusy || resource.isLoading.value"

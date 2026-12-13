@@ -80,6 +80,7 @@ def test_nacos_null_values_disable_fact_columns_until_keys_are_removed(monkeypat
     monkeypatch.setenv("NACOS_CONFIG_ENABLED", "true")
     monkeypatch.setenv("NACOS_SERVER_ADDR", "http://nacos.example.invalid")
     monkeypatch.setenv("NACOS_USERNAME", "")
+    monkeypatch.setenv("NACOS_PASSWORD", "")
     monkeypatch.setenv("BUSINESS_CONFIGURATION_STORAGE", "database")
     monkeypatch.setenv("MODEL_CONFIGURATION_STORAGE", "inherit")
     monkeypatch.setenv("SIT_FACT_TABLE", "local.metric_facts")

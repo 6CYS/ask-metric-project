@@ -15,8 +15,6 @@ const props = defineProps<{
   taskIds: string[]
   pending: boolean
   hasAnswer?: boolean
-  startedAt?: string
-  elapsedMs?: number
   execution?: RoundExecutionSnapshot
   modelWait?: "first_response" | "stream_idle" | null
   tools: ToolCallStep[]
@@ -57,9 +55,8 @@ const finishedSteps = computed<ToolCallStep[]>(() => {
       : item.recovery === "retrying" ? "模型响应超时，正在重试" : "模型响应超时，本次调用未完成"}))
   const steps: ToolCallStep[] = [...allSteps.value, ...timeouts]
   steps.sort((a,b) => a.occurredAt !== undefined && b.occurredAt !== undefined ? a.occurredAt - b.occurredAt : 0)
-  return groupBusinessSteps(steps, props.pending)
+  return groupBusinessSteps(steps)
 })
-const hasDetails = computed(() => true)
 const stepsId = useId()
 const statusLabels: Record<string, string> = {
   running: "执行中", done: "已完成", error: "执行失败", interrupted: "已中断", unknown: "未记录执行结果",
@@ -210,13 +207,13 @@ function toggle(next: "timing" | "debug") { mode.value = mode.value === next ? n
 
 <template>
   <div class="mb-3 text-xs text-muted-foreground">
-    <button type="button" class="inline-flex items-center gap-1.5 rounded-sm py-1 text-left transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30 disabled:cursor-default disabled:hover:text-muted-foreground" aria-label="执行过程" :aria-expanded="hasDetails ? expanded : undefined" :aria-controls="hasDetails ? stepsId : undefined" :disabled="!hasDetails" @click="expanded = !expanded">
-      <ChevronRight class="size-3.5 shrink-0 transition-transform" :class="[expanded && 'rotate-90', !hasDetails && 'invisible']" aria-hidden="true" />
+    <button type="button" class="inline-flex items-center gap-1.5 rounded-sm py-1 text-left transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30 disabled:cursor-default disabled:hover:text-muted-foreground" aria-label="执行过程" :aria-expanded="expanded" :aria-controls="stepsId" @click="expanded = !expanded">
+      <ChevronRight class="size-3.5 shrink-0 transition-transform" :class="expanded && 'rotate-90'" aria-hidden="true" />
       <LoaderCircle v-if="pending" class="size-3 shrink-0 animate-spin" aria-hidden="true" />
       <span aria-live="polite">{{ currentStage }}</span>
       <span v-if="finishedSteps.length">· {{ finishedSteps.length }} 个步骤</span>
     </button>
-    <div v-if="expanded && hasDetails" :id="stepsId" class="pt-1">
+    <div v-if="expanded" :id="stepsId" class="pt-1">
       <ol class="ml-1.5 list-none border-l border-border/60 pl-4">
         <li v-for="(call, index) in finishedSteps" :key="call.id ?? index" class="relative py-1">
           <span class="absolute -left-4 top-3 flex size-3 -translate-x-1/2 -translate-y-1/2 items-center justify-center bg-background" aria-hidden="true">

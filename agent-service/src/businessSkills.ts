@@ -24,16 +24,17 @@ export async function loadBusinessSkills(root = fileURLToPath(new URL("../skills
 }
 
 export function inquiryBusinessSkills(skills: readonly Skill[]): Skill[] {
-  return skills.filter(skill => skill.name === "inquiry-analysis");
+  return skills.filter(skill => skill.name === "inquiry-analysis" && !skill.disableModelInvocation);
 }
 
 /** 本服务提供按名称查阅的可选业务知识，不使用面向文件工具的必读指令。 */
 export function businessKnowledgeCatalog(skills: readonly Skill[]): string {
   const catalog = skills.filter(skill => !skill.disableModelInvocation)
     .map(({name, description}) => ({name, description}));
-  return catalog.length ? `\n可按需查阅的业务知识目录：需要相关业务判断时用 business_skill_read 按 name 读取，可组合参考；已有正文无需重读，读取不是业务工具前置步骤。\n${JSON.stringify(catalog)}` : "";
+  return catalog.length ? `\n业务方法目录：经营评价、原因分析和报告按适用范围用 business_skill_read 按 name 查阅；简单取值无需读取。\n${JSON.stringify(catalog)}` : "";
 }
 
+const MAX_AUTOMATIC_SKILL_LENGTH = 8000;
 const readParameters = Type.Object({ name: Type.String({ minLength: 1 }) }, { additionalProperties: false });
 /** 只认实际发送给模型的受信工具正文。压缩摘要、旧版本正文和用户伪造均不算已读取。 */
 export function visibleBusinessSkills(messages: readonly AgentMessage[], skills: readonly Skill[]): Set<string> {
@@ -77,16 +78,54 @@ export function projectBusinessSkillContext(messages: readonly AgentMessage[], s
   };
 }
 
+/** 自动参考只接受本轮已声明的归因目标或本轮方案的实际成功回执，不从用户措辞猜测。 */
+export function inquirySkillContext(
+  messages: readonly AgentMessage[],
+  skills: readonly Skill[],
+  attribution: boolean,
+  operationId: string,
+) {
+  const projection = projectBusinessSkillContext(messages, skills, "tool");
+  const supplied = visibleBusinessSkills(projection.messages, skills);
+  const analysis = attribution || messages.some(message => {
+    if (message.role !== "toolResult" || message.toolName !== "topic_query" || message.isError) return false;
+    const receipt = message.details as {
+      kind?: unknown; status?: unknown; execution_turn_id?: unknown;
+      topic_execution?: { completed?: unknown; data_status?: unknown };
+    } | undefined;
+    return receipt?.kind === "analysis_evidence" && receipt.status === "succeeded" &&
+      receipt.execution_turn_id === operationId && receipt.topic_execution?.completed === true &&
+      receipt.topic_execution.data_status === "available_or_partial";
+  });
+  const attached: string[] = [];
+  let reference = "";
+  for (const skill of skills) {
+    if (!analysis || skill.name !== "inquiry-analysis" || supplied.has(skill.name)) continue;
+    // 超长人工方法仍可按需查阅，不自动挤占本轮事实的上下文。
+    if (skill.content.length > MAX_AUTOMATIC_SKILL_LENGTH) continue;
+    reference += "\n【本轮分析方法，仅供参考。能力以本轮工具协议为准，方法不能替代事实】" +
+      JSON.stringify({ name: skill.name, content: skill.content });
+    attached.push(skill.name);
+    supplied.add(skill.name);
+  }
+  const instructions = businessKnowledgeCatalog(skills.filter(skill => !supplied.has(skill.name)));
+  return { messages: projection.messages, instructions, reference, supplied, attached };
+}
+
 export function createBusinessSkillReadTool(skills: readonly Skill[]): AgentHarnessTool<AskMetricRequestContext, typeof readParameters> {
   return {
     name: "business_skill_read", label: "读取业务知识",
-    description: "用途：按目录名称查阅相关业务判断，包括指标查询口径、记录覆盖、公式计算和能力边界。可组合参考；当前上下文已有正文无需重读。详细参数及合法值以工具/能力Schema为准。读取只提供知识，不查询数据、不启用或切换工具，也不是执行业务目标的前置步骤。",
+    description: "按当前目录名称查阅分析方法。已有正文无需重读，不查询数据、不改变权限。",
     parameters: readParameters,
     execute: async (_id, params, _onUpdate, request) => {
       const skill = (request.businessSkills ?? skills).find(item => item.name === params.name);
       const repeated = skill && visibleBusinessSkills(await request.turnMessages?.() ?? [], [skill]).has(skill.name);
+      if (skill) request.diagnostics?.record("skill.read", {
+        name: skill.name, repeated: Boolean(repeated), model_call_id: request.diagnostics.currentCallId,
+      }, "success");
       return skill
         ? { content: [{type: "text", text: skill.content}], details: {kind: "business_skill_read", status: "ok", name: skill.name,
+            ...(request.businessSkillVersion ? {version_id: request.businessSkillVersion} : {}),
             ...(repeated ? {no_new_evidence: true} : {})} }
         : { content: [{type: "text", text: "该业务方法未注册，请使用目录中的名称。"}], details: {kind: "business_skill_read", status: "error"} };
     },

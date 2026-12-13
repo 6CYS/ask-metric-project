@@ -145,6 +145,19 @@ def test_filter_table_keeps_its_sources_and_only_skips_redundant_auto_charts(
         )
 
 
+def test_filter_preview_rebuilds_the_whole_selection_instead_of_appending_the_table():
+    source = filtered_source()
+    first, last = "甲行{{A}}，乙行{{B}}。", "筛选结论{{matched}}。"
+    complete = first + "\n\n" + last
+    initial = report(first, source=source, preview=True)
+    assert initial.get("requires_full_summary") is True
+    preview = report(complete, source=source, preview=True)
+    assert preview["preview_text"] == report(complete, source=source)["report"]["summary"]
+    assert preview["preview_text"].count("| 甲行 |") == 1
+    assert "补充取值" in preview["preview_text"] and "乙行" in preview["preview_text"]
+    assert "requires_full_summary" not in report("存款余额{{total}}。", preview=True)
+
+
 @pytest.mark.parametrize("both_match", [False, True])
 def test_filtered_rows_keep_the_signed_facts_of_distinct_same_name_organizations(both_match):
     source = filtered_source()

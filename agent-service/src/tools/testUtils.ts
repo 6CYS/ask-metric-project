@@ -75,6 +75,7 @@ export async function runTool(
   params: unknown,
   request: AskMetricRequestContext,
   context: Context = BACKGROUND_CONTEXT,
+  toolCallId = "tc-1",
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): Promise<any> {
   const execute = tool.execute as (
@@ -92,7 +93,7 @@ export async function runTool(
     context: Context,
   ) => Promise<{ content: unknown; details?: unknown }>;
   return execute(
-    "tc-1",
+    toolCallId,
     params,
     () => {},
     request,

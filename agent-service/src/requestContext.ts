@@ -60,6 +60,7 @@ export interface HistoryBridge {
     limit?: number,
   ): Promise<{
     entries: HistoryEntrySummary[];
+    questions?: Array<{ entry_id: string; seq: number; preview: string; truncated: boolean }>;
     next_before_seq: number | null;
     has_more: boolean;
     sources?: HistoryReadSources;
@@ -85,6 +86,8 @@ export interface AskMetricRequestContext {
   diagnostics?: RoundDiagnostics;
   agentRuntime?: import("./databaseAgentRuntime.js").AgentRuntimeDocument;
   agentRuntimeVersion?: string;
+  inquiryPrompt?: import("./inquiry/promptPreferences.js").InquiryPrompt;
+  businessSkillsInContext?: ReadonlySet<string>;
   /** 当前认证用户（后端 /auth/me 校验结果） */
   actor: BackendUser;
   /** 按当次请求 Bearer 创建的后端客户端 */

@@ -83,7 +83,7 @@ const update: HarnessEvent = {
 };
 
 // 路由使用真实 Hono SSE 与投影器；原生宿主和报告校验是独立边界，不调用模型或业务服务。
-function fixture(snapshotAnswer = false) {
+function fixture(snapshotAnswer = false, database = false) {
   const storedResults: OperationResultRecord[] = [];
   const backend = new BackendClient("https://unused.invalid", "previous-token", 1000);
   const request = testRequestContext(backend, new MemoryCommandBridge(), {
@@ -156,6 +156,7 @@ function fixture(snapshotAnswer = false) {
     AGENT_MODEL_BASE_URL: "https://unused.invalid",
     AGENT_MODEL_NAME: "isolated",
     AGENT_ANSWER_STREAMING: "true",
+    BUSINESS_CONFIGURATION_STORAGE: database ? "database" : "file",
   });
   const app = createApp(config, host, {} as NativeSessionStore);
   const emit = async (event: HarnessEvent) => {
@@ -239,6 +240,28 @@ afterEach(() => {
 });
 
 describe("正文 SSE 的观察边界", () => {
+  it.each(["GET", "POST"] as const)("%s 数据库版本启用流式时不能被启动占位配置覆盖", async method => {
+    const test = fixture(false, true);
+    expect(await (await test.detail()).json()).toMatchObject({answer_stream: {call_seq: 1}});
+    const response = await test.open(method);
+    const body = response.text();
+    await test.emit(update);
+    await vi.waitFor(() => expect(preview).toHaveBeenCalledOnce());
+    await test.finish();
+    expect(await body).toContain("event: answer_delta");
+  });
+
+  it("数据库版本禁用正文预览时不调用报告服务", async () => {
+    const test = fixture(false, true);
+    test.request.answerStream = {callSeq: 1, mode: "none"};
+    const response = await test.open("POST");
+    const body = response.text();
+    await test.emit(update);
+    await test.finish();
+    expect(await body).not.toContain("event: answer_delta");
+    expect(preview).not.toHaveBeenCalled();
+  });
+
   it.each(["GET", "POST"] as const)("%s 的限流终态与历史使用相同的安全错误分类", async method => {
     const test = fixture();
     test.snapshot.transcript.push({id: "user", parentId: null, seq: 1, timestamp: 0, type: "message",
