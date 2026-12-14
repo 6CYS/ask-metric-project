@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest"
 
-import { metricNeighborhood, relationPayload } from "../src/lib/metricRelationships"
+import {
+  metricNeighborhood,
+  relationPayload,
+  relationStatusLabel,
+} from "../src/lib/metricRelationships"
 import type { MetricRelation } from "../src/types/metricRelationships"
 
 const relation = (fields: Partial<MetricRelation> = {}): MetricRelation => ({
@@ -16,6 +20,15 @@ const relation = (fields: Partial<MetricRelation> = {}): MetricRelation => ({
 })
 
 describe("指标关系图", () => {
+  it("管理端只展示关系的问数使用状态，预置关系保持只读提示", () => {
+    expect(relationStatusLabel(relation({ status: "draft" }))).toBe("问数未启用")
+    expect(relationStatusLabel(relation({ status: "approved" }))).toBe("问数已启用")
+    expect(relationStatusLabel(relation({ status: "retired" }))).toBe("问数已停用")
+    expect(
+      relationStatusLabel(relation({ origin: "topic", editable: false, status: "draft" })),
+    ).toBe("预置 · 只读")
+  })
+
   it("区分所属分类和下级分类，合并相同节点但保留全部关系", () => {
     const result = metricNeighborhood("PERSONAL", [
       relation(),

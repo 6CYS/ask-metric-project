@@ -96,7 +96,7 @@ export function previewWorkbookRows(
       if (id !== undefined && !current) throw new Error("找不到可维护的关系，新增请移除 id。")
       if (current && counts.get(current.id) !== 1) throw new Error("关系标识重复。")
       if (status !== (current?.status ?? "draft"))
-        throw new Error("新增状态须为 draft。已有关系请保留原状态。")
+        throw new Error("新增状态须为 draft（问数未启用）。已有关系请保留原状态。")
       if (kind !== "ratio" && kind !== "classification" && kind !== "composition")
         throw new Error("关系类型无效。")
       if (

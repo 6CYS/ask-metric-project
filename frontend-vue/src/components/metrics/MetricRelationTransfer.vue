@@ -148,7 +148,7 @@ function review(row: PreviewRow) {
     :busy="reading"
     size="lg"
     title="指标关系导入预览"
-    description="支持导出的 JSON、Excel 和业务表「指标下钻关系」。仅导出可维护关系。新增请清空关系编号，状态填 draft，Excel 新增行请复制同一导出表中的关系版本。下钻表只生成分类草稿。预览不会写入或删除关系，每次可载入一条，保存时重新校验。"
+    description="支持导出的 JSON、Excel 和业务表「指标下钻关系」。仅导出可维护关系。新增请清空关系编号，状态填 draft（问数未启用），Excel 新增行请复制同一导出表中的关系版本。下钻表只生成未启用的分类关系。预览不会写入或删除关系，每次可载入一条，保存时重新校验。"
     @update:open="close"
     @close-auto-focus="restoreFocus"
   >

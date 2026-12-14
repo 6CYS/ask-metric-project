@@ -21,7 +21,7 @@ import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
 import BaseModal from "@/components/ui/BaseModal.vue"
 import BaseSwitch from "@/components/ui/BaseSwitch.vue"
 import { ApiError, deleteMetricRelationship, listMetricRelationships } from "@/lib/api"
-import { metricNeighborhood, relationLabels } from "@/lib/metricRelationships"
+import { metricNeighborhood, relationLabels, relationStatusLabel } from "@/lib/metricRelationships"
 import { baseLabel, catalogKind } from "@/lib/metricCatalog"
 import type { MetricItem } from "@/types/api"
 import type {
@@ -132,7 +132,7 @@ async function saved(result: MetricRelationWriteResult) {
   if (index === -1) items.value.push(item)
   else items.value.splice(index, 1, item)
   revision.value = result.revision
-  savedNotice.value = `${name(item.parent)}的${relationLabels[item.kind]}关系已保存，${item.status === "approved" ? "已启用" : item.status === "draft" ? "草稿未启用" : "已停用"}。`
+  savedNotice.value = `${name(item.parent)}的${relationLabels[item.kind]}关系已保存，${relationStatusLabel(item)}。`
   if (initial.value)
     savedNotice.value += "继续导入其余变更时，请重新导出最新关系并核对。业务下钻表可直接重新预览。"
   if (item.parent === props.selectedCode || item.children.includes(props.selectedCode)) {
@@ -297,16 +297,7 @@ defineExpose({ refresh })
                 </button>
                 <strong v-else class="font-medium">{{ name(item.parent) }}</strong>
                 <BaseBadge variant="secondary">{{ relationLabels[item.kind] }}</BaseBadge>
-                <span v-if="!item.editable" class="text-xs text-muted-foreground">预置 · 只读</span>
-                <span v-else class="text-xs text-muted-foreground">
-                  {{
-                    item.status === "approved"
-                      ? "已启用"
-                      : item.status === "retired"
-                        ? "已停用"
-                        : "未启用"
-                  }}
-                </span>
+                <span class="text-xs text-muted-foreground">{{ relationStatusLabel(item) }}</span>
               </div>
               <p class="break-words leading-6">
                 <span

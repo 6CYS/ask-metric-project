@@ -199,7 +199,7 @@ async function save() {
       </p>
       <BaseSwitch v-model="form.enabled" :disabled="busy" label="启用这条关系" />
       <p class="text-xs text-muted-foreground">
-        启用后可供问数发现关联指标；实际取数仍以机构、日期和指标口径为准。
+        此开关只控制问数能否使用这条关系。业务口径以来源依据为准，实际取数仍受机构和日期限制。
       </p>
       <BaseAlert v-if="error" :id="errorId" title="保存未完成" variant="destructive"
         >{{ error

@@ -1,6 +1,16 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowReactive, watch } from "vue"
 import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  shallowReactive,
+  useId,
+  watch,
+} from "vue"
+import {
+  ArrowDown,
   ChartNoAxesColumnIncreasing,
   ChevronLeft,
   ChevronRight,
@@ -9,6 +19,8 @@ import {
 } from "@lucide/vue"
 import ListPagination from "@/components/ListPagination.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
+import MetricFormulaFlow from "./MetricFormulaFlow.vue"
+import { relationStatusLabel } from "@/lib/metricRelationships"
 import { baseLabel, catalogKind } from "@/lib/metricCatalog"
 import type { MetricItem } from "@/types/api"
 import type { MetricRelation } from "@/types/metricRelationships"
@@ -21,13 +33,14 @@ const props = defineProps<{
 const emit = defineEmits<{ select: [code: string] }>()
 const pageSize = 5
 interface GraphView {
+  formulaId?: string
   search: string
   parentPage: number
   childPage: number
 }
 // 缓存在当前详情内；沿上级、路径或页内返回时恢复这一指标的筛选和翻页。
 const views = shallowReactive(new Map<string, GraphView>())
-const view = computed(
+const view = computed<GraphView>(
   () => views.get(props.selected) ?? { search: "", parentPage: 1, childPage: 1 },
 )
 function updateView(change: Partial<GraphView>) {
@@ -53,7 +66,7 @@ const hierarchy = computed(() => {
     group.add(target)
     map.set(source, group)
   }
-  // 业务下钻来自当前版本中维护的分类关系。预置主题投影和计算依赖单独保留在维护清单。
+  // 业务下钻只按维护的分类建边。公式输入与预置主题不参与路径或计数。
   for (const relation of props.relations) {
     if (
       relation.origin !== "managed" ||
@@ -72,11 +85,17 @@ const hierarchy = computed(() => {
 })
 const parents = computed(() => [...(hierarchy.value.parents.get(props.selected) ?? [])])
 const children = computed(() => [...(hierarchy.value.children.get(props.selected) ?? [])])
-const visibleRelations = computed(() => props.relations.filter(item =>
-  item.kind === "classification" && item.origin === "managed" && item.status !== "retired" &&
-  (item.parent === props.selected && item.children.some(child => children.value.includes(child)) ||
-   parents.value.includes(item.parent) && item.children.includes(props.selected)),
-))
+const visibleRelations = computed(() =>
+  props.relations.filter(
+    (item) =>
+      item.kind === "classification" &&
+      item.origin === "managed" &&
+      item.status !== "retired" &&
+      ((item.parent === props.selected &&
+        item.children.some((child) => children.value.includes(child))) ||
+        (parents.value.includes(item.parent) && item.children.includes(props.selected))),
+  ),
+)
 const path = computed(() => {
   const codes = [props.selected]
   const seen = new Set(codes)
@@ -134,6 +153,69 @@ const columns = computed(() => {
     })
   return groups
 })
+// 公式只挂在计算结果上。保留各条关系的身份与输入顺序，不能把多套公式拼成一套。
+const formulas = computed(() => {
+  const byResult = new Map<string, MetricRelation[]>()
+  for (const row of props.relations) {
+    if (
+      (row.kind !== "ratio" && row.kind !== "composition") ||
+      (row.status !== "approved" && row.status !== "draft") ||
+      !byCode.value.get(row.parent)?.enabled ||
+      !row.children.length ||
+      (row.kind === "ratio" && row.children.length !== 2) ||
+      new Set(row.children).size !== row.children.length ||
+      row.children.some((code) => code === row.parent || !byCode.value.get(code)?.enabled)
+    )
+      continue
+    const group = byResult.get(row.parent) ?? []
+    group.push(row)
+    byResult.set(row.parent, group)
+  }
+  return byResult
+})
+const formulaSection = useId()
+// 仅在当前指标和搜索命中的直接下级间切换，跨页时同步定位对应下级。
+const choices = computed(() =>
+  [props.selected, ...filteredChildren.value].flatMap((code, i) =>
+    (formulas.value.get(code) ?? []).map((row) => ({
+      row,
+      page: i === 0 ? 0 : Math.ceil(i / pageSize),
+    })),
+  ),
+)
+const selectedFormula = computed(() => {
+  const visible = choices.value.filter((item) => !item.page || item.page === childPage.value)
+  return visible.find((item) => item.row.id === view.value.formulaId) ?? visible[0]
+})
+const position = computed(() =>
+  selectedFormula.value ? choices.value.indexOf(selectedFormula.value) + 1 : 0,
+)
+async function showFormula(code: string) {
+  const row = formulas.value.get(code)?.[0]
+  if (!row) return
+  if (selectedFormula.value?.row.parent !== code) updateView({ formulaId: row.id })
+  await nextTick()
+  document.getElementById(formulaSection)?.scrollIntoView({ block: "nearest" })
+}
+async function moveFormula(step: -1 | 1) {
+  const list = choices.value
+  if (!list.length) return
+  let offset = position.value - 1 + step
+  if (!selectedFormula.value) {
+    // 本页没有公式时，从相邻的有公式页面开始，首尾循环。
+    const following = list.findIndex((item) => item.page > childPage.value)
+    offset = (following < 0 ? list.length : following) - (step < 0 ? 1 : 0)
+  }
+  const next = list[(offset + list.length) % list.length]
+  if (!next) return
+  updateView({ formulaId: next.row.id, childPage: next.page || childPage.value })
+  if (list.length === 1) {
+    // 定位按钮会随结果出现而移除，焦点移到公式区。
+    await nextTick()
+    document.getElementById(formulaSection)?.focus()
+  }
+}
+
 const board = ref<HTMLElement | null>(null)
 const wires = ref<{ from: string; to: string; d: string }[]>([])
 let observer: ResizeObserver | undefined
@@ -143,7 +225,7 @@ function draw() {
   if (!surface || !current) return
   const origin = surface.getBoundingClientRect()
   const edges = []
-  for (const element of surface.querySelectorAll<HTMLElement>("button[data-metric-node]")) {
+  for (const element of surface.querySelectorAll<HTMLElement>(".lineage-link[data-metric-node]")) {
     const [from, to] = element.dataset.role === "parent" ? [element, current] : [current, element]
     const source = from.getBoundingClientRect()
     const target = to.getBoundingClientRect()
@@ -212,9 +294,10 @@ onBeforeUnmount(() => observer?.disconnect())
   >
     <header class="flex flex-wrap items-center justify-between gap-3 border-b bg-card px-5 py-3">
       <h3 class="flex items-center gap-2 text-sm font-semibold">
-        <GitBranch class="size-4 text-slate-500" />下钻关系图
+        <GitBranch class="size-4 text-slate-500" />业务下钻
+        <span class="text-xs font-normal text-muted-foreground">同级指标不可直接加总</span>
       </h3>
-      <label v-if="children.length > pageSize" class="relative w-60 max-w-full">
+      <label v-if="children.length > pageSize || search" class="relative w-60 max-w-full">
         <Search
           class="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground"
         />
@@ -227,11 +310,21 @@ onBeforeUnmount(() => observer?.disconnect())
         />
       </label>
     </header>
-    <details v-if="visibleRelations.length" class="mb-2 text-xs leading-5 text-muted-foreground">
-      <summary>分类依据 · {{ visibleRelations.filter(item => item.status === "draft").length }} 条草稿 · 分类不能直接加总</summary>
+    <details
+      v-if="visibleRelations.length"
+      class="px-5 py-2 text-xs leading-5 text-muted-foreground"
+    >
+      <summary class="cursor-pointer">分类依据 · {{ visibleRelations.length }} 条关系</summary>
       <p v-for="item in visibleRelations" :key="item.id" class="break-words">
-        {{ item.status === "approved" ? "已审核" : "草稿" }} · {{ name(item.parent) }} →
-        {{ item.children.filter(code => code === selected || item.parent === selected && children.includes(code)).map(name).join("、") }}
+        {{ relationStatusLabel(item) }} · {{ name(item.parent) }} →
+        {{
+          item.children
+            .filter(
+              (code) => code === selected || (item.parent === selected && children.includes(code)),
+            )
+            .map(name)
+            .join("、")
+        }}
         · {{ item.source || "依据未填写" }}
       </p>
     </details>
@@ -258,34 +351,56 @@ onBeforeUnmount(() => observer?.disconnect())
           >
             <template v-for="code in column.codes" :key="code">
               <div
-                v-if="column.role === 'current'"
-                class="lineage-node lineage-current"
-                data-role="current"
-                :data-metric-node="code"
-                :class="{ 'has-parent': parents.length, 'has-child': filteredChildren.length }"
-                aria-current="true"
-              >
-                <ChartNoAxesColumnIncreasing class="lineage-icon" aria-hidden="true" />
-                <div class="lineage-copy">
-                  <strong>{{ name(code) }}</strong
-                  ><span>{{ code }}</span>
-                </div>
-              </div>
-              <button
-                v-else
-                type="button"
-                class="lineage-node lineage-link"
+                class="lineage-node"
+                :class="{
+                  'lineage-current': column.role === 'current',
+                  'lineage-link': column.role !== 'current',
+                  'has-parent': parents.length,
+                  'has-child': filteredChildren.length,
+                  'formula-selected': selectedFormula?.row.parent === code,
+                }"
                 :data-role="column.role"
                 :data-metric-node="code"
-                :aria-label="`查看${column.label}指标：${name(code)}（${code}）`"
-                @click="emit('select', code)"
+                :aria-current="column.role === 'current' ? 'true' : undefined"
               >
-                <span class="lineage-copy"
-                  ><strong>{{ name(code) }}</strong
-                  ><span>{{ code }}</span></span
+                <template v-if="column.role === 'current'">
+                  <ChartNoAxesColumnIncreasing class="lineage-icon" aria-hidden="true" />
+                  <div class="lineage-copy">
+                    <strong>{{ name(code) }}</strong
+                    ><span>{{ code }}</span>
+                  </div>
+                </template>
+                <button
+                  v-else
+                  type="button"
+                  class="lineage-navigate"
+                  :aria-label="`查看${column.label}指标：${name(code)}（${code}）`"
+                  @click="emit('select', code)"
                 >
-                <ChevronRight class="size-3.5 shrink-0 text-slate-500" aria-hidden="true" />
-              </button>
+                  <span class="lineage-copy">
+                    <strong>{{ name(code) }}</strong
+                    ><span>{{ code }}</span>
+                  </span>
+                  <span
+                    v-if="column.role === 'child' && hierarchy.children.has(code)"
+                    class="text-xs whitespace-nowrap text-blue-700"
+                  >
+                    {{ hierarchy.children.get(code)?.size }} 个下级
+                  </span>
+                  <ChevronRight class="size-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+                </button>
+                <button
+                  v-if="column.role !== 'parent' && formulas.has(code)"
+                  class="formula-trigger"
+                  type="button"
+                  :aria-label="`查看公式：${name(code)}（${code}）`"
+                  :aria-pressed="selectedFormula?.row.parent === code"
+                  :aria-controls="formulaSection"
+                  @click="showFormula(code)"
+                >
+                  查看公式<ArrowDown class="size-3.5" aria-hidden="true" />
+                </button>
+              </div>
             </template>
             <p v-if="!column.codes.length" class="text-center text-sm text-muted-foreground">
               没有匹配的下级指标
@@ -341,6 +456,15 @@ onBeforeUnmount(() => observer?.disconnect())
       :total-pages="childPages"
       @change="childPage = $event"
     />
+    <MetricFormulaFlow
+      :id="formulaSection"
+      :formula="selectedFormula?.row"
+      :position="position"
+      :total="choices.length"
+      :by-code="byCode"
+      :name="name"
+      @move="moveFormula"
+    />
   </section>
 </template>
 
@@ -358,7 +482,7 @@ onBeforeUnmount(() => observer?.disconnect())
   display: grid;
   align-items: center;
   min-height: 245px;
-  padding: 31px clamp(21px, 4.4%, 62px) 35px;
+  padding: 19px clamp(21px, 4.4%, 62px) 21px;
 }
 .lineage-board[data-columns="3"] {
   min-width: 600px;
@@ -372,9 +496,9 @@ onBeforeUnmount(() => observer?.disconnect())
   display: grid;
   align-items: center;
   width: 100%;
-  max-width: 705px;
+  max-width: 910px;
   margin: auto;
-  gap: 15px clamp(52px, 10%, 132px);
+  gap: 9px clamp(52px, 10%, 132px);
 }
 .lineage-board[data-columns="3"] .lineage-groups {
   max-width: 1050px;
@@ -405,7 +529,7 @@ onBeforeUnmount(() => observer?.disconnect())
 .lineage-column {
   display: grid;
   align-content: center;
-  gap: 15px;
+  gap: 8px;
   min-width: 0;
 }
 .lineage-node {
@@ -415,8 +539,8 @@ onBeforeUnmount(() => observer?.disconnect())
   gap: 12px;
   width: 100%;
   min-width: 0;
-  min-height: 65px;
-  padding: 13px 15px;
+  min-height: 56px;
+  padding: 8px 12px;
   text-align: left;
   border: 1px solid #ccd6e4;
   border-radius: 9px;
@@ -425,8 +549,8 @@ onBeforeUnmount(() => observer?.disconnect())
 }
 .lineage-copy {
   display: grid;
-  flex: 1;
-  gap: 4px;
+  flex: 1 1 110px;
+  gap: 3px;
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -444,6 +568,7 @@ onBeforeUnmount(() => observer?.disconnect())
 }
 .lineage-current {
   min-height: 82px;
+  flex-wrap: wrap;
   border: 1.5px solid #6e8fda;
   background: #f1f5ff;
   box-shadow:
@@ -467,14 +592,56 @@ onBeforeUnmount(() => observer?.disconnect())
   color: #fff;
 }
 .lineage-link {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.lineage-navigate {
+  display: flex;
+  flex: 1 1 135px;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  text-align: left;
   cursor: pointer;
 }
+.lineage-navigate::after {
+  position: absolute;
+  inset: 0;
+  content: "";
+  border-radius: 9px;
+}
+.formula-trigger {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px 7px;
+  border-radius: 5px;
+  color: #086856;
+  background: #e7f6f1;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.formula-trigger:hover {
+  background: #d4f1e9;
+}
 .lineage-link:hover,
-.lineage-link:focus-visible {
+.lineage-link:focus-within {
   background: #f4f7ff;
   border-color: #7393da;
 }
-.lineage-link:focus-visible {
+.lineage-link.formula-selected {
+  background: #ecf9f5;
+  border-color: #4b9e90;
+  box-shadow: 0 0 0 2px #4b9e9021;
+}
+.formula-trigger[aria-pressed="true"] {
+  background: #d4f1e9;
+}
+.lineage-navigate:focus-visible,
+.formula-trigger:focus-visible {
   outline: 2px solid #385fb6;
   outline-offset: 3px;
 }

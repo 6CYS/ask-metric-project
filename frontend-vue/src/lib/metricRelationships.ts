@@ -11,6 +11,17 @@ export const relationLabels: Record<MetricRelationKind, string> = {
   ratio: "占比依赖",
 }
 
+// 关系启停只表示问数可否使用，业务口径以来源依据为准。预置关系的状态仅供投影。
+const relationStatusLabels: Record<MetricRelation["status"], string> = {
+  draft: "问数未启用",
+  approved: "问数已启用",
+  retired: "问数已停用",
+}
+
+export function relationStatusLabel(relation: MetricRelation) {
+  return relation.origin === "topic" ? "预置 · 只读" : relationStatusLabels[relation.status]
+}
+
 export interface RelationForm {
   kind: MetricRelationKind
   parent: string[]

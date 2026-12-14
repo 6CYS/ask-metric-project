@@ -45,10 +45,10 @@ describe("指标关系批量交换", () => {
     expect(change?.current).toBe(entry)
     expect(entry.children).toEqual(["A", "B"])
   })
-  it("新增只能预填草稿，不能从文件启用或停用", () => {
+  it("新增关系默认未启用，不能从文件启用或停用", () => {
     const draft = { ...item, id: undefined, status: "draft", kind: "classification" }
     expect(preview([draft])[0]?.action).toBe("新增")
-    expect(preview([{ ...draft, status: "approved" }])[0]?.error).toBeTruthy()
+    expect(preview([{ ...draft, status: "approved" }])[0]?.error).toContain("draft（问数未启用）")
     expect(preview([{ ...item, status: "retired" }])[0]?.error).toBeTruthy()
   })
   it("旧版本、未知格式和错误结构不进入预览", () => {
