@@ -100,7 +100,11 @@ describe("问题集导入", () => {
         },
       ],
     }
-    expect(parseDatasetInput(JSON.stringify(input))).toEqual(input)
+    expect(parseDatasetInput(JSON.stringify(input))).toEqual({
+      ...input,
+      execution_mode: "online",
+      groups: input.groups.map((g) => ({ ...g, execution_mode: "online" })),
+    })
   })
   it("拒绝重复轮次ID与超过100轮的题集", () => {
     const groups = [

@@ -197,7 +197,7 @@ async function start() {
         冻结 v{{ dataset.version }} · {{ dataset.groups.length }} 组 ·
         {{ datasetTurnCount(dataset) }} 轮；当前编辑中的未保存修改不会进入本次测评。
       </p>
-      <BaseAlert v-if="offline" title="仅供隔离演练">此题集不可发起真实问数。</BaseAlert>
+      <BaseAlert v-if="offline" title="仅限离线">此问题集不可发起真实问数。</BaseAlert>
       <template v-else-if="dataset">
         <div class="grid gap-3 sm:grid-cols-3">
           <label class="form-field"
@@ -250,7 +250,7 @@ async function start() {
         <p class="evaluation-note" v-else-if="filter.mode !== 'all'">
           优先抽取未执行或最久未执行的完整组。简单题连续两次整组复核通过且无已记录失分计为稳定。
         </p>
-        <p v-if="history.some((g) => g.offline)" class="evaluation-note">已排除离线演练组。</p>
+        <p v-if="history.some((g) => g.offline)" class="evaluation-note">已排除仅限离线的会话组。</p>
         <details class="rounded-md border p-3 text-sm">
           <summary class="cursor-pointer" aria-live="polite">
             将执行 {{ selection.length }} 组 · {{ turnIds.length }} 轮 · 查看题目和前文

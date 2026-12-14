@@ -4,6 +4,7 @@ import { ArrowDown, ArrowUp, Download, FileUp, Plus, Save, Trash2 } from "@lucid
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseBadge from "@/components/ui/BaseBadge.vue"
 import BaseAlert from "@/components/ui/BaseAlert.vue"
+import BaseSelect from "@/components/ui/BaseSelect.vue"
 import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
 import ConfirmDialog from "@/components/ui/ConfirmDialog.vue"
 import {
@@ -13,7 +14,12 @@ import {
   evaluationDate,
   parseDatasetInput,
 } from "@/lib/evaluation"
-import type { DatasetInput, EvaluationDataset, EvaluationGroup } from "@/types/evaluation"
+import type {
+  DatasetInput,
+  EvaluationDataset,
+  EvaluationGroup,
+  EvaluationMode,
+} from "@/types/evaluation"
 
 const props = defineProps<{ datasets: EvaluationDataset[]; busy: boolean }>()
 const emit = defineEmits<{
@@ -36,7 +42,17 @@ const pendingAction = ref<PendingAction | null>(null)
 const importing = ref(false)
 const editorBusy = computed(() => props.busy || importing.value)
 const totalTurns = computed(() => (draft.value ? datasetTurnCount(draft.value) : 0))
+const modeOptions = [
+  { value: "online", label: "在线测评" },
+  { value: "offline", label: "仅限离线" },
+] as const
+function setMode(item: DatasetInput | EvaluationGroup, mode: EvaluationMode) {
+  if (editorBusy.value || item.execution_mode === mode) return
+  item.execution_mode = mode
+  dirty.value = true
+}
 const newGroup = (): EvaluationGroup => ({
+  execution_mode: "online",
   id: createEvaluationId(),
   name: "新会话",
   turns: [{ id: createEvaluationId(), question: "", expected: "" }],
@@ -54,7 +70,7 @@ function applyOpen(dataset?: EvaluationDataset) {
   selected.value = dataset
   draft.value = dataset
     ? parseDatasetInput(dataset)
-    : { name: "", description: "", groups: [newGroup()] }
+    : { name: "", description: "", execution_mode: "online", groups: [newGroup()] }
   dirty.value = false
   error.value = ""
 }
@@ -208,7 +224,10 @@ function handleImport(event: Event) {
             >{{ dataset.groups.length }} 组 · {{ datasetTurnCount(dataset) }} 轮 · v{{
               dataset.version
             }}</span
-          ><small>{{ evaluationDate(dataset.updated_at) }}</small>
+          ><small
+            >{{ evaluationDate(dataset.updated_at)
+            }}{{ dataset.execution_mode === "offline" ? " · 仅限离线" : "" }}</small
+          >
         </button>
         <div class="border-t p-3">
           <BaseButton variant="ghost" size="sm" :disabled="editorBusy" @click="fileInput?.click()"
@@ -249,8 +268,28 @@ function handleImport(event: Event) {
                 :aria-invalid="Boolean(error && (!draft.name.trim() || draft.name.length > 120))"
                 :aria-describedby="error ? errorId : undefined"
                 required
-                :disabled="editorBusy" /></label
-            ><label class="form-field"
+                :disabled="editorBusy"
+            /></label>
+            <div class="flex flex-wrap items-center gap-3">
+              <label class="form-field w-40">
+                问题集用途
+                <BaseSelect
+                  :model-value="draft.execution_mode ?? 'online'"
+                  :options="modeOptions"
+                  :disabled="editorBusy"
+                  aria-label="问题集用途"
+                  @update:model-value="setMode(draft, $event)"
+                />
+              </label>
+              <p class="field-help min-w-48 flex-1">
+                {{
+                  draft.execution_mode === "offline"
+                    ? "整包仅可查看和维护。切回在线后，请逐组核对用途。"
+                    : "导入后请核对各组用途。在线组会发起真实问数，修改名称和说明不会改变用途。"
+                }}
+              </p>
+            </div>
+            <label class="form-field"
               >说明<textarea
                 v-model="draft.description"
                 class="form-control resize-y py-2 leading-6"
@@ -270,7 +309,7 @@ function handleImport(event: Event) {
             :key="group.id"
             class="evaluation-group"
           >
-            <header class="flex items-center gap-2 rounded-lg bg-muted/50 p-2">
+            <header class="flex flex-wrap items-center gap-2 rounded-lg bg-muted/50 p-2">
               <span class="shrink-0 text-xs text-muted-foreground">会话 {{ groupIndex + 1 }}</span
               ><input
                 v-model="group.name"
@@ -281,6 +320,18 @@ function handleImport(event: Event) {
                 required
                 :disabled="editorBusy"
               />
+              <span v-if="draft.execution_mode === 'offline'" class="text-xs text-muted-foreground"
+                >随问题集离线</span
+              >
+              <div v-else class="w-32">
+                <BaseSelect
+                  :model-value="group.execution_mode ?? 'online'"
+                  :options="modeOptions"
+                  :disabled="editorBusy"
+                  :aria-label="`会话${groupIndex + 1}用途`"
+                  @update:model-value="setMode(group, $event)"
+                />
+              </div>
               <BaseButton
                 variant="ghost"
                 size="icon"
@@ -383,7 +434,12 @@ function handleImport(event: Event) {
             ><BaseButton
               v-if="selected"
               variant="outline"
-              :disabled="editorBusy || dirty"
+              :disabled="
+                editorBusy ||
+                dirty ||
+                draft.execution_mode === 'offline' ||
+                draft.groups.every((group) => group.execution_mode === 'offline')
+              "
               @click="emit('run', selected)"
               >用已保存版本发起测评</BaseButton
             >

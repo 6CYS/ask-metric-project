@@ -1,4 +1,4 @@
-import { indexedRun } from "./evaluation"
+import { executionMode, indexedRun } from "./evaluation"
 import { confirmedScore, reviewVerdict } from "./evaluationScoring"
 import type { EvaluationDataset, EvaluationGroup, EvaluationRun } from "../types/evaluation"
 
@@ -18,13 +18,13 @@ export function groupLabels(group: EvaluationGroup) {
     ? { ability, difficulty, topic: rest.join("｜") }
     : { ability: "未分类", difficulty: "未分级", topic: group.name }
 }
-const offline = /题面演练|仅供隔离演练|仅限离线|仅供离线/u
 export function offlineDataset(dataset: EvaluationDataset) {
-  return offline.test(dataset.name + "\n" + dataset.description)
+  return executionMode(dataset.execution_mode, dataset.name, dataset.description) === "offline"
 }
 
 // 每个能力集合只取当前题集同源、同前文的记录。后来的待复核或执行跳过不能清除旧失败。
 export function groupHistory(dataset: EvaluationDataset, runs: EvaluationRun[]) {
+  const offline = offlineDataset(dataset)
   const historical = runs
     .filter((r) => r.dataset.id === dataset.id && r.status !== "deleting")
     .sort((a, b) => b.created_at.localeCompare(a.created_at))
@@ -76,7 +76,7 @@ export function groupHistory(dataset: EvaluationDataset, runs: EvaluationRun[]) 
       latest,
       failures,
       deducted,
-      offline: offline.test(group.name),
+      offline: offline || executionMode(group.execution_mode, group.name) === "offline",
       stable:
         streak >= 2 && ["简单", "基础", "易", "低", "低难度", "L1"].includes(labels.difficulty),
     }

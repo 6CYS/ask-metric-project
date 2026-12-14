@@ -747,6 +747,7 @@ export function createQueryLogRoutes(
       const existing=(await evaluations.listDatasets(actor.id)).find(d=>d.id===id);
       if(!existing) return c.json({detail:"问题集不存在"},404);
       if(existing.version!==version) return c.json({detail:"问题集版本已变化，请刷新重试"},409);
+      if(existing.execution_mode==="offline") return c.json({detail:"仅限离线的问题集不能追加问数日志"},409);
       if(existing.groups.some(g=>g.id===group.id)) return c.json({detail:"该组问题已在回归集中"},409);
       const saved=await evaluations.updateDataset(actor.id,id,version,{...existing,groups:[...existing.groups,group]});
       return c.json({id:saved.id,version:saved.version});

@@ -2,6 +2,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { selectDataset } from "../src/evaluation/assessment.js";
 import { EvaluationStore } from "../src/evaluation/store.js";
 
 const input = {
@@ -34,6 +35,66 @@ describe("EvaluationStore", () => {
     expect(readdirSync(join(root, "evaluation-v1"))).not.toContain("owner-a");
     const entries = readdirSync(join(root, "evaluation-v1"), { recursive: true });
     expect(entries.some((entry) => String(entry).endsWith(".tmp"))).toBe(false);
+  });
+
+  it("缺少用途的冻结快照必须核对旧离线声明，不能只在新建时校验", () => {
+    const frozen = {
+      ...input,
+      id: "previous",
+      version: 1,
+      updated_at: "2026-01-01",
+      description: "仅供隔离演练",
+    };
+    expect(() => selectDataset(frozen, ["q1"])).toThrow("离线");
+    expect(frozen).not.toHaveProperty("execution_mode");
+  });
+
+  it("未标用途的旧离线包在分组导出后仍受保护", () => {
+    const saved = store.createDataset("owner-a", {
+      ...input,
+      name: "高难组-题面演练",
+      description: "仅供隔离演练，禁止作为实际业务数据。",
+    });
+    expect(saved).toMatchObject({
+      execution_mode: "offline",
+      groups: [{ execution_mode: "offline" }],
+    });
+  });
+
+  it("用途持久化，旧客户端改名时省略字段不能取消离线限制", () => {
+    const created = store.createDataset("owner-a", {
+      ...input,
+      execution_mode: "offline",
+      groups: input.groups.map((g) => ({ ...g, execution_mode: "offline" })),
+    });
+    const saved = new EvaluationStore(root).getDataset("owner-a", created.id);
+    expect(saved).toMatchObject({
+      execution_mode: "offline",
+      groups: [{ execution_mode: "offline" }],
+    });
+    expect(store.updateDataset("owner-a", created.id, 1, { ...input, name: "改名" })).toMatchObject(
+      { execution_mode: "offline", groups: [{ execution_mode: "offline" }] },
+    );
+    const online = store.updateDataset("owner-a", created.id, 2, {
+      ...input,
+      execution_mode: "online",
+    });
+    expect(online).toMatchObject({
+      execution_mode: "online",
+      groups: [{ execution_mode: "offline" }],
+    });
+  });
+
+  it("题集和会话用途拒绝不支持的枚举与空值", () => {
+    for (const execution_mode of [null, false, "", "online ", "unknown"]) {
+      expect(() => store.createDataset("owner-a", { ...input, execution_mode })).toThrow("用途");
+      expect(() =>
+        store.createDataset("owner-a", {
+          ...input,
+          groups: input.groups.map((g) => ({ ...g, execution_mode })),
+        }),
+      ).toThrow("用途");
+    }
   });
 
   it("does not allow an API caller to escape the storage directory", () => {

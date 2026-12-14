@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest"
 import { runFixture } from "./evaluationFixtures"
-import { compareEvaluationRuns, groupSummary } from "../src/lib/evaluation"
+import { compareEvaluationRuns, groupSummary, parseDatasetInput } from "../src/lib/evaluation"
 import {
   chooseGroups,
   groupHistory,
@@ -107,6 +107,51 @@ describe("分层抽测与历史回归", () => {
     ).toHaveLength(1)
     expect(offlineDataset({ ...run.dataset, name: "隔离题面演练" })).toBe(true)
   })
+  it("执行用途与题集说明分离，旧包只按声明兼容，离线题集优先于组", () => {
+    const { dataset } = sample()
+    const group = dataset.groups[0]
+    if (!group) throw new Error("缺少测试会话")
+    expect(offlineDataset({ ...dataset, description: "已剔除题面演练" })).toBe(false)
+    expect(offlineDataset({ ...dataset, description: "仅用于离线" })).toBe(true)
+    expect(offlineDataset({ ...dataset, description: "用途：仅用于离线" })).toBe(true)
+    expect(offlineDataset({ ...dataset, description: "仅用于离线分析后可上线" })).toBe(false)
+    const parsed = parseDatasetInput({ ...dataset, name: "分组-题面演练", groups: [group] })
+    expect(parsed.execution_mode).toBe("offline")
+    expect(parsed.groups[0]?.execution_mode).toBe("offline")
+    const edited = {
+      ...dataset,
+      ...parsed,
+      name: "重命名",
+      description: "",
+      groups: [{ ...group, execution_mode: "online" as const }],
+    }
+    expect(offlineDataset(edited)).toBe(true)
+    expect(chooseGroups(groupHistory(edited, []), { ...filter, mode: "all" })).toHaveLength(0)
+    const mixed = {
+      ...edited,
+      execution_mode: "online" as const,
+      description: "仅用于离线",
+      groups: [
+        { ...group, name: "仅供隔离演练", execution_mode: "online" as const },
+        {
+          ...group,
+          id: "hidden",
+          execution_mode: "offline" as const,
+          turns: [{ id: "other", question: "演练", expected: "" }],
+        },
+      ],
+    }
+    expect(offlineDataset(mixed)).toBe(false)
+    expect(
+      chooseGroups(groupHistory(mixed, []), { ...filter, mode: "all" }).map((g) => g.group.id),
+    ).toEqual([group.id])
+    expect(parseDatasetInput(JSON.stringify(mixed)).groups).toEqual(mixed.groups)
+    expect(() => parseDatasetInput({ ...dataset, execution_mode: null })).toThrow("用途")
+    expect(() =>
+      parseDatasetInput({ ...dataset, groups: [{ ...group, execution_mode: "typo" }] }),
+    ).toThrow("用途")
+  })
+
   it("只测失败不吸收通过但扣分题，历史失分可单独选择", () => {
     const run = sample()
     run.turns[0]!.review!.scorecard!.scores.clarity = 9

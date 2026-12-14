@@ -4,6 +4,7 @@ import { businessReportPresentation } from "./businessReportPresentation"
 import type {
   DatasetInput,
   EvaluationGroup,
+  EvaluationMode,
   EvaluationRun,
   EvaluationTurn,
   RunStatus,
@@ -140,6 +141,16 @@ function text(value: unknown, field: string, required = false, maxLength?: numbe
     throw new Error(`${field}不能超过 ${maxLength} 字。`)
   return value
 }
+// 仅兼容旧包的名称后缀和独立用途声明。已有用途时，改名称、说明都不会改变执行范围。
+export function executionMode(value: unknown, name: string, description = ""): EvaluationMode {
+  if (value === "online" || value === "offline") return value
+  if (value !== undefined) throw new Error("测评用途须为 online 或 offline。")
+  const labels = ["题面演练", "仅供隔离演练", "仅供离线", "仅限离线", "仅用于离线"]
+  const clauses = [name, description].join("\n").split(/[。；;！!，,：:｜\n]/u)
+  const rehearsal = /(?:^隔离|[-·｜]\s*)题面演练$/u.test(name.trim())
+  return rehearsal || clauses.some((part) => labels.includes(part.trim())) ? "offline" : "online"
+}
+
 export function parseDatasetInput(source: unknown): DatasetInput {
   let value: unknown = source
   if (typeof source === "string") {
@@ -153,6 +164,9 @@ export function parseDatasetInput(source: unknown): DatasetInput {
     throw new Error("问题集至少需要一个会话分组。")
   const name = text(value.name, "问题集名称", true)
   const description = text(value.description ?? "", "说明", false, 2000)
+  const mode = executionMode(value.execution_mode, name, description)
+  // 旧演练包只有整包声明，单独导出组时仍要带上离线用途。
+  const legacyGroupMode = value.execution_mode === undefined && mode === "offline" ? mode : undefined
   const groupIds = new Set<string>()
   const turnIds = new Set<string>()
   const groups = value.groups.map((group: unknown) => {
@@ -161,9 +175,14 @@ export function parseDatasetInput(source: unknown): DatasetInput {
     const id = text(group.id, "分组 ID", true)
     if (groupIds.has(id)) throw new Error(`分组 ID 重复：${id}`)
     groupIds.add(id)
+    const groupName = text(group.name, "分组名称", true)
     return {
       id,
-      name: text(group.name, "分组名称", true),
+      name: groupName,
+      execution_mode: executionMode(
+        group.execution_mode === undefined ? legacyGroupMode : group.execution_mode,
+        groupName,
+      ),
       turns: group.turns.map((turn: unknown) => {
         if (!isRecord(turn)) throw new Error("问题格式不正确。")
         const turnId = text(turn.id, "轮次 ID", true)
@@ -180,6 +199,7 @@ export function parseDatasetInput(source: unknown): DatasetInput {
   const input = {
     name,
     description,
+    execution_mode: mode,
     groups,
   }
   if (datasetTurnCount(input) > 100) throw new Error("每个问题集最多支持 100 轮问题。")
@@ -270,7 +290,12 @@ export function compareEvaluationRuns(before: EvaluationRun, after: EvaluationRu
 }
 
 export function downloadDataset(input: DatasetInput) {
-  const portable = { name: input.name, description: input.description, groups: input.groups }
+  const portable = {
+    name: input.name,
+    description: input.description,
+    execution_mode: input.execution_mode,
+    groups: input.groups,
+  }
   const url = URL.createObjectURL(
     new Blob([JSON.stringify(portable, null, 2)], { type: "application/json" }),
   )

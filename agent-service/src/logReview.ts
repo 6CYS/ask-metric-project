@@ -1,6 +1,6 @@
 import type { Entry } from "@earendil-works/pi-agent-core";
 import { diagnosticTextSafe } from "./diagnosticEvidence.js";
-import { publicTextProblem } from "./runtime/delivery.js";
+import { internalChannel, publicTextProblem, toolProtocol } from "./runtime/delivery.js";
 import type { ProjectedMessage } from "./sessionProjection.js";
 import type { LogSession } from "./queryLogs.js";
 import {
@@ -14,12 +14,20 @@ function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function safeFragment(raw: unknown, limit: number): string | undefined {
+// 原问和人工录入可以描述用户自己的计划，只检查内部通道、工具协议和敏感内容。
+// 模型改写记录还需通过公开回答校验，防止展示未执行的内部规划。
+function safeFragment(
+  raw: unknown,
+  limit: number,
+  source: "revision" | "regression",
+): string | undefined {
   if (
     typeof raw !== "string" ||
     !raw.trim() ||
     raw.length > limit ||
-    publicTextProblem(raw) ||
+    (source === "revision"
+      ? publicTextProblem(raw)
+      : internalChannel.test(raw) || toolProtocol.test(raw)) ||
     /(?:系统提示词|思维链|隐式推理|隐藏思考|内部推理|system[_ ]?prompt|chain.of.thought|reasoning_content|<\/?thinking|密钥|口令|私钥|密码|令牌|(?:cookie|token|api[_-]?key|password|passwd|secret|authorization)["']?\s*(?:[=:：]|是|为|\s+)|-----BEGIN)/iu.test(
       raw,
     )
@@ -75,9 +83,9 @@ export function deliveryRevisions(raw: Entry[], visible: ProjectedMessage[]): Re
     return [];
   return data.report.revision_notes.slice(0, 8).flatMap((row: unknown) => {
     if (!object(row)) return [];
-    const before = safeFragment(row.before, 160),
-      after = safeFragment(row.after, 160),
-      reason = safeFragment(row.reason, 240);
+    const before = safeFragment(row.before, 160, "revision"),
+      after = safeFragment(row.after, 160, "revision"),
+      reason = safeFragment(row.reason, 240, "revision");
     return before && after && reason ? [{ before, after, reason }] : [];
   });
 }
@@ -87,7 +95,7 @@ export function regressionPreview(session: LogSession, roundId: string) {
   if (session.legacy || end < 0 || end >= 100)
     throw new EvaluationError(400, "REGRESSION_CONTEXT_INVALID", "仅支持原生会话前 100 轮");
   const questions = session.rounds.slice(0, end + 1).map((round) => {
-    const question = safeFragment(round.question, 4000);
+    const question = safeFragment(round.question, 4000, "regression");
     if (round.structured_input)
       throw new EvaluationError(
         409,
@@ -110,7 +118,7 @@ export function regressionPreview(session: LogSession, roundId: string) {
 }
 export function regressionName(input: unknown) {
   const name = evaluationText(input, "回归集名称", 120);
-  if (safeFragment(name, 120) !== name)
+  if (safeFragment(name, 120, "regression") !== name)
     throw new EvaluationError(400, "REGRESSION_NAME_INVALID", "请移除名称中的敏感内容");
   return name;
 }
@@ -129,7 +137,7 @@ export function regressionGroup(preview: ReturnType<typeof regressionPreview>, r
   const questions = preview.questions.slice(start);
   const id = "log-" + evaluationHash(questions).slice(0, 24);
   const expected = evaluationText(body.expected, "期望", 8000, true);
-  if (expected && safeFragment(expected, 8000) !== expected)
+  if (expected && safeFragment(expected, 8000, "regression") !== expected)
     throw new EvaluationError(400, "REGRESSION_EXPECTED_INVALID", "请移除期望中的敏感内容");
   return {
     id,

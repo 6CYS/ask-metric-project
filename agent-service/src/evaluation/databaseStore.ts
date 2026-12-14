@@ -108,27 +108,28 @@ export class DatabaseEvaluationStore implements EvaluationPersistence {
   async updateDataset(owner: string, id: string, version: number, input: unknown) {
     identity(owner, id);
     evaluationVersion(version);
-    const item = {
-      ...parseDatasetInput(input),
-      id,
-      version: version + 1,
-      updated_at: new Date().toISOString(),
-    };
-    await this.io(() =>
+    return this.io(() =>
       this.database.transaction(async (sql) => {
         const [row] = await sql.query(
-          "SELECT version, deleted FROM evaluation_datasets WHERE owner_user_id = ? AND id = ? FOR UPDATE",
+          "SELECT version, deleted, content_json FROM evaluation_datasets WHERE owner_user_id = ? AND id = ? FOR UPDATE",
           [owner, id],
         );
         if (!row || Number(row.deleted)) missing("DATASET");
         if (Number(row.version) !== version) conflict();
+        const current = storedDataset(JSON.parse(String(row.content_json)));
+        const item = {
+          ...parseDatasetInput(input, current),
+          id,
+          version: version + 1,
+          updated_at: new Date().toISOString(),
+        };
         await sql.execute(
           "UPDATE evaluation_datasets SET version = ?, updated_at = ?, content_json = ? WHERE owner_user_id = ? AND id = ?",
           [item.version, item.updated_at, evaluationDocument(item), owner, id],
         );
+        return item;
       }),
     );
-    return item;
   }
   async deleteDataset(owner: string, id: string, version: number) {
     identity(owner, id);

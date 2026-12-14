@@ -1,4 +1,10 @@
-import { EvaluationError, evaluationIdentity, evaluationRecord, evaluationText } from "./store.js";
+import {
+  EvaluationError,
+  evaluationIdentity,
+  evaluationRecord,
+  evaluationText,
+  executionMode,
+} from "./store.js";
 import type {
   EvaluationDataset,
   EvaluationReview,
@@ -36,23 +42,23 @@ export function runOptions(body: Record<string, unknown>): Partial<RunInput> {
 
 // 服务端只接受题号，从当前账号的原始题集或冻结批次恢复题目和组内前文。
 export function selectDataset(dataset: EvaluationDataset, ids?: string[]): EvaluationDataset {
-  const offline = /题面演练|仅供隔离演练|仅限离线|仅供离线/u;
-  if (
-    offline.test(dataset.name + "\n" + dataset.description) ||
-    dataset.groups.some(
-      (g) => offline.test(g.name) && (!ids || g.turns.some((t) => ids.includes(t.id))),
-    )
-  )
+  // 回放旧快照时可能没有显式用途。只按服务端的冻结内容判断，不接受发起请求覆盖。
+  if (executionMode(dataset.execution_mode, dataset.name, dataset.description) === "offline")
     invalid("离线演练题不能发起真实问数");
-  if (!ids) return dataset;
-  const remaining = new Set(ids);
+  const remaining = ids ? new Set(ids) : undefined;
   const groups = dataset.groups.flatMap((group) => {
-    let end = 0;
-    for (const [index, turn] of group.turns.entries())
-      if (remaining.delete(turn.id)) end = index + 1;
-    return end ? [{ ...group, turns: group.turns.slice(0, end) }] : [];
+    let end = group.turns.length;
+    if (remaining) {
+      end = 0;
+      for (const [index, turn] of group.turns.entries())
+        if (remaining.delete(turn.id)) end = index + 1;
+    }
+    if (!end) return [];
+    if (executionMode(group.execution_mode, group.name) === "offline")
+      invalid("离线演练题不能发起真实问数");
+    return [{ ...group, turns: group.turns.slice(0, end) }];
   });
-  if (remaining.size || !groups.length) invalid("选择的问题不属于该版本，请重新核对");
+  if (remaining?.size || !groups.length) invalid("选择的问题不属于该版本，请重新核对");
   return { ...dataset, groups };
 }
 

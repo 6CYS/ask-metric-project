@@ -6,12 +6,15 @@ export interface EvaluationQuestion {
   question: string;
   expected: string;
 }
+export type EvaluationMode = "online" | "offline";
 export interface EvaluationGroup {
+  execution_mode?: EvaluationMode;
   id: string;
   name: string;
   turns: EvaluationQuestion[];
 }
 export interface DatasetInput {
+  execution_mode?: EvaluationMode;
   name: string;
   description: string;
   groups: EvaluationGroup[];

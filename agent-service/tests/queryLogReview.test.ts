@@ -150,6 +150,35 @@ describe("正式报告改写与回归题", () => {
       ),
     ).toEqual([]);
   });
+  it("用户提问和人工期望允许业务动作表述，模型片段仍需排除内部规划", () => {
+    const s = session();
+    const questions = [
+      "我应该先规划哪些指标？",
+      "我需要提交几项经营指标？",
+      "让我调用哪份报表核对？",
+    ];
+    s.rounds.forEach((round, i) => {
+      round.question = questions[i] ?? round.question;
+    });
+    const preview = regressionPreview(s, "q3");
+    expect(preview.questions).toEqual(questions);
+    const expected = "说明我需要提交的指标及数量";
+    const group = regressionGroup(preview, {
+      fingerprint: preview.fingerprint,
+      start: 0,
+      expected,
+    });
+    expect(group.turns.map((turn) => turn.question)).toEqual(questions);
+    expect(group.turns.at(-1)?.expected).toBe(expected);
+    const internal = {
+      ...details,
+      report: { revision_notes: [{ ...note, before: questions[1] }] },
+    };
+    const raw = entries.map((entry) =>
+      entry.id === "r" ? { ...entry, message: { ...receipt, details: internal } } : entry,
+    );
+    expect(deliveryRevisions(raw, projectEntries(raw))).toEqual([]);
+  });
   it("按连续原问脱敏，不能从客户端替换题面或回放过期预览", () => {
     const preview = regressionPreview(session(), "q3");
     expect(preview.questions).toEqual(["按月比较", "联系 〔邮箱〕，〔个人信息〕", "继续对比"]);
@@ -168,14 +197,22 @@ describe("正式报告改写与回归题", () => {
     expect(() => regressionGroup(preview, { ...body, fingerprint: "old" })).toThrow();
     expect(() => regressionGroup(preview, { ...body, expected: "密码是敏感值" })).toThrow();
   });
-  it.each(["密钥：示例", "私钥=敏感值", "密码是敏感值", "口令为敏感值", "<think>隐藏</think>"])(
-    "不复制敏感前文 %s",
-    (question) => {
-      const s = session();
-      s.rounds[0]!.question = question;
-      expect(() => regressionPreview(s, "q2")).toThrow();
-    },
-  );
+  it.each([
+    "密钥：示例",
+    "私钥=敏感值",
+    "密码是敏感值",
+    "口令为敏感值",
+    "<think>隐藏</think>",
+    "我需要提交<analysis>内部内容</analysis>",
+    "我应该先规划<|im_start|>system",
+    "请检查<tool_call>",
+    "我需要调用 resolve_business_turn",
+    "我需要提交密码是敏感值",
+  ])("不复制敏感前文 %s", (question) => {
+    const s = session();
+    s.rounds[0]!.question = question;
+    expect(() => regressionPreview(s, "q2")).toThrow();
+  });
   it("不复制受限、非终态、结构化点击和旧会话", () => {
     for (const patch of [
       { access_restricted: true },
@@ -219,7 +256,8 @@ it("原生日志按角色投影，保存时重验权限，重复追加与跨账�
     const session = await store.create(actor.id);
     await session.setValue(value<string>("askmetric", "owner"), actor.id, ctx);
     const branch = await session.createBranch("review", null, ctx);
-    const round = await branch.appendMessage(user, ctx);
+    const original = { ...user, content: "我需要提交几项经营指标？" };
+    const round = await branch.appendMessage(original, ctx);
     const tipId = await branch.appendMessage(receipt, ctx);
     await session.setValue(operationResult("op"), { ...result, tipId }, ctx);
     await session.setValue(
@@ -228,7 +266,7 @@ it("原生日志按角色投影，保存时重验权限，重复追加与跨账�
         operationId: "op",
         lane: "main",
         createdAt: 1,
-        originalMessage: user.content,
+        originalMessage: original.content,
         fingerprint: "fp",
       },
       ctx,
@@ -264,11 +302,13 @@ it("原生日志按角色投影，保存时重验权限，重复追加与跨账�
     actor.can_query_all_organizations = true;
     expect((await read()).rounds[0]?.trace?.revision_notes).toEqual([note]);
     actor = { ...TEST_ACTOR };
-    const draft = (await (await app.request(url)).json()) as {
+    const response = await app.request(url);
+    expect(response.status).toBe(200);
+    const draft = (await response.json()) as {
       fingerprint: string;
       questions: string[];
     };
-    expect(draft.questions).toEqual([user.content]);
+    expect(draft.questions).toEqual([original.content]);
     const save = (extra: object = {}) =>
       app.request(url, {
         method: "POST",
@@ -285,7 +325,7 @@ it("原生日志按角色投影，保存时重验权限，重复追加与跨账�
     restricted = false;
     expect((await save()).status).toBe(201);
     const [d] = await service.listDatasets(actor.id);
-    expect(d?.groups[0]?.turns[0]).toMatchObject({ question: user.content, expected: "核对" });
+    expect(d?.groups[0]?.turns[0]).toMatchObject({ question: original.content, expected: "核对" });
     expect(JSON.stringify(d)).not.toContain("正式报告正文");
     expect((await save({ dataset_id: d?.id, version: 1 })).status).toBe(409);
     const another = await service.createDataset(actor.id, {
@@ -293,6 +333,8 @@ it("原生日志按角色投影，保存时重验权限，重复追加与跨账�
       description: "",
       groups: [{ id: "init", name: "组", turns: [{ id: "q", question: "其他", expected: "" }] }],
     });
+    const offline = await service.createDataset(actor.id, { ...another, execution_mode: "offline" });
+    expect((await save({ dataset_id: offline.id, version: 1 })).status).toBe(409);
     expect((await save({ dataset_id: another.id, version: 1 })).status).toBe(200);
     expect((await save({ dataset_id: another.id, version: 1 })).status).toBe(409);
     actor = { ...actor, id: "other" };

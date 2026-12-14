@@ -273,6 +273,75 @@ describe("evaluation routes", () => {
     expect((await service.getRun(actor.id, original.id)).turns).toHaveLength(3);
   });
 
+  function requestRun(dataset: EvaluationDataset, turn_ids?: string[], source_run_id?: string) {
+    return app.request(
+      turn_ids ? "/evaluations/runs/selection" : "/evaluations/runs",
+      json({
+        name: "定向验证",
+        version_label: "",
+        data_label: "",
+        dataset_id: dataset.id,
+        dataset_version: dataset.version,
+        execution_mode: "online",
+        turn_ids,
+        source_run_id,
+      }),
+    );
+  }
+
+  it.each([
+    ["已剔除题面演练", 201],
+    ["仅用于离线", 400],
+    ["用途：仅用于离线", 400],
+    ["仅用于离线分析后可上线", 201],
+    ["历史说明。仅供隔离演练，禁止作为实际业务数据。", 400],
+  ] as const)("无用途字段的旧问题集按声明兼容 %s", async (description, status) => {
+    const dataset = await service.createDataset(actor.id, { ...data, description });
+    expect((await requestRun(dataset)).status).toBe(status);
+  });
+
+  it("发起参数不能覆盖已保存用途，冻结的重测保留原组与前文", async () => {
+    const input = {
+      ...data,
+      execution_mode: "online",
+      description: "仅用于离线",
+      groups: [
+        {
+          id: "real",
+          name: "仅供隔离演练",
+          execution_mode: "online",
+          turns: [
+            { id: "first", question: "第一问", expected: "" },
+            { id: "next", question: "再问", expected: "" },
+          ],
+        },
+        {
+          id: "practice",
+          name: "单轮",
+          execution_mode: "offline",
+          turns: [{ id: "extra", question: "演练", expected: "" }],
+        },
+      ],
+    };
+    const dataset = await service.createDataset(actor.id, input);
+    for (const ids of [undefined, ["extra"], ["next", "extra"]])
+      expect((await requestRun(dataset, ids)).status).toBe(400);
+    const response = await requestRun(dataset, ["next"]);
+    expect(response.status).toBe(201);
+    const run = (await response.json()) as EvaluationRun;
+    expect(run.dataset.groups).toEqual([input.groups[0]]);
+    await service.waitForIdle();
+    const edited = await service.updateDataset(actor.id, dataset.id, 1, {
+      ...input,
+      name: "改名",
+      description: "",
+      execution_mode: "offline",
+    });
+    expect((await requestRun(edited, ["first"])).status).toBe(400);
+    expect((await service.getRun(actor.id, run.id)).dataset).toEqual(run.dataset);
+    expect((await requestRun(dataset, ["next"], run.id)).status).toBe(201);
+  });
+
   it("混合题集禁止按整包或选中离线组发起，也不影响单独的真实组", async () => {
     const d = await service.createDataset(actor.id, {
       ...data,

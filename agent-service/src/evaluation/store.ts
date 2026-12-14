@@ -12,7 +12,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import type { DatasetInput, EvaluationDataset, EvaluationRun, EvaluationTurn } from "./types.js";
+import type {
+  DatasetInput,
+  EvaluationDataset,
+  EvaluationMode,
+  EvaluationRun,
+  EvaluationTurn,
+} from "./types.js";
 
 // 运行记录同时冻结问题集与逐轮状态，并允许补充复核；读写必须遵守同一容量契约。
 export const MAX_STORED_JSON_BYTES = 8 * 1024 * 1024;
@@ -61,13 +67,31 @@ export function evaluationVersion(value: unknown): number {
   return value;
 }
 
-export function parseDatasetInput(value: unknown): DatasetInput {
+// 仅兼容旧包的名称后缀和独立用途声明。已有用途时，改名称、说明都不会改变执行范围。
+export function executionMode(value: unknown, name: string, description = ""): EvaluationMode {
+  if (value === "online" || value === "offline") return value;
+  if (value !== undefined)
+    throw new EvaluationError(400, "EVALUATION_MODE_INVALID", "测评用途须为 online 或 offline");
+  const labels = ["题面演练", "仅供隔离演练", "仅供离线", "仅限离线", "仅用于离线"];
+  const clauses = [name, description].join("\n").split(/[。；;！!，,：:｜\n]/u);
+  const rehearsal = /(?:^隔离|[-·｜]\s*)题面演练$/u.test(name.trim());
+  return rehearsal || clauses.some((part) => labels.includes(part.trim())) ? "offline" : "online";
+}
+
+export function parseDatasetInput(value: unknown, previous?: EvaluationDataset): DatasetInput {
   const input = evaluationRecord(value);
   const name = evaluationText(input.name, "问题集名称", 200);
   const description = evaluationText(input.description, "问题集说明", 2_000, true);
   if (!Array.isArray(input.groups) || !input.groups.length || input.groups.length > 100) {
     throw new EvaluationError(400, "EVALUATION_GROUPS_INVALID", "问题集需要 1 到 100 组问题");
   }
+  // 旧客户端没有用途控件，更新同一版本时须保留原有离线限制。
+  const priorModes = new Map(previous?.groups.map((g) => [g.id, g.execution_mode]));
+  const requested =
+    input.execution_mode === undefined ? previous?.execution_mode : input.execution_mode;
+  const mode = executionMode(requested, name, description);
+  // 旧演练包只有整包声明，单独导出组时仍要带上离线用途。
+  const legacyGroupMode = requested === undefined && mode === "offline" ? mode : undefined;
   const groupIds = new Set<string>();
   const turnIds = new Set<string>();
   let count = 0;
@@ -94,9 +118,14 @@ export function parseDatasetInput(value: unknown): DatasetInput {
         expected: evaluationText(question.expected, "人工期望", 8_000, true),
       };
     });
-    return { id, name: evaluationText(group.name, "问题组名称", 200), turns };
+    const groupName = evaluationText(group.name, "问题组名称", 200);
+    const groupMode =
+      group.execution_mode === undefined
+        ? (priorModes.get(id) ?? legacyGroupMode)
+        : group.execution_mode;
+    return { id, name: groupName, execution_mode: executionMode(groupMode, groupName), turns };
   });
-  return { name, description, groups };
+  return { name, description, execution_mode: mode, groups };
 }
 
 export function evaluationHash(value: unknown): string {
@@ -290,7 +319,6 @@ export class EvaluationStore {
 
   updateDataset(ownerId: string, id: string, version: number, value: unknown): EvaluationDataset {
     evaluationVersion(version);
-    const input = parseDatasetInput(value);
     const current = this.getDataset(ownerId, id);
     if (current.version !== version)
       throw new EvaluationError(
@@ -298,6 +326,7 @@ export class EvaluationStore {
         "EVALUATION_VERSION_CONFLICT",
         "问题集版本已变化，请刷新后重试",
       );
+    const input = parseDatasetInput(value, current);
     const next = { ...input, id, version: version + 1, updated_at: new Date().toISOString() };
     this.io(() => atomicWrite(join(this.directory(ownerId, "datasets"), `${id}.json`), next));
     return structuredClone(next);
