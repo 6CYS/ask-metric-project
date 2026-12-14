@@ -4,10 +4,18 @@ import { AlertTriangle, CheckCircle2, LoaderCircle, RefreshCw, RotateCcw, Save }
 import BaseAlert from "@/components/ui/BaseAlert.vue"
 import BaseBadge from "@/components/ui/BaseBadge.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
+import BaseSelect from "@/components/ui/BaseSelect.vue"
 import ConfirmDialog from "@/components/ui/ConfirmDialog.vue"
 import LoadingSkeleton from "@/components/ui/LoadingSkeleton.vue"
-import { listBusinessSkills, restoreBusinessSkill, updateBusinessSkill } from "@/lib/api"
-import type { BusinessSkillItem } from "@/types/api"
+import { withAdminSignal } from "@/lib/adminRequestSignal"
+import {
+  listBusinessSkills,
+  listBusinessSkillVersions,
+  rollbackBusinessSkill,
+  restoreBusinessSkill,
+  updateBusinessSkill,
+} from "@/lib/api"
+import type { BusinessSkillHistory, BusinessSkillItem } from "@/types/api"
 
 const props = defineProps<{ canWrite: boolean; adminToken: string; refreshKey?: number }>()
 const items = ref<BusinessSkillItem[]>([])
@@ -18,7 +26,7 @@ const busy = ref(false)
 const error = ref("")
 const message = ref("")
 const pendingAction = ref<
-  { kind: "select"; name: string } | { kind: "refresh" | "restore" } | null
+  { kind: "select"; name: string } | { kind: "refresh" | "restore" | "rollback" } | null
 >(null)
 let controller: AbortController | undefined
 const selected = computed(() => items.value.find((item) => item.name === selectedName.value))
@@ -28,12 +36,61 @@ const dirty = computed(() =>
 const writable = computed(() => props.canWrite && selected.value?.editable && !busy.value)
 const connectedCount = computed(() => items.value.filter((item) => item.editable).length)
 
+const history = ref<BusinessSkillHistory>()
+const comparison = ref<string | null>(null)
+const historyBusy = ref(false)
+let historyRequest: AbortController | undefined
+const previous = computed(() =>
+  history.value?.items.find((row) => row.version_id === comparison.value),
+)
+const versions = computed(() =>
+  (history.value?.items ?? []).map((row) => ({
+    value: row.version_id,
+    label: `v${row.version_number} · ${new Date(row.created_ms).toLocaleString("zh-CN")}`,
+  })),
+)
+
+function resetHistory() {
+  historyRequest?.abort()
+  historyRequest = undefined
+  history.value = undefined
+  comparison.value = null
+  historyBusy.value = false
+}
+
+async function loadHistory() {
+  const item = selected.value
+  if (!item?.editable || !item.version_id || loading.value || busy.value || historyBusy.value)
+    return
+  clearStatus()
+  historyBusy.value = true
+  const request = new AbortController()
+  historyRequest = request
+  try {
+    const data = await withAdminSignal(request.signal, (signal) =>
+      listBusinessSkillVersions(item.name, signal),
+    )
+    if (request.signal.aborted) return
+    if (data.version_id !== item.version_id) throw new Error("方法库已变化，请刷新列表。")
+    history.value = data
+  } catch (cause) {
+    if (!request.signal.aborted)
+      error.value = cause instanceof Error ? cause.message : "无法读取历史方法，请重试。"
+  } finally {
+    if (historyRequest === request) {
+      historyRequest = undefined
+      historyBusy.value = false
+    }
+  }
+}
+
 function clearStatus() {
   error.value = ""
   message.value = ""
 }
 
 function applySelection(name: string) {
+  resetHistory()
   selectedName.value = name
   contentDraft.value = selected.value?.content ?? ""
   clearStatus()
@@ -75,6 +132,7 @@ async function requestRefresh() {
 }
 
 function acceptSaved(saved: BusinessSkillItem) {
+  resetHistory()
   items.value = items.value.map((item) => {
     if (item.name === saved.name) return saved
     return saved.version_id
@@ -114,16 +172,26 @@ async function confirmAction() {
     await load()
   } else {
     const item = selected.value
-    if (!item || !writable.value) return
+    if (!item || !writable.value || loading.value) return
+    const old = previous.value
+    if (dirty.value || (action.kind === "rollback" && (!old || !item.version_id))) {
+      pendingAction.value = null
+      return
+    }
     busy.value = true
     clearStatus()
     try {
-      acceptSaved(await restoreBusinessSkill(item, props.adminToken))
+      if (action.kind === "rollback" && old) {
+        acceptSaved(await rollbackBusinessSkill(item, old.version_id, props.adminToken))
+        message.value = `已将 v${old.version_number} 的正文保存为新版本，下一轮问数生效。`
+      } else {
+        acceptSaved(await restoreBusinessSkill(item, props.adminToken))
+        message.value = "已恢复默认方法，将在下一轮问数中生效。"
+      }
       pendingAction.value = null
-      message.value = "已恢复默认方法，将在下一轮问数中生效。"
     } catch (reason) {
       pendingAction.value = null
-      error.value = reason instanceof Error ? reason.message : "恢复默认失败，请重试。"
+      error.value = reason instanceof Error ? reason.message : "恢复方法失败，请重试。"
     } finally {
       busy.value = false
     }
@@ -132,7 +200,10 @@ async function confirmAction() {
 
 watch(() => props.refreshKey, requestRefresh)
 onMounted(load)
-onBeforeUnmount(() => controller?.abort())
+onBeforeUnmount(() => {
+  controller?.abort()
+  resetHistory()
+})
 </script>
 
 <template>
@@ -201,7 +272,9 @@ onBeforeUnmount(() => controller?.abort())
           </div>
           <p class="mt-2 text-sm leading-6 text-muted-foreground">{{ selected.description }}</p>
           <p v-if="selected.editable" class="mt-2 text-sm leading-6 text-muted-foreground">
-            <span v-if="selected.version_id" class="block break-all">当前方法库 v{{ selected.version_number }} · {{ selected.version_id }}</span>
+            <span v-if="selected.version_id" class="block break-all"
+              >当前方法库 v{{ selected.version_number }} · {{ selected.version_id }}</span
+            >
             问数先提供方法名称和适用说明。归因目标已确认或分析方案已返回有效数据时，系统自动提供正文。
             超过 8,000 字符时仅按需查阅。普通取值无需读取。实际提供和查阅情况见问数日志的运行诊断。
           </p>
@@ -209,20 +282,78 @@ onBeforeUnmount(() => controller?.abort())
             此 Skill 尚未接入当前问数，仅供查看。
           </p>
         </div>
-        <label for="skill-content" class="block space-y-2 text-sm font-medium">
-          <span class="flex items-center justify-between"
-            ><span>方法正文</span
-            ><span class="text-xs font-normal text-muted-foreground">Markdown</span></span
+        <div
+          v-if="selected.version_id && selected.editable"
+          class="flex flex-wrap items-center gap-2 text-sm"
+        >
+          <BaseButton
+            v-if="!history"
+            variant="outline"
+            size="sm"
+            :disabled="busy || loading || historyBusy"
+            @click="loadHistory"
+            >{{ historyBusy ? "读取中…" : "查看历史正文" }}</BaseButton
           >
-          <textarea
-            id="skill-content"
-            v-model="contentDraft"
-            :readonly="!writable || loading"
-            :maxlength="100000"
-            spellcheck="false"
-            class="form-control h-[min(60vh,640px)] min-h-96 resize-y py-3 font-mono text-sm leading-6 font-normal"
-          />
-        </label>
+          <template v-else>
+            <BaseSelect
+              v-if="versions.length"
+              v-model="comparison"
+              :options="versions"
+              aria-label="选择对比的方法版本"
+              placeholder="选择历史版本对比"
+              class="w-72"
+              :disabled="busy || loading"
+            />
+            <span v-else>最近 20 版方法库中没有其他可比正文。</span>
+            <span v-if="history.skipped">已跳过 {{ history.skipped }} 个不可用版本。</span>
+            <BaseButton
+              v-if="previous"
+              variant="outline"
+              size="sm"
+              :disabled="busy || loading || dirty || !writable"
+              @click="pendingAction = { kind: 'rollback' }"
+              >回滚正文到 v{{ previous.version_number }}</BaseButton
+            >
+            <BaseButton
+              v-if="previous"
+              variant="ghost"
+              size="sm"
+              :disabled="busy || loading"
+              @click="comparison = null"
+              >结束对比</BaseButton
+            >
+          </template>
+        </div>
+        <div class="grid gap-3" :class="(previous || dirty) && 'lg:grid-cols-2'">
+          <label for="skill-content" class="block min-w-0 space-y-2 text-sm font-medium">
+            <span class="flex items-center justify-between"
+              ><span>方法正文</span
+              ><span class="text-xs font-normal text-muted-foreground"
+                >{{ contentDraft.length }} / 100,000</span
+              ></span
+            >
+            <textarea
+              id="skill-content"
+              v-model="contentDraft"
+              :readonly="!writable || loading"
+              :maxlength="100000"
+              spellcheck="false"
+              class="form-control h-[min(60vh,640px)] min-h-96 resize-y py-3 font-mono text-sm leading-6 font-normal"
+            />
+          </label>
+          <label v-if="previous || dirty" class="block min-w-0 space-y-2 text-sm font-medium">
+            <span>{{ previous ? "历史正文 v" + previous.version_number : "当前生效正文" }}</span>
+            <textarea
+              :value="previous?.content ?? selected.content"
+              readonly
+              class="form-control h-[min(60vh,640px)] min-h-96 resize-y bg-muted/40 py-3 font-mono text-sm leading-6 font-normal"
+            />
+          </label>
+        </div>
+        <details v-if="previous && dirty" class="rounded-md border p-3 text-sm">
+          <summary>核对当前生效正文 · {{ selected.content.length }} 字</summary>
+          <pre class="mt-2 max-h-72 overflow-y-auto whitespace-pre-wrap break-words">{{ selected.content }}</pre>
+        </details>
         <div class="flex flex-wrap items-center justify-between gap-3 border-t pt-4">
           <div class="min-w-0 text-xs leading-5 text-muted-foreground">
             <p v-if="selected.updated_at">
@@ -241,7 +372,7 @@ onBeforeUnmount(() => controller?.abort())
             >
             <BaseButton
               variant="outline"
-              :disabled="!writable || loading || !selected.modified"
+              :disabled="!writable || loading || dirty || !selected.modified"
               @click="pendingAction = { kind: 'restore' }"
               ><RotateCcw />恢复默认</BaseButton
             >
@@ -258,8 +389,20 @@ onBeforeUnmount(() => controller?.abort())
     </div>
     <ConfirmDialog
       :open="pendingAction !== null"
-      :title="pendingAction?.kind === 'restore' ? '恢复默认方法' : '放弃未保存的修改？'"
-      :confirm-label="pendingAction?.kind === 'restore' ? '恢复默认' : '放弃修改并继续'"
+      :title="
+        pendingAction?.kind === 'rollback'
+          ? '回滚方法正文？'
+          : pendingAction?.kind === 'restore'
+            ? '恢复默认方法'
+            : '放弃未保存的修改？'
+      "
+      :confirm-label="
+        pendingAction?.kind === 'rollback'
+          ? '回滚并生效'
+          : pendingAction?.kind === 'restore'
+            ? '恢复默认'
+            : '放弃修改并继续'
+      "
       busy-label="正在恢复..."
       variant="default"
       :busy="busy"
@@ -271,9 +414,11 @@ onBeforeUnmount(() => controller?.abort())
       @confirm="confirmAction"
     >
       {{
-        pendingAction?.kind === "restore"
-          ? "将恢复该方法的默认正文，下一轮问数起生效。"
-          : "当前正文尚未保存，继续后将放弃这些修改。"
+        pendingAction?.kind === "rollback"
+          ? "将用选中版本的正文生成新版本。其他方法和接入规则保持不变，执行中的问数沿用原版本。"
+          : pendingAction?.kind === "restore"
+            ? "将恢复该方法的默认正文，下一轮问数起生效。"
+            : "当前正文尚未保存，继续后将放弃这些修改。"
       }}
     </ConfirmDialog>
   </section>

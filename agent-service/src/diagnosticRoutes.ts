@@ -95,6 +95,8 @@ export function diagnosticText(records: InquiryDiagnostic[], contexts: Map<strin
     const context = contexts.get(record.request_id), explanation = diagnosticExplanation(record,context);
     lines.push(`对话轮次：${context?.round_number ? "第 "+context.round_number+" 轮" : "未记录"}`,
       `业务目标（脱敏原问题）：${explanation.business_goal}`, `业务结果：${assessment.delivery_label}`,
+      "核验目标与执行来源：" + display(diagnosticSafeValue(context?.trace)),
+      "上下文采集摘要：" + display(diagnosticSafeValue(record.context_trace)),
       "必要历史上下文：" + JSON.stringify(context?.history ?? []), "", "流程说明与证据关联");
     for (const issue of explanation.issues) lines.push(issue.location, "已确认事实："+issue.confirmed_fact,
       "预期："+issue.expected,"恢复过程："+issue.recovery,(issue.cause_status==="confirmed_constraint"?"已确认约束：":"待核查原因：")+issue.cause,
@@ -344,7 +346,7 @@ export function createDiagnosticRoutes(host: HarnessHost, store: NativeSessionSt
     if (!record) return c.json({detail:"本轮无可用诊断记录"},404);
     let log: LogSession | undefined;
     try { log = await readLog?.(actor,id,c.get("token")); } catch { /* 业务日志独立授权，诊断仍可检查。 */ }
-    const context=diagnosticBusinessContext(log,requestId);
+    const context=diagnosticBusinessContext(log, record);
     return c.json(diagnosticSafeValue({...record, context, explanation:diagnosticExplanation(record,context), assessment:diagnosticAssessment(record)}));
   });
   app.get("/:id/export", async (c) => {
@@ -374,7 +376,7 @@ export function createDiagnosticRoutes(host: HarnessHost, store: NativeSessionSt
     records.sort((a,b)=>a.started_at-b.started_at);
     let log: LogSession | undefined;
     try { log = await readLog?.(c.get("user"),session.session_id,c.get("token")); } catch { /* 未授权或缺失上下文显式标记，不扩大诊断权限。 */ }
-    const contexts = new Map(records.map(record=>[record.request_id,diagnosticBusinessContext(log,record.request_id)]));
+    const contexts = new Map(records.map(record=>[record.request_id,diagnosticBusinessContext(log, record)]));
     const body =
       format === "json"
         ? JSON.stringify(diagnosticSafeValue({ schema_version: 2, session_id: session.session_id,owner:"owner" in session?session.owner:null,

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   createSSRApp,
   h,
+  reactive,
   type Component,
   type ComponentInternalInstance,
   type ComponentPublicInstance,
@@ -9,6 +10,7 @@ import {
 import { renderToString } from "vue/server-renderer"
 import { createMemoryHistory, createRouter, RouterView } from "vue-router"
 import EvaluationDatasetPanel from "../src/components/evaluation/EvaluationDatasetPanel.vue"
+import EvaluationTurnDetail from "../src/components/evaluation/EvaluationTurnDetail.vue"
 import EvaluationView from "../src/views/EvaluationView.vue"
 import { evaluationApi } from "../src/lib/evaluationApi"
 import type { DatasetInput, EvaluationDataset, EvaluationRun } from "../src/types/evaluation"
@@ -125,7 +127,17 @@ describe("问题集确认操作", () => {
 
 type ViewState = {
   state: { activate(): Promise<void>; deactivate(): void }
-  datasetEditor: { isDirty(): boolean; deleted?(id: string): Promise<void> }
+  datasetEditor: {
+    isDirty(): boolean
+    deleted?(id: string): Promise<void>
+    saved?(dataset: EvaluationDataset): void
+  }
+  reviewEditor: { isDirty(): boolean }
+  pendingLeave: object | null
+  selectRun(id: string): Promise<void>
+  openRun(): Promise<void>
+  runDialogOpen: boolean
+  saveDataset(input: DatasetInput, existing?: EvaluationDataset): Promise<void>
   changeTab(tab: string): void
   closeLeaveConfirmation(): void
   confirmLeave(): Promise<void>
@@ -161,6 +173,134 @@ async function view() {
 }
 
 describe("测评页离开与停止确认", () => {
+  it("已有复核再编辑时撤下已记录提示，提交前后均以实际回执为准", async () => {
+    const review = { verdict: "passed", note: "已核对", reviewer: "复核员", updated_at: "" }
+    const onReview = vi.fn()
+    const turn = reactive({ ...runFixture().turns[0], review })
+    const app = createSSRApp(EvaluationTurnDetail as Component, {
+      detail: { turn, messages: [] },
+      loading: false,
+      error: "",
+      busy: false,
+      onReview,
+    })
+    const captured = capture(app, EvaluationTurnDetail as Component)
+    await renderToString(app)
+    const editor = captured() as { note: string; verdict: string; saved: boolean; save(): void }
+    expect(editor.saved).toBe(true)
+    editor.note = " 有疑问 "
+    expect(editor.saved).toBe(false)
+    editor.verdict = "failed"
+    editor.save()
+    expect(onReview).toHaveBeenCalledWith({ verdict: "failed", note: "有疑问" })
+    expect(editor.saved).toBe(false)
+    editor.note = review.note
+    expect(editor.saved).toBe(false)
+    editor.verdict = review.verdict
+    expect(editor.saved).toBe(true)
+    editor.note = "补充依据"
+    turn.review = { ...review, note: "旧回执" }
+    expect(editor.note).toBe("补充依据")
+    expect(editor.saved).toBe(false)
+    turn.review = { ...review, note: "补充依据" }
+    expect(editor.saved).toBe(true)
+  })
+  it("未保存的复核拦截切轮次、关闭、切批次、切分区和离开页面，确认后才移动", async () => {
+    const { state, router } = await view()
+    try {
+      const initial = "/evaluations?tab=runs&run=a&turn=first"
+      await router.replace(initial)
+      state.reviewEditor = { isDirty: () => true }
+      for (const target of [
+        "/evaluations?tab=runs&run=a&turn=second",
+        "/evaluations?tab=runs&run=a",
+        "/evaluations?tab=runs&run=b",
+        "/evaluations?tab=compare",
+        "/other",
+      ]) {
+        const moving = router.push(target)
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        expect(state.pendingLeave).not.toBeNull()
+        state.closeLeaveConfirmation()
+        await moving
+        expect(router.currentRoute.value.fullPath).toBe(initial)
+      }
+      const accepted = state.selectRun("b")
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await state.confirmLeave()
+      await accepted
+      expect(router.currentRoute.value.query).toEqual({ tab: "runs", run: "b" })
+    } finally {
+      state.state.deactivate()
+    }
+  })
+  it("经查看批次离开问题集也须确认，旧保存回执不得重置新编辑器", async () => {
+    const { state, router, run } = await view()
+    try {
+      state.datasetEditor = { isDirty: () => true }
+      const moving = state.selectRun(run.id)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(state.pendingLeave).not.toBeNull()
+      state.closeLeaveConfirmation()
+      await moving
+      expect(router.currentRoute.value.query.tab).toBe("datasets")
+      const saved = vi.fn()
+      vi.spyOn(evaluationApi, "saveDataset").mockResolvedValue({ ...run.dataset, version: 2 })
+      const saving = state.saveDataset(run.dataset, run.dataset)
+      state.datasetEditor = { isDirty: () => true, saved }
+      await saving
+      expect(saved).not.toHaveBeenCalled()
+    } finally {
+      state.state.deactivate()
+    }
+  })
+  it("保存中的问题集不被切换打断，失败后可带原草稿重试", async () => {
+    const { state, router, run } = await view()
+    try {
+      const saved = vi.fn()
+      state.datasetEditor = { isDirty: () => true, saved }
+      let fail: (reason: Error) => void = () => undefined
+      const pending = new Promise<EvaluationDataset>((_, reject) => {
+        fail = reject
+      })
+      const next = { ...run.dataset, version: 2 }
+      const save = vi
+        .spyOn(evaluationApi, "saveDataset")
+        .mockReturnValueOnce(pending)
+        .mockResolvedValueOnce(next)
+      const saving = state.saveDataset(run.dataset, run.dataset)
+      await state.selectRun(run.id)
+      expect(router.currentRoute.value.query.tab).toBe("datasets")
+      expect(state.pendingLeave).toBeNull()
+      fail(new Error("保存超时"))
+      await saving
+      expect(saved).not.toHaveBeenCalled()
+      expect(state.actionError).toBe("保存超时")
+      expect(state.datasetEditor.isDirty()).toBe(true)
+      await state.saveDataset(run.dataset, run.dataset)
+      expect(save).toHaveBeenCalledTimes(2)
+      expect(saved).toHaveBeenCalledWith(next)
+      expect(state.actionError).toBe("")
+    } finally {
+      state.state.deactivate()
+    }
+  })
+  it("从页头发起测评前也保护草稿，取消留在原处，确认后才打开新建窗口", async () => {
+    const { state } = await view()
+    try {
+      state.datasetEditor = { isDirty: () => true }
+      const cancelled = state.openRun()
+      state.closeLeaveConfirmation()
+      await cancelled
+      expect(state.runDialogOpen).toBe(false)
+      const allowed = state.openRun()
+      await state.confirmLeave()
+      await allowed
+      expect(state.runDialogOpen).toBe(true)
+    } finally {
+      state.state.deactivate()
+    }
+  })
   it("批次删除必须确认，取消保留数据；失败保留弹窗，成功才关闭且不重复提交", async () => {
     const { state, run } = await view()
     const completed = { ...run, status: "completed" as const }

@@ -1,0 +1,279 @@
+import { describe, expect, it } from "vitest";
+import { diagnosticBusinessContext } from "../src/diagnosticEvidence.js";
+import {
+  RoundDiagnostics,
+  DIAGNOSTIC_LIMITS,
+  type InquiryDiagnostic,
+} from "../src/inquiryDiagnostics.js";
+import { queryLogTrace } from "../src/queryLogTrace.js";
+import type { LogRound, LogSession } from "../src/queryLogs.js";
+
+const identity = { session_id: "session", request_id: "second", operation_id: "operation" };
+
+describe("问数诊断证据", () => {
+  it("正常摘要即使丢掉早期事件，也区分召回、附带、成功读取与未知用量", async () => {
+    const snapshots: InquiryDiagnostic[] = [];
+    const collector = RoundDiagnostics.create(
+      {
+        ...identity,
+        model_name: "test",
+        model_context_window: 10000,
+        model_max_tokens: 1000,
+        first_response_timeout_ms: null,
+        stream_idle_timeout_ms: null,
+        max_retries: 1,
+        config_version: null,
+        skill_version: "v1",
+        topic_version: null,
+        app_version: null,
+      },
+      (record) => {
+        snapshots.push(record);
+        return Promise.resolve();
+      },
+    );
+    if (!collector) throw new Error("missing collector");
+    collector.record("context.ready", {
+      knowledge_revision: "rev",
+      knowledge_entry_hashes: "abc",
+      knowledge_matches: "metric+title",
+      history_source_bytes: 0,
+    });
+    collector.record("skill.context", { catalog: "m1,m2", attached: "m1" });
+    collector.record("skill.read", { name: "m2" }, "success");
+    collector.record("context.ready", {
+      knowledge_revision: "rev",
+      knowledge_entry_hashes: "xyz",
+      history_source_bytes: 100,
+    });
+    collector.startModel({});
+    collector.modelUsage({
+      usage_known: true,
+      total_tokens: 12,
+      input_tokens: 9,
+      output_tokens: 3,
+    });
+    collector.startModel({});
+    collector.modelUsage({ usage_known: false });
+    for (let i = 0; i < 28; ++i) collector.record("tool.finished", { name: "query", index: i });
+    expect(collector.evaluationUsage()).toMatchObject({
+      model_calls: 2,
+      input_tokens: 9,
+      total_tokens: null,
+      usage_unknown_calls: 1,
+      knowledge_revision: "rev",
+    });
+    await collector.finish("completed");
+    const result = snapshots.at(-1);
+    expect(result?.capture_level).toBe("summary");
+    expect(result?.truncated).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(
+      DIAGNOSTIC_LIMITS.summaryBytes,
+    );
+    expect(result?.context_trace).toMatchObject({
+      catalog: "m1,m2",
+      attached: "m1",
+      name: "m2",
+      knowledge_entry_hashes: "abc",
+      knowledge_matches: "metric+title",
+      knowledge_changed: true,
+      history_source_bytes: 0,
+    });
+    expect(result?.events.some((e) => e.event_type === "skill.context")).toBe(false);
+  });
+  it("区分有角色的基期与分析时点，屏蔽受限回执", () => {
+    const details = {
+      kind: "analysis_evidence",
+      status: "succeeded",
+      rows: [{ value_role: "比较基期", stat_date: "2025-12-31" }],
+      evidence_items: [
+        { type: "fact", role: "比较基期", date: "2026-01-31" },
+        { type: "fact", role: "分析时点", date: "2026-02-28" },
+      ],
+    };
+    const tool = {
+      role: "tool" as const,
+      tool: "metric_query",
+      tool_call_id: "q",
+      is_error: false,
+      timestamp: 1,
+      entry_id: "e",
+      details,
+    };
+    expect(queryLogTrace([tool], "op")?.bases).toEqual(["2025-12-31", "2026-01-31"]);
+    expect(
+      queryLogTrace([{ ...tool, details: { ...details, history_redacted: true } }], "op"),
+    ).toBeUndefined();
+  });
+
+  it("授权轮次按会话、请求与执行匹配，受限轮不还原业务目标", () => {
+    const round: LogRound = {
+      id: "one",
+      number: 1,
+      question: "前问",
+      answers: [],
+      status: "success",
+      started_at: 1,
+      ended_at: 2,
+      duration_ms: 1,
+      retry_count: 0,
+      operation_id: "origin",
+      request_id: "first",
+      model: null,
+      error_code: null,
+      task_ids: [],
+      steps: [],
+      query_started: false,
+      access_restricted: false,
+      context: { organizations: [], dates: [], metrics: [] },
+      trace: {
+        ...queryLogTrace([], "origin")!,
+        goal: "原目标",
+        first_visible_ms: null,
+        model_first_token_ms: [],
+      },
+    };
+    const current: LogRound = {
+      ...round,
+      id: "two",
+      number: 2,
+      question: "追问",
+      operation_id: "operation",
+      request_id: "second",
+      trace: { ...round.trace!, goal: "新目标", parent: "target:origin" },
+    };
+    const log: LogSession = {
+      session_id: "session",
+      title: "",
+      created_at: 0,
+      last_active_at: 2,
+      legacy: false,
+      rounds: [round, current],
+    };
+    const context = diagnosticBusinessContext(log, identity);
+    expect(context.trace).toMatchObject({ goal: "新目标", parent_round: 1, parent_goal: "原目标" });
+    expect(context.trace).not.toHaveProperty("parent");
+    for (const key of ["request_id", "session_id", "operation_id"]) {
+      expect(diagnosticBusinessContext(log, { ...identity, [key]: "other" })).toMatchObject({
+        question: null,
+        history: [],
+        history_status: "not_recorded",
+      });
+    }
+    round.access_restricted = true;
+    expect(diagnosticBusinessContext(log, identity).trace).not.toHaveProperty("parent_goal");
+    current.access_restricted = true;
+    expect(diagnosticBusinessContext(log, identity).trace).toBeUndefined();
+    expect(diagnosticBusinessContext(log, identity).question).toBeNull();
+  });
+});
+
+describe("问数日志组合查询仅投影已授权来源", () => {
+  const target = {
+    version: 1,
+    ref: "target:op",
+    operationId: "op",
+    sourceQuestion: "原问",
+    topic: "核对甲行与乙行",
+    organizations: { codes: ["A", "B"], names: ["甲行", "乙行"] },
+    time: { date_selection: "exact", start: "2026-09-30", end: "2026-09-30" },
+  };
+  const result = {
+    kind: "analysis_evidence",
+    status: "succeeded",
+    run_ref: "run:one",
+    org_codes: ["A"],
+    org_names: ["甲行"],
+    tasks: [],
+    metric_descriptors: [{ code: "M", name: "存款" }],
+    actual_dates: ["2026-09-30"],
+    rows: [{ stat_date: "2026-08-31", value_role: "比较基期" }],
+  };
+  const failed = {
+    kind: "analysis_evidence",
+    status: "failed",
+    error_code: "QUERY_FAILED",
+    org_codes: ["B"],
+    org_names: ["乙行"],
+    inquiry_target_snapshot: target,
+  };
+  const trace = (details: unknown, is_error = false) =>
+    queryLogTrace(
+      [
+        {
+          role: "tool",
+          entry_id: "m",
+          tool_call_id: "t",
+          timestamp: 1,
+          tool: "metric_query",
+          details,
+          is_error,
+        },
+      ],
+      "op",
+    );
+  it("只把同一父链签发的回读记为继承，本轮声明优先于回读", () => {
+    const snapshot = {
+      ...target,
+      topic: "存款",
+      organizations: { codes: ["A"], names: ["甲行"] },
+    };
+    const read = {
+      role: "tool" as const,
+      entry_id: "m",
+      tool_call_id: "t",
+      timestamp: 1,
+      tool: "analysis_read",
+      is_error: false,
+      details: {
+        ...result,
+        inquiry_target_snapshot: { ...snapshot, operationId: "old", ref: "target:old" },
+      },
+    };
+    const reuse = {
+      ...read,
+      details: { ...read.details, inquiry_reuse_target_ref: "target:previous" },
+    };
+    const query = {
+      ...read,
+      tool: "metric_query",
+      details: { ...result, inquiry_target_snapshot: { ...snapshot, parentRef: "target:actual" } },
+    };
+    const standalone = queryLogTrace([read], "op");
+    expect(standalone?.conditions.join()).toContain("run:one");
+    expect(standalone?.parent).toBeUndefined();
+    expect(queryLogTrace([reuse, read], "op")?.parent).toBe("target:previous");
+    expect(queryLogTrace([reuse, query], "op")?.parent).toBe("target:actual");
+    expect(queryLogTrace([query, reuse], "op")?.parent).toBe("target:actual");
+  });
+  it("只查甲且乙没有成功回执时，不能从声明或失败回执带出乙", () => {
+    const one = trace({ ...result, inquiry_target_snapshot: target });
+    expect(JSON.stringify(one)).toContain("甲行");
+    expect(JSON.stringify(one)).not.toContain("乙行");
+    expect(JSON.stringify(trace(failed, true))).not.toContain("乙行");
+    expect(
+      trace({
+        ...result,
+        inquiry_target_snapshot: {
+          ...target,
+          topic: "存款",
+          organizations: { codes: ["A"], names: ["甲行"] },
+        },
+      })?.goal,
+    ).toContain("甲行");
+  });
+  it("各批查询分开保留成功范围、基期和错误，失权子项使本轮投影不可用", () => {
+    const bundle = {
+      kind: "semantic_results",
+      status: "partial",
+      inquiry_target_snapshot: target,
+      results: [result, failed],
+    };
+    const view = trace(bundle);
+    expect(view?.conditions).toHaveLength(1);
+    expect(view?.bases).toEqual(["2026-08-31"]);
+    expect(view?.checks.join()).toContain("QUERY_FAILED");
+    expect(JSON.stringify(view)).not.toContain("乙行");
+    expect(trace({ ...bundle, results: [result, { history_redacted: true }] })).toBeUndefined();
+  });
+});

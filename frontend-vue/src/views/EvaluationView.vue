@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from "vue"
-import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router"
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from "vue-router"
 import { ClipboardCheck, Plus, RefreshCw } from "@lucide/vue"
 import AppShell from "@/components/AppShell.vue"
 import PageHeader from "@/components/PageHeader.vue"
@@ -54,19 +54,18 @@ const currentTab = computed(() =>
   tabs.some((tab) => tab.id === route.query.tab) ? String(route.query.tab) : "runs",
 )
 const runDialogOpen = ref(false)
-type PendingLeave =
-  { kind: "tab"; tab: string } | { kind: "route"; resolve: (allow: boolean) => void }
+type PendingLeave = { message: string; resolve: (allow: boolean) => void }
 const pendingLeave = ref<PendingLeave | null>(null)
-const leaving = ref(false)
 const pendingCancelRun = ref<EvaluationRun | null>(null)
 const stoppingRun = ref(false)
 type PendingDelete =
   | { kind: "dataset"; value: EvaluationDataset; dirty: boolean }
-  | { kind: "run"; value: EvaluationRun }
+  | { kind: "run"; value: EvaluationRun; dirty: boolean }
 const pendingDelete = ref<PendingDelete | null>(null)
 const deleting = ref(false)
 const activationKey = ref(0)
 const initialDatasetId = ref("")
+const reviewEditor = ref<{ isDirty(): boolean; resetDraft(): void } | null>(null)
 const datasetEditor = ref<{
   saved(dataset: EvaluationDataset): void
   deleted(id: string): Promise<void>
@@ -81,40 +80,42 @@ function reportError(reason: unknown) {
 }
 async function navigate(query: Record<string, string | undefined>) {
   try {
-    await router.replace({ name: "evaluations", query: { ...route.query, ...query } })
+    const failure = await router.replace({
+      name: "evaluations",
+      query: { ...route.query, ...query },
+    })
+    return !failure
   } catch (reason) {
     reportError(reason)
+    return false
   }
 }
 function changeTab(tab: string) {
-  if (tab === currentTab.value || pendingLeave.value || leaving.value) return
-  if (currentTab.value === "datasets" && datasetEditor.value?.isDirty()) {
-    pendingLeave.value = { kind: "tab", tab }
-    return
-  }
+  if (tab === currentTab.value || pendingLeave.value) return
   navigate({ tab }).catch(reportError)
 }
-function closeLeaveConfirmation() {
-  if (leaving.value) return
+function resolveLeave(leave: boolean) {
   const pending = pendingLeave.value
   pendingLeave.value = null
-  if (pending?.kind === "route") pending.resolve(false)
+  pending?.resolve(leave)
 }
-async function confirmLeave() {
-  const pending = pendingLeave.value
-  if (!pending || leaving.value) return
-  if (pending.kind === "route") {
-    pendingLeave.value = null
-    pending.resolve(true)
-    return
-  }
-  leaving.value = true
-  try {
-    await navigate({ tab: pending.tab })
-    pendingLeave.value = null
-  } finally {
-    leaving.value = false
-  }
+function closeLeaveConfirmation() {
+  resolveLeave(false)
+}
+function confirmLeave() {
+  resolveLeave(true)
+}
+function confirmDraft(destination: string) {
+  const dataset = datasetEditor.value?.isDirty()
+  if (!dataset && !reviewEditor.value?.isDirty()) return true
+  if (busy.value) return false
+  closeLeaveConfirmation()
+  return new Promise<boolean>((resolve) => {
+    pendingLeave.value = {
+      message: `${dataset ? "问题集" : "人工复核"}尚未保存，确认${destination}？`,
+      resolve,
+    }
+  })
 }
 async function applyLocation() {
   if (!active || route.name !== "evaluations") return
@@ -159,23 +160,31 @@ onDeactivated(() => {
   state.deactivate()
 })
 onBeforeUnmount(closeLeaveConfirmation)
-onBeforeRouteLeave(() => {
-  if (!datasetEditor.value?.isDirty()) return true
-  closeLeaveConfirmation()
-  // 路由守卫等待本次明确选择，取消时保留当前地址及草稿。
-  return new Promise<boolean>((resolve) => {
-    pendingLeave.value = { kind: "route", resolve }
-  })
+onBeforeRouteLeave(() => confirmDraft("离开测评中心"))
+// 切换分区、批次、轮次或关闭详情都会复用当前路由，统一在地址变化前确认。
+onBeforeRouteUpdate((to, from) => {
+  if (
+    to.query.tab !== from.query.tab ||
+    (currentTab.value === "runs" &&
+      (to.query.run !== from.query.run || to.query.turn !== from.query.turn))
+  )
+    return confirmDraft("离开编辑区")
+  return true
 })
 
-function openRun(dataset?: EvaluationDataset) {
+async function openRun(dataset?: EvaluationDataset) {
+  if (busy.value || pendingLeave.value || !(await confirmDraft("放弃修改并发起测评"))) return
+  // 创建批次先切换本地详情再更新路由，必须在打开对话框前处理原草稿。
+  if (datasetEditor.value?.isDirty()) ++activationKey.value
+  if (reviewEditor.value?.isDirty()) reviewEditor.value.resetDraft()
   initialDatasetId.value = dataset?.id ?? selectedRun.value?.dataset.id ?? ""
   actionError.value = ""
   runDialogOpen.value = true
 }
 async function saveDataset(input: DatasetInput, existing?: EvaluationDataset) {
+  const editor = datasetEditor.value
   const saved = await state.saveDataset(input, existing)
-  if (saved) datasetEditor.value?.saved(saved)
+  if (saved && editor === datasetEditor.value) editor?.saved(saved)
 }
 function requestDeleteDataset(dataset: EvaluationDataset) {
   if (busy.value || deleting.value || pendingDelete.value) return
@@ -189,7 +198,11 @@ function requestDeleteDataset(dataset: EvaluationDataset) {
 function requestDeleteRun(run: EvaluationRun) {
   if (busy.value || deleting.value || pendingDelete.value || isActiveRun(run)) return
   actionError.value = ""
-  pendingDelete.value = { kind: "run", value: run }
+  pendingDelete.value = {
+    kind: "run",
+    value: run,
+    dirty: selectedRunId.value === run.id && Boolean(reviewEditor.value?.isDirty()),
+  }
 }
 function closeDelete() {
   if (!busy.value && !deleting.value) pendingDelete.value = null
@@ -227,12 +240,11 @@ async function startRun(input: RunInput) {
   await navigate({ tab: "runs", run: created.id, turn: undefined })
 }
 async function selectRun(id: string) {
-  await navigate({ tab: "runs", run: id, turn: undefined })
-  await applyLocation()
+  if (await navigate({ tab: "runs", run: id, turn: undefined })) await applyLocation()
 }
 async function selectTurn(id: string) {
   if (!selectedRun.value) return
-  await navigate({ run: selectedRun.value.id, turn: id })
+  if (!(await navigate({ run: selectedRun.value.id, turn: id }))) return
   await applyLocation()
   await nextTick()
   document.querySelector<HTMLElement>('[aria-label="轮次详情"]')?.focus({ preventScroll: true })
@@ -241,8 +253,7 @@ async function selectTurn(id: string) {
     ?.scrollIntoView({ block: "start", behavior: "smooth" })
 }
 async function comparisonDetail(runId: string, turnId: string) {
-  await navigate({ tab: "runs", run: runId, turn: turnId })
-  await applyLocation()
+  if (await navigate({ tab: "runs", run: runId, turn: turnId })) await applyLocation()
 }
 function cancelRun(run: EvaluationRun) {
   if (busy.value || stoppingRun.value || pendingCancelRun.value) return
@@ -270,7 +281,6 @@ async function review(input: Pick<EvaluationReview, "verdict" | "note">) {
     await state.saveReview(selectedRun.value.id, detail.value.turn.id, input)
 }
 function closeDetail() {
-  state.clearDetail()
   navigate({ turn: undefined }).catch(reportError)
 }
 function retryDetail() {
@@ -375,6 +385,8 @@ function retryDetail() {
         />
         <EvaluationTurnDetail
           v-if="selectedTurnId"
+          ref="reviewEditor"
+          :key="selectedRunId"
           :detail="detail"
           :loading="detailLoading"
           :error="detailError"
@@ -393,17 +405,11 @@ function retryDetail() {
         :open="Boolean(pendingLeave)"
         title="放弃未保存修改"
         confirm-label="放弃修改并离开"
-        busy-label="正在离开…"
         variant="default"
-        :busy="leaving"
         @update:open="closeLeaveConfirmation"
         @confirm="confirmLeave"
       >
-        {{
-          pendingLeave?.kind === "route"
-            ? "问题集尚未保存，确认离开测评中心？"
-            : "问题集尚未保存，确认离开编辑区？"
-        }}
+        {{ pendingLeave?.message }}
       </ConfirmDialog>
       <ConfirmDialog
         :open="Boolean(pendingDelete)"
@@ -422,9 +428,7 @@ function retryDetail() {
           }}”？将删除本批次的结果、人工复核和专属测评会话，无法恢复。
           问题集、其他批次和普通聊天会保留。
         </p>
-        <p v-if="pendingDelete?.kind === 'dataset' && pendingDelete.dirty" class="mt-2">
-          当前未保存的修改也会丢弃。
-        </p>
+        <p v-if="pendingDelete?.dirty" class="mt-2">当前未保存的修改也会丢弃。</p>
         <BaseAlert v-if="actionError" title="删除未完成" variant="destructive" class="mt-3">{{
           actionError
         }}</BaseAlert>

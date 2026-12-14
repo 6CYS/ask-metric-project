@@ -17,23 +17,26 @@ export function reportChartKey(chart: BusinessReportChart): string {
   return `chart:${JSON.stringify([chart.type, [...chart.source_refs].sort()])}`
 }
 
-function paragraphEndLines(source: string): number[] {
-  const lines: number[] = []
+// 流式正文按全文解析，但只有图表目标段落需要换算规范化后的行号。
+function paragraphEndLine(source: string, target: number): number | undefined {
   let start = 0
-  const record = (end: number) => {
+  let index = 0
+  const locate = (end: number) => {
     const paragraph = source.slice(start, end).trimEnd()
-    if (!paragraph.trim()) return
+    if (!paragraph) return
+    index++
+    if (index !== target) return
     const prefix = stripLegacySavedConditions(
       normalizeAssistantParagraphs(source.slice(0, start + paragraph.length)),
     )
-    lines.push(prefix.split("\n").length)
+    return prefix.split("\n").length
   }
   for (const separator of source.matchAll(/\n\s*\n/g)) {
-    record(separator.index)
+    const line = locate(separator.index)
+    if (line !== undefined) return line
     start = separator.index + separator[0].length
   }
-  record(source.length)
-  return lines
+  return locate(source.length)
 }
 
 function prepareText(source: string, changes: ReportChange[]) {
@@ -55,7 +58,7 @@ function prepareText(source: string, changes: ReportChange[]) {
   return {
     tokens,
     blocks,
-    paragraphEnds: paragraphEndLines(normalized),
+    normalized,
     charts: new Map<number, BusinessReportChart[]>(),
   }
 }
@@ -110,7 +113,7 @@ export function layoutReportCharts(
         : typeof sectionIndex === "number" && Number.isInteger(sectionIndex) && sectionIndex >= 0
           ? sections[sectionIndex]
           : undefined
-    const endLine = text?.paragraphEnds[placement.after_paragraph - 1]
+    const endLine = text && paragraphEndLine(text.normalized, placement.after_paragraph)
     // 空行可能位于列表或代码块内部，锚点须推迟到包含该段落的整个块结束。
     let block: MarkdownBlock | undefined
     if (endLine !== undefined) {

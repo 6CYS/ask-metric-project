@@ -146,7 +146,22 @@ def project_topic_relationships(
     return items, issues
 
 
+def creates_cycle(parent: str, children: list[str], edges: dict[str, set[str]]) -> bool:
+    # 只核对本次引入的路径。与当前条目无关的存量环不能阻止其他关系得到修复。
+    pending, visited = list(children), set()
+    while pending:
+        child = pending.pop()
+        if child == parent:
+            return True
+        if child not in visited:
+            visited.add(child)
+            pending.extend(edges.get(child, set()))
+    return False
+
+
 class MetricRelationshipStore:
+    topics_document: dict | None = None
+
     def __init__(self, path: Path, topics_path: Path):
         self.path = path
         self.topics_path = topics_path
@@ -175,7 +190,7 @@ class MetricRelationshipStore:
         with _LOCK:
             _, relations, revision = self._load()
             presets, issues = topic_relationships(
-                self.topics_path, catalog, getattr(self, "topics_document", None),
+                self.topics_path, catalog, self.topics_document,
             )
             metrics = {item.code: item for item in catalog}
             for relation in relations:
@@ -228,7 +243,24 @@ class MetricRelationshipStore:
                 )
         if candidate.status == "retired":
             return
-        presets, _ = topic_relationships(self.topics_path, catalog)
+        # 列表与写入按同一个主题快照校验。数据库模式下本地文件可能来自不同版本。
+        presets, _ = topic_relationships(self.topics_path, catalog, self.topics_document)
+        for other in relations:
+            if (
+                other.id != candidate.id
+                and other.status != "retired"
+                and other.kind == candidate.kind
+                and other.parent == candidate.parent
+                and (
+                    other.children == candidate.children
+                    if candidate.kind == "ratio"
+                    else set(other.children) == set(candidate.children)
+                )
+            ):
+                raise ApplicationError(
+                    "METRIC_RELATION_DUPLICATE", "已存在相同关系，请编辑原关系。",
+                    status_code=422,
+                )
         # 分类属于管理层级，不是公式依赖；组成同时参与两者，须分别检查。
         for kinds in ({"classification", "composition"}, {"composition", "ratio"}):
             if candidate.kind not in kinds:
@@ -237,17 +269,11 @@ class MetricRelationshipStore:
             for relation in [*(item.model_dump() for item in relations), *presets]:
                 if relation["status"] != "retired" and relation["kind"] in kinds:
                     edges[relation["parent"]].update(relation["children"])
-            pending, visited = list(candidate.children), set()
-            while pending:
-                child = pending.pop()
-                if child == candidate.parent:
-                    raise ApplicationError(
-                        "METRIC_RELATION_CYCLE", "该关系会形成循环，请调整关联指标。",
-                        status_code=422,
-                    )
-                if child not in visited:
-                    visited.add(child)
-                    pending.extend(edges.get(child, set()))
+            if creates_cycle(candidate.parent, candidate.children, edges):
+                raise ApplicationError(
+                    "METRIC_RELATION_CYCLE", "该关系会形成循环，请调整关联指标。",
+                    status_code=422,
+                )
 
     def _persist(self, document: dict, *, expected_revision: str | None = None) -> str:
         data = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8")

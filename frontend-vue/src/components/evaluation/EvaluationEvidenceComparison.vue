@@ -72,10 +72,22 @@ const sides = computed(() => [
             <EvaluationStatusBadge :status="side.turn.status" />
             <span>{{ turnDuration(side.turn) }}</span>
             <span>{{ reviewLabel(side.turn) }}</span>
+            <template v-if="side.turn.result && side.turn.result.status !== 'running'">
+              <span>首段 {{ side.turn.result.timings_ms.first_visible_ms != null ? side.turn.result.timings_ms.first_visible_ms + ' 毫秒' : '未记录' }}</span>
+              <span v-if="side.turn.result.usage">
+                模型 {{ side.turn.result.usage.model_calls }} 次 · 工具 {{ side.turn.result.usage.tool_calls }} 次 ·
+                已知输入 {{ side.turn.result.usage.input_tokens ?? '未记录' }} Token
+              </span>
+              <span v-else>调用用量未记录</span>
+            </template>
           </div>
         </header>
         <div class="max-h-[70vh] min-w-0 space-y-5 overflow-y-auto overscroll-contain p-4">
-          <p v-if="!side.turn" class="evaluation-note">该批次没有此题，暂无可对比依据。</p>
+          <p v-if="!side.turn" class="evaluation-note">
+            {{ side.run.dataset.groups.some(group => group.turns.some(item => item.id === row.id))
+              ? "题集已冻结此题，但缺少有效的执行记录。"
+              : "该批次没有此题，暂无可对比依据。" }}
+          </p>
           <template v-else>
             <BaseDisclosure content-class="mt-2 space-y-3" trigger-class="text-xs">
               <template #trigger>问题与人工期望</template>

@@ -83,6 +83,26 @@ function decodeReview(value: unknown): EvaluationReview | null {
     updated_at: requiredString(value.updated_at),
   }
 }
+function decodeUsage(value: unknown): ExecutionResult["usage"] {
+  if (!isRecord(value)) return undefined
+  const count = (field: string) => {
+    const amount = value[field]
+    return typeof amount === "number" && Number.isSafeInteger(amount) && amount >= 0 ? amount : null
+  }
+  const calls = count("model_calls")
+  const tools = count("tool_calls")
+  const unknown = count("usage_unknown_calls")
+  if (calls === null || tools === null || unknown === null) return undefined
+  return {
+    model_calls: calls,
+    tool_calls: tools,
+    input_tokens: count("input_tokens"),
+    output_tokens: count("output_tokens"),
+    total_tokens: unknown ? null : count("total_tokens"),
+    usage_unknown_calls: unknown,
+    ...(typeof value.knowledge_revision === "string" ? { knowledge_revision: value.knowledge_revision } : {}),
+  }
+}
 function decodeResult(value: unknown): EvaluationTurn["result"] {
   if (value === null) return null
   if (!isRecord(value) || !isRecord(value.timings_ms)) return invalidResponse()
@@ -130,6 +150,7 @@ function decodeResult(value: unknown): EvaluationTurn["result"] {
     status,
     user_entry_id: nullableString(value.user_entry_id),
     operation_id: nullableString(value.operation_id),
+    usage: decodeUsage(value.usage),
     run_status: nullableString(value.run_status),
     answer_status: nullableString(value.answer_status),
     error_code: nullableString(value.error_code),
@@ -171,6 +192,12 @@ function decodeRun(value: unknown): EvaluationRun {
     data_label: requiredString(value.data_label),
     model: requiredString(value.model),
     config_hash: requiredString(value.config_hash),
+    ...(isRecord(value.configuration_versions) ? { configuration_versions: {
+      agentRuntimeVersion: requiredString(value.configuration_versions.agentRuntimeVersion),
+      businessSkillVersion: requiredString(value.configuration_versions.businessSkillVersion),
+      ...(typeof value.configuration_versions.inquiryPromptVersion === "string"
+        ? { inquiryPromptVersion: value.configuration_versions.inquiryPromptVersion } : {}),
+    } } : {}),
     actor: {
       id: requiredString(value.actor.id),
       name: requiredString(value.actor.name),

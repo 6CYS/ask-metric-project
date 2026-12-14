@@ -3,6 +3,7 @@ import {
   compareEvaluationRuns,
   createEvaluationId,
   evaluationSummary,
+  groupSummary,
   parseDatasetInput,
   evaluationEvidenceResponse,
 } from "../src/lib/evaluation"
@@ -12,6 +13,8 @@ describe("测评业务统计", () => {
   it("执行完成但未人工复核，不能计为业务通过", () => {
     expect(evaluationSummary(runFixture())).toEqual({
       total: 1,
+      missing: [],
+      inconsistent: [],
       completed: 1,
       passed: 0,
       failed: 0,
@@ -54,10 +57,26 @@ describe("版本逐题对比", () => {
     expect(followUpComparison?.comparable).toBe(false)
     expect(followUpComparison?.changes).toEqual(["前序会话变化"])
   })
+  it("两批实际记录均缺题时按冻结题集列出，缺失前文的后续轮也不能判退步", () => {
+    const before = runFixture()
+    const after = runFixture({id: "next"})
+    for (const run of [before, after]) {
+      run.dataset.groups[0]!.turns.push({id:"b", question:"漏题", expected:"预期"})
+      run.dataset.groups[0]!.turns.push({id:"c", question:"继续", expected:"后续"})
+      run.turns.push({...run.turns[0]!,id:"c",question:"继续",expected:"后续"})
+    }
+    expect(evaluationSummary(before)).toMatchObject({total:3,completed:2})
+    const compared = compareEvaluationRuns(before, after)
+    expect(compared.rows.map(row=>row.id)).toEqual(["turn-a","b","c"])
+    expect(compared.rows[1]?.changes).toEqual(["基准缺执行记录","对比缺执行记录"])
+    expect(compared.rows[2]?.comparable).toBe(false)
+    expect(compared.rows[1]?.regression).toBeUndefined()
+  })
   it("新题和删题保留，不按数组位置配对", () => {
     const before = runFixture()
     const after = runFixture({ id: "run-b" })
     after.turns[0]!.id = "new-turn"
+    after.dataset.groups[0]!.turns[0]!.id = "new-turn"
     expect(compareEvaluationRuns(before, after).rows.map((row) => [row.id, row.changes])).toEqual([
       ["turn-a", ["仅基准批次"]],
       ["new-turn", ["仅对比批次"]],
@@ -159,5 +178,58 @@ describe("问题集身份兼容", () => {
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+})
+
+describe("跨批次退步识别", () => {
+  const review = { verdict: "passed", note: "", updated_at: "", reviewer: "" } as const
+  it.each([
+    ["completed", "failed", "business"],
+    ["failed", "passed", "execution"],
+    ["completed", null, "unreviewed"],
+    ["completed", "needs_review", "unreviewed"],
+    ["skipped", null, "unfinished"],
+    ["completed", "passed", undefined],
+  ] as const)("上次已通过，本次 %s / %s", (status, verdict, category) => {
+    const before = runFixture()
+    before.turns[0]!.review = review
+    const after = runFixture({id: "next"})
+    after.turns[0]!.status = status
+    after.turns[0]!.review = verdict ? {...review, verdict} : null
+    expect(compareEvaluationRuns(before, after).rows[0]?.regression).toBe(category)
+    after.turns[0]!.expected = "更新期望"
+    expect(compareEvaluationRuns(before, after).rows[0]?.regression).toBeUndefined()
+  })
+  it("知识修订差异独立展示，执行内容不符合本批冻结题时不能判退步", () => {
+    const before = runFixture()
+    const after = runFixture({id: "next"})
+    before.turns[0]!.review = review
+    after.turns[0]!.review = {...review, verdict:"failed"}
+    after.turns[0]!.result = {
+      status:"completed", user_entry_id:null, operation_id:null, error_code:null,
+      error_message:null, run_status:"completed", answer_status:"ok", timings_ms:{},
+      usage:{model_calls:1,tool_calls:2,input_tokens:12,output_tokens:3,total_tokens:15,
+        usage_unknown_calls:0,knowledge_revision:"new"},
+    }
+    const compared = compareEvaluationRuns(before, after)
+    expect(compared.contextDifferences).toContain("已记录的知识修订不同或缺失")
+    expect(compared.rows[0]?.regression).toBe("business")
+    after.dataset.groups[0]!.turns[0]!.question = "不同问题"
+    expect(compareEvaluationRuns(before, after).rows[0]?.comparable).toBe(false)
+    expect(compareEvaluationRuns(before, after).rows[0]?.regression).toBeUndefined()
+  })
+  it("整组通过要求每一轮齐全且复核通过，账户差异单列", () => {
+    const run = runFixture()
+    run.turns[0]!.review = review
+    const next = {...run.turns[0]!, id: "next"}
+    run.dataset.groups[0]!.turns.push({id: "next", question: next.question, expected: next.expected})
+    expect(groupSummary(run)).toEqual({total: 1, passed: 0, multi: 1, multiPassed: 0})
+    run.turns.push(next)
+    expect(groupSummary(run).multiPassed).toBe(1)
+    const after = structuredClone(run)
+    after.actor.org_code = "other"
+    after.turns[1]!.review = null
+    expect(groupSummary(after).multiPassed).toBe(0)
+    expect(compareEvaluationRuns(run, after).contextDifferences).toContain("账号、机构或角色不同")
   })
 })

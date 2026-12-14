@@ -142,6 +142,44 @@ class DatabaseBusinessSkills:
             for item in self._items(document)
         ]
 
+    def versions(self, name: str) -> dict:
+        snapshot, document = self._load()
+        current = self._editable(document, name)
+        history = self.repository.versions(SKILLS_RESOURCE, limit=20)
+        if not history or history[0].id != snapshot.id:
+            raise ApplicationError(
+                "SKILL_REVISION_CONFLICT", "方法库已更新，请刷新列表。", status_code=409
+            )
+        seen = {current["content"]}
+        items = []
+        skipped = 0
+        for version in history[1:]:
+            try:
+                old = SkillDocument.model_validate(version.document())
+                entry = self._editable(old, name)
+            except (ValueError, ApplicationError):
+                skipped += 1
+                continue
+            if entry["content"] not in seen:
+                seen.add(entry["content"])
+                items.append({
+                    "version_id": version.id,
+                    "version_number": version.version_number,
+                    "created_ms": version.created_ms,
+                    "content": entry["content"],
+                })
+        return {"version_id": snapshot.id, "items": items, "skipped": skipped}
+
+    def _editable(self, document: SkillDocument, name: str) -> dict[str, Any]:
+        item = next((item for item in self._items(document) if item["name"] == name), None)
+        if item is None:
+            raise ApplicationError("SKILL_NOT_FOUND", "Skill 不存在", status_code=404)
+        if not item["editable"]:
+            raise ApplicationError(
+                "SKILL_NOT_CONNECTED", "该 Skill 尚未接入当前问数，仅可查看", status_code=400
+            )
+        return item
+
     def runtime(self, version_id: str | None = None) -> dict[str, Any]:
         snapshot, document = self._load(version_id)
         definitions = {skill.name: skill for skill in document.skills}
@@ -170,15 +208,10 @@ class DatabaseBusinessSkills:
         content: str | None = None,
         actor: str,
         restore: bool = False,
+        rollback_version_id: str | None = None,
     ) -> dict[str, Any]:
         snapshot, document = self._load()
-        item = next((item for item in self._items(document) if item["name"] == name), None)
-        if item is None:
-            raise ApplicationError("SKILL_NOT_FOUND", "Skill 不存在", status_code=404)
-        if not item["editable"]:
-            raise ApplicationError(
-                "SKILL_NOT_CONNECTED", "该 Skill 尚未接入当前问数，仅可查看", status_code=400
-            )
+        item = self._editable(document, name)
         if not revision:
             raise ApplicationError(
                 "SKILL_REVISION_REQUIRED", "缺少 Skill 版本，请刷新后重试", status_code=400
@@ -188,6 +221,15 @@ class DatabaseBusinessSkills:
                 "SKILL_REVISION_CONFLICT", "Skill 已被修改，请刷新后核对最新内容", status_code=409
             )
         source_id = None
+        if rollback_version_id is not None:
+            if restore or content is not None:
+                raise ApplicationError(
+                    "SKILL_ACTION_INVALID", "回滚不能同时提交正文或恢复默认。", status_code=422
+                )
+            # 方法库整体存储，回滚只替换选中方法的正文，保留当前接入规则及其他方法。
+            source, old = self._load(rollback_version_id)
+            content = self._editable(old, name)["content"]
+            source_id = source.id
         if restore:
             default = self.repository.default(SKILLS_RESOURCE)
             defaults = SkillDocument.model_validate(default.document())
@@ -217,7 +259,7 @@ class DatabaseBusinessSkills:
                 serialize_document(document.model_dump()),
                 expected_revision=snapshot.revision,
                 actor=actor,
-                action="restore-default" if restore else "publish",
+                action="restore-default" if restore else "rollback" if source_id else "publish",
                 source_version_id=source_id,
             )
         except ApplicationError as error:

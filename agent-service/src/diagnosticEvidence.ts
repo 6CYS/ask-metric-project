@@ -1,6 +1,6 @@
 import type { InquiryDiagnostic, DiagnosticEvent } from "./inquiryDiagnostics.js";
 import { diagnosticAssessment } from "./diagnosticPresentation.js";
-import type { LogSession } from "./queryLogs.js";
+import type { LogSession, LogRound } from "./queryLogs.js";
 
 /** 显式凭据格式脱敏；不把原始请求头、模型输入、隐藏思考及业务结果行复制到诊断。 */
 export function diagnosticTextSafe(text: string): string {
@@ -37,6 +37,7 @@ export function diagnosticSafeValue(input: unknown, key = "", depth = 0): unknow
   return input;
 }
 export interface DiagnosticBusinessContext {
+  trace?: Omit<NonNullable<LogRound["trace"]>, "parent"> & {parent_round?: number; parent_goal?: string; steps: LogRound["steps"]};
   round_number: number | null;
   question: string | null;
   history: {
@@ -54,14 +55,26 @@ export interface DiagnosticBusinessContext {
 }
 export function diagnosticBusinessContext(
   log: LogSession | undefined,
-  requestId: string,
+  identity: Pick<InquiryDiagnostic, "request_id" | "operation_id" | "session_id">,
 ): DiagnosticBusinessContext {
-  const index = log?.rounds.findIndex((round) => round.request_id === requestId) ?? -1;
-  const round = log?.rounds[index];
-  const prior = index > 0 ? log!.rounds.slice(Math.max(0, index - 2), index) : [];
+  // 授权的会话、请求和执行三者都匹配才拼接业务信息，不能按轮次位置补配。
+  const rounds = log?.session_id === identity.session_id ? log.rounds : [];
+  const index = rounds.findIndex((round) => round.request_id === identity.request_id &&
+    round.operation_id === identity.operation_id);
+  const round = rounds[index];
+  const prior = index > 0 ? rounds.slice(Math.max(0, index - 2), index) : [];
+  let trace: DiagnosticBusinessContext["trace"];
+  if (round?.trace && !round.access_restricted) {
+    const {parent, ...visible} = round.trace;
+    const origin = parent ? rounds.slice(0, index).find(r =>
+      !r.access_restricted && r.operation_id && "target:" + r.operation_id === parent) : undefined;
+    trace = {...visible, steps: round.steps, ...(origin ? {parent_round: origin.number} : {}),
+      ...(origin?.trace?.goal ? {parent_goal: origin.trace.goal} : {})};
+  }
   return {
+    ...(trace ? {trace} : {}),
     round_number: round?.number ?? null,
-    question: round ? diagnosticTextSafe(round.question).slice(0, 8000) : null,
+    question: round && !round.access_restricted ? diagnosticTextSafe(round.question).slice(0, 8000) : null,
     question_truncated: (round?.question.length ?? 0) > 8000,
     history: prior
       .filter((r) => !r.access_restricted)

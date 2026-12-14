@@ -5,8 +5,23 @@ export interface LogStep {
   status: LogStatus
   duration_ms: number | null
   note: string
+  usage?: { input_tokens: number | null; output_tokens: number | null; cache_read_tokens: number | null; cache_write_tokens: number | null; total_tokens: number | null }
+}
+export interface LogTrace {
+  first_visible_ms: number | null
+  model_first_token_ms: number[]
+  goal?: string
+  parent_round?: number
+  parent_goal?: string
+  conditions: string[]
+  bases: string[]
+  plans: string[]
+  checks: string[]
+  delivery?: string
+  sources: string[]
 }
 export interface LogRound {
+  trace?: LogTrace
   id: string
   number: number
   question: string

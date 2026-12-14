@@ -5,8 +5,14 @@ import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseModal from "@/components/ui/BaseModal.vue"
 import BaseAlert from "@/components/ui/BaseAlert.vue"
 import ListPagination from "@/components/ListPagination.vue"
-import { downloadBlob } from "@/lib/api"
-import { exportRelations, previewRelations, type PreviewRow } from "@/lib/metricRelationTransfer"
+import { withAdminSignal } from "@/lib/adminRequestSignal"
+import { downloadBlob, exportRelationshipWorkbook, previewRelationshipWorkbook } from "@/lib/api"
+import {
+  exportRelations,
+  previewRelations,
+  previewWorkbookRows,
+  type PreviewRow,
+} from "@/lib/metricRelationTransfer"
 import { relationLabels } from "@/lib/metricRelationships"
 import type { MetricItem } from "@/types/api"
 import type { MetricRelation } from "@/types/metricRelationships"
@@ -22,6 +28,10 @@ const importButton = ref<ComponentPublicInstance | null>(null)
 const input = ref<HTMLInputElement | null>(null)
 const open = ref(false)
 const reading = ref(false)
+const exporting = ref(false)
+const workbook = ref(false)
+const exportError = ref("")
+const lifetime = new AbortController()
 const rows = shallowRef<PreviewRow[]>([])
 const error = ref("")
 const page = ref(1)
@@ -31,10 +41,24 @@ const changes = computed(
   () => rows.value.filter((row) => row.action === "新增" || row.action === "编辑").length,
 )
 const errors = computed(() => rows.value.filter((row) => row.error).length)
-let active = true
-onBeforeUnmount(() => {
-  active = false
-})
+const skipped = computed(() => rows.value.filter((row) => row.action === "跳过").length)
+onBeforeUnmount(() => lifetime.abort())
+
+async function exportExcel() {
+  if (props.disabled || exporting.value) return
+  exporting.value = true
+  exportError.value = ""
+  emit("busy", true)
+  try {
+    await withAdminSignal(lifetime.signal, exportRelationshipWorkbook)
+  } catch (cause) {
+    if (!lifetime.signal.aborted)
+      exportError.value = cause instanceof Error ? cause.message : "工作簿导出失败。"
+  } finally {
+    exporting.value = false
+    if (!lifetime.signal.aborted) emit("busy", false)
+  }
+}
 
 function download() {
   const data = exportRelations(props.items, props.revision)
@@ -46,8 +70,9 @@ function download() {
 
 async function preview() {
   const file = input.value?.files?.[0]
-  if (!input.value || !file || props.disabled) return
+  if (!input.value || !file || props.disabled || reading.value) return
   input.value.value = ""
+  workbook.value = file.name.toLowerCase().endsWith(".xlsx")
   rows.value = []
   error.value = ""
   page.value = 1
@@ -55,11 +80,22 @@ async function preview() {
   reading.value = true
   emit("busy", true)
   try {
-    if (file.size > 8 * 1024 * 1024) throw new Error("文件超过 8 MB，请拆分后再预览。")
-    const text = await file.text()
-    if (active) rows.value = previewRelations(text, props.items, props.metrics, props.revision)
+    if (workbook.value) {
+      if (file.size > 4 * 1024 * 1024) throw new Error("工作簿超过 4 MiB，请拆分后再预览。")
+      const result = await withAdminSignal(lifetime.signal, (signal) =>
+        previewRelationshipWorkbook(file, props.revision, signal),
+      )
+      if (!lifetime.signal.aborted)
+        rows.value = previewWorkbookRows(result, props.items, props.metrics, props.revision)
+    } else {
+      if (file.size > 8 * 1024 * 1024) throw new Error("文件超过 8 MiB，请拆分后再预览。")
+      const text = await file.text()
+      if (!lifetime.signal.aborted)
+        rows.value = previewRelations(text, props.items, props.metrics, props.revision)
+    }
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "文件读取失败。"
+    if (!lifetime.signal.aborted)
+      error.value = cause instanceof Error ? cause.message : "文件读取失败。"
   } finally {
     reading.value = false
   }
@@ -83,7 +119,10 @@ function review(row: PreviewRow) {
 </script>
 <template>
   <BaseButton variant="outline" size="sm" :disabled="disabled" @click="download"
-    ><Download />导出全部可维护关系</BaseButton
+    ><Download />导出关系 JSON</BaseButton
+  >
+  <BaseButton variant="outline" size="sm" :disabled="disabled || exporting" @click="exportExcel"
+    ><Download />{{ exporting ? "正在导出…" : "导出关系 Excel" }}</BaseButton
   >
   <BaseButton
     ref="importButton"
@@ -93,12 +132,15 @@ function review(row: PreviewRow) {
     @click="input?.click()"
     ><Upload />导入预览</BaseButton
   >
+  <p v-if="exportError" role="alert" class="basis-full text-sm text-destructive">
+    {{ exportError }}
+  </p>
   <input
     ref="input"
     type="file"
     hidden
-    accept=".json,application/json"
-    aria-label="选择指标关系 JSON"
+    accept=".json,application/json,.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    aria-label="选择指标关系 JSON 或 Excel 文件"
     @change="preview"
   />
   <BaseModal
@@ -106,7 +148,7 @@ function review(row: PreviewRow) {
     :busy="reading"
     size="lg"
     title="指标关系导入预览"
-    description="使用导出的 JSON。新增请移除 id，状态填 draft。预览不会写入或删除关系。每次可载入一条，核对并保存时再校验版本和血缘规则。"
+    description="支持导出的 JSON、Excel 和业务表「指标下钻关系」。仅导出可维护关系。新增请清空关系编号，状态填 draft，Excel 新增行请复制同一导出表中的关系版本。下钻表只生成分类草稿。预览不会写入或删除关系，每次可载入一条，保存时重新校验。"
     @update:open="close"
     @close-auto-focus="restoreFocus"
   >
@@ -115,16 +157,19 @@ function review(row: PreviewRow) {
     <template v-else>
       <p class="text-sm" role="status">
         共 {{ rows.length }} 条，可载入 {{ changes }} 条，无法载入 {{ errors }} 条，无变化
-        {{ rows.length - changes - errors }} 条。
+        {{ rows.length - changes - errors - skipped }} 条<span v-if="skipped"
+          >，跳过 {{ skipped }} 条</span
+        >。
       </p>
       <ul class="divide-y text-sm">
         <li
-          v-for="(row, index) in rows.slice(offset, offset + size)"
-          :key="offset + index"
+          v-for="row in rows.slice(offset, offset + size)"
+          :key="row.number"
           class="flex items-start justify-between gap-3 py-3"
         >
           <div class="min-w-0 break-all">
-            <strong>第 {{ offset + index + 1 }} 条 · {{ row.action }}</strong>
+            <strong>第 {{ row.number }} {{ workbook ? "行" : "条" }} · {{ row.action }}</strong>
+            <p v-if="row.note" class="text-muted-foreground">{{ row.note }}</p>
             <p v-if="row.error" class="text-destructive">{{ row.error }}</p>
             <template v-else-if="row.fields">
               <p v-if="row.current && row.action === '编辑'" class="text-muted-foreground">

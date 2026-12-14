@@ -141,3 +141,19 @@ def test_growth_rates_exclude_ambiguous_or_mismatched_catalog_records():
         assert not ambiguous["growth_rate_items"]
     _, standalone = bind(items, ["quarter", "missing"], include_growth_rates=True)
     assert not standalone["growth_rate_items"]
+
+
+def test_topic_candidates_also_include_reported_change_from_year_start():
+    items = [metric("base", "当日数"), metric("year", "较年初"), metric("foreign", "较年初")]
+    semantics, _ = bind(items, ["base"])
+    family = {"topic": "cost", "metric_id": "expense"}
+    change = {**family, "comparison": "ytd", "comparison_role": "difference"}
+    semantics.topic_attributes = {
+        "base": {"analysis_hint": family},
+        "year": {"analysis_hint": change},
+        "foreign": {"analysis_hint": {**change, "metric_id": "income"}},
+    }
+    base = semantics.descriptor("base")
+    entries = semantics.comparison_candidates([base])
+    assert [semantics.resolve(item["binding_ref"])["code"] for item in entries] == ["year"]
+    assert not semantics.comparison_candidates([base, semantics.descriptor("year")])

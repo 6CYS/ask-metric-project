@@ -7,6 +7,7 @@ import {analysisEvidenceAliases} from "../analysis/verifiedFindings.js";
 import {BackendApiError} from "../backendClient.js";
 import {commandKey} from "../harnessHost.js";
 import {currentTurnMessages} from "../tools/turnContract.js";
+import {compareDecimal} from "./topics/decimal.js";
 
 export interface InquiryCalculation extends BusinessEvidence {
   kind: "metric_calculate";
@@ -60,6 +61,24 @@ function factConditions(value: unknown): Record<string, string> {
   if (!record(value)) return {};
   return Object.fromEntries(["metric_name", "org_name", "date"].flatMap(key =>
     typeof value[key] === "string" ? [[key, value[key]]] : []));
+}
+
+function calculationUsage(atom: InquiryCalculation["evidence_items"][number], ref: string | undefined) {
+  if (atom.name === "reconcile") {
+    // 两笔结果的展示值可能相同，是否对平只看已签发的未舍入差额。
+    const zero = compareDecimal(atom.value, "0") === 0;
+    const finding = zero
+      ? "原值差额严格为零，仅说明本次所选输入按此公式相符。"
+      : "原值差额非零。保留差额符号，不能因显示舍入而称完全一致或推断差异原因。";
+    // 正文只引用三项输入时，报告不会自动加入试算结果。
+    return {
+      raw_is_zero: zero,
+      usage: ref ? finding + `用户要求对账时在结论中直接引用{{${ref}}}。仅用于试算时可省略。` : finding,
+    };
+  }
+  if (atom.name === "change_rate")
+    return {usage: "只表示相对基数增减的百分比。只问差额时用 difference 即可，不能把增减百分比写成倍数或占比。"};
+  return {};
 }
 
 export function createInquiryCalculationTool(): AgentHarnessTool<AskMetricRequestContext, typeof parameters> {
@@ -119,9 +138,10 @@ export function createInquiryCalculationTool(): AgentHarnessTool<AskMetricReques
         const outputRefs = new Map([...analysisEvidenceAliases(evidenceRef, result.evidence_items)].map(([alias, ref]) => [ref, alias]));
         const view = {status: result.status, inputs: Object.fromEntries(Object.entries(result.inputs).map(([name, fact]) =>
           [name, Object.fromEntries(["metric_name", "org_name", "date", "value", "unit", "display"].map(field => [field, fact[field]]))])),
-        calculations: result.evidence_items.map(atom => ({ref: outputRefs.get(atom.ref), name: atom.name,
-          display: atom.display, formula: atom.formula,
-          ...(atom.name === "change_rate" ? {usage: "只表示相对基数增减的百分比。只问差额时用 difference 即可，不能把增减百分比写成倍数或占比。"} : {})})), limitations: result.limitations,
+        calculations: result.evidence_items.map(atom => {
+          const ref = outputRefs.get(atom.ref);
+          return {ref, name: atom.name, display: atom.display, formula: atom.formula, ...calculationUsage(atom, ref)};
+        }), limitations: result.limitations,
         ...(previousSuccess ? {reused: true, notice: "本轮相同运算已有结果，直接引用；不同结论请核对运算和输入顺序。"} : {})};
         return {content: [{type: "text", text: JSON.stringify(view)}],
           details: previousSuccess

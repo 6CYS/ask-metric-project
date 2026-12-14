@@ -108,6 +108,7 @@ const metricName = (code: string) => metricByCode.value.get(code)?.metric_name |
               @click="emit('close')"
             >
               <span>{{ metricByCode.get(code)?.metric_name || "指标名称暂不可用" }}</span>
+              <span v-if="metricByCode.get(code)?.enabled === false" class="ml-2 text-xs">已停用</span>
               <span class="mt-1 block break-all text-xs text-muted-foreground">{{ code }}</span>
             </RouterLink>
           </li>

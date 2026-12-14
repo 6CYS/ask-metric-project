@@ -20,6 +20,101 @@ const baseApi = () => ({
 afterEach(() => vi.useRealTimers())
 
 describe("测评页面请求生命周期", () => {
+  it("读取回执错批次或轮次时不开放其他结果的复核入口", async () => {
+    const run = runFixture()
+    const scope = effectScope()
+    const state = scope.run(() =>
+      useEvaluation({
+        ...baseApi(),
+        getRun: () => Promise.resolve(run),
+        getTurn: () => Promise.resolve({ turn: run.turns[0]!, messages: [] }),
+      }),
+    )!
+    try {
+      await state.selectRun("other")
+      expect(state.selectedRun.value).toBeNull()
+      expect(state.runError.value).toContain("批次")
+      await state.selectRun(run.id)
+      await state.selectTurn(run.id, "other")
+      expect(state.detail.value).toBeNull()
+      expect(state.detailError.value).toContain("轮次")
+    } finally {
+      scope.stop()
+    }
+  })
+  it("拒绝错轮次、错批次或内容不一致的复核回执，保留原记录直至重试成功", async () => {
+    const run = runFixture()
+    const turn = run.turns[0]!
+    const review = {
+      verdict: "failed" as const,
+      note: "口径有误",
+      reviewer: "测试",
+      updated_at: "",
+    }
+    const result = { ...turn, review }
+    const submit = vi.fn<typeof evaluationApi.reviewTurn>()
+    const scope = effectScope()
+    const state = scope.run(() =>
+      useEvaluation({
+        ...baseApi(),
+        getRun: () => Promise.resolve(run),
+        getTurn: () => Promise.resolve({ turn, messages: [] }),
+        reviewTurn: submit,
+      }),
+    )!
+    try {
+      await state.selectRun(run.id)
+      await state.selectTurn(run.id, turn.id)
+      for (const wrong of [
+        { ...result, id: "other" },
+        { ...result, session_id: "other" },
+        { ...result, review: null },
+        { ...result, review: { ...review, note: "旧说明" } },
+        { ...result, review: { ...review, verdict: "passed" as const } },
+      ]) {
+        submit.mockResolvedValueOnce(wrong)
+        expect(await state.saveReview(run.id, turn.id, review)).toBeNull()
+        expect(state.actionError.value).toContain("复核")
+        expect(state.detail.value?.turn.review).toBeNull()
+        expect(state.selectedRun.value?.turns[0]?.review).toBeNull()
+      }
+      submit.mockRejectedValueOnce(new Error("保存失败"))
+      expect(await state.saveReview(run.id, turn.id, review)).toBeNull()
+      expect(state.actionError.value).toBe("保存失败")
+      submit.mockResolvedValueOnce(result)
+      expect(await state.saveReview(run.id, turn.id, review)).toEqual(result)
+      expect(state.detail.value?.turn.review).toEqual(review)
+      expect(state.actionError.value).toBe("")
+    } finally {
+      scope.stop()
+    }
+  })
+  it("保存问题集拒绝错题集和原版本回执，成功后才更新列表", async () => {
+    const { dataset } = runFixture()
+    const saveDataset = vi.fn<typeof evaluationApi.saveDataset>()
+    const scope = effectScope()
+    const state = scope.run(() => useEvaluation({ ...baseApi(), saveDataset }))!
+    try {
+      for (const wrong of [dataset, { ...dataset, id: "other", version: 2 }]) {
+        saveDataset.mockResolvedValueOnce(wrong)
+        expect(await state.saveDataset(dataset, dataset)).toBeNull()
+        expect(state.actionError.value).toContain("问题集")
+        expect(state.datasets.value).toEqual([])
+      }
+      const next = { ...dataset, version: 2 }
+      saveDataset.mockResolvedValueOnce(next)
+      expect(await state.saveDataset(dataset, dataset)).toEqual(next)
+      expect(state.datasets.value).toEqual([next])
+      saveDataset.mockResolvedValueOnce(dataset)
+      expect(await state.saveDataset(dataset)).toBeNull()
+      const created = { ...dataset, id: "created" }
+      saveDataset.mockResolvedValueOnce(created)
+      expect(await state.saveDataset(dataset)).toEqual(created)
+      expect(state.datasets.value).toEqual([created, next])
+    } finally {
+      scope.stop()
+    }
+  })
   it.each([false, true])(
     "删除回执丢失后刷新失败=%s，不再展示旧的完整结果",
     async (refreshFails) => {

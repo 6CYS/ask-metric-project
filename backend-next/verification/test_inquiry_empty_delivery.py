@@ -1,6 +1,7 @@
 """空结果兜底必须读取真实原始零行快照；合成回执仅用于隔离测试。"""
 
 from copy import deepcopy
+from datetime import date
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -188,3 +189,86 @@ def test_inquiry_empty_delivery_discards_failed_draft_and_does_not_expand_covera
     assert "999" not in result["public_answer"]
     assert "2026-08-27" not in result["public_answer"]
     assert "未取得可用数值" in result["report"]["summary"]
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "expected"),
+    [
+        (None, None, "全部已查日期中仅2026-08-27有记录"),
+        ("2026-08-01", "2026-08-31", "2026-08-01至2026-08-31仅2026-08-27有记录"),
+    ],
+)
+def test_single_coverage_date_retains_bounds_and_does_not_provide_a_value(start, end, expected):
+    _, service, request, _ = empty_delivery()
+    spec = request.availability_requests[0]
+    spec.start = date.fromisoformat(start) if start else None
+    spec.end = date.fromisoformat(end) if end else None
+    service.execution.data_source.execute_readonly.return_value.rows[0].update(
+        date_count=1, earliest="2026-08-27"
+    )
+    result = compose_analysis_report(service, object(), request)
+    assert expected in result["report"]["summary"]
+    assert "不能代替" in result["report"]["summary"]
+    assert not result["rows"] and result["analysis_date"] is None
+
+
+def test_paged_date_coverage_is_not_a_singleton_or_a_valid_value():
+    _, service, request, _ = empty_delivery()
+    result = compose_analysis_report(service, object(), request)
+    summary = result["report"]["summary"]
+    assert "仅2026-08-27有记录" not in summary
+    assert "2026-08-27" in summary and "不能代替" in summary
+    assert not result["rows"] and result["analysis_date"] is None
+
+
+def test_revocation_when_rechecking_a_paginated_null_snapshot_stops_delivery():
+    _, service, request, snapshot = empty_delivery()
+    request.availability_requests = []
+    snapshot.rows = [{"metric_value": None}]
+    snapshot.row_count = 2
+    service.tasks.get_task_result.side_effect = [snapshot, PermissionDeniedError()]
+    with pytest.raises(ApplicationError) as error:
+        compose_analysis_report(service, object(), request)
+    assert error.value.code == "ANALYSIS_FORBIDDEN" and error.value.status_code == 403
+    assert service.tasks.get_task_result.call_args.kwargs["limit"] == 2
+
+
+def test_partial_intersection_does_not_authorize_per_institution_empty_claims():
+    source, service, request, _ = empty_delivery()
+    request.availability_requests = []
+    source.update(
+        org_codes=["O1", "O2"],
+        org_names=["甲行", "乙行"],
+        tasks=[],
+        empty_coverages=[{
+            "request": {
+                "dimension": "dates",
+                "metric_codes": ["total"],
+                "org_codes": ["O1", "O2"],
+                "start": "2026-04-01",
+                "end": "2026-04-30",
+                "match": "at_least_two",
+            },
+            "scope": "partial",
+            "date_count": 0,
+            "dates": [],
+            "has_more": False,
+        }],
+    )
+    with pytest.raises(ApplicationError) as error:
+        compose_analysis_report(service, object(), request)
+    assert error.value.code == "ANALYSIS_REPORT_EMPTY_UNCONFIRMED"
+
+
+def test_full_singleton_supersedes_identical_bounded_reference():
+    _, service, request, _ = empty_delivery()
+    spec = request.availability_requests[0]
+    request.availability_requests.append(
+        spec.model_copy(update={"start": date(2026, 1, 1), "end": date(2026, 8, 31)})
+    )
+    service.execution.data_source.execute_readonly.return_value.rows[0].update(
+        date_count=1, earliest="2026-08-27"
+    )
+    summary = compose_analysis_report(service, object(), request)["report"]["summary"]
+    assert summary.count("仅2026-08-27有记录") == 1
+    assert "更早" in summary and "全部已查日期" in summary

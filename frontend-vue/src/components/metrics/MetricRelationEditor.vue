@@ -19,6 +19,7 @@ import type {
 const props = defineProps<{
   open: boolean
   relation: MetricRelation | null
+  relations?: MetricRelation[]
   initial?: MetricRelationFields | null
   parent: string
   revision: string
@@ -50,6 +51,11 @@ let active = true
 const parentCode = computed(() => form.value.parent[0] ?? "")
 const parentMetric = computed(() =>
   props.metrics.find((metric) => metric.metric_code === parentCode.value),
+)
+const otherComposition = computed(() =>
+  form.value.kind === "composition" && props.relations?.some(item =>
+    item.id !== props.relation?.id && item.parent === parentCode.value &&
+    item.kind === "composition" && item.status === "approved"),
 )
 const relatedMetrics = computed(() =>
   props.metrics.filter((metric) => metric.metric_code !== parentCode.value),
@@ -188,6 +194,9 @@ async function save() {
           placeholder="说明分类依据、组成口径或占比公式及使用限制。"
         />
       </label>
+      <p v-if="otherComposition" role="status" class="text-sm text-muted-foreground">
+        主指标已有启用的组成关系。同时启用多组组成时，无法唯一确定贡献率的计算范围。
+      </p>
       <BaseSwitch v-model="form.enabled" :disabled="busy" label="启用这条关系" />
       <p class="text-xs text-muted-foreground">
         启用后可供问数发现关联指标；实际取数仍以机构、日期和指标口径为准。

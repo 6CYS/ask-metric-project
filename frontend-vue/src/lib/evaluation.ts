@@ -2,6 +2,7 @@ import type { ChatResponse } from "../types/api"
 import { businessReportPresentation } from "./businessReportPresentation"
 import type {
   DatasetInput,
+  EvaluationGroup,
   EvaluationRun,
   EvaluationTurn,
   RunStatus,
@@ -43,19 +44,65 @@ export function reviewLabel(turn?: EvaluationTurn | null) {
       ? "业务未通过"
       : "待复核"
 }
+// 题集冻结时确定分母。缺失、重复或与原题不符的执行记录均不能补成业务通过。
+function indexedRun(run: EvaluationRun) {
+  const actual = new Map<string, EvaluationTurn | null>()
+  for (const turn of run.turns) actual.set(turn.id, actual.has(turn.id) ? null : turn)
+  const frozen = new Map<string, {
+    group: EvaluationGroup
+    index: number
+    question: string
+    valid: boolean
+    completePrefix: boolean
+  }>()
+  for (const group of run.dataset.groups) {
+    let completePrefix = true
+    for (const [index, item] of group.turns.entries()) {
+      const turn = actual.get(item.id)
+      const valid = turn?.group_id === group.id && turn.question === item.question && turn.expected === item.expected
+      frozen.set(item.id, {group, index, question: item.question, valid, completePrefix})
+      completePrefix = completePrefix && valid && turn?.status === "completed"
+    }
+  }
+  return {actual, frozen}
+}
 export function evaluationSummary(run: EvaluationRun) {
-  const completed = run.turns.filter((turn) => turn.status === "completed")
+  const {actual, frozen} = indexedRun(run)
+  const valid = run.turns.filter(turn => frozen.get(turn.id)?.valid)
+  const completed = valid.filter((turn) => turn.status === "completed")
   return {
-    total: run.turns.length,
+    total: frozen.size,
+    missing: [...frozen.keys()].filter(id => !actual.has(id)),
+    inconsistent: [...actual.keys()].filter(id => !frozen.get(id)?.valid),
     completed: completed.length,
     passed: completed.filter((turn) => turn.review?.verdict === "passed").length,
     failed: completed.filter((turn) => turn.review?.verdict === "failed").length,
     pendingReview: completed.filter(
       (turn) => !turn.review || turn.review.verdict === "needs_review",
     ).length,
-    executionFailed: run.turns.filter((turn) => turn.status === "failed").length,
+    executionFailed: valid.filter((turn) => turn.status === "failed").length,
   }
 }
+export function recordedKnowledgeVersions(run: EvaluationRun) {
+  const versions = new Set<string>()
+  for (const {result} of run.turns) {
+    const revision = result?.status !== "running" && result?.usage?.knowledge_revision
+    if (revision) versions.add(revision)
+  }
+  return [...versions].sort()
+}
+
+export function groupSummary(run: EvaluationRun) {
+  const {actual, frozen} = indexedRun(run)
+  const multi = run.dataset.groups.filter(group => group.turns.length > 1)
+  const passed = run.dataset.groups.filter(group => group.turns.length && group.turns.every(question => {
+    const turn = actual.get(question.id)
+    return frozen.get(question.id)?.valid && turn?.status === "completed" && turn.review?.verdict === "passed"
+  }))
+  return { total: run.dataset.groups.length, passed: passed.length, multi: multi.length,
+    multiPassed: passed.filter(group => group.turns.length > 1).length }
+}
+
 export function evaluationDate(value: string | null) {
   if (!value) return "—"
   const date = new Date(value)
@@ -133,10 +180,12 @@ export function parseDatasetInput(source: unknown): DatasetInput {
 
 export interface EvaluationComparisonRow {
   id: string
+  frozenQuestion?: string
   before: EvaluationTurn | null
   after: EvaluationTurn | null
   comparable: boolean
   changes: string[]
+  regression?: "business" | "execution" | "unreviewed" | "unfinished"
 }
 export function compareEvaluationRuns(before: EvaluationRun, after: EvaluationRun) {
   const contextDifferences: string[] = []
@@ -149,28 +198,51 @@ export function compareEvaluationRuns(before: EvaluationRun, after: EvaluationRu
   if (before.model !== after.model) contextDifferences.push("模型不同")
   if (before.config_hash !== after.config_hash) contextDifferences.push("运行配置不同")
   if (before.data_label !== after.data_label) contextDifferences.push("人工登记的数据条件不同")
-  const previous = new Map(before.turns.map((turn) => [turn.id, turn]))
-  const next = new Map(after.turns.map((turn) => [turn.id, turn]))
-  const rows: EvaluationComparisonRow[] = [...new Set([...previous.keys(), ...next.keys()])].map(
+  if (before.actor.id !== after.actor.id || before.actor.org_code !== after.actor.org_code ||
+      before.actor.role_code !== after.actor.role_code) contextDifferences.push("账号、机构或角色不同")
+  if (before.configuration_versions?.inquiryPromptVersion !== after.configuration_versions?.inquiryPromptVersion)
+    contextDifferences.push("提示词版本不同或缺失")
+  if (before.configuration_versions?.businessSkillVersion !== after.configuration_versions?.businessSkillVersion)
+    contextDifferences.push("Skill 版本不同或缺失")
+  if (recordedKnowledgeVersions(before).join(",") !== recordedKnowledgeVersions(after).join(","))
+    contextDifferences.push("已记录的知识修订不同或缺失")
+  const previous = indexedRun(before)
+  const next = indexedRun(after)
+  const ids = new Set([...previous.frozen.keys(), ...next.frozen.keys(), ...previous.actual.keys(), ...next.actual.keys()])
+  const rows: EvaluationComparisonRow[] = [...ids].map(
     (id) => {
-      const left = previous.get(id) ?? null
-      const right = next.get(id) ?? null
+      const left = previous.actual.get(id) ?? null
+      const right = next.actual.get(id) ?? null
+      const a = previous.frozen.get(id)
+      const b = next.frozen.get(id)
       const changes: string[] = []
-      if (!left) changes.push("仅对比批次")
-      else if (!right) changes.push("仅基准批次")
-      else {
+      if (!a && b) changes.push("仅对比批次")
+      if (!b && a) changes.push("仅基准批次")
+      if (a && !previous.actual.has(id)) changes.push("基准缺执行记录")
+      if (b && !next.actual.has(id)) changes.push("对比缺执行记录")
+      if (previous.actual.has(id) && !a?.valid) changes.push("基准记录与冻结题目不符")
+      if (next.actual.has(id) && !b?.valid) changes.push("对比记录与冻结题目不符")
+      if (left && right) {
         if (left.group_id !== right.group_id) changes.push("会话分组变化")
         if (left.question !== right.question) changes.push("问题变化")
         if (left.expected !== right.expected) changes.push("人工期望变化")
-        // 同一题仍可能依赖不同前文，前序轮次变化时不将追问伪称为可比。
-        const prefix = (run: EvaluationRun, turn: EvaluationTurn) => {
-          const group = run.dataset.groups.find((item) => item.id === turn.group_id)
-          const index = group?.turns.findIndex((item) => item.id === turn.id) ?? -1
-          return group && index >= 0 ? JSON.stringify(group.turns.slice(0, index)) : ""
-        }
-        if (prefix(before, left) !== prefix(after, right)) changes.push("前序会话变化")
+        if (a && b && (a.index !== b.index || a.group.turns.slice(0, a.index).some((prior, i) => {
+          const other = b.group.turns[i]
+          return other?.id !== prior.id || other.question !== prior.question || other.expected !== prior.expected
+        }))) changes.push("前序会话变化")
+        else if (a && b && (!a.completePrefix || !b.completePrefix)) changes.push("前序执行不完整")
       }
-      return { id, before: left, after: right, comparable: changes.length === 0, changes }
+      const row: EvaluationComparisonRow = {
+        id, before: left, after: right, comparable: changes.length === 0, changes,
+        frozenQuestion: b?.question ?? a?.question,
+      }
+      if (row.comparable && left?.status === "completed" && left.review?.verdict === "passed" && right) {
+        if (right.status === "failed") row.regression = "execution"
+        else if (right.status !== "completed") row.regression = "unfinished"
+        else if (right.review?.verdict === "failed") row.regression = "business"
+        else if (right.review?.verdict !== "passed") row.regression = "unreviewed"
+      }
+      return row
     },
   )
   return { contextDifferences, rows }

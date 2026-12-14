@@ -318,6 +318,9 @@ export function sourceConditions(
           }
         : {
             date_selection: source.date_selection,
+            ...(source.date_selection === "latest_snapshot" && Array.isArray(source.trend_windows)
+              ? {trend_windows: rows(source.trend_windows).slice(0, 31).map(({metric_code, start, end, months}) =>
+                  ({metric_code, start, end, months}))} : {}),
             requested_start: source.requested_start,
             requested_end: source.requested_end,
             actual_dates: unique([...datesByMetric.values()].flat())

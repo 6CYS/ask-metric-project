@@ -6,6 +6,8 @@ import BaseSelect from "@/components/ui/BaseSelect.vue"
 import {
   compareEvaluationRuns,
   evaluationSummary,
+  groupSummary,
+  recordedKnowledgeVersions,
   reviewLabel,
   turnDuration,
 } from "@/lib/evaluation"
@@ -26,10 +28,18 @@ const runOptions = computed(() =>
 const beforeId = ref("")
 const afterId = ref("")
 const expandedId = ref("")
+const filter = ref("all")
+const categories = {
+  business: "业务退步",
+  execution: "上次通过、本次执行失败",
+  unreviewed: "上次通过、本次待复核",
+  unfinished: "上次通过、本次未完成",
+}
 const comparisonDetails = useEvaluationComparisonDetails()
 const { before: beforeDetail, after: afterDetail } = comparisonDetails
 watch(availableRuns, comparisonDetails.syncRuns)
-watch([beforeId, afterId], () => {
+watch([beforeId, afterId], () => { filter.value = "all" })
+watch([beforeId, afterId, filter], () => {
   expandedId.value = ""
   comparisonDetails.clear()
 })
@@ -48,6 +58,9 @@ const comparison = computed(() =>
     ? compareEvaluationRuns(before.value, after.value)
     : null,
 )
+const filteredRows = computed(() => comparison.value?.rows.filter(row =>
+  filter.value === "all" || (filter.value === "changed" ? !row.comparable : row.regression === filter.value),
+))
 async function closeComparison() {
   const previousId = expandedId.value
   expandedId.value = ""
@@ -121,6 +134,13 @@ async function openComparison(row: EvaluationComparisonRow) {
                 <dt>问题集</dt>
                 <dd>{{ run.dataset.name }} · v{{ run.dataset.version }}</dd>
               </div>
+              <div><dt>代码版本</dt><dd>{{ run.version_label || "未登记" }}</dd></div>
+              <div><dt>账号 / 机构 / 角色</dt><dd>{{ run.actor.name }} / {{ run.actor.org_code }} / {{ run.actor.role_code }}</dd></div>
+              <div><dt>提示词</dt><dd>{{ run.configuration_versions?.inquiryPromptVersion || "未记录" }}</dd></div>
+              <div><dt>Skill</dt><dd>{{ run.configuration_versions?.businessSkillVersion || "未记录" }}</dd></div>
+              <div><dt>已记录的知识修订</dt><dd class="break-all">{{ recordedKnowledgeVersions(run).join("、") || "未记录" }}</dd></div>
+              <div><dt>整组全通过</dt><dd>{{ groupSummary(run).passed }} / {{ groupSummary(run).total }} 组
+                <template v-if="groupSummary(run).multi"> · 多轮 {{ groupSummary(run).multiPassed }} / {{ groupSummary(run).multi }} 组</template></dd></div>
               <div>
                 <dt>模型</dt>
                 <dd>{{ run.model }}</dd>
@@ -143,10 +163,20 @@ async function openComparison(row: EvaluationComparisonRow) {
                   {{ evaluationSummary(run).passed }} 通过 /
                   {{ evaluationSummary(run).failed }} 未通过 /
                   {{ evaluationSummary(run).pendingReview }} 待复核
+                  <template v-if="evaluationSummary(run).missing.length"> / {{ evaluationSummary(run).missing.length }} 缺执行记录</template>
                 </dd>
               </div>
             </dl>
           </article>
+        </div>
+      </div>
+      <div class="space-y-2">
+        <p class="evaluation-note">仅比较基准批次业务通过且题目和前文一致的轮次。业务退步须经本次人工复核确认。</p>
+        <p v-if="!evaluationSummary(before).passed" class="evaluation-note">基准批次暂无业务通过记录，无法判定业务退步。</p>
+        <div class="flex flex-wrap gap-2" role="group" aria-label="按对比结果筛选">
+          <BaseButton size="sm" :variant="filter === 'all' ? 'secondary' : 'ghost'" :aria-pressed="filter === 'all'" @click="filter = 'all'">全部 {{ comparison.rows.length }}</BaseButton>
+          <BaseButton v-for="(name, key) in categories" :key="key" size="sm" :variant="filter === key ? 'secondary' : 'ghost'" :aria-pressed="filter === key" @click="filter = key">{{ name }} {{ comparison.rows.filter(row => row.regression === key).length }}</BaseButton>
+          <BaseButton size="sm" :variant="filter === 'changed' ? 'secondary' : 'ghost'" :aria-pressed="filter === 'changed'" @click="filter = 'changed'">不可比 {{ comparison.rows.filter(row => !row.comparable).length }}</BaseButton>
         </div>
       </div>
       <div class="overflow-x-auto">
@@ -167,11 +197,13 @@ async function openComparison(row: EvaluationComparisonRow) {
             </tr>
           </thead>
           <tbody>
-            <template v-for="row in comparison.rows" :key="row.id">
+            <tr v-if="!filteredRows?.length"><td colspan="6">当前筛选没有匹配的轮次。</td></tr>
+            <template v-for="row in filteredRows" :key="row.id">
               <tr :class="{ selected: expandedId === row.id }">
                 <td class="max-w-xs">
+                  <p class="evaluation-note break-all">{{ row.id }} <strong v-if="row.regression"> · {{ categories[row.regression] }}</strong></p>
                   <p class="whitespace-pre-wrap break-words">
-                    {{ row.after?.question || row.before?.question }}
+                    {{ row.frozenQuestion || row.after?.question || row.before?.question }}
                   </p>
                   <p class="evaluation-note" :class="{ 'text-amber-700': !row.comparable }">
                     {{
@@ -217,10 +249,11 @@ async function openComparison(row: EvaluationComparisonRow) {
                 </td>
                 <td>
                   <BaseButton
+                    v-if="row.before || row.after"
                     :id="`compare-evidence-trigger-${row.id}`"
                     variant="outline"
                     size="sm"
-                    :aria-label="`对比依据：${row.after?.question || row.before?.question}`"
+                    :aria-label="`对比依据：${row.frozenQuestion || row.after?.question || row.before?.question}`"
                     :aria-expanded="expandedId === row.id"
                     :aria-controls="
                       expandedId === row.id ? `compare-evidence-${row.id}` : undefined

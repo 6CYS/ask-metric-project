@@ -2,12 +2,12 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, Request
-from pydantic import BaseModel, ConfigDict
+from fastapi import APIRouter, Depends, Header, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
 
 from ask_metric.api.configuration import shared_configuration
 from ask_metric.api.dependencies import require_actor
-from ask_metric.api.routes.model_config import _require_config_write
+from ask_metric.api.routes.model_config import _require_config_read, _require_config_write
 from ask_metric.application.business_skills import DatabaseBusinessSkills
 from ask_metric.application.requests import ActorContext
 from ask_metric.core.errors import ApplicationError
@@ -23,6 +23,7 @@ class SkillWrite(BaseModel):
     model_config = ConfigDict(extra="forbid")
     revision: str = ""
     content: str | None = None
+    rollback_version_id: str | None = Field(default=None, min_length=1, max_length=36)
 
 
 def store(request: Request) -> DatabaseBusinessSkills:
@@ -41,9 +42,20 @@ def runtime(request: Request, version_id: str | None = None) -> dict:
 
 @router.get("")
 def listing(request: Request, actor: Annotated[ActorContext, Depends(require_actor)]) -> dict:
-    if actor.role_code != "SYSTEM_ADMIN":
-        raise ApplicationError("CONFIG_ADMIN_REQUIRED", "需要系统管理员权限", status_code=403)
+    _require_config_read(actor)
     return {"items": store(request).list()}
+
+
+@router.get("/{name}/versions")
+def versions(
+    request: Request,
+    name: str,
+    actor: Annotated[ActorContext, Depends(require_actor)],
+    response: Response,
+) -> dict:
+    _require_config_read(actor)
+    response.headers["Cache-Control"] = "no-store"
+    return store(request).versions(name)
 
 
 def change(
@@ -57,7 +69,12 @@ def change(
 ) -> dict:
     _require_config_write(request.app.state.settings, actor, admin_token)
     return store(request).change(
-        name, body.revision, content=body.content, actor=actor.subject, restore=restore
+        name,
+        body.revision,
+        content=body.content,
+        actor=actor.subject,
+        restore=restore,
+        rollback_version_id=body.rollback_version_id,
     )
 
 

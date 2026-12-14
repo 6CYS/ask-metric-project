@@ -658,6 +658,76 @@ describe("最近时点以日期覆盖和有效事实共同证明", () => {
   }
   const complete = (messages: AgentMessage[]) => inquiryTargetCoverage(messages, target).complete;
 
+  describe("指定单家机构在授权集合内的共同日排名", () => {
+    const focus = { ...baseline, time: { date_selection: "latest_common", anchor_date: anchor } };
+    const cohort = {
+      codes: orgs, names: ["甲", "乙"], scope_fingerprint: "current",
+      scope: { kind: "authorized_cohort", cohort: "rural_commercial_banks" },
+    };
+    const rank = (overrides: Record<string, unknown> = {}) => exact({
+      inquiry_target_snapshot: focus, inquiry_date: focus.time, date_selection: "latest_common",
+      inquiry_scope: cohort, actual_dates: [day], plan: { steps: [{ method: "ranking" }] },
+      ...overrides,
+    });
+    it("授权同业完整查空仅支持交付已签发缺口，拒绝未完成、冲突和无依据的空行", () => {
+      const gap = {complete: false, row_count: 0, actual_dates: [],
+        plan: {steps: [{method: "ranking"}], requirements: [{id: "q1"}]},
+        requirement_dispositions: [{id: "q1", status: "gap", reason: "没有共同日", step_ids: ["s1"]}],
+        evidence_items: [{ref: "g", type: "gap", display: "没有共同日"}]};
+      expect(inquiryTargetCoverage([rank(gap)], focus)).toMatchObject({complete: true, common_run_ref: "run:cases"});
+      for (const extra of [{inquiry_issues: [{status: "unfinished"}]}, {has_fact_conflicts: true},
+        {requirement_dispositions: []}, {evidence_items: []}, {actual_dates: [day]},
+        {inquiry_scope: {...cohort, scope_fingerprint: ""}}, {evidence_items: [...gap.evidence_items, facts[0]]}])
+        expect(inquiryTargetCoverage([rank({...gap, ...extra})], focus).complete).toBe(false);
+    });
+    it("整组同日均有数时保留排名来源，只记主目标已覆盖", () => {
+      expect(inquiryTargetCoverage([rank({ org_codes: ["B", "A"] })], focus)).toMatchObject({
+        complete: true, common_run_ref: "run:cases", covered_org_codes: ["A"], missing_queries: [],
+      });
+    });
+    it("普通查询、混合方法及其他目标不能借排名集合扩大共同日范围", () => {
+      for (const overrides of [
+        { plan: { steps: [{ method: "observe" }] } },
+        { plan: { steps: [{ method: "ranking" }, { method: "filter" }] } },
+        { plan: { steps: [] } }, { inquiry_scope_role: "reference" }, { scope_id: "other" },
+        { inquiry_target_snapshot: { ...focus, ref: "target:other" } },
+        { inquiry_target_snapshot: { ...focus, topic: "另一主题" } },
+        { inquiry_date: { ...focus.time, anchor_date: day } },
+      ]) expect(inquiryTargetCoverage([rank(overrides)], focus).complete).toBe(false);
+    });
+    it("集合须经授权、完整对应回执并包含主目标", () => {
+      for (const inquiry_scope of [
+        { codes: orgs, names: cohort.names }, { ...cohort, scope_fingerprint: "" },
+        { ...cohort, codes: ["A", "C"] }, { ...cohort, codes: ["A", "A"] },
+        { ...cohort, scope: { ...cohort.scope, exclude_codes: ["A"] } },
+        { ...cohort, unresolved_names: ["丙"] },
+      ]) expect(inquiryTargetCoverage([rank({ inquiry_scope })], focus).complete).toBe(false);
+      expect(inquiryTargetCoverage([rank({ org_codes: ["A"] })], focus).complete).toBe(false);
+      const outside = { ...focus, organizations: { codes: ["C"], names: ["丙"] } };
+      expect(inquiryTargetCoverage([rank({ inquiry_target_snapshot: outside })], outside).complete).toBe(false);
+    });
+    it("缺少任一机构或指标实值、分日或部分成功时不证明全组共同日", () => {
+      for (const overrides of [
+        { complete: false }, { actual_dates: [day, anchor] }, { evidence_items: facts.slice(1) },
+        { evidence_items: facts.slice(0, -1) }, { evidence_items: [...facts.slice(1), { ...facts[0], value: "" }] },
+      ]) expect(inquiryTargetCoverage([rank(overrides)], focus).complete).toBe(false);
+    });
+    it("不同排名范围或普通单家查询即使同日也不能合并为共同日证明", () => {
+      const single = (code: string, overrides: Record<string, unknown> = {}) => rank({
+        run_ref: code, metric_descriptors: [{ code }], evidence_items: facts.filter(f => f.metric_code === code),
+        ...overrides,
+      });
+      const first = single("P");
+      expect(inquiryTargetCoverage([first, single("Q")], focus).complete).toBe(true);
+      expect(inquiryTargetCoverage([first, single("Q", {
+        inquiry_scope: { ...cohort, scope_fingerprint: "changed" },
+      })], focus).complete).toBe(false);
+      expect(inquiryTargetCoverage([first, single("Q", {
+        org_codes: ["A"], inquiry_scope: focus.organizations, plan: { steps: [{ method: "observe" }] },
+      })], focus).complete).toBe(false);
+    });
+  });
+
   it("同日查实每家每项有效值，日期并集上界证明该日也是共同的最近日", () => {
     expect(complete([availability(), exact()])).toBe(true);
     // 日期列表可分页，正式回执的 latest 是分页前汇总的最大值。
@@ -714,5 +784,68 @@ describe("最近时点以日期覆盖和有效事实共同证明", () => {
     expect(complete([availability({inquiry_target_snapshot: {...target, ref: "target:other"}}), exact()])).toBe(false);
     expect(complete([availability(), exact({inquiry_scope_role: "reference"})])).toBe(false);
     expect(complete([availability(), exact({org_codes: ["A"]})])).toBe(false);
+  });
+});
+
+describe("待确认指标只提供检索线索", () => {
+  const text = "客护数量";
+  const base = { value: "客户数量", score: 1, metadata: { kind: "base_only", source_metric_code: "SRC" } };
+  const metric = { value: "客户数量", score: 1, code: "SRC" };
+  function pending(candidates: unknown[], fragment = text) {
+    return { text: fragment, resolution: {
+      status: "needs_confirmation", metadata: { issue: "base_uncertain" }, candidates,
+    } };
+  }
+  function context(mentions: unknown[]) {
+    const matchMetricQuestion = vi.fn(() => Promise.resolve({ mentions }));
+    const analysisBindMetrics = vi.fn(() => Promise.resolve({items: []}));
+    const request = testRequestContext({ matchMetricQuestion, analysisBindMetrics } as unknown as BackendClient,
+      new MemoryCommandBridge(), { originalMessage: "查" + text, inquiryTargetContext: { version: 1 } });
+    return { request, matchMetricQuestion, analysisBindMetrics };
+  }
+  it("同一目录项以基础与正式身份重复出现时提示复核，不能签发编码或引用", async () => {
+    const { request, matchMetricQuestion, analysisBindMetrics } = context([pending([metric, base])]);
+    const prompt = await inquiryTargetReference(request, []);
+    expect(prompt).toContain("metric_search");
+    expect(prompt).toContain(metric.value);
+    expect(prompt).not.toMatch(/SRC|binding_ref|current_question_metrics/);
+    expect(await inquiryTargetReference(request, [])).toBe(prompt);
+    const search: AgentMessage = {
+      role: "toolResult", toolName: "metric_search", toolCallId: "discovery", timestamp: 2,
+      isError: false, content: [], details: {kind: "analysis_catalog", status: "succeeded"},
+    };
+    expect(await inquiryTargetReference(request, [search])).not.toContain("metric_search_hint");
+    expect(matchMetricQuestion).toHaveBeenCalledOnce();
+    expect(analysisBindMetrics).not.toHaveBeenCalled();
+    expect(catalogBindingState(request)).toEqual({});
+  });
+  it("同音异码、非满分、不同名、其他候选和原问以外的片段均不推定唯一口径", async () => {
+    for (const mention of [
+      pending([base, { ...metric, code: "OTHER" }]),
+      pending([base, { ...metric, score: 0.99 }]),
+      pending([base, { ...metric, value: "客户数量增量" }]),
+      pending([base, metric, { ...metric, code: "OTHER" }]),
+      pending([base, metric], "别的原文"),
+    ]) {
+      const { request, analysisBindMetrics } = context([mention]);
+      expect(await inquiryTargetReference(request, [])).not.toContain("metric_search");
+      expect(analysisBindMetrics).not.toHaveBeenCalled();
+    }
+  });
+  it("上一轮待确认的检索词不进入本轮", async () => {
+    const { request, analysisBindMetrics } = context([pending([base, metric])]);
+    request.inquiryTargetContext = { version: 1, baseline: { ...baseline, sourceQuestion: text } };
+    request.originalMessage = "换个话题";
+    request.backend.resolveBusinessField = vi.fn(() =>
+      Promise.resolve({ status: "resolved" as const, value: { codes: ["A"] } }));
+    expect(await inquiryTargetReference(request, [])).not.toContain("metric_search_hint");
+    expect(analysisBindMetrics).not.toHaveBeenCalled();
+  });
+  it("确有精确项时仍仅按原精确项绑定，提示不覆盖精确结果", async () => {
+    const { request, analysisBindMetrics } = context([pending([base, metric]), {
+      text, resolution: { status: "resolved", metadata: { match: "exact" }, value: { codes: ["DIRECT"] } },
+    }]);
+    expect(await inquiryTargetReference(request, [])).not.toContain("metric_search");
+    expect(analysisBindMetrics).toHaveBeenCalledWith(["DIRECT"], expect.anything());
   });
 });

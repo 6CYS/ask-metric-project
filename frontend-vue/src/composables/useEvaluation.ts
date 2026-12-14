@@ -127,6 +127,7 @@ export function useEvaluation(api: EvaluationApi = evaluationApi) {
     runLoading.value = true
     try {
       const run = await api.getRun(id, request.signal)
+      if (run.id !== id) throw new Error("返回结果不属于所选批次，请重新读取。")
       if (sequence === runSequence) selectedRun.value = run
     } catch (error) {
       if (sequence === runSequence && !cancelled(error)) runError.value = message(error)
@@ -153,6 +154,7 @@ export function useEvaluation(api: EvaluationApi = evaluationApi) {
     detailLoading.value = true
     try {
       const loaded = await api.getTurn(runId, turnId, request.signal)
+      if (loaded.turn.id !== turnId) throw new Error("返回详情不属于所选轮次，请重新读取。")
       if (sequence === detailSequence) detail.value = loaded
     } catch (error) {
       if (sequence === detailSequence && !cancelled(error)) detailError.value = message(error)
@@ -184,7 +186,15 @@ export function useEvaluation(api: EvaluationApi = evaluationApi) {
     }
   }
   async function saveDataset(input: DatasetInput, existing?: EvaluationDataset) {
-    const saved = await mutate(() => api.saveDataset(input, existing))
+    const saved = await mutate(async () => {
+      const result = await api.saveDataset(input, existing)
+      const wrongDataset = existing
+        ? result.id !== existing.id
+        : datasets.value.some((item) => item.id === result.id)
+      if (wrongDataset || result.version !== (existing?.version ?? 0) + 1)
+        throw new Error("问题集保存回执与提交的对象或版本不符，请刷新核对。")
+      return result
+    })
     if (saved) datasets.value = [saved, ...datasets.value.filter((item) => item.id !== saved.id)]
     return saved
   }
@@ -237,7 +247,25 @@ export function useEvaluation(api: EvaluationApi = evaluationApi) {
     turnId: string,
     review: Pick<EvaluationReview, "verdict" | "note">,
   ) {
-    const reviewed = await mutate(() => api.reviewTurn(runId, turnId, review))
+    const turn =
+      selectedRunId.value === runId && detail.value?.turn.id === turnId
+        ? detail.value.turn
+        : selectedRun.value?.id === runId
+          ? selectedRun.value.turns.find((item) => item.id === turnId)
+          : undefined
+    const reviewed = await mutate(async () => {
+      const result = await api.reviewTurn(runId, turnId, review)
+      // 同一问题集在多批次中复用轮次 ID，须核对本次执行身份和服务端实际保存的内容。
+      if (
+        result.id !== turnId ||
+        (turn &&
+          (turn.session_id !== result.session_id || turn.request_id !== result.request_id)) ||
+        result.review?.verdict !== review.verdict ||
+        result.review.note !== review.note.trim()
+      )
+        throw new Error("复核回执与提交的轮次或内容不符，请刷新核对。")
+      return result
+    })
     if (reviewed) {
       const run =
         runs.value.find((item) => item.id === runId) ??

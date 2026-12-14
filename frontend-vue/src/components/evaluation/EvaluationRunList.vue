@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue"
 import { X } from "@lucide/vue"
+import ManagementRowActions from "@/components/ManagementRowActions.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import EvaluationStatusBadge from "./EvaluationStatusBadge.vue"
@@ -26,6 +27,8 @@ const shown = computed(() =>
       .includes(keyword.value.trim().toLocaleLowerCase()),
   ),
 )
+
+const summaries = computed(() => new Map(shown.value.map(run => [run.id, evaluationSummary(run)])))
 
 function clearSearch() {
   keyword.value = ""
@@ -82,7 +85,7 @@ function handleSearchEscape(event: KeyboardEvent) {
             <th>执行状态</th>
             <th>业务复核</th>
             <th>发起时间</th>
-            <th>操作</th>
+            <th scope="col" class="text-center!">操作</th>
           </tr>
         </thead>
         <tbody>
@@ -99,27 +102,28 @@ function handleSearchEscape(event: KeyboardEvent) {
             </td>
             <td>
               {{ run.dataset.name }}
-              <p class="evaluation-note">v{{ run.dataset.version }} · {{ run.turns.length }} 轮</p>
+              <p class="evaluation-note">v{{ run.dataset.version }} · {{ summaries.get(run.id)?.total }} 轮</p>
             </td>
             <td>
               <EvaluationStatusBadge :status="run.status" batch />
               <p v-if="run.status !== 'deleting'" class="evaluation-note">
-                {{ evaluationSummary(run).completed }}/{{ run.turns.length }} 轮执行完成
+                {{ summaries.get(run.id)?.completed }}/{{ summaries.get(run.id)?.total }} 轮执行完成
               </p>
             </td>
             <td>
               <p v-if="run.status === 'deleting'" class="evaluation-note">部分记录可能已清理</p>
               <template v-else
                 ><p>
-                  {{ evaluationSummary(run).passed }} 通过 ·
-                  {{ evaluationSummary(run).failed }} 未通过
+                  {{ summaries.get(run.id)?.passed }} 通过 ·
+                  {{ summaries.get(run.id)?.failed }} 未通过
                 </p>
-                <p class="evaluation-note">{{ evaluationSummary(run).pendingReview }} 待复核</p>
+                <p class="evaluation-note">{{ summaries.get(run.id)?.pendingReview }} 待复核</p>
+                <p v-if="summaries.get(run.id)?.missing.length" class="evaluation-note">{{ summaries.get(run.id)?.missing.length }} 缺执行记录</p>
               </template>
             </td>
             <td class="text-xs">{{ evaluationDate(run.created_at) }}</td>
-            <td>
-              <div class="flex gap-2">
+            <td class="align-middle!">
+              <ManagementRowActions>
                 <BaseButton variant="ghost" size="sm" @click="emit('select', run.id)"
                   >查看</BaseButton
                 ><BaseButton
@@ -145,7 +149,7 @@ function handleSearchEscape(event: KeyboardEvent) {
                   @click="emit('delete', run)"
                   >{{ run.status === "deleting" ? "继续删除" : "删除" }}</BaseButton
                 >
-              </div>
+              </ManagementRowActions>
             </td>
           </tr>
         </tbody>

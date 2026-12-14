@@ -255,6 +255,7 @@ class BusinessKnowledgeStore:
                         key=lambda item: (has_metric_match(item[0]), score(item[1])),
                         reverse=True)
         entries, remaining = [], 8000
+        matches = []
         batch_selected = False
         for entry, parts in ranked:
             if not has_metric_match(entry) and score(parts) <= 0:
@@ -271,11 +272,20 @@ class BusinessKnowledgeStore:
                 "batch_query_enabled",
             )}
             entries.append(selected)
+            # 仅返回真实参与召回的依据类别，不复制用户检索词或分数。
+            reasons = ["metric"] if has_metric_match(entry) else []
+            reasons.extend(
+                name for name, terms in zip(("title", "body", "role"), parts, strict=True)
+                if question.intersection(terms)
+            )
+            if any(context.intersection(terms) for terms in parts):
+                reasons.append("context")
+            matches.append(reasons)
             remaining -= len(entry["text"])
             batch_selected = batch_selected or entry["batch_query_enabled"]
             if len(entries) == 3:
                 break
-        return {"entries": entries, "revision": snapshot["revision"]}
+        return {"entries": entries, "revision": snapshot["revision"], "matches": matches}
 
     def analysis_plan(self, entry_id: str) -> dict:
         snapshot = self.read(enabled_only=True)

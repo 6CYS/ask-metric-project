@@ -159,3 +159,50 @@ def test_disabled_skill_runtime_retains_version_without_exposing_content(client)
         "skills": [],
         "disabled_names": ["inquiry-analysis"],
     }
+
+
+def test_skill_history_is_admin_only_and_rollback_preserves_other_methods(client):
+    from ask_metric.api.routes.business_skills import router as skill_router
+
+    client.app.include_router(skill_router)
+    repo = client.app.state.shared_configuration_repository
+    initial = import_skills(
+        repo,
+        [
+            {"name": "inquiry-analysis", "description": "分析", "content": "初稿"},
+            {"name": "other", "description": "旧说明", "content": "内部未接入"},
+        ],
+        actor="setup",
+    )
+    store = DatabaseBusinessSkills(repo)
+    path = "/api/v1/business-skills/inquiry-analysis"
+    item = store.list()[0]
+    changed = store.change(item["name"], item["revision"], content="新正文", actor="editor")
+    history = client.get(path + "/versions")
+    assert history.status_code == 200
+    assert history.headers["cache-control"] == "no-store"
+    assert "内部未接入" not in history.text
+    assert history.json()["version_id"] == changed["version_id"]
+    old, = history.json()["items"]
+    assert old["content"] == "初稿" and old["version_id"] == initial.id
+    body = {"revision": changed["revision"], "rollback_version_id": initial.id}
+    assert client.put(path, json=body).status_code == 403
+    assert client.put(path, json={**body, "content": "篡改"}, headers=TOKEN).status_code == 422
+    assert client.post(path + "/restore", json=body, headers=TOKEN).status_code == 422
+    stale = client.put(path, json={**body, "revision": item["revision"]}, headers=TOKEN)
+    assert stale.status_code == 409
+    assert client.put(
+        path, json={**body, "rollback_version_id": "absent"}, headers=TOKEN
+    ).status_code == 404
+    client.app.state.role = "USER"
+    assert client.get(path + "/versions").status_code == 403
+    assert client.put(path, json=body, headers=TOKEN).status_code == 403
+    client.app.state.role = "SYSTEM_ADMIN"
+    saved = client.put(path, json=body, headers=TOKEN)
+    assert saved.status_code == 200
+    assert saved.json()["content"] == "初稿"
+    assert saved.json()["version_id"] not in {initial.id, changed["version_id"]}
+    assert store.runtime(changed["version_id"])["skills"][0]["content"] == "新正文"
+    head = repo.read("business-skills")
+    assert head.action == "rollback" and head.source_version_id == initial.id
+    assert store.list()[1]["content"] == "内部未接入"

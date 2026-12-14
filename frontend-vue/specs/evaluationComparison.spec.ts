@@ -66,20 +66,21 @@ describe("测评依据对比", () => {
     expect(html).not.toContain("基准回答：余额100万元。")
   })
 
-  it("缺少对应题目时显示缺项，不把单侧结果当成可比", async () => {
+  it.each([true, false])("区分缺题和缺少执行，不把单侧结果当成可比，题目存在 %s", async (frozen) => {
     const missing = runFixture({ id: "run-missing", turns: [] })
+    if (!frozen) missing.dataset.groups[0]!.turns[0]!.id = "other"
     const html = await renderToString(
       createSSRApp(EvaluationEvidenceComparison as Component, {
         before: missing,
         after,
-        row: compareEvaluationRuns(missing, after).rows[0],
+        row: compareEvaluationRuns(missing, after).rows.find(row => row.id === afterDetail.turn.id),
         beforeDetail: { detail: null, loading: false, error: "" },
         afterDetail: { detail: afterDetail, loading: false, error: "" },
       }),
     )
-    expect(html).toContain("该批次没有此题")
+    expect(html).toContain(frozen ? "缺少有效的执行记录" : "该批次没有此题")
     expect(html).toContain("比较条件存在差异")
-    expect(html).toContain("仅对比批次")
+    expect(html).toContain(frozen ? "基准缺执行记录" : "仅对比批次")
     expect(html).toContain("对比回答：余额120万元。")
   })
 })

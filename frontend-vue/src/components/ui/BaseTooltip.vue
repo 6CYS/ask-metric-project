@@ -20,6 +20,8 @@ const props = withDefaults(
 
 defineOptions({ inheritAttrs: false })
 
+// 老浏览器执行不认识的选择器会抛错，触发器和外层焦点处理需同时降级。
+const supportsFocusVisible = typeof CSS !== "undefined" && Boolean(CSS.supports?.("selector(:focus-visible)"))
 const { forwardRef } = useForwardExpose()
 const open = ref(false)
 watch(
@@ -31,7 +33,7 @@ watch(
 
 // 禁用按钮的提示由外层容器承载；子按钮通过键盘获得焦点时仍能显示说明。
 function handleFocusIn(event: FocusEvent) {
-  if (event.target instanceof HTMLElement && event.target.matches(":focus-visible")) {
+  if (event.target instanceof HTMLElement && (!supportsFocusVisible || event.target.matches(":focus-visible"))) {
     open.value = Boolean(props.content)
   }
 }
@@ -43,7 +45,7 @@ function handleFocusIn(event: FocusEvent) {
       v-model:open="open"
       :disabled="!content"
       :disable-closing-trigger="openOnClick"
-      ignore-non-keyboard-focus
+      :ignore-non-keyboard-focus="supportsFocusVisible"
     >
       <TooltipTrigger
         :ref="forwardRef"

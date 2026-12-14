@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { createSSRApp, type Component, type ComponentPublicInstance } from "vue"
 import { renderToString } from "vue/server-renderer"
+import * as api from "../src/lib/api"
+import { useAuth } from "../src/composables/useAuth"
 import { groupBusinessSteps } from "../src/lib/toolCallSummary"
 import BackendNextChatPanel from "../src/components/chat/BackendNextChatPanel.vue"
 import AgentMessageDiagnostics from "../src/components/chat/AgentMessageDiagnostics.vue"
@@ -110,6 +112,11 @@ type ChatState = {
   activeConversationId: string
   prepareQuestionRetry(message: ChatState["conversations"][number]["messages"][number]): Promise<void>
   activeConversationIsStopping: boolean
+  isConversationLoading: boolean
+  historyUnavailable: boolean
+  queryReadiness: { status: string }
+  selectConversation(id: string): Promise<void>
+  handleSubmit(text: string): void
   refreshRunningSessions(signal: AbortSignal): Promise<void>
   abortControllers: Map<string, AbortController>
   markConversationSending(id: string, sending: boolean): void
@@ -160,6 +167,48 @@ async function chat() {
   state.abortControllers.set("one", controller)
   return { state, controller }
 }
+
+describe("未加载完成的历史会话", () => {
+  afterEach(() => {
+    useAuth().clearAuth()
+    vi.restoreAllMocks()
+  })
+
+  it.each([200, 404])("A→B→A 忽略过期的 %s，最新详情失败后不向空会话提交", async status => {
+    vi.stubGlobal("localStorage", { getItem: () => null, setItem: vi.fn(), removeItem: vi.fn() })
+    vi.spyOn(api, "ssoLoginUser").mockResolvedValue({
+      user: { id: "1", username: "user", display_name: "测试", org_code: "HQ", org_name: "总行", role_code: "SYSTEM_ADMIN" },
+      access_token: "unit-test", token_type: "bearer", expires_in: 60,
+    })
+    await useAuth().loginWithSso("unit-test")
+    const { state } = await chat()
+    state.markConversationSending("one", false)
+    state.queryReadiness.status = "ready"
+    state.conversations.forEach(item => { item.running = false })
+    const target = state.conversations[0]!
+    target.loaded = false
+    target.messages = []
+    let respond!: (value: Response) => void
+    const fetcher = vi.fn<typeof fetch>()
+      .mockImplementationOnce(() => new Promise(resolve => { respond = resolve }))
+      .mockResolvedValueOnce(Response.json({ session_id: "two", running: false, messages: [] }))
+      .mockResolvedValueOnce(Response.json({ session_id: "one", running: false, messages: [] }))
+    vi.stubGlobal("fetch", fetcher)
+    const previous = state.selectConversation("one")
+    await state.selectConversation("two")
+    await state.selectConversation("one")
+    respond(Response.json({ session_id: "one", messages: [], running: false }, { status }))
+    await previous
+    expect(state.isConversationLoading).toBe(false)
+    expect(state.conversations[0]).toMatchObject({ id: "one", loaded: false })
+    expect(state.historyUnavailable).toBe(true)
+    state.handleSubmit("继续")
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    expect(target.messages).toEqual([])
+    await state.selectConversation("one")
+    expect(state.historyUnavailable).toBe(false)
+  })
+})
 
 describe("后台会话运行状态同步", () => {
   it("列表在终态之前发出、之后返回，不复活后台会话的转圈", async () => {
@@ -276,7 +325,7 @@ describe("聊天停止的异步确认", () => {
     expect(state.conversations[0]).toMatchObject({ running: false, messages: [{ status: "done" }] })
   })
 
-  it("204 保留原行为，停止当前观察且不留下等待提示", async () => {
+  it("204 结束观察后只读回填真实终态，保留已经完成的回答", async () => {
     const { state, controller } = await chat()
     vi.stubGlobal(
       "fetch",
@@ -285,6 +334,17 @@ describe("聊天停止的异步确认", () => {
     await state.stopActiveConversation()
     expect(controller.signal.aborted).toBe(true)
     expect(state.activeConversationIsStopping).toBe(false)
+    expect(state.conversations[0]?.checking).toBe(true)
+    state.markConversationSending("one", false)
+    state.conversations[1]!.running = false
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ active: [] }))
+      .mockResolvedValueOnce(Response.json({ session_id: "one", running: false,
+        messages: [{ role: "assistant", business_protocol: "frame_v1", text: "已正常完成" }] }))
+    vi.stubGlobal("fetch", fetcher)
+    await state.refreshRunningSessions(new AbortController().signal)
+    expect(fetcher.mock.calls[1]?.[0]).toBe("/agent-api/sessions/one?resume=false")
+    expect(state.conversations[0]?.messages[0]?.content).toBe("已正常完成")
   })
 
   it("停止中切换会话不把提示带到其他会话，流出错后清除原提示", async () => {
@@ -303,7 +363,7 @@ describe("聊天停止的异步确认", () => {
     expect(state.activeConversationIsStopping).toBe(false)
   })
 
-  it("终态早于停止请求回执时，迟到的 202 不重新进入停止中", async () => {
+  it.each([202, 204, 500])("终态早于停止回执时，迟到的 %s 不影响结果", async status => {
     const { state, controller } = await chat()
     let respond: (value: Response) => void = () => {
       throw new Error("停止请求尚未发出")
@@ -320,7 +380,7 @@ describe("聊天停止的异步确认", () => {
     const stopping = state.stopActiveConversation()
     expect(state.activeConversationIsStopping).toBe(true)
     state.handleStreamEvent("one", "answer", terminal)
-    respond(new Response(null, { status: 202 }))
+    respond(new Response(null, { status }))
     await stopping
     expect(state.activeConversationIsStopping).toBe(false)
     expect(controller.signal.aborted).toBe(false)

@@ -8,13 +8,13 @@ from sqlalchemy import select
 
 from ask_metric.api.configuration import shared_configuration
 from ask_metric.api.dependencies import require_actor
+from ask_metric.api.workbooks import XLSX, read_workbook_bytes
 from ask_metric.application.business_knowledge import (
     BusinessKnowledgeStore,
     KnowledgeFields,
 )
 from ask_metric.application.database_business_knowledge import DatabaseBusinessKnowledgeStore
 from ask_metric.application.knowledge_workbook import (
-    MAX_WORKBOOK_BYTES,
     WorkbookKind,
     decode_workbook,
     encode_workbook,
@@ -89,15 +89,12 @@ def validate_metric_links(fields: KnowledgeFields) -> None:
         )
 
 
-_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-
-
 @router.get("/workbook/{kind}", response_class=Response)
 def export_workbook(kind: WorkbookKind, request: Request) -> Response:
     entries = knowledge_store(request).read()["items"]
     return Response(
         content=encode_workbook(kind, entries),
-        media_type=_XLSX,
+        media_type=XLSX,
         headers={
             "Content-Disposition": f'attachment; filename="{kind}.xlsx"',
             "Cache-Control": "no-store",
@@ -106,16 +103,7 @@ def export_workbook(kind: WorkbookKind, request: Request) -> Response:
 
 
 async def workbook_bytes(request: Request) -> bytes:
-    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != _XLSX:
-        raise ApplicationError("KNOWLEDGE_WORKBOOK_TYPE", "请选择 .xlsx 工作簿。", status_code=415)
-    data = bytearray()
-    async for chunk in request.stream():
-        if len(chunk) + len(data) > MAX_WORKBOOK_BYTES:
-            raise ApplicationError(
-                "KNOWLEDGE_WORKBOOK_TOO_LARGE", "工作簿超过 4 MiB。", status_code=413,
-            )
-        data.extend(chunk)
-    return bytes(data)
+    return await read_workbook_bytes(request, "KNOWLEDGE_WORKBOOK")
 
 
 @router.post("/workbook/{kind}")

@@ -11,7 +11,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation, localcontext
 from itertools import groupby
 from pathlib import Path
-from typing import Literal, NoReturn
+from typing import Annotated, Literal, NoReturn
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
@@ -28,6 +28,8 @@ from ask_metric.application.data_availability import (
     execute_availability,
 )
 from ask_metric.application.metric_semantics import (
+    DISCOVERY_RELATED_METRIC_LIMIT,
+    GROWTH_RATE_PERIODS,
     METHOD_VERSION,
     MetricSemantics,
     digest,
@@ -82,12 +84,20 @@ class AnalysisRequest(BaseModel):
     end: date | None = None
     dates: list[date] | None = Field(default=None, max_length=100)
     anchor_date: date | None = None
+    trend_window: (
+        Annotated[int, Field(strict=True, ge=1, le=36)] | Literal["year_to_date"] | None
+    ) = None
     conversation_id: str = Field(min_length=1, max_length=128)
     calculation_context: CalculationScope
 
     @model_validator(mode="after")
     def validate_range(self):
         latest = self.date_selection in {"latest_snapshot", "latest_common"}
+        if self.trend_window is not None and (
+            self.execution_mode != "inquiry" or self.date_selection != "latest_snapshot"
+            or not self.plan.steps or any(step.method != "trend" for step in self.plan.steps)
+        ):
+            raise ValueError("相对月份窗口仅用于截至最近有效日的月度趋势")
         if self.date_selection == "latest_common" and any(
             step.method not in {"observe", "ranking", "filter"} for step in self.plan.steps
         ):
@@ -123,6 +133,8 @@ class AnalysisRequest(BaseModel):
     @model_serializer(mode="wrap")
     def serialize_request(self, handler):
         data = handler(self)
+        if self.trend_window is None:
+            data.pop("trend_window", None)
         if self.organization_alignment is None:
             data.pop("organization_alignment", None)
         return data
@@ -658,36 +670,47 @@ class GeneralAnalysisService:
         valid = query.status == "succeeded"
         facts = [fact for fact in query.facts if fact.get("value") is not None] if valid else []
         conflicts = query.evidence.get("fact_conflicts", []) if valid else []
-        data = query_data_status(query, spec.model_dump(mode="json"))
+        request = spec.model_dump(mode="json")
+        data = query_data_status(query, request)
+        gaps: list[str] = (
+            list(query.evidence.get("data_conflict_notices", []))
+            if valid
+            else [
+                f"{metric['name']}在{period}未取得可核验结果"
+                f"（{query.error_code or query.status}）。"
+            ]
+        )
         result = {
             "facts": facts,
             "tasks": [{"task_id": query.task_id, "status": query.status,
-                       "request": spec.model_dump(mode="json"),
+                       "request": request,
                        "data_availability": data,
                        "truncated": query.truncated, "error_code": query.error_code,
                        **({"diagnostic": query.debug["error"]}
                           if not valid and isinstance(query.debug.get("error"), dict) else {})}],
             "conflicts": conflicts,
-            "gaps": list(query.evidence.get("data_conflict_notices", []))
-            if valid
-            else [f"{metric['name']}在{period}未取得可核验结果（{query.error_code or query.status}）。"],
+            "gaps": gaps,
         }
         if valid and query.truncated:
-            result["gaps"].append(
+            gaps.append(
                 f"{metric['name']}在{period}的查询达到行数上限，只交付已返回并核验的记录，其余记录未查完。"
             )
         if valid and not query.truncated and not facts and not conflicts:
             reason = "有记录但指标字段为空" if data["status"] == "null_values" else "没有可用数据"
-            result["gaps"].append(f"{metric['name']}在{period}{reason}。")
+            gaps.append(f"{metric['name']}在{period}{reason}。")
         elif valid and facts and not conflicts:
             names = {item["code"]: item["name"] for item in context.get("bindings", {}).values()}
             names.setdefault(metric["code"], metric["name"])
+            # 同一查询内的离散日期可以并列，不能把空字段和无值混为同一种缺口。
+            missing_days: dict[tuple[str, str, str], list[str]] = defaultdict(list)
             for missing in data.get("missing", [])[:10]:
-                org = context.get("org_names", {}).get(missing["org_code"], missing["org_code"])
-                name = names.get(missing["metric_code"], missing["metric_code"])
-                when = missing["date"] or period
-                reason = "有记录的指标字段为空" if missing["reason"] == "null_value" else "未取得可用数值"
-                result["gaps"].append(f"{org}的{name}在{when}{reason}。")
+                key = (missing["org_code"], missing["metric_code"], missing["reason"])
+                missing_days[key].append(missing["date"] or period)
+            for (org_code, metric_code, cause), days in missing_days.items():
+                org = context.get("org_names", {}).get(org_code, org_code)
+                name = names.get(metric_code, metric_code)
+                reason = "有记录的指标字段为空" if cause == "null_value" else "未取得可用数值"
+                gaps.append(f"{org}的{name}在{'、'.join(days)}{reason}。")
         state["query_results"][signature] = result
         self._save(context["run_id"], context["lease"], state)
         return result
@@ -808,7 +831,9 @@ class GeneralAnalysisService:
                 "metric_descriptor": metric, "comparison": label,
                 "org_code": current["org_code"], "date": current["date"]}
 
-    def _latest_valid_date(self, context, metric, start, end, result, *, retry=True):
+    def _latest_valid_date(
+        self, context, metric, start, end, result, *, retry=True, trend_anchor=False,
+    ):
         """覆盖只说明存在记录；有限回查实际数值，精确日期不会进入本方法。"""
         for attempt in range(5):
             latest = self._coverage(context, [metric["code"]], start, end, result, retry=retry)
@@ -817,6 +842,13 @@ class GeneralAnalysisService:
             day = date.fromisoformat(latest)
             checked = self._query(context, metric, [day])
             result["tasks"].extend(checked["tasks"])
+            if trend_anchor and checked.get("conflicts") and not checked["facts"]:
+                # 仅有冲突的记录不能锚定趋势窗口，也不能静默改用更早一期。
+                result["fact_conflicts"].extend(checked["conflicts"])
+                result["gaps"].extend(checked["gaps"] or [
+                    f"{metric['name']}在{day}的取值有冲突，无法确认趋势截止日。"
+                ])
+                return None
             if checked["facts"] or checked.get("conflicts"):
                 if attempt:
                     result["notices"].append(f"{metric['name']}较新记录无有效值，回查至{day}。")
@@ -831,10 +863,15 @@ class GeneralAnalysisService:
                     "dates": [day.isoformat()],
                 })
                 return None
-            end = date.fromordinal(day.toordinal() - 1)
-            if start and end < start:
+            if day <= (start or date.min):
                 return None
-        result["gaps"].append(f"{metric['name']}连续记录无有效值，达到回查预算。")
+            end = date.fromordinal(day.toordinal() - 1)
+        result["gaps"].append(f"{metric['name']}连续记录无有效值，达到回查预算，更早日期尚未核实。")
+        result["inquiry_issues"].append({
+            "stage": "coverage", "status": "unfinished", "reason": "budget",
+            "metric_code": metric["code"], "end": end.isoformat(),
+            **({"start": start.isoformat()} if start else {}),
+        })
         return None
 
     def _latest_common_date(self, context, proof):
@@ -1003,19 +1040,58 @@ class GeneralAnalysisService:
         result["tasks"] = list({task["task_id"]: task for task in result["tasks"]}.values())
         return result
 
-    def _monthly_dates(self, context, metric, start, end, result):
+    def _trend_dates(self, context, metric, latest: date | None, result) -> list[date]:
+        payload = context["payload"]
+        if latest is None:
+            # 覆盖为空或执行失败时没有锚点，不能改用系统日臆造观察窗口。
+            return []
+        window = payload.trend_window
+        months = latest.month if window == "year_to_date" else window or 3
+        start = shift_month(latest.replace(day=1), 1 - months)
+        result.setdefault("trend_windows", []).append({
+            "metric_code": metric["code"], "start": str(start), "end": str(latest),
+            "months": months,
+        })
+        if window is None:
+            result["notices"].append(
+                "未指定趋势窗口，采用截至可用日期所在月的最近三个月；每月仅展示最后有效观测。"
+            )
+        # 最后一个月取值已验证。相同范围的全期并集最早日可排除更早空月，
+        # 不能用第一页缺少某日来推断中间月份为空。
+        first = None
+        for item in context["state"]["coverage"].values():
+            spec = item.get("request", {})
+            if (item.get("scope") == "any" and spec.get("match") == "any"
+                    and spec.get("metric_codes") == [metric["code"]]
+                    and spec.get("org_codes") == context["org_codes"] and not spec.get("start")
+                    and item.get("latest") == str(latest) and item.get("earliest")
+                    and not item.get("gaps")):
+                first = date.fromisoformat(item["earliest"])
+                break
+        return self._monthly_dates(context, metric, start, latest, result,
+                                   verified_latest=latest, earliest=first)
+
+    def _monthly_dates(self, context, metric, start, end, result, *,
+                       verified_latest: date | None = None,
+                       earliest: date | None = None) -> list[date]:
         dates, absent = [], []
         consecutive_timeouts = 0
         periods = month_ranges(start, end)
         inquiry = context["payload"].execution_mode == "inquiry"
         for first, last in periods:
+            if verified_latest and last == verified_latest:
+                break
+            if earliest and last < earliest:
+                absent.append(first.strftime("%Y-%m"))
+                continue
             if inquiry and (time.monotonic() >= context["deadline"] or consecutive_timeouts >= 2):
                 reason = ("连续两个月的覆盖查询连接失败或超时" if consecutive_timeouts >= 2
                           else "执行时间预算已用尽")
-                result["gaps"].append(f"{metric['name']}：{reason}，未核实{first}至{end}的记录。")
+                pending_end = periods[-2][1] if verified_latest else end
+                result["gaps"].append(f"{metric['name']}：{reason}，未核实{first}至{pending_end}的记录。")
                 result["inquiry_issues"].append({
                     "stage": "coverage", "status": "unfinished", "metric_code": metric["code"],
-                    "start": str(first), "end": str(end),
+                    "start": str(first), "end": str(pending_end),
                 })
                 break
             previous_gaps = len(result["gaps"])
@@ -1030,6 +1106,8 @@ class GeneralAnalysisService:
             temporary = any(issue.get("reason") == "transient"
                             for issue in result["inquiry_issues"][issue_count:])
             consecutive_timeouts = consecutive_timeouts + 1 if temporary else 0
+        if verified_latest:
+            dates.append(verified_latest)
         if absent:
             result["gaps"].append(f"{metric['name']}缺少月份：{'、'.join(absent)}；未补零或插值。")
         return dates
@@ -1091,7 +1169,9 @@ class GeneralAnalysisService:
             start = payload.start
             latest = None
             if payload.date_selection == "latest_snapshot" or step.method == "trend" and not start:
-                latest = self._latest_valid_date(context, metric, None, end, result)
+                latest = self._latest_valid_date(
+                    context, metric, None, end, result, trend_anchor=step.method == "trend",
+                )
             if payload.date_selection == "latest_common":
                 dates = [context["common_day"]]
             elif payload.date_selection == "exact":
@@ -1101,13 +1181,9 @@ class GeneralAnalysisService:
             elif payload.date_selection == "latest_in_range":
                 last = self._latest_valid_date(context, metric, start, end, result)
                 dates = [last] if last else []
+            elif step.method == "trend" and not start:
+                dates = self._trend_dates(context, metric, latest, result)
             elif step.method == "trend" or payload.date_selection == "available_in_range":
-                if not start:
-                    end = latest or end
-                    start = shift_month(end.replace(day=1), -2)
-                    result["notices"].append(
-                        "未指定趋势窗口，采用截至可用日期所在月的最近三个月；每月仅展示最后有效观测。"
-                    )
                 dates = self._monthly_dates(context, metric, start, end, result)
             else:
                 dates = [latest] if latest else []
@@ -1227,6 +1303,7 @@ class GeneralAnalysisService:
                     result["gaps"].append(
                         "排名需要明确多个机构或授权集合；当前只有单一机构，已展示取值。"
                     )
+                    continue
                 for day in dates:
                     if day not in verified_dates:
                         result["gaps"].append(f"{metric['name']}在{day}尚未查完，无法确认该日排名。")
@@ -1610,6 +1687,10 @@ class GeneralAnalysisService:
                if payload.organization_alignment else {}),
             "requested_start": str(payload.start) if payload.start else None,
             "requested_end": str(payload.end) if payload.end else None,
+            **({"trend_windows": windows} if (windows := [
+                window for step in state["completed_steps"].values()
+                for window in step.get("trend_windows", [])
+            ]) else {}),
             "actual_dates": actual_dates,
             "analysis_date": max(actual_dates) if actual_dates else None,
             "checked_on": str(payload.anchor_date or context["today"])
@@ -1680,6 +1761,8 @@ class GeneralAnalysisService:
         ))
         evidence["data_availability"] = analysis_data_status(evidence)
         evidence["result_completeness"] = result_completeness(evidence)
+        if payload.execution_mode == "inquiry":
+            _add_growth_candidates(context, evidence)
         return _with_ranking_counts(_with_calculated_percent_encoding(evidence, state))
 
     def _refresh_evidence(self, actor, state, semantics, bindings):
@@ -1980,6 +2063,34 @@ def _ranking_amounts(evidence, row, group, values) -> dict[str, tuple[int, dict]
             })
             for rank, fact in enumerate(ranked, 1)
         }
+
+
+def _add_growth_candidates(context, evidence):
+    # 余额排名不会自动转为增速排名。只提供同源、同期间的目录入口，并不改变查询或排序。
+    periods: set[tuple[str, str]] = set()
+    for step in context["payload"].plan.steps:
+        if step.method == "compare" and evidence["result_completeness"] != "partial":
+            continue
+        if step.method not in {"compare", "ranking"} or not step.comparisons:
+            continue
+        facts = context["state"]["completed_steps"].get(step.id, {}).get("facts", [])
+        for fact in facts:
+            if fact["role"] != "current":
+                continue
+            metric = context["bindings"][fact["binding_ref"]]
+            if metric.get("value_basis") == "当日数":
+                periods.update((metric["code"], period) for period in step.comparisons)
+
+    followups = evidence["followup_metrics"]
+    if not periods or len(followups) >= DISCOVERY_RELATED_METRIC_LIMIT:
+        return
+    selected = {item["code"] for item in [*evidence["metric_descriptors"], *followups]}
+    for rate in context["semantics"].bind_growth_rates(sorted({code for code, _ in periods})):
+        key = rate["base_metric_code"], GROWTH_RATE_PERIODS[rate["value_basis"]]
+        if key in periods and rate["code"] not in selected:
+            followups.append({**rate, "growth_period": key[1]})
+        if len(followups) >= DISCOVERY_RELATED_METRIC_LIMIT:
+            break
 
 
 def _with_ranking_counts(evidence):

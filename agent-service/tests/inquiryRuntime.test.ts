@@ -13,10 +13,39 @@ import {
   inquiryResponse,
   inquirySystemPrompt,
   inquiryToolAdmission,
+  normalizeInquiryArguments,
 } from "../src/inquiry/runtime.js";
 import { CONVERSATION_REPLY, CONVERSATION_ROUTE_CORRECTION, conversationRouteCorrectionId, createConversationReplyTool } from "../src/tools/turnContract.js";
 import { createPartialAnalysisTool, PARTIAL_ANALYSIS } from "../src/tools/partialAnalysis.js";
 import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
+
+describe("普通问数首次声明的字段归位", () => {
+  const request = { operationId: "op", inquiryTargetContext: { version: 1 as const } };
+  const organizations = { mode: "replace", scope: "named", names: ["甲", "乙"] };
+  const target_change = { mode: "update", base_ref: "target:previous" };
+  it("错误层级的机构与期间只移动一次，已明确的名单和基线保持不变", () => {
+    const time = { expression: "上月末", selection: "exact" };
+    const args = { target_change, organizations, time };
+    const result = normalizeInquiryArguments("metric_query", args, request, []);
+    expect(result.args).toEqual({ target_change: { ...target_change, organizations,
+      time: { expression: "上月末" }, selection: "exact" } });
+    expect(normalizeInquiryArguments("metric_query", result.args, request, []).fields).toEqual([]);
+    expect(args.target_change).not.toHaveProperty("organizations");
+    const declared = { ...target_change, organizations };
+    expect(normalizeInquiryArguments("metric_query", {target_change: declared, organizations}, request, []).args)
+      .toEqual({target_change: declared});
+  });
+  it("独立补查、局部机构、已接纳目标和互相冲突的名单不重写", () => {
+    for (const extra of [
+      {independent:true}, {scope:"named"}, {org_names:["甲"]}, {target_ref:"approved"},
+      {target_change:{...target_change, organizations:{...organizations,names:["丙"]}}},
+      {target_change:{mode:"continue"}},
+    ]) {
+      const args = {target_change, organizations, ...extra};
+      expect(normalizeInquiryArguments("metric_query", args, request, []).args).toBe(args);
+    }
+  });
+});
 
 describe("正文交付通道提示", () => {
   it.each([false, true])("专题报告的交付字段在流式开关为 %s 时均对模型可见", (streaming) => {
@@ -1011,6 +1040,22 @@ describe("连续无进展的原生工具批次", () => {
     expect(inquiryToolAdmission(messages, "metric_query", { metric_refs: ["k1"] })).toBeUndefined();
   });
 
+  it("同一期间换算反复未获确认，重复准入引导选择时点，恢复用尽后交付澄清", () => {
+    const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
+    const args = {date: "两个时点"};
+    const attempted = {name: "metric_query", args, details: {kind: "inquiry_query_error",
+      status: "error", code: "ANALYSIS_DATE_UNRESOLVED", resolution_status: "needs_confirmation",
+      resolution: {metadata: {reason: "period_expression_not_grounded"}}}};
+    const messages = ["first", "second", "third"].flatMap(id => batch(id, [attempted]));
+    expect(inquiryToolAdmission(messages, "metric_query", args)?.block.reason).toContain("period_choices");
+    messages.push({role: "toolResult", toolName: CONVERSATION_REPLY, toolCallId: conversationRouteCorrectionId(request.operationId),
+      isError: false, content: [], timestamp: 0, details: {kind: CONVERSATION_ROUTE_CORRECTION, status: "retry"}});
+    const next = batch("next", [attempted])[0];
+    if (next?.role !== "assistant") throw new Error("缺少本轮工具选择");
+    const reply = inquiryResponse({...next, stopReason: "toolUse"}, request, messages);
+    expect(reply.content).toMatchObject([{name: CONVERSATION_REPLY, arguments: {reply_type: "clarification", missing: ["period"]}}]);
+  });
+
   it.each([
     {tool: "metric_query", args: {date: "待确定期间"}, code: "ANALYSIS_DATE_UNRESOLVED", evidence: false},
     {tool: "metric_availability", args: {page: 1}, code: "BACKEND_UNAVAILABLE", evidence: false},
@@ -1922,4 +1967,23 @@ describe("调查预算关闭后的目标缺口恢复", () => {
       report.mockRestore();
     }
   });
+});
+
+it("新协议只展示可执行的目标时间字段，旧请求和局部日期不受影响", () => {
+  const parameters = {
+    properties: {
+      target_change: {properties: {date: {}, date_calendar: {}, time: {}, selection: {}}},
+      date: {}, date_calendar: {}, target_ref: {},
+    },
+  };
+  const tools = ["metric_query", "metric_availability"].map(name => ({function: {name, parameters}}));
+  const exposed = inquiryPayload({tools}, [], true, "native", {
+    operationId: "op", inquiryTargetContext: {version: 1, time_contract: 3},
+  });
+  const expected = {target_change: {properties: {time: {}, selection: {}}}, date: {}, date_calendar: {}};
+  expect(exposed.tools).toEqual(tools.map(({function: fn}) => ({
+    function: {name: fn.name, parameters: {properties: expected, required: ["target_change"]}},
+  })));
+  expect(inquiryPayload({tools}, []).tools).toEqual(tools);
+  expect(parameters.properties.target_change.properties).toHaveProperty("date");
 });

@@ -1,7 +1,7 @@
 <script setup lang="ts">
+import AnswerAction from "./AnswerAction.vue"
 import { Download, LoaderCircle } from "@lucide/vue"
 import { ref } from "vue"
-import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import { downloadBlob } from "@/lib/api"
 import { readAnswerPdfParts } from "@/lib/answerPdfContent"
@@ -35,10 +35,10 @@ async function download(event: MouseEvent) {
 <template>
   <span v-if="sourceId === null" class="text-xs text-muted-foreground">原回答当前无法导出。</span>
   <BaseTooltip v-else :content="sourceId ? '将原回答导出为 PDF' : '将当前回答导出为 PDF'">
-    <BaseButton variant="ghost" size="sm" :disabled="busy" :aria-busy="busy" :aria-controls="sourceId || undefined" @click="download">
-      <LoaderCircle v-if="busy" class="animate-spin" /><Download v-else />
+    <AnswerAction :disabled="busy" :aria-busy="busy" :aria-controls="sourceId || undefined" @click="download">
+      <LoaderCircle v-if="busy" aria-hidden="true" class="animate-spin" /><Download v-else aria-hidden="true" />
       {{ busy ? "正在导出…" : sourceId ? "下载 PDF" : "导出查询结果" }}
-    </BaseButton>
+    </AnswerAction>
   </BaseTooltip>
   <span v-if="error" role="alert" class="text-xs text-destructive">{{ error }}</span>
 </template>

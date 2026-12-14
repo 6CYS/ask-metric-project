@@ -103,7 +103,7 @@ function conclusion(
 
 /** 用已交付正文的证据标明可回读的查询来源，并保留可供归因追问的正式差额。 */
 export function preparePreviousAnswerReferences(
-  request: AskMetricRequestContext,
+  request: AskMetricRequestContext | undefined,
   messages: readonly AgentMessage[],
   answer: string,
   visibleSources: Row[],
@@ -169,6 +169,10 @@ export function preparePreviousAnswerReferences(
       if (!supports.includes(parent.ref)) supports.push(parent.ref);
     }
   }
+  // 更早的轮次只标出已交付的比较口径，不向当前轮签发跨轮计算引用。
+  const comparisonPeriods = [...new Set(selected.map(item => item.period))]
+    .map(period => ({yoy: "同比（较同期）", mom: "较上月", ytd: "较年初"})[period]);
+  if (!request) return { comparisonPeriods };
   prior.set(request, selected);
   // 工具根据事实引用恢复签名，模型无需接收或传回签名。
   const conclusions = selected.map((item) => ({
@@ -186,6 +190,7 @@ export function preparePreviousAnswerReferences(
     ...(item.supporting_for ? {supporting_for: item.supporting_for} : {}),
   }));
   return {
+    comparisonPeriods,
     ...(answerSources.size ? {answer_source_refs: [...answerSources]} : {}),
     ...(conclusions.length ? {comparison_conclusions: conclusions} : {}),
   };

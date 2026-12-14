@@ -17,9 +17,10 @@ import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseSelect from "@/components/ui/BaseSelect.vue"
 import BaseAlert from "@/components/ui/BaseAlert.vue"
 import BaseDrawer from "@/components/ui/BaseDrawer.vue"
+import KnowledgeHits from "./KnowledgeHits.vue"
 import AuditOwnerSummary from "./AuditOwnerSummary.vue"
 import AuditOwnershipFilters from "./AuditOwnershipFilters.vue"
-import { diagnosticStatus, diagnosticStatusLabel as label, diagnosticStatusTone, diagnosticDeliveryLabel, diagnosticExecutionAnomaly } from "@/lib/diagnosticPresentation"
+import { diagnosticMethodUsage, diagnosticStatus, diagnosticStatusLabel as label, diagnosticStatusTone, diagnosticDeliveryLabel, diagnosticExecutionAnomaly } from "@/lib/diagnosticPresentation"
 import { keepReadingPosition } from "@/lib/readingPosition"
 import {
   AgentApiError,
@@ -201,19 +202,10 @@ const failureEvidence = computed(() => {
     facts.push("Agent 进度计时器触发")
   return facts.join("，")
 })
-const methodUsage = computed(() => {
-  const events = detail.value?.events ?? []
-  const contexts = events.filter(event => event.event_type === "skill.context")
-  if (!contexts.length) return null
-  const names = (values: unknown[]) => [...new Set(values.flatMap(value =>
-    typeof value === "string" && value ? value.split(",") : [],
-  ))].join("、") || "未记录"
-  return {
-    catalog: names(contexts.map(event => event.fields.catalog)),
-    attached: names(contexts.map(event => event.fields.attached)),
-    read: names(events.filter(event => event.event_type === "skill.read").map(event => event.fields.name)),
-  }
-})
+const trace = computed(() => detail.value?.context?.trace)
+const knowledge = computed(() => detail.value?.context_trace ??
+  detail.value?.events.find(event => event.event_type === "context.ready")?.fields)
+const methodUsage = computed(() => detail.value ? diagnosticMethodUsage(detail.value) : null)
 const eventTime = (value: number) =>
   logDate(value, true) + "." + String(value % 1000).padStart(3, "0")
 const fieldTitle: Record<string, string> = {
@@ -583,7 +575,7 @@ async function download(requests?: string[]) {
                 <th>过程异常轮次</th>
                 <th>最后状态</th>
                 <th>最近活动时间</th>
-                <th>操作</th>
+                <th scope="col" class="text-center!">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -609,10 +601,14 @@ async function download(requests?: string[]) {
                   ><span v-else>无诊断记录</span>
                 </td>
                 <td>{{ logDate(item.last_active_at) }}</td>
-                <td>
-                  <BaseButton variant="ghost" @click="go(item.session_id)"
-                    >查看<ChevronRight
-                  /></BaseButton>
+                <td class="text-center">
+                  <BaseButton
+                    variant="ghost"
+                    size="sm"
+                    :aria-label="`查看会话：${item.title}`"
+                    @click="go(item.session_id)"
+                    >查看</BaseButton
+                  >
                 </td>
               </tr>
               <tr v-if="!visibleItems.length">
@@ -844,15 +840,51 @@ async function download(requests?: string[]) {
                     ></TabsList
                   >
                   <TabsContent value="explanation" class="diagnostic-explanation">
-                    <section><h4>业务目标</h4><p>{{ detail.explanation?.business_goal ?? original(selectedRequest)?.question ?? '原问题未记录或当前不可访问' }}</p>
-                      <p class="am-description">对话第 {{ (detail.context?.round_number ?? selectedNumber) || '未记录' }} 轮 · 本轮模型请求 {{ detail.summary.model_calls }} 次 · 自动重试 {{ detail.summary.retries }} 次</p>
+                    <section><h4>用户原问</h4><p>{{ detail.explanation?.business_goal ?? original(selectedRequest)?.question ?? '原问题未记录或当前不可访问' }}</p>
+                      <p class="am-description">对话第 {{ (detail.context?.round_number ?? selectedNumber) || '未记录' }} 轮 · 本轮模型请求 {{ detail.summary.model_calls }} 次 · 工具 {{ detail.summary.tool_calls }} 次 · 自动重试 {{ detail.summary.retries }} 次</p>
+                      <p>实际目标 · {{ trace?.goal || "未记录或当前不可访问" }}</p>
+                      <p>继承目标 · {{ trace?.parent_round ? "第 " + trace.parent_round + " 轮" : "未记录可核实的来源轮次" }}</p>
+                      <p v-if="trace?.parent_goal">原目标 · {{ trace.parent_goal }}</p>
+                      <p v-for="item in detail.context?.history" :key="item.round_number" class="am-description">第 {{ item.round_number }} 轮原问 · {{ item.question }}</p>
                     </section>
-                    <section v-if="detail.prompt_version || detail.skill_version || methodUsage">
+                    <section class="break-words">
+                      <h4>实际查询与回答来源</h4>
+                      <p v-for="item in trace?.conditions" :key="item">{{ item }}</p>
+                      <p v-if="!trace?.conditions.length">未记录可核实的机构、指标及统计日。</p>
+                      <p>比较基期 · {{ trace?.bases.join("、") || "回执未单列，可在执行详情核对查询条件" }}</p>
+                      <p>校验与异常 · {{ trace?.checks.join("、") || "无可用的异常回执" }}</p>
+                      <p>交付来源 · {{ trace?.delivery || "未记录" }}</p>
+                      <details v-if="trace?.sources.length"><summary>查看来源与段落引用</summary>
+                        <p v-for="item in trace.sources" :key="item" class="break-all">{{ item }}</p>
+                      </details>
+                    </section>
+                    <section>
+                      <h4>调用与耗时</h4>
+                      <p>已记录输入 {{ detail.summary.input_tokens ?? '未知' }} · 输出 {{ detail.summary.output_tokens ?? '未知' }} Token · 缺少用量 {{ detail.summary.usage_unknown_calls }} 次</p>
+                      <p>服务端首段 {{ logDuration(trace?.first_visible_ms ?? null) }} · 模型合计 {{ logDuration(detail.execution?.model_ms ?? null) }}</p>
+                      <p class="am-description">服务端首段不包含浏览器绘制时间。未独立采集的网络和渲染耗时无法拆分。</p>
+                      <p>各次模型首个输出（毫秒） · {{ trace?.model_first_token_ms.join("、") || "未记录" }}</p>
+                      <details v-if="trace?.steps.length"><summary>逐次调用与已记录用量</summary>
+                        <p v-for="step in trace.steps" :key="step.id">{{ step.name }} · {{ step.note }} · {{ logDuration(step.duration_ms) }}<template v-if="step.usage"> · 输入 {{ step.usage.input_tokens ?? '未知' }} / 输出 {{ step.usage.output_tokens ?? '未知' }} / 缓存读 {{ step.usage.cache_read_tokens ?? '未知' }} / 缓存写 {{ step.usage.cache_write_tokens ?? '未知' }} Token</template></p>
+                      </details>
+                    </section>
+                    <section class="break-all">
+                      <h4>业务知识与查询方案</h4>
+                      <p>知识修订 · {{ knowledge?.knowledge_revision || "未记录" }}</p>
+                      <p>命中条目标识 · {{ knowledge?.knowledge_entry_hashes === "" ? "未命中" : knowledge?.knowledge_entry_hashes || "未记录" }}</p>
+                      <KnowledgeHits v-if="knowledge" :key="detail.request_id" :fields="knowledge" />
+                      <p>关联指标 {{ knowledge?.knowledge_metric_count ?? "未记录" }} · 可用方案 {{ knowledge?.knowledge_plan_count ?? "未记录" }}</p>
+                      <p v-for="plan in trace?.plans" :key="plan">执行方案 · {{ plan }}</p>
+                      <p v-if="!trace?.plans.length">未记录已执行方案，候选命中不能证明实际执行。</p>
+                    </section>
+                    <section>
                       <h4>提示词与分析方法</h4>
                       <p class="break-all">问数提示词 {{ detail.prompt_version_number ? 'v' + detail.prompt_version_number : '' }} · {{ detail.prompt_version ?? "未记录" }}</p>
                       <p class="break-all">Skill 版本 · {{ detail.skill_version ?? "未记录" }}</p>
+                      <p class="am-description">首段上下文大小（字节） · 机构 {{ knowledge?.organization_bytes ?? "未记录" }} · 知识 {{ knowledge?.knowledge_bytes ?? "未记录" }} · 方法 {{ knowledge?.method_bytes ?? "未记录" }} · 历史 {{ knowledge?.history_source_bytes ?? "未记录" }} · 目标 {{ knowledge?.target_bytes ?? "未记录" }}</p>
                       <p v-if="methodUsage">可用目录 · {{ methodUsage.catalog }} · 自动提供正文 · {{ methodUsage.attached }} · 工具读取正文 · {{ methodUsage.read }}</p>
-                      <p class="am-description">记录反映方法是否进入上下文，结论仍需核对实际证据。</p>
+                      <p v-if="methodUsage?.incomplete" class="am-description">方法记录不完整，仅列出已确认的事件。未记录的内容无法判断是否提供或读取。</p>
+                      <p class="am-description">读取记录仅说明本轮工具成功返回正文，回答是否正确应用方法仍需核对。</p>
                     </section>
                     <template v-if="detail.explanation">
                       <section v-for="issue in detail.explanation.issues" :key="issue.event_id">

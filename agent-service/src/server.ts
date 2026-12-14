@@ -66,7 +66,10 @@ async function main(): Promise<void> {
   );
   // 复用同一组会话路由和鉴权；内部请求不绕开当前账号权限，也不另建 Agent。
   const evaluationClient = createSessionEvaluationClient((path, init, versions) => Promise.resolve(
-    app.fetch(new Request(new URL(path, "http://evaluation.internal"), init), versions ? { evaluationConfigurationVersions: versions } : {}),
+    app.fetch(new Request(new URL(path, "http://evaluation.internal"), init), {
+      evaluationRequest: true,
+      ...(versions ? { evaluationConfigurationVersions: versions } : {}),
+    }),
   ));
   let evaluations: EvaluationService | undefined;
   let databaseEvaluations: DatabaseEvaluationStore | undefined;

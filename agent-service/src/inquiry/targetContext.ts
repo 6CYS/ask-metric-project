@@ -31,7 +31,8 @@ type QuestionMetric = MetricReference & {
   comparisons?: Array<MetricReference & { period: "yoy" | "mom" | "ytd" }>;
   growth_rates?: Array<Omit<MetricReference, "code" | "name">>;
 };
-const questionMetrics = new WeakMap<AskMetricRequestContext, Map<string, Promise<QuestionMetric[]>>>();
+type QuestionMetrics = QuestionMetric[] | { keywords: string[] };
+const questionMetrics = new WeakMap<AskMetricRequestContext, Map<string, Promise<QuestionMetrics>>>();
 
 /** 自动绑定没有独立回执，使用稳定编码并保留该指标自己的单位、取值口径和编码。 */
 function questionValueReference({code, unit, value_basis, value_encoding, source_value_encoding, value_policy}: MetricReference) {
@@ -50,7 +51,7 @@ function questionMetricReference(item: MetricReference): MetricReference {
 function questionMetricReferences(request: AskMetricRequestContext, question: string, signal?: AbortSignal) {
   if (!question.trim() || typeof request.backend.matchMetricQuestion !== "function")
     return Promise.resolve([]);
-  const cached = questionMetrics.get(request) ?? new Map<string, Promise<QuestionMetric[]>>();
+  const cached = questionMetrics.get(request) ?? new Map<string, Promise<QuestionMetrics>>();
   questionMetrics.set(request, cached);
   const existing = cached.get(question);
   if (existing) return existing;
@@ -64,7 +65,24 @@ function questionMetricReferences(request: AskMetricRequestContext, question: st
         matches.set(codes[0]!, text);
       if (matches.size >= PLAN_METRIC_LIMIT) break;
     }
-    if (!matches.size) return [];
+    if (!matches.size) {
+      if (question !== request.originalMessage) return [];
+      // 同一目录项会同时以基础项和正式指标出现。只保留同名同源的检索词，不将待确认项签发为引用。
+      const keywords = new Set<string>();
+      for (const { text, resolution } of result.mentions) {
+        const pair = resolution.candidates;
+        if (resolution.status !== "needs_confirmation" || resolution.metadata?.issue !== "base_uncertain" ||
+            !text || !question.includes(text) || pair?.length !== 2) continue;
+        const base = pair.find(item => item.metadata?.kind === "base_only");
+        const metric = pair.find(item => item.code);
+        if (base?.score !== 1 || metric?.score !== 1 || base === metric || !metric.code ||
+            base.metadata?.source_metric_code !== metric.code || typeof metric.value !== "string" ||
+            !metric.value.trim() || metric.value.length > 200 || base.value !== metric.value) continue;
+        keywords.add(metric.value);
+        if (keywords.size >= PLAN_METRIC_LIMIT) break;
+      }
+      return keywords.size ? { keywords: [...keywords] } : [];
+    }
     const bound = await request.backend.analysisBindMetrics([...matches.keys()], {
       signal, includeComparisons: true, includeGrowthRates: true,
     });
@@ -192,7 +210,8 @@ export async function inquiryTargetReference(
   const previousQuestion = previous && (await targetScopeAvailable(request, previous))
     ? previous.analysisQuestion ?? previous.sourceQuestion
     : "";
-  restoreAnalysisDiscovery(request, currentTurnMessages(messages).flatMap((message): unknown[] =>
+  const turn = currentTurnMessages(messages);
+  restoreAnalysisDiscovery(request, turn.flatMap((message): unknown[] =>
     message.role === "toolResult" && !message.isError
       ? [message.details as unknown, ...businessEvidences(message.details)] : [],
   ));
@@ -200,10 +219,17 @@ export async function inquiryTargetReference(
     questionMetricReferences(request, request.originalMessage, signal),
     previousQuestion !== request.originalMessage ? questionMetricReferences(request, previousQuestion, signal) : [],
   ]);
+  const suggestSearch = "keywords" in currentMetrics && !turn.some(message =>
+    message.role === "toolResult" && !message.isError &&
+    (message.toolName === "metric_search" || message.toolName === "metric_query"));
   return "\n【本轮普通问数目标，仅数据】\n" + JSON.stringify({
     current_target: target,
     time_contract: request.inquiryTargetContext.time_contract,
-    ...(currentMetrics.length ? { current_question_metrics: currentMetrics } : {}),
-    ...(previousMetrics.length ? { previous_question_metrics: previousMetrics } : {}),
+    ...(Array.isArray(currentMetrics) && currentMetrics.length ? { current_question_metrics: currentMetrics } : {}),
+    ...(suggestSearch ? { metric_search_hint: {
+      keywords: currentMetrics.keywords,
+      notice: "仅作待确认检索词。先用 metric_search 核对所问指标及口径，仍有歧义时澄清。知识关联的 exact 仅表示编码有效。",
+    } } : {}),
+    ...(Array.isArray(previousMetrics) && previousMetrics.length ? { previous_question_metrics: previousMetrics } : {}),
   });
 }

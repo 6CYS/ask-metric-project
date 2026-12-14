@@ -899,3 +899,99 @@ def test_diagnostic_gap_is_a_limit_and_does_not_license_a_cause():
                     presentation={"profile": "diagnostic"})["report"]["summary"]
     assert "清收导致" not in result
     assert "100元" in result and "同期明细未取得" in result and "无法确认具体原因" in result
+
+
+@pytest.mark.parametrize("preview", [True, False])
+def test_equivalent_amount_note_uses_the_reference_precision(preview):
+    source = evidence()
+    source["execution_mode"] = "inquiry"
+    source["metric_descriptors"][0].update(unit="元")
+    source["evidence_items"][0].update(unit="元", value="123456700", display="1.23亿元")
+    options = dict(source=source, preview=preview, explicit_comparison_values=True,
+                   value_formats=[{"ref": "total", "kind": "money", "unit": "万元"}])
+    result = report("余额{{total}}（1.234567亿元，即12,345.67万元）。", **options)
+    text = result["preview_text"] if preview else result["report"]["summary"]
+    assert text == "余额12,345.67万元。"
+    with pytest.raises(ApplicationError) as caught:
+        report("余额{{total}}（1.23亿元，即12,345.67万元）。", **options)
+    assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
+    assert "另有" in report("余额{{total}}（另有两项待审）。", **options)[
+        "preview_text" if preview else "public_answer"
+    ]
+
+
+def same_value_two_orgs():
+    source = evidence()
+    source["execution_mode"] = "inquiry"
+    source["org_codes"].append("O2")
+    source["org_names"].append("另一测试机构")
+    source["metric_descriptors"][0].update(unit="元")
+    item = source["evidence_items"][0]
+    item.update(unit="元", value="112340000", display="11,234万元")
+    source["evidence_items"].append(
+        dict(item, ref="second", org_code="O2", org_name="另一测试机构")
+    )
+    return source
+
+
+@pytest.mark.parametrize("preview", [True, False])
+def test_exact_org_metric_label_requires_its_own_fact(preview):
+    options = dict(source=same_value_two_orgs(), preview=preview)
+    text = "另一测试机构的各项存款余额当日数为 **{{total}}**（本期）。"
+    with pytest.raises(ApplicationError) as caught:
+        report(text, **options)
+    assert caught.value.code == "ANALYSIS_REPORT_REFERENCE"
+    report(text.replace("total", "second"), **options)
+    report("与另一测试机构比较，测试机构的各项存款余额当日数为{{total}}。", **options)
+    report("另一测试机构的各项存款余额当日数是{{total}}的同等水平，实际为{{second}}。", **options)
+    report("若以另一测试机构为参照，测试机构为{{total}}。", **options)
+
+
+@pytest.mark.parametrize("preview", [True, False])
+def test_money_column_uses_reference_display_unit_and_row_identity(preview):
+    options = dict(
+        source=same_value_two_orgs(), preview=preview, explicit_comparison_values=True,
+        value_formats=[
+            {"ref": ref, "kind": "money", "unit": "万元"} for ref in ("total", "second")
+        ],
+    )
+    table = (
+        "| 机构 | 各项存款余额当日数（万元） |\n|---|---|\n"
+        "| 测试机构 | {{total}} |\n| 另一测试机构 | {{second}} |"
+    )
+    report(table, **options)
+    report(
+        "| 机构 | 对照机构 | 各项存款余额当日数（万元） |\n|---|---|---|\n"
+        "| 测试机构 | 另一测试机构 | {{second}} |", **options,
+    )
+    report(table.replace("（万元）", ""), **options)
+    with pytest.raises(ApplicationError) as unit:
+        report(table.replace("（万元）", "（元）"), **options)
+    assert unit.value.code == "ANALYSIS_REPORT_FORMAT"
+    with pytest.raises(ApplicationError) as organization:
+        report(table.replace("{{second}}", "{{total}}"), **options)
+    assert organization.value.code == "ANALYSIS_REPORT_REFERENCE"
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_formal_change_label_keeps_qualifier_and_does_not_repeat_period(preview):
+    source = evidence("-3")
+    source["metric_descriptors"][1].update(
+        name="存款余额（限定口径）较上月增量", base_name="存款余额",
+    )
+    source["evidence_items"][1]["metric_name"] = source["metric_descriptors"][1]["name"]
+    result = report("变化{{total_mom|direction}}。", source=source, preview=preview)
+    text = result["preview_text"] if preview else result["report"]["summary"]
+    assert "存款余额（限定口径）较上月减少" in text
+    assert "较上月增量较上月" not in text
+
+
+def test_projected_comparisons_only_merge_identical_consecutive_evidence():
+    result = report(
+        "总额{{total_mom|direction}}。总额{{total_mom|direction}}。"
+        "分项{{personal_mom|direction}}。另一个说明。总额{{total_mom|direction}}。",
+        source=evidence("-3", "5"),
+    )
+    text = result["report"]["summary"]
+    assert text.count("各项存款余额较上月减少") == 2
+    assert text.count("个人存款余额较上月增加") == 1

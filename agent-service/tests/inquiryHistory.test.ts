@@ -4,8 +4,9 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { BackendApiError, type BackendClient } from "../src/backendClient.js";
 import { selectAttributionConclusions } from "../src/inquiry/attributionQuery.js";
 import { getPriorComparisonConclusions } from "../src/inquiry/comparisonConclusions.js";
-import { earlierInquiryQuestions, prepareInquiryHistory } from "../src/inquiry/history.js";
+import { earlierInquiryQuestions, prepareInquiryHistory, remainingClarification } from "../src/inquiry/history.js";
 import { catalogBindingState, restoreAnalysisDiscovery } from "../src/analysis/bindings.js";
+import { CONVERSATION_REPLY } from "../src/tools/turnContract.js";
 import { MemoryCommandBridge, testRequestContext } from "../src/tools/testUtils.js";
 
 const user = (content: string): AgentMessage => ({ role: "user", content, timestamp: 0 });
@@ -412,6 +413,36 @@ describe("inquiry 历史问答投影", () => {
       result.messages.filter((item) => item.role === "user").map((item) => item.content),
     ).toEqual(["旧问题2", "旧问题3", "旧问题4", "当前问题"]);
   });
+  it("旧澄清只沿用本轮可读、与已交付工具调用匹配的缺项，不能穿透闭合或无权轮次", async () => {
+    const details = {
+      kind: "conversation_reply", status: "answered", answer: "请补齐信息。",
+      history_sources: { tasks: [], organizationScopes: [["320000000"]] },
+    };
+    const call = {
+      type: "toolCall" as const, name: CONVERSATION_REPLY, id: CONVERSATION_REPLY,
+      arguments: { reply_type: "clarification", missing: ["organization", "period"] },
+    };
+    const prior = [user("我会补充机构和时间"), assistant([call]), tool(CONVERSATION_REPLY, details)];
+    const next = user("甲行");
+    expect((await prepareInquiryHistory(request(), [...prior, next])).pending).toEqual(["organization", "period"]);
+    expect((await prepareInquiryHistory(request(false), [...prior, next])).pending).toEqual([]);
+    expect((await prepareInquiryHistory(request(), [...prior, user("已取消"), next])).pending).toEqual([]);
+    expect((await prepareInquiryHistory(request(), [
+      user("上一轮"), assistant([{ ...call, id: "wrong" }]), tool(CONVERSATION_REPLY, details), next,
+    ])).pending).toEqual([]);
+  });
+
+  it("重名机构不消费缺项，未约定分步、目录暂不可用与混合条件时继续按用户原话执行", () => {
+    const catalog = { items: [
+      { name: "甲银行", code: "a", aliases: ["同名行"] },
+      { name: "乙银行", code: "b", aliases: ["同名行"] },
+    ] };
+    expect(remainingClarification(["organization", "period"], "同名行", catalog)).toEqual(["organization", "period"]);
+    expect(remainingClarification(["organization"], "甲银行", catalog)).toEqual([]);
+    expect(remainingClarification(["organization", "period"], "甲银行", undefined)).toEqual([]);
+    expect(remainingClarification(["organization", "period"], "甲银行，今天", catalog)).toEqual([]);
+  });
+
   it("前三轮不附原问索引，第四个历史轮次只补最初原问，不引入旧来源或回答", async () => {
     const recent = [user("换成丙行"), user("比较口径"), user("对齐日期"), user("机构还原")];
     expect(earlierInquiryQuestions(recent)).toBeUndefined();
@@ -897,6 +928,23 @@ describe("归因追问引用上轮正式差额", () => {
     await prepareInquiryHistory(req, [...answered(), ...prior(), user("为什么？")]);
     expect(getPriorComparisonConclusions(req)).toEqual([]);
   });
+  it("先前已交付的比较基期只供定位，不覆盖最近一轮的归因依据", async () => {
+    const req = request();
+    const result = await prepareInquiryHistory(req, [...answered(), ...prior(), user("核对先前的变化")]);
+    expect(result.comparisonHistory).toEqual([{ turn: 1, periods: ["同比（较同期）", "较上月"] }]);
+    expect(result.referenceContext[0]?.comparison_conclusions).toBeUndefined();
+    expect(result.referenceContext[1]?.comparison_basis).toBeUndefined();
+    expect(getPriorComparisonConclusions(req)).toEqual([]);
+  });
+
+  it("比较期按真实轮次定位，未交付差额的轮次不能挤占编号，压缩后不猜首轮", async () => {
+    const history = [...prior(), ...prior(), ...answered(), ...prior(), user("回到原先的比较")];
+    const result = await prepareInquiryHistory(request(), history);
+    expect(result.comparisonHistory).toEqual([{ turn: 3, periods: ["同比（较同期）", "较上月"] }]);
+    const compact = await prepareInquiryHistory(request(), history.slice(prior().length), true);
+    expect(compact.comparisonHistory).toEqual([{ turns_back: 2, periods: ["同比（较同期）", "较上月"] }]);
+  });
+
   it.each(["report", "historical-graph"])("继续问总项时分项只是依据，仍可直接追问分项（%s）", async version => {
     const original = answered().map(message => {
       if (message.role !== "toolResult") return message;

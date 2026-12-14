@@ -31,3 +31,8 @@ export interface MetricRelationList {
 
 export type MetricRelationWrite = MetricRelationFields & { revision: string }
 export type MetricRelationWriteResult = { item: MetricRelation; revision: string }
+
+export interface MetricRelationshipWorkbook {
+  revision: string
+  rows: { number: number; item?: unknown; note?: string; error?: string }[]
+}

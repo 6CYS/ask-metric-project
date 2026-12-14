@@ -1,6 +1,10 @@
 import { relationPayload, relationForm } from "./metricRelationships"
 import type { MetricItem } from "@/types/api"
-import type { MetricRelation, MetricRelationFields } from "@/types/metricRelationships"
+import type {
+  MetricRelation,
+  MetricRelationFields,
+  MetricRelationshipWorkbook,
+} from "@/types/metricRelationships"
 
 const format = "ask-metric.metric-relationships.v1"
 const keys = ["id", "parent", "kind", "children", "status", "source"]
@@ -23,7 +27,9 @@ export function exportRelations(items: MetricRelation[], revision: string) {
 }
 
 export interface PreviewRow {
-  action: "无变化" | "编辑" | "新增" | "无法载入"
+  action: "无变化" | "编辑" | "新增" | "无法载入" | "跳过"
+  number: number
+  note?: string
   current?: MetricRelation
   fields?: MetricRelationFields
   error?: string
@@ -52,6 +58,23 @@ export function previewRelations(
     Object.keys(doc).some((key) => !["format", "revision", "items"].includes(key))
   )
     throw new Error("文件格式不符，请使用指标关系导出文件。")
+  return previewWorkbookRows(
+    {
+      revision: typeof doc.revision === "string" ? doc.revision : "",
+      rows: doc.items.map((item: unknown, index: number) => ({ number: index + 1, item })),
+    },
+    items,
+    metrics,
+    revision,
+  )
+}
+
+export function previewWorkbookRows(
+  doc: MetricRelationshipWorkbook,
+  items: MetricRelation[],
+  metrics: Pick<MetricItem, "metric_code" | "enabled">[],
+  revision: string,
+): PreviewRow[] {
   if (!revision || doc.revision !== revision)
     throw new Error("关系版本已变化，请重新导出后核对修改。")
   const enabled = new Set(metrics.filter((m) => m.enabled).map((m) => m.metric_code))
@@ -59,10 +82,12 @@ export function previewRelations(
     items.filter((r) => r.editable && r.origin === "managed").map((r) => [r.id, r]),
   )
   const counts = new Map<string, number>()
-  for (const row of doc.items) {
+  for (const { item: row } of doc.rows) {
     if (record(row) && typeof row.id === "string") counts.set(row.id, (counts.get(row.id) ?? 0) + 1)
   }
-  return doc.items.map((row: unknown): PreviewRow => {
+  return doc.rows.map(({ number, item: row, note, error }): PreviewRow => {
+    if (error) return { number, action: "无法载入", error }
+    if (row === undefined && note) return { number, action: "跳过", note }
     try {
       if (!record(row) || Object.keys(row).some((key) => !keys.includes(key)))
         throw new Error("关系字段不正确。")
@@ -104,9 +129,16 @@ export function previewRelations(
         current.kind === fields.kind &&
         current.source === fields.source &&
         JSON.stringify(current.children) === JSON.stringify(fields.children)
-      return { action: unchanged ? "无变化" : current ? "编辑" : "新增", fields, current }
+      return {
+        number,
+        ...(note ? { note } : {}),
+        action: unchanged ? "无变化" : current ? "编辑" : "新增",
+        fields,
+        current,
+      }
     } catch (cause) {
       return {
+        number,
         action: "无法载入",
         error: cause instanceof Error ? cause.message : "请检查关系内容。",
       }

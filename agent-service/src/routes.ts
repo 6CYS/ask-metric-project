@@ -34,6 +34,12 @@ import {isAnswerDeliveryTool} from "./executionPresentation.js";
 
 type Variables = { user: BackendUser; token: string; startedAt: number; receivedAt: number; authMs: number };
 
+// 仅供同进程测评调用，文件配置没有版本快照。请求头和请求体均不能设置此标识。
+type RouteEnvironment = {
+  Variables: Variables;
+  Bindings: { evaluationRequest?: boolean; evaluationConfigurationVersions?: ConfigurationVersions };
+};
+
 const MESSAGE_MAX_LENGTH = 4000;
 
 async function storedOperationResults(hosted: HostedSession) {
@@ -48,8 +54,8 @@ export function createApp(
   evaluations?: EvaluationService,
   skills?: BusinessSkillStore,
   readiness: () => Promise<boolean> = () => Promise.resolve(true),
-): Hono<{ Variables: Variables; Bindings: { evaluationConfigurationVersions?: ConfigurationVersions } }> {
-  const app = new Hono<{ Variables: Variables; Bindings: { evaluationConfigurationVersions?: ConfigurationVersions } }>();
+): Hono<RouteEnvironment> {
+  const app = new Hono<RouteEnvironment>();
 
   app.onError((error, c) => {
     // 配置快照在接纳提问时读取；缺失属于业务未就绪，不能被统一包装为未知 500。
@@ -650,6 +656,8 @@ export function createApp(
           error_message: driven.ok ? null : driven.message,
           ...(record?.status === "failed" ? projectedModelFailure(messages) : {}),
           business_tasks: projectBusinessTasks(messages),
+          ...(c.env?.evaluationRequest && admitted.request.diagnostics
+            ? {usage: admitted.request.diagnostics.evaluationUsage()} : {}),
           timings_ms: { auth_ms: c.get("authMs"), total_ms: Math.round(performance.now() - c.get("startedAt")),
             model_ms: timings?.model_ms, tool_ms: timings?.tool_ms,
             first_visible_ms: timings?.firstVisibleAt === undefined ? null : Math.round(timings.firstVisibleAt - c.get("startedAt")),

@@ -243,6 +243,7 @@ describe("测评会话协议适配", () => {
           event("run_terminal", {
             run_status: "completed",
             answer_status: "ok",
+            usage: {model_calls:2, tool_calls:1, input_tokens:50, output_tokens:5, total_tokens:55, usage_unknown_calls:1},
             timings_ms: { model_ms: [10, 20], total_ms: 40 },
           }),
       ),
@@ -253,6 +254,7 @@ describe("测评会话协议适配", () => {
       run_status: "completed",
       user_entry_id: "u1",
       operation_id: "op1",
+      usage: {model_calls:2, tool_calls:1, input_tokens:50, output_tokens:5, total_tokens:null, usage_unknown_calls:1},
       timings_ms: { model_ms: [10, 20], total_ms: 40 },
     });
     const requestBody = request.mock.calls[0]?.[1]?.body;

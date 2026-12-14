@@ -33,6 +33,28 @@ async function show(summary: string, kind?: "answer" | "operating_report" | "rep
 }
 
 describe("报告下载入口", () => {
+  it("导出读取这条回答的所有行，保留同名机构编码、列对齐和空值", async () => {
+    const rows = Array.from({ length: 24 }, (_, i) => ({
+      org_name: "分行", org_code: String(i + 1), metric_name: "余额", metric_value: i === 23 ? null : i,
+    }))
+    const app = createSSRApp(ChatResultContent as Component, {
+      response: { result: { type: "metric_query", table: { columns: Object.keys(rows[0]!), rows } } },
+    })
+    app.mixin({ created(this: ComponentPublicInstance) {
+      if (this.$parent !== null) return
+      const state = Reflect.get(this.$, "setupState") as {
+        resultPage: number
+        readDetailTable(): { rows: string[][]; columnAlignments: string[] }
+      }
+      const first = state.readDetailTable()
+      state.resultPage = 3
+      expect(state.readDetailTable()).toEqual(first)
+      expect(first.rows).toHaveLength(25)
+      expect(first.rows[24]).toEqual(["分行（24）", "余额", "-", "-"])
+      expect(first.columnAlignments).toEqual(["left", "left", "left", "right"])
+    } })
+    await renderToString(app)
+  })
   it.each([false, true])("历史回放走完整聊天面板，工具成功后最终回答失败=%s", async (failed) => {
     const summary = "# 存款专题\n\n存款结构说明。"
     const details: MetricAskDetails = {

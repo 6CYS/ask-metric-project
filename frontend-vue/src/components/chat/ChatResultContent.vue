@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { vAnswerPdf, type AnswerPdfPart } from "@/lib/answerPdfContent"
+import AnswerAction from "./AnswerAction.vue"
 import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import { stripInternalDisplayHints } from "@/lib/replyPresentation"
 import { Bug, ChartColumn, Check, Copy, Download, LoaderCircle, Search, Table2 } from "@lucide/vue"
@@ -25,6 +27,7 @@ import {
   formatResultTableValue,
   getResultCellValue,
   getResultColumnAlignClass,
+  getResultColumnAlignment,
   getResultColumnClass,
   getResultColumnLabel,
   shouldTruncateResultColumn,
@@ -217,6 +220,20 @@ function formatCell(value: unknown, column: string, row: ResultDetailRow) {
     ?? (typeof value === "object" ? JSON.stringify(value) : String(value))
 }
 
+// 明细展开时导出这条回答的完整结果，页面翻页只影响屏幕。
+function readDetailTable(): AnswerPdfPart {
+  return {
+    kind: "table",
+    columnAlignments: resultColumns.map(getResultColumnAlignment),
+    rows: [
+      resultColumns.map(getResultColumnLabel),
+      ...resultRows.value.map((row) =>
+        resultColumns.map((column) => formatCell(getResultCellValue(row, column), column, row)),
+      ),
+    ],
+  }
+}
+
 function cellTooltip(column: string, row: ResultDetailRow) {
   const value = getResultCellValue(row, column)
   const content = getResultDetailTooltip(row, column)
@@ -287,9 +304,9 @@ async function copyAnswer() {
       </div>
       <ChatResultChart v-if="activeChartView" :decision="visualization" :view="activeChartView" />
       <div v-if="hasResultRows" class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground" role="group" aria-label="数据明细操作">
-        <button type="button" class="inline-flex items-center gap-1 rounded-sm text-muted-foreground/75 underline-offset-4 transition-colors hover:text-muted-foreground hover:underline focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30" :aria-expanded="isDataDetailsOpen" :aria-controls="dataDetailsId" @click="isDataDetailsOpen = !isDataDetailsOpen">
-          <Table2 class="size-3.5" /><span v-if="isDataDetailsOpen">收起<span data-answer-pdf="heading">数据明细</span></span><template v-else>查看 {{ resultRowCount }} 条数据明细</template>
-        </button>
+        <AnswerAction :aria-expanded="isDataDetailsOpen" :aria-controls="dataDetailsId" @click="isDataDetailsOpen = !isDataDetailsOpen">
+          <Table2 aria-hidden="true" /><span v-if="isDataDetailsOpen">收起<span data-answer-pdf="heading">数据明细</span></span><template v-else>查看 {{ resultRowCount }} 条数据明细</template>
+        </AnswerAction>
         <slot name="actions" />
         <ReportDownloadButton v-if="canDownloadAnswer" :title="analysisReport?.document_title || question" :scope="analysisReport?.scope" />
         <BaseTooltip v-if="copyInDataToolbar && answerMarkdown" :content="isAnswerCopied ? '已复制' : '复制回答'"><button type="button" class="ml-auto flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-40 transition-all hover:bg-muted hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30" :aria-label="isAnswerCopied ? '回答已复制' : '复制回答'" @click="copyAnswer"><Check v-if="isAnswerCopied" class="size-3.5 text-emerald-600" /><Copy v-else class="size-3.5" /></button></BaseTooltip>
@@ -301,7 +318,7 @@ async function copyAnswer() {
       <div v-if="isDataDetailsOpen" :id="dataDetailsId" class="w-full min-w-0 max-w-full overflow-hidden border-y border-border/70">
         <div class="min-w-0 max-w-full">
           <div class="max-h-[30rem] w-full min-w-0 max-w-full overflow-auto overscroll-x-contain">
-            <table data-answer-pdf class="w-full min-w-max text-sm"><thead><tr class="border-b bg-muted/50"><th v-for="column in resultColumns" :key="column" class="sticky top-0 z-10 h-9 bg-muted/95 px-3 font-medium whitespace-nowrap backdrop-blur-sm" :class="[getResultColumnClass(column), getResultColumnAlignClass(column)]">{{ getResultColumnLabel(column) }}</th></tr></thead><tbody><tr v-for="(row, rowIndex) in paginatedResultRows" :key="(resultPage - 1) * resultPageSize + rowIndex" class="border-b last:border-b-0 hover:bg-muted/40"><td v-for="column in resultColumns" :key="column" class="px-3 py-2.5 align-top whitespace-nowrap" :class="[getResultColumnClass(column), getResultColumnAlignClass(column)]"><BaseTooltip :content="cellTooltip(column, row)"><span tabindex="0" class="block" :class="shouldTruncateCell(column, row) ? 'truncate' : 'whitespace-normal break-words [overflow-wrap:anywhere]'">{{ formatCell(getResultCellValue(row, column), column, row) }}</span></BaseTooltip></td></tr></tbody></table>
+            <table v-answer-pdf="readDetailTable" class="w-full min-w-max text-sm"><thead><tr class="border-b bg-muted/50"><th v-for="column in resultColumns" :key="column" class="sticky top-0 z-10 h-9 bg-muted/95 px-3 font-medium whitespace-nowrap backdrop-blur-sm" :class="[getResultColumnClass(column), getResultColumnAlignClass(column)]">{{ getResultColumnLabel(column) }}</th></tr></thead><tbody><tr v-for="(row, rowIndex) in paginatedResultRows" :key="(resultPage - 1) * resultPageSize + rowIndex" class="border-b last:border-b-0 hover:bg-muted/40"><td v-for="column in resultColumns" :key="column" class="px-3 py-2.5 align-top whitespace-nowrap" :class="[getResultColumnClass(column), getResultColumnAlignClass(column)]"><BaseTooltip :content="cellTooltip(column, row)"><span tabindex="0" class="block" :class="shouldTruncateCell(column, row) ? 'truncate' : 'whitespace-normal break-words [overflow-wrap:anywhere]'">{{ formatCell(getResultCellValue(row, column), column, row) }}</span></BaseTooltip></td></tr></tbody></table>
           </div>
           <div v-if="resultRowCount > RESULT_PAGE_SIZE_OPTIONS[0]" class="border-t border-border/70">
             <div class="flex justify-end px-3 pt-2">
@@ -309,7 +326,7 @@ async function copyAnswer() {
                 <BaseSelect v-model="resultPageSize" :options="resultPageSizeOptions" class="h-8 w-auto min-w-20 px-2 text-foreground" aria-label="每页显示条数" />
               </label>
             </div>
-            <ListPagination data-answer-pdf :page="resultPage" :page-size="resultPageSize" :total-items="resultRowCount" :total-pages="resultPageCount" @change="resultPage = $event" />
+            <ListPagination :page="resultPage" :page-size="resultPageSize" :total-items="resultRowCount" :total-pages="resultPageCount" @change="resultPage = $event" />
           </div>
           <p data-answer-pdf v-if="chartWasLimited" class="border-t border-border/70 px-3 py-2 text-xs text-muted-foreground">数据量超出图表核实范围，本次仅展示分页表格。</p>
         </div>

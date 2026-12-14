@@ -2,11 +2,16 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 
 from ask_metric.api.configuration import business_topics_document, shared_configuration
 from ask_metric.api.dependencies import require_actor
+from ask_metric.api.workbooks import XLSX, read_workbook_bytes
 from ask_metric.application.database_metric_semantics import DatabaseMetricRelationshipStore
+from ask_metric.application.metric_relation_workbook import (
+    encode_relationships,
+    preview_relationships,
+)
 from ask_metric.application.metric_relationships import (
     CONFIG_DIR,
     MetricRelationshipStore,
@@ -64,6 +69,34 @@ Catalog = Annotated[list[MetricCatalogItem], Depends(relationship_catalog)]
 @router.get("")
 def list_relationships(store: Store, catalog: Catalog) -> dict:
     return store.read(catalog)
+
+
+@router.get("/workbook", response_class=Response)
+def export_workbook(store: Store, catalog: Catalog) -> Response:
+    return Response(
+        content=encode_relationships(store.read(catalog)),
+        media_type=XLSX,
+        headers={
+            "Content-Disposition": 'attachment; filename="metric-relationships.xlsx"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+async def workbook_bytes(request: Request) -> bytes:
+    return await read_workbook_bytes(request, "METRIC_RELATION_WORKBOOK")
+
+
+@router.post("/workbook/preview")
+def preview_workbook(
+    data: Annotated[bytes, Depends(workbook_bytes)],
+    revision: Annotated[str, Query(pattern=r"^[a-f0-9]{64}$")],
+    store: Store,
+    catalog: Catalog,
+    response: Response,
+) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    return preview_relationships(data, revision, store.read(catalog), catalog)
 
 
 @router.post("", status_code=201)

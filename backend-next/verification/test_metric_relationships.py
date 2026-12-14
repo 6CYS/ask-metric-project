@@ -360,3 +360,176 @@ def test_atomic_write_failure_preserves_original_configuration(environment, monk
     assert response.status_code == 503
     assert path.read_bytes() == before
     assert list(path.parent.glob("*.tmp")) == []
+
+
+def test_validation_uses_same_preset_snapshot_as_listing(environment):
+    client, store, _, path, topics, _ = environment
+    store.topics_document = json.loads(topics.read_text())
+    topics.write_text('{"topics": {}}')
+    snapshot = client.get(URL).json()
+    assert snapshot["items"][1]["parent"] == "B"
+    before = path.read_bytes()
+    result = client.post(URL, json=write_payload(snapshot["revision"], parent="C", children=["A"]))
+    assert result.status_code == 422
+    assert result.json()["code"] == "METRIC_RELATION_CYCLE"
+    assert path.read_bytes() == before
+
+
+def test_duplicate_active_definition_requires_editing_existing_relation(environment):
+    client, _, _, path, _, _ = environment
+    created = client.post(URL, json=write_payload(
+        client.get(URL).json()["revision"], parent="D", children=["A", "C"],
+    )).json()
+    before = path.read_bytes()
+    other = client.post(URL, json=write_payload(
+        created["revision"], parent="D", children=["C", "A"], status="draft",
+    ))
+    assert other.status_code == 422
+    assert other.json()["code"] == "METRIC_RELATION_DUPLICATE"
+    assert path.read_bytes() == before
+    modified = client.put(URL + "/" + created["item"]["id"], json=write_payload(
+        created["revision"], parent="D", children=["C", "A"], source="更新来源",
+    ))
+    assert modified.status_code == 200
+
+
+def test_managed_workbook_roundtrip_is_readonly_and_excludes_presets(environment):
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    client, _, _, path, _, _ = environment
+    snapshot = client.get(URL).json()
+    exported = client.get(URL + "/workbook")
+    assert exported.status_code == 200
+    book = load_workbook(BytesIO(exported.content))
+    sheet = book["指标关系"]
+    assert sheet.max_row == 2
+    assert "legacy" in [cell.value for cell in sheet[2]]
+    before = path.read_bytes()
+    preview = client.post(
+        URL + "/workbook/preview",
+        params={"revision": snapshot["revision"]},
+        content=exported.content,
+        headers={"Content-Type": exported.headers["content-type"]},
+    )
+    assert preview.status_code == 200
+    row, = preview.json()["rows"]
+    assert row["number"] == 2
+    assert row["item"] == {
+        key: snapshot["items"][0][key]
+        for key in ("id", "kind", "status", "parent", "children", "source")
+    }
+    assert path.read_bytes() == before
+    updated = client.post(URL, json=write_payload(snapshot["revision"])).json()
+    for revision in (snapshot["revision"], updated["revision"]):
+        rejected = client.post(
+            URL + "/workbook/preview",
+            params={"revision": revision},
+            content=exported.content,
+            headers={"Content-Type": exported.headers["content-type"]},
+        )
+        assert rejected.status_code == 409
+
+
+def test_empty_managed_workbook_carries_revision_for_first_draft(environment):
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    from ask_metric.api.workbooks import XLSX
+
+    client, _, _, path, _, _ = environment
+    # 即使只有只读预置关系，也应能通过导出模板新增首条可维护关系。
+    revision = client.delete(
+        URL + "/legacy", params={"revision": client.get(URL).json()["revision"]},
+    ).json()["revision"]
+    before = path.read_bytes()
+    exported = client.get(URL + "/workbook")
+    book = load_workbook(BytesIO(exported.content))
+    sheet = book["指标关系"]
+
+    def preview():
+        data = BytesIO()
+        book.save(data)
+        return client.post(
+            URL + "/workbook/preview", params={"revision": revision}, content=data.getvalue(),
+            headers={"Content-Type": XLSX},
+        )
+
+    assert preview().json()["rows"] == []
+    for column, value in enumerate(("A", "classification", "C", "draft", "分类依据"), 2):
+        sheet.cell(row=2, column=column, value=value)
+    result = preview()
+    assert result.status_code == 200
+    assert sheet["G2"].value == revision
+    sheet.append([None, "B", "classification", "C", "draft", "新增关系"])
+    issue = preview().json()["rows"][1]
+    assert issue["number"] == 3 and "关系版本" in issue["error"]
+    sheet["G3"] = "stale"
+    assert preview().status_code == 409
+    sheet["G3"] = revision
+    assert preview().json()["rows"][1]["item"]["parent"] == "B"
+    assert result.json()["rows"] == [{
+        "number": 2,
+        "item": {
+            "parent": "A", "kind": "classification", "children": ["C"],
+            "status": "draft", "source": "分类依据",
+        },
+    }]
+    sheet["G2"] = None
+    assert "关系版本" in preview().json()["rows"][0]["error"]
+    assert path.read_bytes() == before
+
+
+def test_business_tree_marks_roots_existing_rows_cycles_and_errors_without_publishing(environment):
+    from io import BytesIO
+
+    from openpyxl import Workbook
+
+    from ask_metric.api.workbooks import XLSX
+
+    client, _, _, path, _, app = environment
+    revision = client.get(URL).json()["revision"]
+    before = path.read_bytes()
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "指标下钻关系"
+    sheet.append((
+        "indicator_code", "indicator_name", "tree_level", "category_code", "category_name",
+        "subcategory_code", "subcategory_name", "parent_indicator_code", "parent_indicator_name",
+        "dept",
+    ))
+    for code, parent in [("A", ""), ("B", "A"), ("C", "B"), ("D", "A"), ("R", "=A1")]:
+        sheet.append([code, code, 1, "", "", "", "", parent, parent, ""])
+
+    def preview():
+        data = BytesIO()
+        book.save(data)
+        return client.post(
+            URL + "/workbook/preview", params={"revision": revision}, content=data.getvalue(),
+            headers={"Content-Type": XLSX},
+        )
+
+    root, managed, preset, new, formula = preview().json()["rows"]
+    assert "顶层" in root["note"]
+    assert "已有" in managed["note"] and "已有" in preset["note"]
+    assert new["item"] == {
+        "parent": "A", "children": ["D"], "status": "draft", "kind": "classification",
+        "source": "指标下钻关系第 5 行，仅作分类，未确认完整互斥。",
+    }
+    assert "公式" in formula["error"] and formula["number"] == 6
+    sheet["H2"] = "C"
+    sheet.append(["D", "D", 2, "", "", "", "", "A", "A", ""])
+    sheet.append(["UNKNOWN", "X", 2, "", "", "", "", "A", "A", ""])
+    rows = preview().json()["rows"]
+    assert "循环" in rows[0]["error"]
+    assert all("重复" in rows[index]["error"] for index in (3, 5))
+    assert "停用" in rows[6]["error"]
+    assert path.read_bytes() == before
+    app.dependency_overrides[require_actor] = lambda: ActorContext(
+        subject="ordinary", role_code="USER", authentication_method="test",
+        trust_level="authenticated",
+    )
+    assert client.get(URL + "/workbook").status_code == 403
+    assert preview().status_code == 403

@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { createSSRApp, type Component } from "vue"
 import { renderToString } from "vue/server-renderer"
 
 import ChatResultContent from "../src/components/chat/ChatResultContent.vue"
+import * as markdown from "../src/lib/assistantMarkdown"
 import { businessReportPresentation } from "../src/lib/businessReportPresentation"
 import type { MetricAskDetails } from "../src/lib/agentApi"
 import { layoutReportCharts } from "../src/lib/reportChartLayout"
@@ -77,6 +78,24 @@ function expectOrder(html: string, ...parts: string[]) {
 }
 
 describe("报告图表随对应正文展示", () => {
+  it("流式长文仅为图表实际锚定的段落处理前缀", () => {
+    const summary = Array.from({ length: 100 }, (_, i) => "第" + i + "段。").join("\n\n")
+    const normalize = vi.spyOn(markdown, "normalizeAssistantParagraphs")
+    try {
+      for (const text of [summary, summary + "\n\n新增一段。"]) {
+        layoutReportCharts({ summary: text, sections: [] })
+      }
+      expect(normalize.mock.calls.length).toBe(0)
+      const report = businessReportPresentation(
+        details(summary, [chart("第二段图", { after_paragraph: 2 })]),
+      )!
+      expect(layoutReportCharts(report).summary[2]?.kind).toBe("chart")
+      expect(normalize.mock.calls.length).toBeLessThanOrEqual(1)
+    } finally {
+      normalize.mockRestore()
+    }
+  })
+
   it("多图分别进入对应段落，实时终态和历史重放正文均只出现一次", async () => {
     const input = details("首段规模。\n\n次段利润。\n\n末段建议。", [
       chart("利润比较图", { after_paragraph: 2 }),

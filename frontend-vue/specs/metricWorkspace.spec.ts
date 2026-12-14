@@ -39,6 +39,10 @@ type Workspace = {
   openEditDialog(metric: MetricItem): void
   form: { metricCode: string; metricName: string; description: string; unit: string }
   submitForm(): Promise<void>
+  toggleEnabled(metric: MetricItem): Promise<void>
+  disablingMetric: MetricItem | null
+  closeDisable(): void
+  confirmDisable(): Promise<void>
   exportCatalog(): void
 }
 
@@ -243,4 +247,45 @@ it("指标目录只向管理员提供完整导出，保留衍生归属和停用�
   const blob = download.mock.calls[0]?.[0]
   if (!blob) throw new Error("未生成指标目录")
   expect(JSON.parse(await blob.text())).toEqual({ format: "ask-metric.metric-catalog.v1", items })
+})
+
+it("指标停用先确认，取消不提交，确认只更新启停状态", async () => {
+  await loginAdmin()
+  const disable = vi.spyOn(api, "deleteMetric").mockResolvedValue(undefined)
+  const update = vi.spyOn(api, "updateMetric").mockResolvedValue(base)
+  const { workspace, html } = await renderWorkspace({ metric: base.metric_code })
+  expect(html).not.toContain("删除指标")
+  await workspace.toggleEnabled(base)
+  expect(workspace.disablingMetric?.metric_code).toBe(base.metric_code)
+  workspace.closeDisable()
+  expect(disable).not.toHaveBeenCalled()
+  await workspace.toggleEnabled(base)
+  await Promise.all([workspace.confirmDisable(), workspace.confirmDisable()])
+  expect(disable).toHaveBeenCalledExactlyOnceWith(base.metric_code)
+  expect(workspace.disablingMetric).toBeNull()
+  expect(update).not.toHaveBeenCalled()
+})
+
+it("停用已成功但列表刷新失败，禁止旧快照编辑与再次写入，重读成功后恢复", async () => {
+  await loginAdmin()
+  const disable = vi.spyOn(api, "deleteMetric").mockResolvedValue(undefined)
+  const update = vi.spyOn(api, "updateMetric").mockResolvedValue(base)
+  const { workspace } = await renderWorkspace({ metric: base.metric_code })
+  vi.mocked(api.listMetrics).mockRejectedValueOnce(new Error("读取失败"))
+  await workspace.toggleEnabled(base)
+  await workspace.confirmDisable()
+  expect(disable).toHaveBeenCalledTimes(1)
+  workspace.openEditDialog(base)
+  expect(workspace.form.metricCode).toBe("")
+  Object.assign(workspace.form, { metricCode: base.metric_code, metricName: base.metric_name })
+  await workspace.submitForm()
+  await workspace.toggleEnabled(base)
+  expect(workspace.disablingMetric).toBeNull()
+  expect(update).not.toHaveBeenCalled()
+  const disabled = { ...base, enabled: false }
+  vi.mocked(api.listMetrics).mockResolvedValueOnce({ items: [disabled] })
+  await workspace.resource.load()
+  workspace.openEditDialog(disabled)
+  await workspace.submitForm()
+  expect(update).toHaveBeenCalledWith(base.metric_code, expect.objectContaining({ enabled: false }))
 })

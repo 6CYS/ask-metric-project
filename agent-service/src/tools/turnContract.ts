@@ -4,6 +4,7 @@ import type {AskMetricRequestContext} from "../requestContext.js";
 import {publicTextProblem, receiptDelivery, readRuntimeDelivery} from "../runtime/delivery.js";
 import {receiptRole} from "../runtime/control.js";
 import {missingCatalogDefinitionAnswer} from "../runtime/queryDefinitions.js";
+import {clarificationFields, periodClarification, periodQuestion, rejectedPeriodLimit} from "../inquiry/clarification.js";
 import {analysisCandidates} from "../analysis/bindings.js";
 
 export const CONVERSATION_REPLY = "respond_without_business_action";
@@ -33,12 +34,6 @@ export function isStandaloneReply(args: unknown): boolean {
     (isFixedReplyType(args.reply_type) || args.reply_type === "export_previous_pdf");
 }
 
-const clarificationFields = {
-  metric: "指标名称",
-  organization: "机构或范围",
-  period: "查询日期或期间",
-  definition: "指标统计口径",
-} as const;
 const recoveryReplies = {
   incomplete: CONVERSATION_INCOMPLETE,
   catalog_gap: "本轮检索未能确认符合所问业务口径的正式指标，暂时无法给出完整结果。请补充指标全称或业务口径。",
@@ -68,7 +63,8 @@ const replyParameters = Type.Object({
   ], {description: "只有整轮没有业务请求时才用前四类。需要用户补充条件用clarification；已检索无适用资料用catalog_gap；已读正式资料的解释用business_explanation。仅要求原样导出上一条回答为PDF时用export_previous_pdf，不传正文或标识。runtime_recovery由服务端使用。"}),
   missing: Type.Optional(Type.Array(Type.Union([
     Type.Literal("metric"), Type.Literal("organization"), Type.Literal("period"), Type.Literal("definition"),
-  ]), {minItems: 1, maxItems: 4, description: "仅用于clarification，按用户约定顺序列出仍需补充的条件。用户分步提供时，待条件补齐再取数。"})),
+  ]), {minItems: 1, maxItems: 4, description: "仅用于clarification，按用户约定顺序列出仍需补充的条件。用户分步提供时列全缺项，待条件补齐再取数。日期冲突附period_choices，超出周期范围附period_limit。"})),
+  ...periodClarification.properties,
   metric_choices: Type.Optional(Type.Array(Type.String({minLength: 1, maxLength: 128}), {
     minItems: 2, maxItems: 4,
     description: "仅用于clarification。多个指标或口径待选择时，传入本轮正式候选的binding_ref，由服务端显示名称。",
@@ -133,7 +129,7 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
   return {name: CONVERSATION_REPLY, label: "普通对话回答",
     description: "交付无需取数的普通回复或有依据的业务说明。整轮仅寒暄、致谢、询问助手能力或提出无关指令时，只传reply_type。夹带无关指令的业务问题仍使用业务工具处理，包括复述已授权的查询事实。需要用户补充条件时用clarification和missing。读到正式目录定义、业务知识或已授权任务状态后可用business_explanation和answer。已检索但无法确认适用资料时用catalog_gap。已有查询结果（含零行）通过正式证据交付。",
     parameters: replyParameters,
-    execute: async (id, params, _update, request) => {
+    execute: async (id, params, _update, request, _invocation, context) => {
       const type = params.reply_type;
       if (type === "export_previous_pdf") {
         const source = previousAnswerRequestId(await request.turnMessages?.() ?? [], request.requestId);
@@ -146,17 +142,32 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
       }
       if (type === "clarification") {
         if (!params.missing?.length) return replyNeedsEvidence("请指定真正需要用户补充的查询条件。");
-        const fields = [...new Set(params.missing)].map(field => clarificationFields[field]);
+        const missing = [...new Set(params.missing)];
+        // 期间冲突或越界说明只能从受约束的字段生成，不能照抄模型正文或静默丢失原因。
+        if (missing.length === 1 && missing[0] === "period" && params.answer &&
+            !params.period_limit && !params.period_choices)
+          return replyNeedsEvidence("澄清不使用answer。周期序号越界填period_limit；矛盾时点填period_choices，逐项摘录时间原文。仅缺日期时只传reply_type和missing。");
+        const fields = missing.map(field => clarificationFields[field]);
         const candidates = analysisCandidates(request);
         const choices = [...new Set((params.metric_choices ?? []).flatMap(ref => {
           const candidate = candidates.find(item => item.binding_ref === ref);
           return candidate && !publicTextProblem(candidate.name) ? [candidate.name] : [];
         }))];
+        let limit = params.period_limit;
+        if (fields.length === 1 && missing[0] === "period" && !limit && !params.period_choices) {
+          const last = currentTurnMessages(await request.turnMessages?.() ?? [])
+            .reverse().find(message => message.role === "toolResult");
+          if (last?.role === "toolResult" && last.toolName === "metric_query" && last.isError)
+            limit = rejectedPeriodLimit(last.details, request.originalMessage);
+        }
         const question = fields.length > 1
           ? `可以分开提供。请先确认${fields[0]}，再补充${fields.slice(1).join("、")}。`
-          : `请确认本次查询的${fields[0]}。`;
+          : missing[0] === "period"
+            ? await periodQuestion(limit ? {period_limit: limit} : params, request, context.abortSignal)
+            : `请确认本次查询的${fields[0]}。`;
         const answer = choices.length > 1 ? `${question} 已找到这些候选指标：${choices.join("、")}。` : question;
-        return delivery(answer, request);
+        const reply = delivery(answer, request);
+        return {...reply, details: {...reply.details, reply_type: type, missing}};
       }
       if (type === "runtime_recovery") {
         const recovery = request.conversationReplyRecovery;

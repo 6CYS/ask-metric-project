@@ -37,6 +37,7 @@ function response(body: string) {
   )
 }
 afterEach(() => {
+  vi.useRealTimers()
   clearAccessToken()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
@@ -111,6 +112,44 @@ describe("模型诊断接口", () => {
     )
     expect(await getDiagnosticTarget()).toEqual(target)
     expect(await runModelDiagnostic(new AbortController().signal, () => {})).toEqual(result)
+  })
+  it("没有 signal.reason 时仍能区分超时和用户取消", async () => {
+    vi.useFakeTimers()
+    vi.spyOn(AbortSignal.prototype, "reason", "get").mockReturnValue(undefined)
+    vi.stubGlobal(
+      "fetch",
+      (_url: string, init: RequestInit) =>
+        new Promise<Response>((_, reject) => {
+          init.signal?.addEventListener("abort", () => reject(new DOMException("", "AbortError")))
+        }),
+    )
+    const expired = expect(getDiagnosticTarget()).rejects.toMatchObject({
+      name: "ModelDiagnosticError",
+      message: "检测连接超时，请稍后重试。",
+    })
+    await Promise.all([expired, vi.advanceTimersByTimeAsync(15_000)])
+    const controller = new AbortController()
+    const cancelled = getDiagnosticTarget(controller.signal)
+    controller.abort()
+    await expect(cancelled).rejects.toMatchObject({ name: "AbortError" })
+    expect(vi.getTimerCount()).toBe(0)
+  })
+  it("成功和失败都释放外部取消监听，已取消的请求不再发出", async () => {
+    const controller = new AbortController()
+    const removed = vi.spyOn(controller.signal, "removeEventListener")
+    const send = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(target))
+      .mockRejectedValueOnce(new Error("断开"))
+    vi.stubGlobal("fetch", send)
+    await expect(getDiagnosticTarget(controller.signal)).resolves.toEqual(target)
+    await expect(getDiagnosticTarget(controller.signal)).rejects.toThrow("无法连接")
+    expect(removed).toHaveBeenCalledTimes(2)
+    controller.abort()
+    await expect(getDiagnosticTarget(controller.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    })
+    expect(send).toHaveBeenCalledTimes(2)
   })
   it("读取实际配置摘要，检测不发送配置草稿并处理跨块事件", async () => {
     setAccessToken("isolated-token")

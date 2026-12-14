@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, toRef } from "vue"
 import { TabsContent, TabsList, TabsRoot, TabsTrigger } from "reka-ui"
-import { ChevronRight, Plus, Search, X } from "@lucide/vue"
+import { Plus, Search, X } from "@lucide/vue"
+import ManagementRowActions from "@/components/ManagementRowActions.vue"
 import ListPagination from "@/components/ListPagination.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseSelect from "@/components/ui/BaseSelect.vue"
@@ -14,6 +15,7 @@ const props = defineProps<{
   items: MetricItem[]
   canManage?: boolean
   busy?: boolean
+  readOnly?: boolean
   initialView?: "base" | "all"
 }>()
 const emit = defineEmits<{
@@ -119,7 +121,7 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
             <BaseButton
               v-if="canManage"
               data-focus="create"
-              :disabled="busy"
+              :disabled="busy || readOnly"
               @click="emit('create')"
               ><Plus />新增指标</BaseButton
             >
@@ -156,7 +158,7 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
             <col class="w-[23%]" />
             <col class="w-24" />
             <col />
-            <col :class="canManage ? 'w-44' : 'w-[13%]'" />
+            <col :class="canManage ? 'w-48' : 'w-36'" />
           </colgroup>
           <thead>
             <tr>
@@ -166,7 +168,7 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
               <th scope="col">
                 {{ !query ? "业务口径" : onlyDefinitions ? "匹配的业务口径" : "匹配内容" }}
               </th>
-              <th class="text-right!" scope="col">操作</th>
+              <th class="text-center!" scope="col">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -225,39 +227,37 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
                   >
                 </template>
               </td>
-              <td class="text-right!">
-                <button
-                  v-if="!query || row.exactBase || !row.children.length"
-                  class="catalog-action"
-                  type="button"
-                  :data-focus="'detail-' + row.base.metric_code"
-                  :disabled="busy"
-                  @click="open(row.base.metric_code)"
-                >
-                  {{ query ? "查看定义" : "查看详情" }}<ChevronRight />
-                </button>
-                <button
-                  v-else
-                  class="catalog-action"
-                  type="button"
-                  :data-focus="'matched-' + row.base.metric_code"
-                  :disabled="busy"
-                  @click="open(row.base.metric_code, row.exactChild?.metric_code, nameQuery)"
-                >
-                  {{ row.exactChild ? "查看衍生指标" : "查看 " + row.children.length + " 项"
-                  }}<ChevronRight />
-                </button>
-                <BaseButton
-                  v-if="canManage"
-                  variant="outline"
-                  size="sm"
-                  class="ml-2"
-                  :aria-label="'编辑' + baseLabel(row.base)"
-                  :data-focus="'edit-base-' + row.base.metric_code"
-                  :disabled="busy"
-                  @click="emit('edit', row.base)"
-                  >编辑</BaseButton
-                >
+              <td>
+                <ManagementRowActions>
+                  <BaseButton
+                    v-if="!query || row.exactBase || !row.children.length"
+                    variant="ghost"
+                    :aria-label="`${query ? '查看定义' : '查看详情'}：${baseLabel(row.base)}`"
+                    :data-focus="'detail-' + row.base.metric_code"
+                    :disabled="busy"
+                    @click="open(row.base.metric_code)"
+                  >
+                    {{ query ? "查看定义" : "查看详情" }}
+                  </BaseButton>
+                  <BaseButton
+                    v-else
+                    variant="ghost"
+                    :data-focus="'matched-' + row.base.metric_code"
+                    :disabled="busy"
+                    @click="open(row.base.metric_code, row.exactChild?.metric_code, nameQuery)"
+                  >
+                    {{ row.exactChild ? "查看衍生指标" : "查看 " + row.children.length + " 项" }}
+                  </BaseButton>
+                  <BaseButton
+                    v-if="canManage"
+                    variant="ghost"
+                    :aria-label="'编辑' + baseLabel(row.base)"
+                    :data-focus="'edit-base-' + row.base.metric_code"
+                    :disabled="busy || readOnly"
+                    @click="emit('edit', row.base)"
+                    >编辑</BaseButton
+                  >
+                </ManagementRowActions>
               </td>
             </tr>
           </tbody>
@@ -272,7 +272,7 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
             <col class="w-[10%]" />
             <col />
             <col class="w-[13%]" />
-            <col v-if="canManage" class="w-20" />
+            <col v-if="canManage" class="w-24" />
           </colgroup>
           <thead>
             <tr>
@@ -282,7 +282,7 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
               <th scope="col">指标类型</th>
               <th scope="col">所属基础指标</th>
               <th scope="col">取值方式</th>
-              <th v-if="canManage" scope="col" class="text-right!">操作</th>
+              <th v-if="canManage" scope="col" class="text-center!">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -308,16 +308,17 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
               <td>{{ catalogKind(metric) }}</td>
               <td>{{ ownerLabel(metric) }}</td>
               <td>{{ metric.value_basis || "—" }}</td>
-              <td v-if="canManage" class="text-right!">
-                <BaseButton
-                  variant="outline"
-                  size="sm"
-                  :aria-label="'编辑' + (metric.metric_name || metric.metric_code)"
-                  :data-focus="'edit-flat-' + metric.metric_code"
-                  :disabled="busy"
-                  @click="emit('edit', metric)"
-                  >编辑</BaseButton
-                >
+              <td v-if="canManage">
+                <ManagementRowActions>
+                  <BaseButton
+                    variant="ghost"
+                    :aria-label="'编辑' + (metric.metric_name || metric.metric_code)"
+                    :data-focus="'edit-flat-' + metric.metric_code"
+                    :disabled="busy || readOnly"
+                    @click="emit('edit', metric)"
+                    >编辑</BaseButton
+                  >
+                </ManagementRowActions>
               </td>
             </tr>
           </tbody>
@@ -363,7 +364,7 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
   @apply overflow-x-auto outline-offset-[-2px];
 }
 .catalog-table {
-  @apply w-full table-fixed border-collapse text-left text-sm;
+  @apply w-full min-w-[820px] table-fixed border-collapse text-left text-sm;
 }
 .catalog-table th {
   @apply border-y bg-muted/60 px-4 py-3 font-medium text-muted-foreground;
@@ -376,8 +377,7 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
   @apply border-b-0;
 }
 .catalog-name,
-.catalog-child,
-.catalog-action {
+.catalog-child {
   @apply cursor-pointer rounded-sm text-left hover:text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-default;
 }
 .catalog-name {
@@ -385,12 +385,6 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
 }
 .catalog-child {
   @apply block text-primary;
-}
-.catalog-action {
-  @apply inline-flex items-center justify-end gap-1;
-}
-.catalog-action svg {
-  @apply size-4 shrink-0;
 }
 .catalog-code {
   @apply font-mono text-xs text-muted-foreground;

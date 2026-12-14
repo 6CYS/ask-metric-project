@@ -41,6 +41,7 @@ const items = ref<MetricRelation[]>([])
 const revision = ref("")
 const loading = ref(false)
 const error = ref("")
+const savedNotice = ref("")
 const showRetired = ref(false)
 const maintenanceOpen = ref(false)
 const editing = ref<MetricRelation | null>(null)
@@ -111,12 +112,14 @@ async function refresh() {
 
 function openEditor(item: MetricRelation | null, fields: MetricRelationFields | null = null) {
   if (busy.value || loading.value || !revision.value || (item && !item.editable)) return
+  savedNotice.value = ""
   initial.value = fields
   editing.value = item
   editorOpen.value = true
 }
 function confirmDelete(item: MetricRelation) {
   if (busy.value || loading.value || !item.editable) return
+  savedNotice.value = ""
   deleting.value = item
   deleteError.value = ""
   deleteConflict.value = false
@@ -129,6 +132,9 @@ async function saved(result: MetricRelationWriteResult) {
   if (index === -1) items.value.push(item)
   else items.value.splice(index, 1, item)
   revision.value = result.revision
+  savedNotice.value = `${name(item.parent)}的${relationLabels[item.kind]}关系已保存，${item.status === "approved" ? "已启用" : item.status === "draft" ? "草稿未启用" : "已停用"}。`
+  if (initial.value)
+    savedNotice.value += "继续导入其余变更时，请重新导出最新关系并核对。业务下钻表可直接重新预览。"
   if (item.parent === props.selectedCode || item.children.includes(props.selectedCode)) {
     maintenanceOpen.value = true
     if (item.status === "retired") showRetired.value = true
@@ -179,6 +185,7 @@ watch(
   () => props.selectedCode,
   () => {
     page.value = 1
+    savedNotice.value = ""
   },
 )
 watch(pages, (total) => {
@@ -203,6 +210,7 @@ defineExpose({ refresh })
 
 <template>
   <section class="min-w-0 space-y-3" aria-label="当前指标关系">
+    <p v-if="savedNotice" role="status" class="text-sm">{{ savedNotice }}</p>
     <BaseAlert
       v-if="error"
       :title="revision ? '关系刷新失败，保留当前内容' : '关系读取失败'"
@@ -370,6 +378,7 @@ defineExpose({ refresh })
     <MetricRelationEditor
       v-model:open="editorOpen"
       :relation="editing"
+      :relations="items"
       :initial="initial"
       :parent="selectedCode"
       :revision="revision"

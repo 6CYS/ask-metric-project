@@ -47,6 +47,7 @@ export interface DiagnosticIdentity {
   app_version: string | null;
 }
 export interface InquiryDiagnostic extends DiagnosticIdentity {
+  context_trace?: DiagnosticFields;
   execution?: import("./roundExecution.js").RoundExecutionSnapshot;
   schema_version: 1;
   node_id: string;
@@ -160,6 +161,7 @@ export class RoundDiagnostics {
   private readonly startedAt: number;
   private readonly startedMonotonic = performance.now();
   private events: DiagnosticEvent[] = [];
+  private contextTrace: DiagnosticFields = {};
   private usedBytes = 0;
   private eventSeq = 0;
   private captured = 0;
@@ -198,6 +200,7 @@ export class RoundDiagnostics {
     this.startedAt = previous?.started_at ?? Date.now();
     if (previous) {
       this.checkpointStarted = true;
+      this.contextTrace = {...previous.context_trace};
       this.anomaly = previous.has_anomaly;
       this.stage = previous.failure_stage;
       this.code = previous.error_code;
@@ -326,6 +329,7 @@ export class RoundDiagnostics {
       outcome,
       fields: boundedFields,
     };
+    this.collectContext(event);
     this.storeEvent(event);
     if (critical && !this.checkpointStarted) {
       this.checkpointStarted = true;
@@ -350,6 +354,41 @@ export class RoundDiagnostics {
           this.pool.release(bytes);
         }
       });
+    }
+  }
+  // 正常摘要会裁掉早期事件。另存有限的版本、标识与长度，不留正文、查询参数或结果。
+  private collectContext({event_type, outcome, fields}: DiagnosticEvent) {
+    const trace = this.contextTrace;
+    if (event_type === "context.ready") {
+      for (const key of ["knowledge_status", "knowledge_revision", "knowledge_entry_hashes", "knowledge_matches",
+        "knowledge_plan_count", "knowledge_metric_count", "organization_bytes", "knowledge_bytes",
+        "method_bytes", "history_source_bytes", "target_bytes"]) {
+        const value = fields[key];
+        if (value === undefined || trace[key] === value) continue;
+        if (trace[key] !== undefined && key.endsWith("_bytes")) continue;
+        if (trace[key] !== undefined && key.startsWith("knowledge_")) {
+          trace.knowledge_changed = true;
+          continue;
+        }
+        if (fields[key + "_truncated"] || (typeof value === "string" && value.length > 320)) {
+          trace.knowledge_incomplete = true;
+          continue;
+        }
+        trace[key] = value;
+      }
+    }
+    if (event_type === "skill.context" || (event_type === "skill.read" && outcome === "success")) {
+      for (const key of event_type === "skill.context" ? ["catalog", "attached"] : ["name"]) {
+        const value = fields[key];
+        if (typeof value !== "string" || fields[key + "_truncated"]) {
+          trace.incomplete = true;
+          continue;
+        }
+        const previous = String(trace[key] ?? "").split(",");
+        const names = [...new Set([...previous, ...value.split(",")].filter(Boolean))].join(",");
+        if (names.length <= 256) trace[key] = names;
+        else trace.incomplete = true;
+      }
     }
   }
   private storeEvent(event: DiagnosticEvent) {
@@ -378,6 +417,28 @@ export class RoundDiagnostics {
     this.events.push(event);
     this.usedBytes += bytes;
   }
+  private usageSummary(): InquiryDiagnostic["summary"] {
+    return {
+        model_calls: this.modelCalls,
+        tool_calls: this.tools,
+        retries: this.retries,
+        compactions: this.compactions,
+        input_tokens: this.usageCalls ? this.input : null,
+        output_tokens: this.usageCalls ? this.output : null,
+        cache_read_tokens: this.usageCalls ? this.cache : null,
+        total_tokens:
+          this.usageCalls > 0 && this.usageCalls === this.modelCalls ? this.total : null,
+        known_total_tokens: this.total,
+        usage_known_calls: this.usageCalls,
+        usage_unknown_calls: Math.max(0, this.modelCalls - this.usageCalls),
+    };
+  }
+  evaluationUsage() {
+    const {model_calls, tool_calls, total_tokens, usage_unknown_calls, input_tokens, output_tokens} = this.usageSummary();
+    const revision = this.contextTrace.knowledge_revision;
+    return {model_calls, tool_calls, total_tokens, usage_unknown_calls, input_tokens, output_tokens,
+      ...(typeof revision === "string" ? {knowledge_revision: revision} : {})};
+  }
   private snapshot(
     status: InquiryDiagnostic["capture_status"],
     outcome: string,
@@ -389,6 +450,7 @@ export class RoundDiagnostics {
       !["completed", "aborted", "declined"].includes(outcome);
     const result: InquiryDiagnostic = {
       ...this.identity,
+      ...(Object.keys(this.contextTrace).length ? {context_trace: {...this.contextTrace}} : {}),
       schema_version: 1,
       node_id: nodeId,
       boot_id: bootId,
@@ -414,28 +476,22 @@ export class RoundDiagnostics {
       dropped_event_count: this.dropped,
       captured_event_count: this.captured,
       capture_warnings: [...this.warnings],
-      summary: {
-        model_calls: this.modelCalls,
-        tool_calls: this.tools,
-        retries: this.retries,
-        compactions: this.compactions,
-        input_tokens: this.usageCalls ? this.input : null,
-        output_tokens: this.usageCalls ? this.output : null,
-        cache_read_tokens: this.usageCalls ? this.cache : null,
-        total_tokens:
-          this.usageCalls > 0 && this.usageCalls === this.modelCalls ? this.total : null,
-        known_total_tokens: this.total,
-        usage_known_calls: this.usageCalls,
-        usage_unknown_calls: Math.max(0, this.modelCalls - this.usageCalls),
-      },
+      summary: this.usageSummary(),
       // 正常请求仅保留流程骨架，仍遵守原有 4 KiB 摘要上限。
       events: detailed ? [...this.events] : this.events.filter(event => ["model.call.start","tool.finished","skill.context","skill.read","query.conditions","delivery.result","run.end"].includes(event.event_type)),
     };
     const limit = detailed ? this.limit : DIAGNOSTIC_LIMITS.summaryBytes;
     while (Buffer.byteLength(JSON.stringify(result)) > limit && result.events.length) {
-      result.events.shift();
+      const redundant = result.events.findIndex(event => event.event_type === "run.end" ||
+        event.event_type === "delivery.result" && !!result.delivery_result);
+      result.events.splice(redundant < 0 ? 0 : redundant, 1);
       result.truncated = true;
       result.dropped_event_count++;
+    }
+    if (result.context_trace && Buffer.byteLength(JSON.stringify(result)) > limit) {
+      delete result.context_trace;
+      result.truncated = true;
+      result.capture_warnings.push("CONTEXT_TRACE_LIMIT");
     }
     return result;
   }

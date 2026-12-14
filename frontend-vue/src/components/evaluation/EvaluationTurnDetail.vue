@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from "vue"
+import { computed, ref, watch } from "vue"
 import { X } from "@lucide/vue"
 import BaseAlert from "@/components/ui/BaseAlert.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
@@ -27,18 +27,28 @@ const verdictOptions: ReadonlyArray<{ value: EvaluationReview["verdict"]; label:
   { value: "needs_review", label: "待复核" },
 ]
 const note = ref("")
-const saved = ref(false)
-watch(
-  () => props.detail,
-  (value) => {
-    verdict.value = value?.turn.review?.verdict ?? "needs_review"
-    note.value = value?.turn.review?.note ?? ""
-    saved.value = Boolean(value?.turn.review)
-  },
-  { immediate: true },
-)
+const reviewOutline = ["取数与口径", "回答完整性", "缺数或澄清", "越界推断", "核对依据", "待核实项"].map(label => label + "　").join("\n")
+const usage = computed(() => {
+  const result = props.detail?.turn.result
+  return result && result.status !== "running" ? result.usage : undefined
+})
+const dirty = computed(() => {
+  const review = props.detail?.turn.review
+  return (
+    verdict.value !== (review?.verdict ?? "needs_review") ||
+    note.value.trim() !== (review?.note ?? "")
+  )
+})
+const saved = computed(() => Boolean(props.detail?.turn.review) && !dirty.value)
+function resetDraft() {
+  verdict.value = props.detail?.turn.review?.verdict ?? "needs_review"
+  note.value = props.detail?.turn.review?.note ?? ""
+}
+// 同一轮次的回执只更新已保存基线，不能用旧回执覆盖正在输入的内容。
+watch(() => props.detail?.turn.id, resetDraft, { immediate: true })
+defineExpose({ isDirty: () => dirty.value, resetDraft })
 function save() {
-  saved.value = false
+  if (props.busy || props.detail?.turn.status !== "completed" || saved.value) return
   emit("review", { verdict: verdict.value, note: note.value.trim() })
 }
 </script>
@@ -123,6 +133,10 @@ function save() {
                   {{ detail.turn.result?.answer_status || "—" }}
                 </dd>
               </div>
+              <div><dt>模型 / 工具调用</dt><dd>{{ usage?.model_calls ?? "未记录" }} / {{ usage?.tool_calls ?? "未记录" }}</dd></div>
+              <div><dt>输入 / 输出 / 总 Token</dt><dd>{{ usage?.input_tokens ?? "未记录" }} / {{ usage?.output_tokens ?? "未记录" }} / {{ usage?.total_tokens ?? "未记录" }}
+                <template v-if="usage?.usage_unknown_calls"> · {{ usage.usage_unknown_calls }} 次缺少用量</template></dd></div>
+              <div><dt>知识修订</dt><dd>{{ usage?.knowledge_revision ?? "未记录" }}</dd></div>
               <div v-for="(value, key) in detail.turn.result?.timings_ms || {}" :key="key">
                 <dt>{{ key }}（毫秒）</dt>
                 <dd>{{ Array.isArray(value) ? value.join("、") : (value ?? "未记录") }}</dd>
@@ -155,22 +169,28 @@ function save() {
           name="evaluation-verdict"
           aria-label="人工复核结论"
         />
+        <BaseButton v-if="!note && detail.turn.status === 'completed'" type="button" variant="ghost"
+          size="sm" :disabled="busy" @click="note = reviewOutline">插入复核要点</BaseButton>
         <label class="form-field"
           >复核说明<textarea
             v-model="note"
             class="form-control resize-y py-2 leading-6"
             rows="3"
-            maxlength="5000"
+            maxlength="4000"
             :disabled="busy || detail.turn.status !== 'completed'"
-            placeholder="记录核对依据、问题与待确认事项"
+            placeholder="记录取数是否正确、回答是否完整、缺数或澄清是否合理、有无越界推断，以及证据和待核实项"
           />
         </label>
         <div class="flex items-center gap-3">
-          <BaseButton type="submit" :disabled="busy || detail.turn.status !== 'completed'">{{
-            busy ? "保存中…" : "保存复核"
-          }}</BaseButton
+          <BaseButton
+            type="submit"
+            :disabled="busy || detail.turn.status !== 'completed' || saved"
+            >{{ busy ? "保存中…" : "保存复核" }}</BaseButton
           ><span v-if="saved" role="status" class="text-xs text-muted-foreground"
             >已记录当前复核</span
+          >
+          <span v-else-if="dirty && !busy" role="status" class="text-xs text-amber-700"
+            >未保存</span
           >
         </div>
       </form>

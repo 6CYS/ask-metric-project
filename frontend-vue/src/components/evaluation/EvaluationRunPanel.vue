@@ -77,6 +77,12 @@ function groupName(id: string) {
       此批次删除尚未完成，部分记录可能已清理。可刷新确认或继续删除；已清理的内容无法恢复。
     </p>
     <template v-else>
+      <p v-if="summary.missing.length" class="evaluation-note break-all px-5 py-3" role="status">
+        以下冻结题目缺执行记录，保留在总轮数中。{{ summary.missing.join("、") }}
+      </p>
+      <p v-if="summary.inconsistent.length" class="evaluation-note break-all px-5 py-3" role="status">
+        以下执行记录与冻结题目不符，未计入业务统计。{{ summary.inconsistent.join("、") }}
+      </p>
       <div class="evaluation-stat-grid">
         <div>
           <span>执行完成</span><strong>{{ summary.completed }} / {{ summary.total }}</strong>
@@ -138,7 +144,7 @@ function groupName(id: string) {
               <th>执行</th>
               <th>业务复核</th>
               <th>实际耗时</th>
-              <th>详情</th>
+              <th scope="col" class="text-center!">详情</th>
             </tr>
           </thead>
           <tbody>
@@ -166,7 +172,7 @@ function groupName(id: string) {
                 >
               </td>
               <td class="whitespace-nowrap text-xs">{{ turnDuration(turn) }}</td>
-              <td>
+              <td class="text-center align-middle!">
                 <BaseButton variant="ghost" size="sm" @click="emit('select', turn.id)"
                   >查看并复核</BaseButton
                 >

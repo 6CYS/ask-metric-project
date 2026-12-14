@@ -158,6 +158,12 @@ onBeforeUnmount(() => controller?.abort())
           >
             {{ (previous ?? snapshot.current).document[field.key] || "沿用内置规范" }}
           </p>
+          <template v-if="previous && draft[field.key] !== snapshot.current.document[field.key]">
+            <span>当前生效版本 · {{ field.label }}</span>
+            <p class="whitespace-pre-wrap break-words rounded-lg border p-3 text-sm font-normal leading-6">
+              {{ snapshot.current.document[field.key] || "沿用内置规范" }}
+            </p>
+          </template>
         </div>
       </div>
       <p v-if="invalid" role="alert" class="text-sm text-destructive">

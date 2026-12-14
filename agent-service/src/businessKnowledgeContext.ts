@@ -1,3 +1,4 @@
+import {createHash} from "node:crypto";
 import {isDeepStrictEqual} from "node:util";
 import type {AgentMessage} from "@earendil-works/pi-agent-core";
 import {businessEvidences} from "./answerEvidence.js";
@@ -29,6 +30,27 @@ export type TurnBusinessKnowledge = {
   notice: string;
   linked_catalog?: LinkedMetricCatalog;
 } | {status: "unavailable"; entries: []};
+
+/** 供管理端按修订和条目 ID 追溯自动召回，不记录原问、知识内容或目录签名。 */
+const matchReasons = new WeakMap<TurnBusinessKnowledge, string>();
+function isMatchReasons(value: unknown): value is string[][] {
+  return Array.isArray(value) && value.every((parts: unknown) =>
+    Array.isArray(parts) && parts.every((key: unknown) =>
+      typeof key === "string" && ["metric", "title", "body", "role", "context"].includes(key)));
+}
+
+export function businessKnowledgeTrace(knowledge: TurnBusinessKnowledge): Record<string, string | number> {
+  if (knowledge.status !== "ok") return {knowledge_status: knowledge.status};
+  return {
+    knowledge_status: knowledge.status,
+    knowledge_revision: knowledge.revision,
+    ...(matchReasons.has(knowledge) ? {knowledge_matches: matchReasons.get(knowledge)!} : {}),
+    knowledge_entry_hashes: knowledge.entries.map(({id}) =>
+      createHash("sha256").update(id).digest("hex").slice(0, 16)).join(","),
+    knowledge_plan_count: knowledge.entries.filter(entry => entry.batch_query_enabled).length,
+    knowledge_metric_count: knowledge.linked_catalog?.items.length ?? 0,
+  };
+}
 
 const snapshots = new WeakMap<AskMetricRequestContext, {key: string; value: Promise<TurnBusinessKnowledge>}>();
 const REFERENCE_NOTICE = "业务参考资料提供分析方法和背景；linked_catalog为正式目录候选，按需选择binding_ref。适用且batch_query_enabled=true时可用id调用可用的topic_query。知识及目录候选均不能证明实际数值或原因。";
@@ -147,8 +169,13 @@ export async function searchBusinessKnowledge(request: AskMetricRequestContext, 
     const catalog = linked ? catalogBindingView(request, linked) as LinkedMetricCatalog : undefined;
     // 自动资料没有独立工具回执。使用已有的正式编码引用，重载顺序变化不能改变待执行查询的身份。
     const linkedCatalog = catalog ? {...catalog, items: catalog.items.map(item => ({...item, binding_ref: item.code}))} : undefined;
-    return {status: "ok", revision: result.revision, entries, notice: REFERENCE_NOTICE,
+    const snapshot: TurnBusinessKnowledge = {status: "ok", revision: result.revision, entries, notice: REFERENCE_NOTICE,
       ...(linkedCatalog ? {linked_catalog: linkedCatalog} : {})};
+    // 日志只用白名单中的命中原因，不把调试字段扩入模型上下文。
+    if (isMatchReasons(result.matches) && result.matches.length === entries.length) {
+      matchReasons.set(snapshot, result.matches.map(parts => parts.join("+")).join(","));
+    }
+    return snapshot;
   } catch (error) {
     if (signal?.aborted || error instanceof BackendApiError && [401, 403].includes(error.status)) throw error;
     return {status: "unavailable", entries: []};

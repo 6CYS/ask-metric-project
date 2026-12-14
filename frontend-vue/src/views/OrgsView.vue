@@ -7,14 +7,12 @@ import {
   LoaderCircle,
   Pencil,
   Plus,
-  Power,
-  PowerOff,
   RefreshCw,
   Tags,
-  Trash2,
 } from "@lucide/vue"
 
 import AppShell from "@/components/AppShell.vue"
+import ManagementRowActions from "@/components/ManagementRowActions.vue"
 import ManagementListPanel from "@/components/ManagementListPanel.vue"
 import PageHeader from "@/components/PageHeader.vue"
 import BaseAlert from "@/components/ui/BaseAlert.vue"
@@ -25,24 +23,30 @@ import BaseSelect from "@/components/ui/BaseSelect.vue"
 import BaseTextPreview from "@/components/ui/BaseTextPreview.vue"
 import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import ConfirmDialog from "@/components/ui/ConfirmDialog.vue"
+import { useAuth } from "@/composables/useAuth"
 import { useManagementResource } from "@/composables/useManagementResource"
 import { createOrg, deleteOrg, listOrgs, updateOrg } from "@/lib/api"
 import { organizationTreeRows, type OrganizationTreeRow } from "@/lib/organizationTree"
 import { organizationConflicts, organizationParentOptions } from "@/lib/organizationForm"
 import type { OrganizationLevels, OrgItem, OrgPayload } from "@/types/api"
 
+const { user } = useAuth()
+const canManage = computed(() => user.value?.role_code === "SYSTEM_ADMIN")
 const hierarchyLevels = ref<OrganizationLevels | null>(null)
 const resource = useManagementResource<OrgItem>(async () => {
   const result = await listOrgs()
   hierarchyLevels.value = result.hierarchy_levels
   return result
 })
+const rowBusy = computed(
+  () => resource.isMutating.value || resource.isRefreshing.value || resource.isRefreshError.value,
+)
 const showDisabled = ref(false)
 const searchKeyword = ref("")
 const expanded = ref(new Map<string, boolean>())
 const isDialogOpen = ref(false)
 const editingOrg = ref<OrgItem | null>(null)
-const deletingOrg = ref<OrgItem | null>(null)
+const disablingOrg = ref<OrgItem | null>(null)
 const togglingOrgCode = ref<string | null>(null)
 const form = reactive({ orgCode: "", orgName: "", aliases: "", parentCode: "", level: "" })
 const parentOptions = computed(() =>
@@ -121,24 +125,26 @@ const emptyTitle = computed(() =>
 const emptyDescription = computed(() =>
   hasSearch.value
     ? "请调整关键词，或打开「显示已停用」后再试。"
-    : showDisabled.value
-      ? "新增第一条机构后，即可开始沉淀机构标准名和别名。"
-      : "打开「显示已停用」开关可查看已停用项，或直接新增一个机构。",
+    : !canManage.value
+      ? "请联系管理员维护机构。"
+      : showDisabled.value
+        ? "新增机构后，可维护标准名称和别名。"
+        : "打开「显示已停用」开关可查看已停用项，或直接新增一个机构。",
 )
 const stats = computed(() => [
   {
     label: "机构总数",
-    value: resource.isLoading.value ? "--" : String(resource.items.value.length),
+    value: !resource.hasLoaded.value ? "--" : String(resource.items.value.length),
     detail: "已维护的机构标准名数量。",
   },
   {
     label: "已启用",
-    value: resource.isLoading.value ? "--" : String(enabledCount.value),
+    value: !resource.hasLoaded.value ? "--" : String(enabledCount.value),
     detail: "当前可参与机构目录的机构数量。",
   },
   {
     label: "别名",
-    value: resource.isLoading.value ? "--" : String(aliasCount.value),
+    value: !resource.hasLoaded.value ? "--" : String(aliasCount.value),
     detail: "覆盖简称、旧称和常用输入方式。",
   },
 ])
@@ -149,7 +155,19 @@ function toggleExpanded(row: OrganizationTreeRow) {
   expanded.value = next
 }
 
+function closeEditor() {
+  if (resource.isMutating.value) return
+  isDialogOpen.value = false
+  resource.clearMutationError()
+}
+
+function refresh() {
+  resource.clearMutationError()
+  return resource.load(true)
+}
+
 function openCreateDialog(parent?: OrgItem) {
+  if (!canManage.value || rowBusy.value) return
   const root = resource.items.value.find(
     (org) =>
       org.enabled && !org.parent_org_code && org.hierarchy_level === hierarchyLevels.value?.root,
@@ -179,6 +197,7 @@ function setNewOrganizationLevel() {
 }
 
 function openEditDialog(org: OrgItem) {
+  if (!canManage.value || rowBusy.value) return
   Object.assign(form, {
     orgCode: org.org_code,
     orgName: org.org_name,
@@ -210,7 +229,7 @@ function buildPayload(enabled: boolean): OrgPayload {
 }
 
 async function submitForm() {
-  if (!canSubmit.value) return
+  if (!canManage.value || !canSubmit.value) return
   const current = editingOrg.value
   const payload = buildPayload(current?.enabled ?? true)
   const ok = await resource.mutate(() =>
@@ -232,29 +251,38 @@ async function submitForm() {
   editingOrg.value = null
 }
 
-function openDeleteDialog(org: OrgItem) {
-  resource.clearMutationError()
-  deletingOrg.value = org
-}
-
 async function toggleEnabled(org: OrgItem) {
+  if (!canManage.value || rowBusy.value) return
+  if (org.enabled) {
+    resource.clearMutationError()
+    disablingOrg.value = org
+    return
+  }
   togglingOrgCode.value = org.org_code
-  await resource.mutate(() =>
-    updateOrg(org.org_code, {
-      org_code: org.org_code,
-      org_name: org.org_name,
-      aliases: org.aliases,
-      enabled: !org.enabled,
-    }),
-  )
-  togglingOrgCode.value = null
+  try {
+    await resource.mutate(() =>
+      updateOrg(org.org_code, {
+        org_code: org.org_code,
+        org_name: org.org_name,
+        aliases: org.aliases,
+        enabled: true,
+      }),
+    )
+  } finally {
+    togglingOrgCode.value = null
+  }
 }
 
-async function confirmDelete() {
-  const org = deletingOrg.value
-  if (!org) return
-  const ok = await resource.mutate(() => deleteOrg(org.org_code))
-  if (ok) deletingOrg.value = null
+function closeDisable() {
+  if (resource.isMutating.value) return
+  disablingOrg.value = null
+  resource.clearMutationError()
+}
+
+async function confirmDisable() {
+  const org = disablingOrg.value
+  if (!canManage.value || rowBusy.value || !org) return
+  if (await resource.mutate(() => deleteOrg(org.org_code))) disablingOrg.value = null
 }
 
 function formatDateTime(value?: string | null) {
@@ -283,20 +311,21 @@ onMounted(() => resource.load())
     >
       <template #actions
         ><BaseButton
+          v-if="canManage"
           @click="openCreateDialog()"
-          :disabled="!hierarchyLevels || resource.isLoading.value || resource.isMutating.value"
+          :disabled="!hierarchyLevels || resource.isLoading.value || rowBusy"
           ><Plus />新增机构</BaseButton
         ><BaseButton
           variant="outline"
           :disabled="resource.isRefreshing.value || resource.isMutating.value"
-          @click="resource.load(true)"
+          @click="refresh"
           ><RefreshCw :class="resource.isRefreshing.value && 'animate-spin'" />刷新</BaseButton
         ></template
       >
     </PageHeader>
 
     <BaseAlert
-      v-if="resource.mutationError.value && !isDialogOpen && !deletingOrg"
+      v-if="resource.mutationError.value && !isDialogOpen && !disablingOrg"
       title="操作未完成"
       variant="destructive"
       >{{ resource.mutationError.value }}</BaseAlert
@@ -313,7 +342,7 @@ onMounted(() => resource.load())
       :blocking-error="resource.isBlockingError.value ? resource.loadError.value : ''"
       :refresh-error="resource.isRefreshError.value ? resource.loadError.value : ''"
       error-title="机构列表请求失败"
-      refresh-error-title="机构列表刷新失败"
+      refresh-error-title="机构列表刷新失败，请刷新后再操作"
       search-label="搜索机构"
       search-placeholder="搜索机构编号、标准机构名或别名"
       :search-hint="
@@ -331,12 +360,12 @@ onMounted(() => resource.load())
           <table class="w-full min-w-[900px] table-fixed text-sm">
             <thead>
               <tr class="border-b bg-muted/45">
-                <th class="w-[27%] table-head">标准机构名</th>
+                <th class="table-head">标准机构名</th>
                 <th class="w-[12%] table-head">机构编号</th>
                 <th class="w-[16%] table-head">别名</th>
                 <th class="w-[9%] table-head">状态</th>
                 <th class="w-[17%] table-head">更新时间</th>
-                <th class="w-[19%] table-head text-right">操作</th>
+                <th v-if="canManage" scope="col" class="w-56 table-head text-center!">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -411,52 +440,35 @@ onMounted(() => resource.load())
                 <td class="table-cell text-muted-foreground">
                   {{ formatDateTime(row.org.updated_at) }}
                 </td>
-                <td class="table-cell">
-                  <div class="flex justify-end gap-1">
-                    <BaseTooltip content="新增下级">
-                      <span
-                        class="inline-flex"
-                        :tabindex="resource.isMutating.value || !row.org.enabled || !hierarchyLevels ? 0 : undefined"
-                        :aria-label="resource.isMutating.value || !row.org.enabled || !hierarchyLevels ? '新增下级' : undefined"
-                      >
-                        <BaseButton
-                          variant="ghost"
-                          size="icon"
-                          :disabled="resource.isMutating.value || !row.org.enabled || !hierarchyLevels"
-                          aria-label="新增下级"
-                          @click="openCreateDialog(row.org)"
-                          ><Plus
-                        /></BaseButton>
-                      </span>
-                    </BaseTooltip>
+                <td v-if="canManage" class="table-cell">
+                  <ManagementRowActions>
                     <BaseButton
                       variant="ghost"
-                      size="icon"
-                      :disabled="resource.isMutating.value"
-                      aria-label="编辑机构"
+                      :disabled="rowBusy || !row.org.enabled || !hierarchyLevels"
+                      :aria-label="`新增下级：${row.org.org_name}`"
+                      @click="openCreateDialog(row.org)"
+                      >新增下级</BaseButton
+                    >
+                    <BaseButton
+                      variant="ghost"
+                      :disabled="rowBusy"
+                      :aria-label="`编辑机构：${row.org.org_name}`"
                       @click="openEditDialog(row.org)"
-                      ><Pencil
-                    /></BaseButton>
+                      >编辑</BaseButton
+                    >
                     <BaseButton
                       variant="ghost"
-                      size="icon"
-                      :disabled="resource.isMutating.value"
-                      :aria-label="row.org.enabled ? '停用机构' : '启用机构'"
+                      :disabled="rowBusy"
+                      :aria-label="`${row.org.enabled ? '停用' : '启用'}机构：${row.org.org_name}`"
                       @click="toggleEnabled(row.org)"
-                      ><LoaderCircle
+                    >
+                      <LoaderCircle
                         v-if="togglingOrgCode === row.org.org_code"
-                        class="animate-spin" /><PowerOff v-else-if="row.org.enabled" /><Power
-                        v-else
-                    /></BaseButton>
-                    <BaseButton
-                      variant="ghost"
-                      size="icon"
-                      :disabled="resource.isMutating.value"
-                      aria-label="删除机构"
-                      @click="openDeleteDialog(row.org)"
-                      ><Trash2
-                    /></BaseButton>
-                  </div>
+                        class="animate-spin"
+                      />
+                      <span v-else>{{ row.org.enabled ? "停用" : "启用" }}</span>
+                    </BaseButton>
+                  </ManagementRowActions>
                 </td>
               </tr>
             </tbody>
@@ -466,7 +478,8 @@ onMounted(() => resource.load())
     </ManagementListPanel>
 
     <BaseModal
-      v-model:open="isDialogOpen"
+      :open="isDialogOpen"
+      @update:open="!$event && closeEditor()"
       :busy="resource.isMutating.value"
       size="lg"
       :title="editingOrg ? '编辑机构' : '新增机构'"
@@ -552,10 +565,7 @@ onMounted(() => resource.load())
         </p>
       </form>
       <template #footer
-        ><BaseButton
-          variant="outline"
-          :disabled="resource.isMutating.value"
-          @click="isDialogOpen = false"
+        ><BaseButton variant="outline" :disabled="resource.isMutating.value" @click="closeEditor"
           >取消</BaseButton
         ><BaseButton type="submit" form="org-form" :disabled="!canSubmit"
           ><LoaderCircle v-if="resource.isMutating.value" class="animate-spin" /><Pencil
@@ -568,14 +578,16 @@ onMounted(() => resource.load())
     </BaseModal>
 
     <ConfirmDialog
-      :open="Boolean(deletingOrg)"
-      title="删除机构"
+      :open="Boolean(disablingOrg)"
+      title="停用机构"
+      confirm-label="确认停用"
+      busy-label="停用中…"
       :busy="resource.isMutating.value"
-      @update:open="!$event && (deletingOrg = null)"
-      @confirm="confirmDelete"
-      >即将软删除机构
-      <strong class="font-medium text-foreground">「{{ deletingOrg?.org_name }}」</strong
-      >。删除后该机构会被标记为停用，历史配置数据会保留。
+      @update:open="!$event && closeDisable()"
+      @confirm="confirmDisable"
+      >即将停用机构
+      <strong class="font-medium text-foreground">「{{ disablingOrg?.org_name }}」</strong
+      >。历史配置会保留，可打开“显示已停用”重新启用。
       <p v-if="resource.mutationError.value" role="alert" class="mt-3 text-destructive">
         {{ resource.mutationError.value }}
       </p></ConfirmDialog

@@ -118,3 +118,33 @@ it("新建方案展示指标选择及限额", async () => {
   expect(html).toContain("请至少选择 1 个查询指标后保存")
   expect(html).toContain("搜索指标名称、编号或同义词")
 })
+
+it("在列表同类条目中排除自身，仅提示重复与已核实的失效关联", async () => {
+  const { createSSRApp } = await import("vue")
+  const { renderToString } = await import("vue/server-renderer")
+  const current = { id: "self", title: "范围", text: "原文", enabled: true, metric_codes: ["A"] }
+  const render = (metricsError: string) =>
+    renderToString(
+      createSSRApp(BusinessKnowledgeEditor as Component, {
+        open: true,
+        editing: true,
+        editingId: current.id,
+        modelValue: { ...current, text: "已修订", metric_codes: ["A", "B", "UNKNOWN"] },
+        entries: [
+          current,
+          { ...current, id: "other", text: "另一份正文" },
+          { ...current, id: "plan", batch_query_enabled: true },
+        ],
+        metricsError,
+        metrics: [
+          { metric_code: "A", metric_name: "指标甲", enabled: true },
+          { metric_code: "B", metric_name: "指标乙", enabled: false },
+        ],
+      }),
+    )
+  const html = await render("")
+  expect(html).toContain("发现 1 条同名")
+  expect(html).toContain("已修改正文、关联指标或顺序")
+  expect(html).toContain("当前目录未找到或已停用的指标有 B、UNKNOWN")
+  expect(await render("读取失败")).not.toContain("当前目录未找到或已停用")
+})

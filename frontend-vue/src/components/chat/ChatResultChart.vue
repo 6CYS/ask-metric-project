@@ -18,6 +18,7 @@ import {
 } from "vue"
 
 import { formatResultCellValue, resultValuePresentation } from "@/lib/resultColumns"
+import { reportChartKey } from "@/lib/reportChartLayout"
 import type { ResultView, VisualizationDecision } from "@/lib/resultVisualization"
 import {
   businessChartOption,
@@ -234,26 +235,24 @@ function escapeHtml(value: unknown) {
   )
 }
 
-// 段落位置变化不触发重绘；流式追加沿用同一图实例与用户交互。
+// 与图文布局共用来源集合标识；切换视图或更换来源时才重置交互。
+const chartIdentity = computed(() =>
+  reportChart.value
+    ? JSON.stringify([reportChartKey(reportChart.value), activeReportView.value])
+    : JSON.stringify([props.view, props.decision]),
+)
+// 来源顺序与段落位置不影响绘图，保留数据点和系列的真实顺序。
 const renderKey = computed(() =>
   JSON.stringify({
-    report: reportChart.value
-      ? Object.fromEntries(Object.entries(reportChart.value).filter(([key]) => key !== "placement"))
-      : undefined,
-    decision: props.decision,
-    view: activeReportView.value ?? props.view,
+    identity: chartIdentity.value,
+    report: reportChart.value && {
+      ...reportChart.value,
+      placement: undefined,
+      source_refs: undefined,
+    },
     width: chartWidth.value,
     height: chartHeight.value,
   }),
-)
-const chartIdentity = computed(() =>
-  reportChart.value
-    ? JSON.stringify([
-        reportChart.value.type,
-        reportChart.value.source_refs,
-        activeReportView.value,
-      ])
-    : JSON.stringify([props.view, props.decision]),
 )
 
 function retainedInteraction() {

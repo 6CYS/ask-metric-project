@@ -76,13 +76,31 @@ watch(
   },
   { immediate: true },
 )
+function queryDates(time: QuerySqlDetail["conditions"]["time"]) {
+  const details: string[] = []
+  if (typeof time.current_date === "string") details.push("本期 " + time.current_date)
+  if (typeof time.base_date === "string") details.push("基期 " + time.base_date)
+  if (Array.isArray(time.target_dates)) details.push(...time.target_dates.filter(day => typeof day === "string"))
+  if (Array.isArray(time.time_windows)) {
+    const windows: unknown[] = time.time_windows
+    for (const window of windows) {
+      if (window && typeof window === "object" && "start" in window && "end" in window &&
+          typeof window.start === "string" && typeof window.end === "string")
+        details.push(window.start + " 至 " + window.end)
+    }
+  }
+  if (typeof time.time_mode === "string") details.push("取数方式 " + time.time_mode)
+  return details
+}
 const context = computed(() => {
   const available = queries.value.flatMap((query) => (query.detail ? [query.detail] : []))
   const dates = available.flatMap((query) => {
     const time = query.conditions.time
     const start = typeof time.start === "string" ? time.start : null
     const end = typeof time.end === "string" ? time.end : null
-    if (start && end) return [start === end ? start : `${start} 至 ${end}`]
+    const details = queryDates(time)
+    if (start && end) return [start === end ? start : `${start} 至 ${end}`, ...details]
+    if (details.length) return details
     if (typeof time.date === "string") return [time.date]
     return [start, end].filter((value): value is string => Boolean(value))
   })
@@ -131,6 +149,12 @@ function pretty(value: unknown) {
         ><TabsTrigger class="am-detail-tab" value="request">请求信息</TabsTrigger></TabsList
       >
       <TabsContent value="process" class="outline-none">
+        <div v-if="round.trace && !round.access_restricted" class="space-y-1 break-words text-xs leading-5">
+          <p>实际目标 · {{ round.trace.goal || "未记录" }}</p>
+          <p>服务端首段 · {{ logDuration(round.trace.first_visible_ms) }}</p>
+          <p v-for="plan in round.trace.plans" :key="plan">执行方案 · {{ plan }}</p>
+          <p>回答来源 · {{ round.trace.delivery || "未记录" }}</p>
+        </div>
         <ol class="am-steps">
           <li
             v-for="step in round.steps"
@@ -146,7 +170,7 @@ function pretty(value: unknown) {
               <span>{{ step.name }}</span
               ><span class="am-muted am-num">{{ logDuration(step.duration_ms) }}</span>
             </div>
-            <p class="am-step-note">{{ step.note }}</p>
+            <p class="am-step-note">{{ step.note }}<template v-if="step.usage"> · 输入 {{ step.usage.input_tokens ?? '未知' }} / 输出 {{ step.usage.output_tokens ?? '未知' }} Token</template></p>
           </li>
         </ol>
         <p v-if="!round.query_started" class="am-not-started">本轮没有查询执行记录。</p>
@@ -168,6 +192,7 @@ function pretty(value: unknown) {
             <p class="am-muted">任务 {{ query.taskId }}</p>
             <p v-if="query.error" role="alert" class="am-inline-error">{{ query.error }}</p>
             <template v-else-if="query.detail">
+              <p v-if="queryDates(query.detail.conditions.time).length" class="am-step-note">{{ queryDates(query.detail.conditions.time).join(" · ") }}</p>
               <pre v-if="query.detail.sql_text">{{
                 formattedSql[query.taskId] || query.detail.sql_text
               }}</pre>

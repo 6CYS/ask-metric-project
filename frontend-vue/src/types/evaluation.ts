@@ -34,6 +34,15 @@ export interface ExecutionIdentity {
   operation_id: string | null
 }
 export interface ExecutionResult extends ExecutionIdentity {
+  usage?: {
+    model_calls: number
+    tool_calls: number
+    input_tokens: number | null
+    output_tokens: number | null
+    total_tokens: number | null
+    usage_unknown_calls: number
+    knowledge_revision?: string
+  }
   status: "completed" | "failed" | "cancelled"
   run_status: string | null
   answer_status: string | null
@@ -72,6 +81,11 @@ export interface EvaluationRun {
   data_label: string
   model: string
   config_hash: string
+  configuration_versions?: {
+    agentRuntimeVersion: string
+    businessSkillVersion: string
+    inquiryPromptVersion?: string
+  }
   actor: { id: string; name: string; org_code: string; role_code: string }
   created_at: string
   finished_at: string | null

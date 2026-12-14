@@ -12,13 +12,15 @@ import ConfirmDialog from "@/components/ui/ConfirmDialog.vue"
 import { useKnowledgeEditorState } from "@/composables/useKnowledgeEditorState"
 import BaseSwitch from "@/components/ui/BaseSwitch.vue"
 import type { BusinessKnowledgeForm } from "@/lib/businessKnowledge"
-import type { MetricItem } from "@/types/api"
+import type { BusinessKnowledgeItem, MetricItem } from "@/types/api"
 
 const props = withDefaults(
   defineProps<{
     open: boolean
     modelValue: BusinessKnowledgeForm
     metrics: MetricItem[]
+    entries?: BusinessKnowledgeItem[]
+    editingId?: string | null
     editing?: boolean
     busy?: boolean
     conflict?: boolean
@@ -59,6 +61,42 @@ const hasCurrentMetric = computed(() =>
   ),
 )
 const metricByCode = computed(() => new Map(props.metrics.map((item) => [item.metric_code, item])))
+const relatedEntries = computed(() => {
+  const form = props.modelValue
+  if (!props.open || !form.title.trim()) return []
+  return (props.entries ?? []).filter((row) =>
+    row.id !== props.editingId &&
+    Boolean(row.batch_query_enabled) === isPlan.value &&
+    (row.title.trim() === form.title.trim() || row.text.trim() === form.text.trim()),
+  )
+})
+const conflictingPlans = computed(() => {
+  const form = props.modelValue
+  if (!props.open || !isPlan.value || !form.metric_codes.length) return []
+  const selected = new Set(form.metric_codes)
+  return (props.entries ?? []).filter(row =>
+    row.id !== props.editingId && row.batch_query_enabled &&
+    row.metric_codes?.length === selected.size && row.metric_codes.every(code => selected.has(code)) &&
+    JSON.stringify(row.query_policy ?? null) !== JSON.stringify(form.query_policy ?? null),
+  )
+})
+const unavailable = computed(() => {
+  if (props.metricsLoading || props.metricsError || !props.metrics.length) return []
+  return props.modelValue.metric_codes.filter((code) => !metricByCode.value.get(code)?.enabled)
+})
+const previous = computed(() => props.entries?.find((item) => item.id === props.editingId))
+const changed = computed(() => {
+  const item = previous.value
+  const form = props.modelValue
+  if (!item) return []
+  return [
+    item.title !== form.title && "标题",
+    item.text !== form.text && "正文",
+    item.enabled !== form.enabled && "启停状态",
+    JSON.stringify(item.metric_codes ?? []) !== JSON.stringify(form.metric_codes) && "关联指标或顺序",
+    JSON.stringify(item.query_policy ?? null) !== JSON.stringify(form.query_policy ?? null) && "取数与比较规则",
+  ].filter(Boolean)
+})
 const linkedNames = computed(() =>
   props.modelValue.metric_codes
     .slice(0, 3)
@@ -248,6 +286,26 @@ function updateField<K extends keyof BusinessKnowledgeForm>(
         @load-metrics="emit('loadMetrics')"
         @update:model-value="updateField('query_policy', $event)"
       />
+      <p v-if="relatedEntries.length" role="status" class="break-words text-sm">
+        发现 {{ relatedEntries.length }} 条同名或正文相同的内容，请核对适用范围和口径。
+        {{ relatedEntries.slice(0, 3).map((row) => row.title).join("、") }}
+      </p>
+      <p v-if="conflictingPlans.length" role="status" class="break-words text-sm">
+        以下方案的指标相同，取数或比较规则不同，请核对适用条件。{{ conflictingPlans.map(row => row.title).join("、") }}
+      </p>
+      <p v-if="unavailable.length" role="status" class="break-all text-sm">
+        当前目录未找到或已停用的指标有 {{ unavailable.join("、") }}，请核对关联。
+      </p>
+      <p v-if="changed.length" role="status" class="text-sm text-muted-foreground">
+        与列表中当前版本相比，已修改{{ changed.join("、") }}。
+      </p>
+      <details v-if="previous && changed.length" class="rounded-md border p-3 text-xs leading-5">
+        <summary>核对修改前的内容</summary>
+        <p>{{ previous.title }} · {{ previous.enabled ? "启用" : "停用" }}</p>
+        <p class="whitespace-pre-wrap break-words">{{ previous.text }}</p>
+        <p class="break-all">{{ previous.metric_codes?.join("、") }}</p>
+        <pre v-if="previous.query_policy" class="whitespace-pre-wrap break-words">{{ JSON.stringify(previous.query_policy, null, 2) }}</pre>
+      </details>
       <BaseAlert v-if="error" :id="errorId" title="保存未完成" variant="destructive">
         {{ error }}
         <BaseButton

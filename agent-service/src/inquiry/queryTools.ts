@@ -32,11 +32,11 @@ import { formalDifferencePeriod, getPriorComparisonConclusions, type ComparisonC
 import { attributionMetricCodes, selectAttributionConclusions, type AttributionMetricScope } from "./attributionQuery.js";
 import { MAX_QUERY_METRICS, PLAN_METRIC_LIMIT } from "./limits.js";
 import { isCalendarDate } from "../tools/shared.js";
-import { hasInputEvidence } from "../business-context/inputEvidence.js";
+import { hasInputEvidence, normalizeInputEvidence } from "../business-context/inputEvidence.js";
 import { currentTurnMessages } from "../tools/turnContract.js";
 import {queryResultStatus} from "../queryResultStatus.js";
 import type { InquiryAcceptedTarget } from "./admission.js";
-import { availabilityScopeKey, reusableAvailability } from "./availabilityReuse.js";
+import { availabilityGuidance, availabilityScopeKey, reusableAvailability } from "./availabilityReuse.js";
 import {
   inquiryAttributionSource,
   inquiryTargetChangeSchema,
@@ -132,9 +132,17 @@ const queryParameters = Type.Object(
       ],
       {
         description:
-          "observe直接读取正式指标（含正式差额、增幅）；compare从同一指标的不同期间值计算变化，不能把变化额当作原指标的上期值；trend查询多个统计期的变化，structure按正式指标关系计算结构；ranking对所选指标在机构间排序，无需另找排名指标。同日金额榜单提供有数机构均值（含本机构）和本机构减均值的差额；filter按同一统计日逐机构核验阈值。",
+          "observe直接读取正式指标（含正式差额、增幅）；compare从同一指标的不同期间值计算变化，不能把变化额当作原指标的上期值；trend查询多个统计期的变化，structure按正式指标关系计算结构；ranking按所选指标排序，增速排名选对应期间的正式增幅（growth_rates），变动额排名选正式增量。comparisons不改变排序指标。在指定日有数者中排名用exact，latest_common要求全员均有值。榜单可回读严格高低和相等家数，同日金额榜单另提供均值及本机构减均值差额；filter按同一统计日逐机构核验阈值。",
       },
     ),
+    trend_window: Type.Optional(Type.Union(
+      [
+        Type.Literal("year_to_date", {description: "从最新有效日所在年1月起，月数由服务端确定。"}),
+        Type.Integer({minimum: 1, maximum: 36,
+          description: "仅明确回看固定时长时折算为月数，含截至月，可跨年。"}),
+      ],
+      {description: "仅限trend、time:null、selection:latest。年初至最新一期用year_to_date，不能用整年总月数。服务端逐月取最后有效日。指定日历区间或严格月末改用time。"},
+    )),
     criteria: Type.Optional(Type.Array(Type.Object({
       metric_ref: Type.String({minLength: 1}),
       operator: Type.Union([Type.Literal("gt"), Type.Literal("gte"), Type.Literal("lt"), Type.Literal("lte")]),
@@ -331,10 +339,20 @@ function comparisonReferences(items: readonly ComparisonConclusion[]) {
     ({ ref, metric_name, org_name, date, period, direction }));
 }
 
+/** 单个时点能确定换算，不代表模型有权改写原文中多个时点的关系。 */
+function changedDateList(question: string, expression: string): boolean {
+  // 沿用 parse_discrete_dates 的并列分隔符。只核对能逐项定位的原文，不限制等价的日历换算。
+  const normalizeList = (value: string) => normalizeInputEvidence(value).replace(/[、,和及与]/gu, "、");
+  const source = normalizeList(question);
+  const list = normalizeList(expression);
+  const parts = list.split("、");
+  return parts.length > 1 && parts.every(part => part && source.includes(part)) && !source.includes(list);
+}
+
 function dateResolutionMessage(resolution: FieldResolution): string {
   switch (resolution.metadata?.reason) {
     case "unsupported_expression":
-      return "本次日期表达未能解析。只摘录原问题中的时间条件，保留全部日期、范围及先后关系；比较方式、机构和筛选门槛分别放入业务参数。原文要求最近一期时，只摘录表示最近的时间表达。各自最新用latest，要求各项同日有值用latest_common；有界期间须保留上下界，必要时附日历换算，不能改查全局最新。时点互相矛盾时请用户确认。";
+      return "本次日期表达未能解析。只摘录原问题中的时间条件，保留全部日期、范围及先后关系；比较方式、机构和筛选门槛分别放入业务参数。原文要求最近一期时，只摘录表示最近的时间表达。各自最新用latest，要求各项同日有值用latest_common；有界期间须保留上下界，必要时附日历换算，不能改查全局最新。时点互相矛盾或超出周期时停止尝试换算，用clarification、missing=[\"period\"]和period_choices或period_limit请用户确认，不传answer。";
     case "invalid_calendar":
       return "日期的日历值不合法，请核对并修正原日期；日期换算不能替代非法日历，不能改查latest。";
     case "incomplete_range":
@@ -673,6 +691,7 @@ function queryIdentity(
         fingerprint: orgs.scope_fingerprint ?? null,
         date,
         method: input.method,
+        trend_window: input.trend_window,
         comparisons: [...(input.comparisons ?? [])].sort(),
         ...(input.method === "filter" ? { criteria: input.criteria } : {}),
         ...(input.rank_by ? {rank_by: input.rank_by, rank_limit: input.top_n, rank_position: input.position ?? "top"} : {}),
@@ -1158,12 +1177,12 @@ function reused(source: EvidenceReference, primary = false, requestedMetricCodes
 async function executeWithInquiryTarget(
   input: Pick<
     QueryInput,
-    "target_change" | "independent" | "date" | "date_calendar" | "scope" | "org_names"
+    "target_change" | "independent" | "date" | "date_calendar" | "scope" | "org_names" | "trend_window"
   > & { method?: QueryInput["method"] },
   request: AskMetricRequestContext,
   signal: AbortSignal | undefined,
   execute: (
-    conditions?: Pick<InquiryTargetSnapshot, "organizations" | "time" | "parentRef" | "topic"> & {
+    conditions?: Pick<InquiryTargetSnapshot, "organizations" | "time" | "parentRef" | "topic" | "trend_window"> & {
       targetOrganizations: ResolvedOrganizations;
     },
     timeAlternative?: TimeAlternative,
@@ -1215,17 +1234,19 @@ async function executeWithInquiryTarget(
     if (!date)
       throw new InquiryTargetError(
         "ANALYSIS_DATE_UNRESOLVED",
-        dateResolutionMessage(resolution),
+        input.method === "trend" && resolution.metadata?.reason === "unsupported_expression"
+          ? "若以最近有效日为截止，使用time:null、selection:latest，并在metric_query顶层用trend_window：从当年1月起填year_to_date，固定回看时长才填月数。若指定日历区间则保留原表达，在time.calendar内换算。"
+          : dateResolutionMessage(resolution),
         undefined,
         { ...resolution, expression: value },
       );
     targetDateResolution = {...resolution, expression: value};
-    // 多个离散日若依赖模型换算，先核对它引用的期间原文，避免改写两个时点的关系。
-    if (verifyNewTargetExpression && resolution.metadata?.resolution_source === "model" &&
-        (date.dates?.length ?? 0) > 1 && !hasInputEvidence(request.originalMessage, value)) {
+    if (verifyNewTargetExpression && (date.dates?.length ?? 0) > 1 &&
+        !hasInputEvidence(request.originalMessage, value) &&
+        (resolution.metadata?.resolution_source === "model" || changedDateList(request.originalMessage, value))) {
       throw new InquiryTargetError(
         "ANALYSIS_DATE_UNRESOLVED",
-        "多时点换算的期间表述与用户原文不一致。请保留连接这些时点的原话；仅在用户明确并列查询时提交多个日期，若同一时点有不同解释，先请用户确认期间。",
+        "多时点换算的期间表述与用户原文不一致。请保留连接这些时点的原话；仅在用户明确并列查询时提交多个日期，若同一时点有不同解释，调用clarification，missing填period，period_choices分别给出两段时间原文，不要改写为并列查询。",
         undefined,
         { status: "needs_confirmation", expression: value, metadata: { reason: "period_expression_not_grounded" } },
       );
@@ -1281,6 +1302,14 @@ async function executeWithInquiryTarget(
           ? { record_selection: target.time.date_selection }
           : {}),
       })!;
+    // 只在沿用最新策略时保留相对窗口；明确日历、独立补查和非趋势取值不套用窗口。
+    if (!request.timeOverride && target.time.date_selection === "latest_snapshot") {
+      const inherited = change.mode !== "new" && !change.date && (change.time === null || change.time === undefined)
+        ? base?.trend_window : undefined;
+      const window = input.method === "trend" ? input.trend_window ?? inherited
+        : current?.trend_window ?? (input.method === undefined ? inherited : undefined);
+      if (window !== undefined) target.trend_window = window;
+    }
     if (current) {
       const identity = (value: InquiryTargetSnapshot) =>
         JSON.stringify({
@@ -1294,7 +1323,9 @@ async function executeWithInquiryTarget(
           "INQUIRY_TARGET_CHANGED",
           "本轮主目标已声明；局部取数用scope/org_names/date，目标之外的参考机构用independent，不通过查询顺序改写主目标。",
         );
-      target = { ...target, ...(current.parentRef ? { parentRef: current.parentRef } : {}) };
+      // 同一轮内的补查沿用首次声明的跨轮来源，不将本轮目标记录成自己的父目标。
+      if (current.parentRef) target.parentRef = current.parentRef;
+      else delete target.parentRef;
     }
   } catch (cause) {
     if (cause instanceof InquiryTargetError) {
@@ -1319,9 +1350,20 @@ async function executeWithInquiryTarget(
   let result: AgentToolResult<unknown>;
   try {
     // 主目标用于连续追问；本次取数可以聚焦其中的机构或另一个期间，不反写主目标。
-    const defaultRankingCohort = input.method === "ranking" && input.scope === undefined &&
-      input.org_names === undefined && target.organizations.codes.length === 1 &&
+    const singleRankingTarget = input.method === "ranking" && target.organizations.codes.length === 1 &&
       !target.organizations.scope && !target.organizations.unresolved_names?.length;
+    const defaultRankingCohort = singleRankingTarget && input.scope === undefined && input.org_names === undefined;
+    // 显式选择授权集合时，重复给出的单家机构只能是已确认的关注对象。
+    // 别名也须重新解析；不同对象、部分识别和名单子集不能静默扩大为全体。
+    if (singleRankingTarget && input.scope === "all_banks" && input.org_names?.length === 1) {
+      const focus = await queryOrganizations({scope: "named", org_names: input.org_names}, request, signal);
+      if ("isError" in focus) return focus;
+      if (focus.unresolved_names?.length || focus.codes.length !== 1 ||
+          focus.codes[0] !== target.organizations.codes[0])
+        return error("INQUIRY_TARGET_SCOPE_CHANGED", "排名关注机构与主目标不一致，请核对机构或明确变更目标。");
+      input = {...input};
+      delete input.org_names;
+    }
     const sameCohort = input.scope === "all_banks" && !input.org_names?.length
       && target.organizations.scope?.kind === "authorized_cohort";
     const organizations =
@@ -1336,10 +1378,14 @@ async function executeWithInquiryTarget(
     if ("isError" in organizations) {
       result = organizations;
     } else {
-      // 排名的比较集合与所问机构职责不同；集合仍由后端授权解析，且须包含所问对象。
+      // 授权集合须包含关注机构。权限过滤后只剩一家时，由后端交付原值和样本不足说明。
       const rankingCohort = input.method === "ranking" && (input.scope === "all_banks" || defaultRankingCohort) &&
         organizations.scope?.kind === "authorized_cohort" &&
         target.organizations.codes.every(code => organizations.codes.includes(code));
+      if (singleRankingTarget && !rankingCohort && organizations.codes.length === 1 &&
+          organizations.codes[0] === target.organizations.codes[0])
+        throw new InquiryTargetError("ANALYSIS_SCOPE_INVALID",
+          "本次只指定了关注机构，无法据此确定同业名次。按有权农商行排名时请省略顶层scope和org_names；指定比较名单时须在目标中保留各参与机构。");
       if (!rankingCohort && organizations.codes.some((code) => !target.organizations.codes.includes(code)))
         throw new InquiryTargetError(
           "INQUIRY_TARGET_SCOPE_CHANGED",
@@ -1358,6 +1404,8 @@ async function executeWithInquiryTarget(
         ? target.time : queryTime;
       result = await execute(
         { organizations, time, topic: target.topic, ...(target.parentRef ? {parentRef: target.parentRef} : {}),
+          ...(input.method === "trend" && time.date_selection === "latest_snapshot" && target.trend_window !== undefined
+            ? {trend_window: target.trend_window} : {}),
           targetOrganizations: target.organizations },
         request.timeOverride ? undefined : timeAlternative,
       );
@@ -1731,6 +1779,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
         request,
         context.abortSignal,
         async (queryConditions, selectedTimeAlternative) => {
+          if (queryConditions?.trend_window !== undefined) input = {...input, trend_window: queryConditions.trend_window};
           const receipts = await laneEvidence(request, messages);
           if (first) {
             if (queryConditions?.organizations.codes.length !== 1 || queryConditions.organizations.codes[0] !== first.org_code ||
@@ -2086,6 +2135,11 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           }
           if (!date)
             return error("ANALYSIS_DATE_AMBIGUOUS", "当前统计期间未确定，不能改为默认最新日期。");
+          if (input.trend_window !== undefined && (input.method !== "trend" ||
+              date.date_selection !== "latest_snapshot" || request.timeOverride || target))
+            return error("ANALYSIS_DATE_UNRESOLVED",
+              "相对月份窗口只适用于按最近有效日查询趋势，指定日历期间或已有固定目标时请保留原期间并省略trend_window。",
+              undefined, ["trend_window", "method"]);
           if (input.method === "compare" && input.comparisons?.length === 1 && !input.comparison_basis && !input.independent) {
             const declaration = input.target_change?.attribution_request;
             const attribution = declaration === undefined ? currentInquiryAttributionRequest(messages, request.operationId)
@@ -2249,6 +2303,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                   execution_mode: "inquiry",
                   conversation_id: await conversationId(request, context.abortSignal),
                   ...date,
+                  ...(input.trend_window !== undefined ? {trend_window: input.trend_window} : {}),
                   ...(orgs.scope
                     ? {
                         organization_scope: orgs.scope,
@@ -2580,6 +2635,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           const view = {
             status: result.status,
             ...targetGap,
+            ...availabilityGuidance(result, spec),
             metric_names: result.metric_names,
             org_count: result.org_count,
             request: { start: start ?? null, end: end ?? null, match: spec.match },
@@ -2594,7 +2650,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
             page_size: result.page_size,
             notice: result.notice,
             ...(reused ? {reused: true, no_new_evidence: true,
-              reuse_notice: "本次日期范围已包含在本轮完整覆盖证据中，按本次范围和页码筛选已有日期，没有新增记录；有日期记录仍不代表指标数值有效。"} : {}),
+              reuse_notice: "已从完整日期回执筛选，不能用记录日期证明数值有效。"} : {}),
           };
           return {
             content: [{ type: "text", text: JSON.stringify(view) }],

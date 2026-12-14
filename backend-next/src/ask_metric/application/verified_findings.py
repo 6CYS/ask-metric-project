@@ -202,7 +202,7 @@ def analysis_comparison(atom, metric):
 
 def comparison_label(metric):
     """从正式指标名移除已定义的比较后缀，使判断与单项比较采用同一名称。"""
-    return re.sub(r"(?:较上月|较同期|较年初)(?:增幅)?$", "", metric.get("name", ""))
+    return re.sub(r"(?:较上月|较同期|较年初)(?:增幅|增量)?$", "", metric.get("name", ""))
 
 
 def attach_analysis_findings(evidence):

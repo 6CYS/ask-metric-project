@@ -182,7 +182,7 @@ watch(activeConversationId, () => {
 const sendingConversationIds = ref(new Set<string>())
 const stoppingConversationIds = ref(new Set<string>())
 const abortControllers = new Map<string, AbortController>()
-const pendingPrompts = new Map<string, {requestId: string; cancelUnconfirmed?: boolean}>()
+const pendingPrompts = new Map<string, {requestId: string; reconcileOnStop?: boolean}>()
 const pendingSessionCreations = new Map<string, Promise<string>>()
 const isHistoryLoading = ref(true)
 const isConversationLoading = ref(false)
@@ -224,6 +224,7 @@ useConversationSync(
   () => conversations.value.some(item => needsStatusCheck(item)),
   refreshRunningSessions,
 )
+const historyUnavailable = computed(() => isConversationLoading.value || activeConversation.value?.loaded === false)
 const activeConversationIsStopping = computed(() => Boolean(activeConversation.value && stoppingConversationIds.value.has(activeConversation.value.id)))
 /** 只有会话中最新、已完成的答案消息可以切换口径。 */
 function isActiveTimeVariant(chatMessage: DisplayMessage): boolean {
@@ -785,6 +786,11 @@ function needsStatusCheck(item: DisplayConversation, includeIdle = false) {
     && (includeIdle || isExecutionBusy(item)))
 }
 
+function verifySessionDetail(detail: AgentSessionDetail, serverId: string) {
+  if (detail.session_id !== serverId || typeof detail.running !== "boolean" || !Array.isArray(detail.messages))
+    throw new Error("会话详情不完整，请重新打开会话。")
+}
+
 async function refreshRunningSessions(signal: AbortSignal, includeIdle = false) {
   const targets = conversations.value.filter(item => needsStatusCheck(item, includeIdle))
   if (!targets.length) return
@@ -825,8 +831,7 @@ async function refreshRunningSessions(signal: AbortSignal, includeIdle = false) 
     try {
       const detail = await getAgentSession(item.serverId, { resume: false, signal })
       if (signal.aborted || !valid(item)) return
-      if (detail.session_id !== item.serverId || typeof detail.running !== "boolean" || !Array.isArray(detail.messages))
-        throw new Error("会话详情不完整")
+      verifySessionDetail(detail, item.serverId)
       applyAgentSnapshot(item.id, detail)
       if (detail.running && item.id === activeConversationId.value) observeConversation(item.id)
     } catch (error) {
@@ -869,6 +874,7 @@ async function selectConversation(conversationId: string) {
   try {
     const detail = await getAgentSession(conversation.serverId)
     if (!selectionIsCurrent() || sendingConversationIds.value.has(conversationId)) return
+    verifySessionDetail(detail, conversation.serverId)
     const loaded: DisplayConversation = {
       ...conversation,
       loaded: true,
@@ -1034,7 +1040,7 @@ function handleSubmit(text: string, entities: ComposerEntity[] = []) {
   const label = composeQuestion(text, entities)
   if (!activeConversation.value) handleNewConversation()
   const conversation = activeConversation.value
-  if (!conversation || !label || isConversationLoading.value || activeConversationIsSending.value || isExecutionBusy(conversation)) return
+  if (!conversation || !label || historyUnavailable.value || activeConversationIsSending.value || isExecutionBusy(conversation)) return
   if (conversation.legacy) return
   const activeCard = activeClarificationMessage.value
   const selectedAnswer = activeCard?.clarification && activeCard.clarificationTarget
@@ -1088,9 +1094,9 @@ async function runQuestion(conversationId: string, question: string, kind: strin
     await streamPrompt(conversationId, serverId, input, assistantId, controller)
   } catch (error) {
     if (abortControllers.get(conversationId) !== controller) return
-    const cancelUnconfirmed = pendingPrompts.get(conversationId)?.cancelUnconfirmed
+    const reconcileOnStop = pendingPrompts.get(conversationId)?.reconcileOnStop
     // 404 不自动新建会话并重发：输入保留在消息里，由用户决定下一步
-    if (cancelUnconfirmed) markExecutionUnconfirmed(conversationId)
+    if (reconcileOnStop) markExecutionUnconfirmed(conversationId)
     else if (error instanceof AgentApiError && error.message.includes("QUESTION_SUPERSEDED")) {
       await selectConversation(conversationId)
     } else if (error instanceof AgentApiError && (error.status === 0 || error.status === 409)) {
@@ -1502,14 +1508,14 @@ async function stopActiveConversation() {
       const result = pending
         ? await cancelAgentRequest(conversation.serverId, pending.requestId)
         : await cancelAgentOperation(conversation.serverId, operationId!)
-      if (abortControllers.get(conversation.id) !== controller) return
       if (result === "queued") return
     } catch {
-      if (abortControllers.get(conversation.id) !== controller) return
-      // 停止观察不代表后台已取消；保留未确认状态，不能交付“已停止”的成功说明。
-      if (pending && pendingPrompts.get(conversation.id) === pending) pending.cancelUnconfirmed = true
-      markExecutionUnconfirmed(conversation.id)
+      // 取消失败和无正文回执都需要核实服务端最终状态。
     }
+    if (abortControllers.get(conversation.id) !== controller || !stoppingConversationIds.value.has(conversation.id)) return
+    // 204 也可能与正常完成交错。停止观察后由既有轮询回填终态，不能直接写成已取消。
+    if (pending && pendingPrompts.get(conversation.id) === pending) pending.reconcileOnStop = true
+    markExecutionUnconfirmed(conversation.id)
     stoppingConversationIds.value.delete(conversation.id)
   }
   controller?.abort()
@@ -1675,7 +1681,7 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
         <p v-else-if="activeConversation?.checking" class="mb-3 text-sm text-muted-foreground">连接暂时中断，正在确认任务状态。</p>
         <p v-else-if="activeConversation?.running && !activeConversationIsSending" class="mb-3 text-sm text-muted-foreground">该会话仍在运行，正在同步进度。</p>
         <p v-if="activeConversationIsStopping" role="status" class="mb-3 text-sm text-muted-foreground">正在停止，请稍候。</p>
-        <CatalogQuestionComposer ref="questionComposer" :key="auth.user.value?.id" v-model="message" :context-key="`${activeConversationId}:${activeClarificationMessage?.clarification?.id ?? activeConversation?.messages.length ?? 0}`" :clarification="activeClarificationMessage?.clarification" :auto-open-clarification-id="autoOpenClarificationId" :is-submitting="activeConversationIsSending" :disabled="isDeletingConversation || !queryReady || Boolean(activeConversation?.legacy) || isConversationLoading || (activeExecutionBusy && !activeConversationIsSending)" :placeholder="composerPlaceholder" @submit="handleSubmit" @stop="stopActiveConversation" />
+        <CatalogQuestionComposer ref="questionComposer" :key="auth.user.value?.id" v-model="message" :context-key="`${activeConversationId}:${activeClarificationMessage?.clarification?.id ?? activeConversation?.messages.length ?? 0}`" :clarification="activeClarificationMessage?.clarification" :auto-open-clarification-id="autoOpenClarificationId" :is-submitting="activeConversationIsSending" :disabled="isDeletingConversation || !queryReady || Boolean(activeConversation?.legacy) || historyUnavailable || (activeExecutionBusy && !activeConversationIsSending)" :placeholder="composerPlaceholder" @submit="handleSubmit" @stop="stopActiveConversation" />
       </div>
     </div>
   </section>

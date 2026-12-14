@@ -91,3 +91,15 @@ def test_relative_start_year_is_bound_to_business_date_even_with_an_explicit_cut
     result = resolve_date_field(qualifier + "初至2027-03-01", TODAY)
     assert result["value"] == {"start": "2026-01-01", "end": "2027-03-01"}
     assert resolve_date_field(qualifier + "初至2025-08-27", TODAY)["status"] != "resolved"
+
+
+@pytest.mark.parametrize("text,today,expected", [
+    ("上个月月末", date(2024, 3, 2), date(2024, 2, 29)),
+    ("上上个月月底", date(2026, 2, 28), date(2025, 12, 31)),
+    ("上上月末", date(2026, 1, 1), date(2025, 11, 30)),
+    ("上个月底", date(2026, 1, 1), date(2025, 12, 31)),
+])
+def test_relative_month_end_is_deterministic(text, today, expected):
+    value = resolve_date_field(text, today)
+    assert value["metadata"]["resolution_source"] == "deterministic"
+    assert value["value"] == {"start": expected.isoformat(), "end": expected.isoformat()}

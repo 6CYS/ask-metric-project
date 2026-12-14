@@ -102,6 +102,21 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+function recordedUsage(value: unknown) {
+  const fields = object(value);
+  if (!fields) return;
+  const count = (key: string) => {
+    const amount = fields[key];
+    return typeof amount === "number" && Number.isSafeInteger(amount) && amount >= 0 ? amount : null;
+  };
+  const model_calls = count("model_calls"), tool_calls = count("tool_calls"), usage_unknown_calls = count("usage_unknown_calls");
+  if (model_calls === null || tool_calls === null || usage_unknown_calls === null) return;
+  return {model_calls, tool_calls, usage_unknown_calls,
+    input_tokens: count("input_tokens"), output_tokens: count("output_tokens"),
+    total_tokens: usage_unknown_calls ? null : count("total_tokens"),
+    ...(typeof fields.knowledge_revision === "string" ? {knowledge_revision: fields.knowledge_revision} : {})};
+}
+
 async function consumeEvents(
   response: Response,
   signal: AbortSignal,
@@ -374,6 +389,7 @@ export function createSessionEvaluationClient(
         !!operationId &&
         !authorizationFailed &&
         !permissionDenied;
+      const usage = recordedUsage(terminal.usage);
       const timing: Record<string, number | number[] | null> = {
         observed_ms: Math.round(performance.now() - startedAt),
       };
@@ -400,6 +416,7 @@ export function createSessionEvaluationClient(
         error_message:
           text(terminal.error_message) ?? (succeeded ? null : "本题未交付完整回答，请查看执行记录"),
         timings_ms: timing,
+        ...(usage ? {usage} : {}),
       };
     },
   };

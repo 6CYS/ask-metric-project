@@ -8,6 +8,9 @@ import { inquiryCatalogView } from "./view.js";
 import { readInquiryTargetSnapshot } from "./target.js";
 import { inquiryPermissionDenied } from "./authorization.js";
 import { authenticationFailure } from "../runtime/authentication.js";
+import { clarificationFields, type ClarificationField } from "./clarification.js";
+import { CONVERSATION_REPLY } from "../tools/turnContract.js";
+import { normalizeInputEvidence, organizationInputMembers } from "../business-context/inputEvidence.js";
 import type { OrgCatalog } from "../business-context/orgCatalog.js";
 
 type Row = Record<string, unknown>;
@@ -61,6 +64,7 @@ export function earlierInquiryQuestions(
   const prior = users.length - 1;
   if (prior <= MAX_HISTORY_TURNS) return undefined;
   const count = prior - visiblePriorTurns;
+  if (count <= 0) return undefined;
   const questions = users.slice(0, count).flatMap((user, index) =>
     index === 0 || index >= count - MAX_EARLIER_QUESTIONS + 1
       ? [{ turn: index + 1, ...userQuestionPreview(user) }]
@@ -70,7 +74,10 @@ export function earlierInquiryQuestions(
   if (catalog?.items.length) {
     const authorized = new Map(catalog.items.map((item) => [item.code, item.name]));
     const grouped = turns(messages);
-    for (const { turn } of questions) {
+    // 按同一条分支的真实轮次排列原问与后续声明。窗口中的第一条可能已经是改口。
+    const indexed = questions.map(({ turn }) => turn);
+    for (let turn = count + 1; turn <= prior; turn++) indexed.push(turn);
+    for (const turn of indexed) {
       const records = grouped[turn - 1] ?? [];
       const user = users[turn - 1];
       if (!user) continue;
@@ -89,6 +96,7 @@ export function earlierInquiryQuestions(
             !item.isError &&
             record(item.details) &&
             item.details.inquiry_target_snapshot &&
+            item.details.inquiry_scope_role !== "reference" &&
             ["metric_query", "topic_query"].includes(item.toolName),
         );
       const snapshot = readInquiryTargetSnapshot(
@@ -97,7 +105,7 @@ export function earlierInquiryQuestions(
       if (!snapshot || snapshot.sourceQuestion !== userQuestionText(user)) continue;
       const { codes, scope, unresolved_names } = snapshot.organizations;
       if (
-        scope?.kind === "authorized_cohort" ||
+        scope ||
         unresolved_names?.length ||
         !codes.length ||
         codes.length > MAX_ORGANIZATIONS_PER_QUESTION
@@ -113,6 +121,66 @@ export function earlierInquiryQuestions(
     questions,
     ...(scopes.length ? { scopes } : {}),
   };
+}
+
+/** 名单用于恢复目标条件。最近来源即使日期、指标相同，也可能已经换过机构。 */
+export function organizationHistory(index: ReturnType<typeof earlierInquiryQuestions>) {
+  if (!index?.scopes?.length) return "";
+  const initial = index.scopes.find(({ turn }) => turn === 1);
+  const later = index.scopes.filter(({ turn }) => turn > 1);
+  const latest = later.at(-1);
+  const added = latest?.names.filter(name => !initial?.names.includes(name)) ?? [];
+  const removed = initial?.names.filter(name => !latest?.names.includes(name)) ?? [];
+  // 只有授权名单确实变过，才把恢复动作与最近一次查询区分开。由模型判断用户所指轮次。
+  const difference = initial && latest && (added.length || removed.length)
+    ? "\n从首轮到第" + latest.turn + "轮的机构变化：" + JSON.stringify({added, removed}) +
+      "。仅当恢复首轮机构时，使用 metric_query，target_change.mode=update，organizations=" +
+      JSON.stringify({mode: "replace", scope: "named", names: initial.names}) +
+      "。第" + latest.turn + "轮声明的是变更后名单，不能用 analysis_read 代替恢复。"
+    : "";
+  return (
+    (initial ? "\n【首轮原始机构名单】" + JSON.stringify(initial) : "") +
+    (later.length ? "\n【后续各轮声明的机构】" + JSON.stringify(later) : "") +
+    "\n仅在用户要求恢复历史机构时使用。按所指轮次替换名单，保留未改变的指标和期间。" +
+    (difference || "机构变更后用 metric_query 重新取数。")
+  );
+}
+
+/** 只承接紧邻一轮已获授权并已交付的缺项。旧回执用同一调用的结构化参数，不反解析正文。 */
+export function pendingClarification(previous: readonly AgentMessage[]): ClarificationField[] {
+  const receipt = [...previous].reverse().find((message) => message.role === "toolResult");
+  if (!receipt || receipt.isError || receipt.toolName !== CONVERSATION_REPLY ||
+      !record(receipt.details) || receipt.details.kind !== "conversation_reply" ||
+      receipt.details.status !== "answered") return [];
+  const call = previous.flatMap((message) => message.role === "assistant" ? message.content : [])
+    .find((block) => block.type === "toolCall" && block.id === receipt.toolCallId &&
+      block.name === receipt.toolName);
+  const params = receipt.details.reply_type === undefined && call?.type === "toolCall"
+    ? call.arguments : receipt.details;
+  const missing: unknown = params.missing;
+  if (params.reply_type !== "clarification" || !Array.isArray(missing) || missing.length > 4 ||
+      !missing.every((field): field is ClarificationField =>
+        typeof field === "string" && Object.hasOwn(clarificationFields, field))) return [];
+  return [...new Set(missing)];
+}
+
+/** 只有整条输入是目录内的机构清单才消费一个缺项。包含日期、改口或新任务的输入继续按本轮语义处理。 */
+export function remainingClarification(
+  missing: ClarificationField[],
+  input: string,
+  catalog: OrgCatalog | undefined,
+): ClarificationField[] {
+  if (!missing.includes("organization") || missing.length < 2 || !catalog?.items.length) return [];
+  const members = organizationInputMembers(normalizeInputEvidence(input).replace(/[。.!?]+$/u, ""));
+  let ambiguous = false;
+  for (const member of members) {
+    if (!member) return [];
+    const matches = catalog.items.filter((item) =>
+      [item.name, ...item.aliases].some((term) => normalizeInputEvidence(term) === member));
+    if (!matches.length) return [];
+    ambiguous ||= matches.length > 1;
+  }
+  return ambiguous ? missing : missing.filter((field) => field !== "organization");
 }
 
 function historicalAnswer(messages: AgentMessage[]): string {
@@ -293,6 +361,7 @@ function compactTurn(messages: AgentMessage[]): { messages: AgentMessage[]; refe
 export async function prepareInquiryHistory(
   request: AskMetricRequestContext,
   messages: readonly AgentMessage[],
+  compacted = false,
 ) {
   const grouped = turns(messages),
     current = grouped.pop() ?? [];
@@ -302,13 +371,32 @@ export async function prepareInquiryHistory(
     active = checked.pop() ?? [];
   const history = checked.map(compactTurn);
   const previous = checked.at(-1) ?? [];
-  const reference = history.at(-1)?.reference;
-  const answerReferences = preparePreviousAnswerReferences(request, previous, historicalAnswer(previous), rows(reference?.sources));
-  if (reference) Object.assign(reference, answerReferences);
+  // 压缩可裁掉紧邻轮。只从已重新鉴权的原生分支取缺项，不能依靠摘要推断或恢复已裁掉的正文。
+  const priorForClarification = compacted && !checked.length && request.turnMessages
+    ? turns(await request.turnMessages()).at(-2) ?? []
+    : previous;
+  const comparisonHistory: Array<({ turn: number } | { turns_back: number }) & { periods: string[] }> = [];
+  for (const [index, {reference}] of history.entries()) {
+    if (!reference && index !== history.length - 1) continue;
+    const turn = checked[index]!;
+    const {comparisonPeriods, ...answerReferences} = preparePreviousAnswerReferences(
+      index === history.length - 1 ? request : undefined, turn, historicalAnswer(turn), rows(reference?.sources),
+    );
+    // 来源列表可能跳过澄清轮。用原问序号定位比较期，压缩丢掉前缀时只记录相对位置。
+    if (comparisonPeriods.length) {
+      const offset = history.length - index;
+      const position = compacted ? {turns_back: offset} : {turn: grouped.length - offset + 1};
+      comparisonHistory.push({...position, periods: comparisonPeriods});
+    }
+    if (reference) Object.assign(reference, answerReferences);
+  }
+  if (!history.length) preparePreviousAnswerReferences(request, [], "", []);
   return {
     authorizedMessages,
+    pending: pendingClarification(priorForClarification),
     hasEarlierTurns: grouped.length > MAX_HISTORY_TURNS,
     messages: [...history.flatMap((turn) => turn.messages), ...active],
+    comparisonHistory,
     referenceContext: history.flatMap((turn) => (turn.reference ? [turn.reference] : [])),
   };
 }

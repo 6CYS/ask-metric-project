@@ -4,6 +4,7 @@ import { Check } from "typebox/value";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ResolvedOrganizations } from "../business-context/types.js";
 import type { QueryDate } from "./sourceConditions.js";
+import { verifiedCommonDateGaps } from "./view.js";
 import { isLatestRecordedDate } from "./availabilityReuse.js";
 import { isCalendarDate } from "../tools/shared.js";
 import { businessEvidences } from "../answerEvidence.js";
@@ -150,6 +151,7 @@ export interface InquiryTargetSnapshot {
   organizations: ResolvedOrganizations;
   time: QueryDate;
   time_request?: Static<typeof timeRequestSchema>;
+  trend_window?: number | "year_to_date";
   parentRef?: string;
 }
 export interface InquiryTargetContext {
@@ -197,6 +199,7 @@ const snapshotSchema = Type.Object(
       unresolved_names: Type.Optional(names),
     }),
     time_request: Type.Optional(timeRequestSchema),
+    trend_window: Type.Optional(Type.Union([Type.Integer({minimum: 1, maximum: 36}), Type.Literal("year_to_date")])),
     time: Type.Object({
       date_selection: Type.String({ minLength: 1 }),
       start: Type.Optional(Type.String()),
@@ -217,6 +220,7 @@ export function readInquiryTargetSnapshot(value: unknown): InquiryTargetSnapshot
   if (!Check(snapshotSchema, value)) return;
   const { organizations, time } = value;
   if (organizations.codes.length !== organizations.names.length) return;
+  if (value.trend_window !== undefined && time.date_selection !== "latest_snapshot") return;
   if (isLatestSelection(time.date_selection)) {
     if (!time.anchor_date || !isCalendarDate(time.anchor_date)) return;
   } else if (
@@ -347,6 +351,30 @@ function coversTargetPeriod(requested: QueryDate, executed: Partial<QueryDate>, 
     JSON.stringify([...(executed.dates ?? [])].sort()) === JSON.stringify([...(requested.dates ?? [])].sort());
 }
 
+const sameMembers = (left: string[], right: string[]) =>
+  JSON.stringify([...left].sort()) === JSON.stringify([...right].sort());
+
+/** 单家排名的共同日由授权比较集合求交，不能从回执里多出的机构推断排名范围。 */
+function rankingCohort(
+  target: InquiryTargetSnapshot,
+  origin: InquiryTargetSnapshot | undefined,
+  receipt: AnalysisEvidence & InquirySourceContext,
+): string | undefined {
+  const focus = target.organizations;
+  const scope = receipt.inquiry_scope;
+  const steps = receipt.plan?.steps;
+  const [code] = focus.codes;
+  if (!code || focus.codes.length !== 1 || focus.scope || focus.unresolved_names?.length ||
+      origin?.topic !== target.topic || !sameMembers(origin.organizations.codes, focus.codes) ||
+      (receipt.scope_id && receipt.scope_id !== target.operationId) ||
+      !steps?.length || !steps.every(step => step.method === "ranking") ||
+      scope?.scope?.kind !== "authorized_cohort" || !scope.scope_fingerprint?.trim() ||
+      scope.unresolved_names?.length || scope.codes.length < 2 || !scope.codes.includes(code) ||
+      new Set(scope.codes).size !== scope.codes.length ||
+      scope.scope.exclude_codes?.some(excluded => scope.codes.includes(excluded))) return;
+  return scope.scope_fingerprint;
+}
+
 /** 查询准入与报告收尾共用实际执行覆盖，局部查询的目标快照不代表整个目标已查完。 */
 export function inquiryTargetCoverage(
   messages: readonly AgentMessage[],
@@ -360,7 +388,7 @@ export function inquiryTargetCoverage(
   const coveredDates = new Map<string, Set<string>>();
   const latest = target.time.date_selection === "latest_snapshot";
   const common = target.time.date_selection === "latest_common";
-  const commonRuns: Array<{ref: string; metrics: string[]; day?: string}> = [];
+  const commonRuns: Array<{ref: string; metrics: string[]; group?: string}> = [];
   const availability: unknown[] = [];
   const requiredMetrics = new Set<string>();
   const factsByDay = new Map<string, Map<string, Set<string>>>();
@@ -428,17 +456,22 @@ export function inquiryTargetCoverage(
         const metrics = (receipt.metric_descriptors ?? []).map(metric => metric.code);
         for (const metric of metrics) requiredMetrics.add(metric);
         // 共同日由后端针对整组求交。局部查询即使都成功，也可能分别落在不同统计日。
-        if (receipt.date_selection === "latest_common" && time.date_selection === "latest_common" &&
-            time.anchor_date === target.time.anchor_date && metrics.length &&
-            receipt.org_codes.length === target.organizations.codes.length &&
-            target.organizations.codes.every(code => receipt.org_codes.includes(code))) {
-          const dates = receipt.actual_dates ?? [];
-          const day = dates.length === 1 && receipt.complete === true ? dates[0] : undefined;
-          const observed = new Map<string, Map<string, Set<string>>>();
-          if (day) collectExactDayFacts(observed, day, receipt, target.organizations.codes, new Set(metrics));
-          const completeDay = day && target.organizations.codes.every(org => metrics.every(metric => observed.get(day)?.get(org)?.has(metric)));
-          commonRuns.push({ref: receipt.run_ref, metrics, ...(completeDay ? {day} : {})});
-        }
+        if (receipt.date_selection !== "latest_common" || time.date_selection !== "latest_common" ||
+            time.anchor_date !== target.time.anchor_date || !metrics.length) continue;
+        if (receipt.inquiry_scope && !sameMembers(codes, receipt.org_codes)) continue;
+        const sameScope = sameMembers(receipt.org_codes, target.organizations.codes);
+        const cohort = !sameScope && message.toolName === "metric_query" && sameLatestTarget(origin ?? containerTarget)
+          ? rankingCohort(target, origin ?? containerTarget, receipt) : undefined;
+        if (!sameScope && !cohort) continue;
+        const dates = receipt.actual_dates ?? [];
+        const day = dates.length === 1 && receipt.complete === true ? dates[0] : undefined;
+        const observed = new Map<string, Map<string, Set<string>>>();
+        if (day) collectExactDayFacts(observed, day, receipt, receipt.org_codes, new Set(metrics));
+        const completeDay = day && receipt.org_codes.every(org => metrics.every(metric => observed.get(day)?.get(org)?.has(metric)));
+        // 授权同业的完整空交集只交付本次缺口，不签发可合并的同日排名。
+        if (cohort && (!completeDay || !isCalendarDate(day) || !time.anchor_date || day > time.anchor_date)
+            && (dates.length || !verifiedCommonDateGaps({...receipt}))) continue;
+        commonRuns.push({ref: receipt.run_ref, metrics, ...(completeDay ? {group: JSON.stringify([day, cohort])} : {})});
         continue;
       }
       if (targetDates) {
@@ -477,8 +510,8 @@ export function inquiryTargetCoverage(
   const commonRun = commonRuns.reverse().find(run => metrics.every(metric => run.metrics.includes(metric)));
   // 各子集的正式最近共同日相同，并且各机构各指标均有实值，则全组的最近共同日也是该日。
   // 选择同日完整来源，避免为已经证明的交集重新执行整批查询。
-  const commonGroup = !commonRun ? [...new Set(commonRuns.flatMap(run => run.day ? [run.day] : []))].flatMap(day => {
-    const group = commonRuns.filter(run => run.day === day);
+  const commonGroup = !commonRun ? [...new Set(commonRuns.flatMap(run => run.group ? [run.group] : []))].flatMap(key => {
+    const group = commonRuns.filter(run => run.group === key);
     const codes = new Set(group.flatMap(run => run.metrics));
     return metrics.every(metric => codes.has(metric)) ? [group.map(run => run.ref)] : [];
   })[0] : undefined;
@@ -640,8 +673,6 @@ export async function resolveInquiryTarget(
     : await context.resolveOrganizations(allBanks ? "all_banks" : "named", allBanks ? undefined : names);
   if (!selected?.codes.length)
     return invalid("机构尚未解析，不能创建查询目标。", "target_organizations_empty");
-  const sameMembers = (left: string[], right: string[]) =>
-    JSON.stringify([...left].sort()) === JSON.stringify([...right].sort());
   // 原已核实的机构须全部保留；先前未定的名称可由本轮授权目录补全。
   if (!selection && prior && !prior.scope && (
     prior.codes.some(code => !selected.codes.includes(code)) ||

@@ -180,9 +180,11 @@ def parse_time_expression(
         return LogicalTimeRange(start=target, end=target)
     if value == "本月":
         return LogicalTimeRange(start=today.replace(day=1), end=today)
-    if re.fullmatch(r"上个?月(?:末|底)", value):
+    if re.fullmatch(r"上{1,2}(?:个月|月)月?[末底]", value):
         # 月末是单日，不能降为整月；自然日算法同时覆盖跨年和闰年。
         target = today.replace(day=1) - timedelta(days=1)
+        if value.startswith("上上"):
+            target = target.replace(day=1) - timedelta(days=1)
         return LogicalTimeRange(start=target, end=target)
     if value in {"上个月", "上月"}:
         end = today.replace(day=1) - timedelta(days=1)

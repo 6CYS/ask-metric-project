@@ -72,6 +72,11 @@ const hierarchy = computed(() => {
 })
 const parents = computed(() => [...(hierarchy.value.parents.get(props.selected) ?? [])])
 const children = computed(() => [...(hierarchy.value.children.get(props.selected) ?? [])])
+const visibleRelations = computed(() => props.relations.filter(item =>
+  item.kind === "classification" && item.origin === "managed" && item.status !== "retired" &&
+  (item.parent === props.selected && item.children.some(child => children.value.includes(child)) ||
+   parents.value.includes(item.parent) && item.children.includes(props.selected)),
+))
 const path = computed(() => {
   const codes = [props.selected]
   const seen = new Set(codes)
@@ -222,6 +227,14 @@ onBeforeUnmount(() => observer?.disconnect())
         />
       </label>
     </header>
+    <details v-if="visibleRelations.length" class="mb-2 text-xs leading-5 text-muted-foreground">
+      <summary>分类依据 · {{ visibleRelations.filter(item => item.status === "draft").length }} 条草稿 · 分类不能直接加总</summary>
+      <p v-for="item in visibleRelations" :key="item.id" class="break-words">
+        {{ item.status === "approved" ? "已审核" : "草稿" }} · {{ name(item.parent) }} →
+        {{ item.children.filter(code => code === selected || item.parent === selected && children.includes(code)).map(name).join("、") }}
+        · {{ item.source || "依据未填写" }}
+      </p>
+    </details>
     <div class="lineage-scroll">
       <div ref="board" class="lineage-board" :data-columns="columns.length">
         <div

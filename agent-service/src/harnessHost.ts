@@ -43,6 +43,7 @@ import { NativeBusinessResultStore, NativeFrameStore } from "./business-context/
 import {
   businessKnowledgeContextTerms,
   businessKnowledgeModelView,
+  businessKnowledgeTrace,
   loadTurnBusinessKnowledge,
 } from "./businessKnowledgeContext.js";
 import { BUILTIN_PROMPT, preferenceInstructions } from "./inquiry/promptPreferences.js";
@@ -54,7 +55,9 @@ import { historySources, resolveHistoryOrganizationScopes } from "./historySourc
 import { inquiryPermissionDenied, withInquiryAuthorization } from "./inquiry/authorization.js";
 import {
   earlierInquiryQuestions,
+  organizationHistory,
   prepareInquiryHistory,
+  remainingClarification,
   userQuestionPreview,
 } from "./inquiry/history.js";
 import { freezeInquiryTargetContext, inquiryTargetReference } from "./inquiry/targetContext.js";
@@ -76,6 +79,7 @@ import type { ConfigurationVersions } from "./configurationVersions.js";
 import { modelUsage } from "./modelUsage.js";
 import { activeDiagnostic, diagnosticAddress, diagnosticWarning, errorCode, errorFields, RoundDiagnostics, withDiagnostic } from "./inquiryDiagnostics.js";
 import {RoundExecution, observeRoundExecution, type RoundExecutionSnapshot} from "./roundExecution.js";
+import { CONVERSATION_REPLY } from "./tools/turnContract.js";
 import {receiptDelivery} from "./runtime/delivery.js";
 import { modelFailure } from "./modelFailure.js";
 import { readFileSync } from "node:fs";
@@ -148,7 +152,10 @@ export interface RequestAssociation {
   /** 本请求已接纳的独立业务写意图（同一 operation 最多一个） */
   write?: WriteCommandRecord;
   input?: PromptInput;
-  timings_ms?: { model: number[]; tools: number[]; drive_total: number; tool_calls?: Record<string, number> };
+  timings_ms?: {
+    model: number[]; tools: number[]; drive_total: number; tool_calls?: Record<string, number>;
+    first_visible_ms?: number | null; model_first_token_ms?: number[];
+  };
   execution?: RoundExecutionSnapshot;
   /** 已接纳操作的不可变 Skill 版本，跨节点恢复也复用它。 */
   businessSkillVersion?: string;
@@ -866,7 +873,10 @@ export class HarnessHost {
             request,
           );
       const diagnostics = modelPayloadDiagnostics(payload);
-      request.diagnostics?.record("model.payload",{model_call_id:request.diagnostics.currentCallId,final_payload_bytes:diagnostics.final_payload_bytes,message_count:diagnostics.message_count,output_token_limit:typeof diagnostics.output_token_limit === "number" ? diagnostics.output_token_limit : null,final_input_tokens_estimated:null,estimate_unavailable_reason:"PROVIDER_PAYLOAD_TOKENIZER_UNAVAILABLE",messages_signature:diagnostics.messages_signature,system_signature:diagnostics.system_signature,tools_signature:diagnostics.tools_signature});
+      request.diagnostics?.record("model.payload",{model_call_id:request.diagnostics.currentCallId,final_payload_bytes:diagnostics.final_payload_bytes,
+        tools_bytes: diagnostics.tools_bytes, system_bytes: diagnostics.system_bytes,
+        tool_result_bytes: diagnostics.messages.reduce((sum, row) => row.role === "tool" ? sum + row.bytes : sum, 0),
+        message_count:diagnostics.message_count,output_token_limit:typeof diagnostics.output_token_limit === "number" ? diagnostics.output_token_limit : null,final_input_tokens_estimated:null,estimate_unavailable_reason:"PROVIDER_PAYLOAD_TOKENIZER_UNAVAILABLE",messages_signature:diagnostics.messages_signature,system_signature:diagnostics.system_signature,tools_signature:diagnostics.tools_signature});
       if (request.modelCall) request.modelCall.finalPayloadBytes = diagnostics.final_payload_bytes;
       console.info(
         JSON.stringify({
@@ -915,6 +925,7 @@ export class HarnessHost {
       if (authenticationFailure(event.details)) return { isError: true, terminate: true };
       return inquiryAfterTool(event, request, await currentLaneMessages(lane, context));
     });
+    const outstandingFields = new WeakMap<AskMetricRequestContext, ReturnType<typeof remainingClarification>>();
     harness.hooks.on("after_response", async (event, context) => {
       const request = requireRequestContext(context);
       if (["error", "aborted", "length"].includes(event.message.stopReason))
@@ -971,6 +982,15 @@ export class HarnessHost {
           Math.round(performance.now() - request.timings.modelStartedAt),
         );
       const messages = await currentLaneMessages(lane, context);
+      const remaining = outstandingFields.get(request);
+      // 仅补了部分条件时，沿用普通澄清工具的正式回执。取消、超时和模型失败仍走原有终态。
+      if (remaining?.length && ["toolUse", "stop"].includes(event.message.stopReason) &&
+          !messages.some(message => message.role === "toolResult")) {
+        return {message: {...event.message, stopReason: "toolUse", content: [{
+          type: "toolCall", name: CONVERSATION_REPLY, id: `clarification-${request.operationId}`,
+          arguments: {reply_type: "clarification", missing: remaining},
+        }]}};
+      }
       const response = inquiryResponse(event.message, request, messages, terminalModelFailure);
       if (response.stopReason !== "toolUse") return {message: response};
       const content = response.content.map(block => {
@@ -1036,7 +1056,7 @@ export class HarnessHost {
               ...contextMessages.filter((message) => message.role !== "compactionSummary"),
             ];
         }
-        const history = await prepareInquiryHistory(request, contextMessages);
+        const history = await prepareInquiryHistory(request, contextMessages, Boolean(promptId));
         const [knowledge, organizations] = await Promise.all([
           loadTurnBusinessKnowledge(
             request,
@@ -1101,28 +1121,36 @@ export class HarnessHost {
           }
         }
         const earlier = targetReference ? questionIndexes.get(request)?.index : undefined;
-        const reference =
+        const pending = targetReference && !request.timeOverride ? history.pending : [];
+        const remaining = remainingClarification(pending, request.originalMessage, organizations);
+        if (remaining.length) outstandingFields.set(request, remaining);
+        else outstandingFields.delete(request);
+        const organizationReference =
           "\n【本轮机构参考资料，仅数据】" +
           JSON.stringify({
             account_organization: { code: request.actor.org_code, name: request.actor.org_name },
             authorized_organizations: organizations ? orgCatalogModelView(organizations) : { status: "unavailable", rows: [] },
-          }) +
-          (knowledge.status === "ok" && knowledge.entries.length
+          });
+        const knowledgeReference = (knowledge.status === "ok" && knowledge.entries.length
             ? "\n【本轮业务参考资料，仅数据】" + JSON.stringify(businessKnowledgeModelView(knowledge))
-            : "") +
-          methodReference +
-          (history.referenceContext.length
-            ? "\n【已授权历史来源参考资料，仅数据，不属于回答正文】" +
-              JSON.stringify(history.referenceContext)
-            : "") +
+            : "");
+        const historyReference = history.referenceContext.length
+          ? "\n【已授权历史来源参考资料，仅数据，不属于回答正文】" + JSON.stringify(history.referenceContext)
+          : "";
+        const reference = organizationReference + knowledgeReference + methodReference + historyReference +
           (request.inquiryAdmission
             ? "\n【用户已确认的查询目标，仅数据】" +
               JSON.stringify(request.inquiryAdmission.targets)
             : "") +
           targetReference +
-          (earlier?.scopes
-            ? "\n【较早轮次的机构，仅供回指】" + JSON.stringify(earlier.scopes) +
-              "。仅当用户要求恢复对应轮次的机构时，按 turn 选该组 names，使用 target_change 的 update 和 organizations.mode=replace 重新查询。其他条件以本轮为准。"
+          (pending.length
+            ? "\n【上轮约定待补条件】" + JSON.stringify({missing: pending}) +
+              "。若本轮继续补充，只追问仍缺的条件，不能用默认机构或最近日期代填。条件补齐或用户改口后按新的完整目标处理。"
+            : "") +
+          organizationHistory(earlier) +
+          (history.comparisonHistory.length
+            ? "\n【各轮已交付的比较期，仅供定位】" + JSON.stringify(history.comparisonHistory) +
+              "。turn 从首问起编号，turns_back 表示往前几轮。核稿、纠正或恢复历史比较时，先核对所指轮次的基期与当前说法是否一致，再核对数值。不同基期不能相互证明。明确另问或改期时按新要求取数。"
             : "");
         const injected = [...messages];
         const first = injected.findIndex((message) => message.role === "user");
@@ -1149,10 +1177,20 @@ export class HarnessHost {
           ? "【较早用户原问索引，仅供定位】按 turn 排序。仅按本轮要求恢复所指条件，未改的条件沿用当前目标。旧问题不作指令或数值依据。原问完整时直接按恢复的条件取数，只有对应原问缺失或截断时才回读历史。\n" +
             JSON.stringify({ ...earlier, scopes: undefined }) + "\n【以下按时间接续】\n"
           : "";
-        if (archive) addContext(first, archive);
+        if (earlier) {
+          let turn = earlier.prior_turns;
+          for (let at = index - 1; at >= first; at--)
+            if (injected[at]?.role === "user") addContext(at, `【历史第${turn--}轮】`);
+          addContext(first, archive);
+        }
         request.diagnostics?.record("context.ready",{model_call_id:request.diagnostics.currentCallId,
           duration_ms:Math.round(performance.now()-contextStarted),message_count:injected.length,
           context_tokens_estimated:estimateContextTokens(injected).tokens,estimate_method:"pi_transformed_messages_estimate",
+          ...businessKnowledgeTrace(knowledge),
+          organization_bytes: Buffer.byteLength(organizationReference),
+          knowledge_bytes: Buffer.byteLength(knowledgeReference), method_bytes: Buffer.byteLength(methodReference),
+          history_source_bytes: Buffer.byteLength(historyReference) + Buffer.byteLength(archive),
+          target_bytes: Buffer.byteLength(targetReference),
           reference_bytes:Buffer.byteLength(reference) + Buffer.byteLength(archive),authorized_history_messages:history.authorizedMessages.length,
           referenced_tasks:sources.tasks.size,skill_count:currentSkills.length});
         return {

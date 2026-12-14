@@ -226,3 +226,26 @@ export function reusableAvailability(
   }
   return undefined;
 }
+
+/** 仅完整并集能排除更早记录。日期覆盖不能替代原目标的正式取值或空结果。 */
+export function availabilityGuidance(result: AvailabilityResult, spec: AvailabilityRequest) {
+  const [group] = result.groups;
+  if (
+    result.mode !== "overview" || spec.match !== "any" || !group ||
+    record(group).scope !== "any" || result.groups.length !== 1 ||
+    result.org_count !== spec.org_codes.length || result.metric_count !== spec.metric_codes?.length ||
+    result.page !== 1 || result.has_more || group.has_more !== false ||
+    group.date_count !== group.dates.length || !group.dates.every(isCalendarDate)
+  ) return {};
+  const dates = [...new Set(group.dates)].sort();
+  if (dates.length !== group.date_count || (dates[0] ?? null) !== group.earliest ||
+      (dates.at(-1) ?? null) !== group.latest) return {};
+  const full = !spec.start && !spec.end;
+  return {
+    record_boundary: {earliest: group.earliest, latest: group.latest, full_range: full},
+    next_action: (full
+      ? "已取得全部记录日期，无需扩大范围。"
+      : "仅确认本区间的记录日期。") +
+      "有记录仍须验证数值。没有符合条件的日期也用metric_query按主目标取正式回执，已有取数结果则直接回答并说明覆盖限制。",
+  };
+}

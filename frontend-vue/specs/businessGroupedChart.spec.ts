@@ -1,11 +1,12 @@
-import { describe, expect, it } from "vitest"
-import { createSSRApp, type Component } from "vue"
+import { describe, expect, it, vi } from "vitest"
+import { createSSRApp, reactive, type Component, type ComponentPublicInstance } from "vue"
 import { renderToString } from "vue/server-renderer"
 import { init, use } from "echarts/core"
 import { SVGRenderer } from "echarts/renderers"
 
 import ChatResultChart from "../src/components/chat/ChatResultChart.vue"
 import ChatResultContent from "../src/components/chat/ChatResultContent.vue"
+import * as chartEngine from "../src/lib/businessChartEngine"
 import {
   businessChartOption,
   businessGroupedOption,
@@ -212,8 +213,8 @@ describe("报告分组柱图", () => {
     expect(tooltip.formatter([null, { seriesIndex: 99, dataIndex: 0 }])).toBe("")
   })
 
-  it("24个完整事实允许，超出单图已有预算拒绝", () => {
-    const matrix = (count: number): BusinessGroupedChart => ({
+  function matrix(count: number): BusinessGroupedChart {
+    return {
       ...grouped,
       categories: Array.from({ length: count }, (_, index) => `指标${index}`),
       source_refs: Array.from({ length: count * 2 }, (_, index) => `fact${index}`),
@@ -224,13 +225,64 @@ describe("报告分组柱图", () => {
           display: `${index}元`,
         })),
       })),
-    })
+    }
+  }
+
+  it("24个完整事实允许，超出单图已有预算拒绝", () => {
     expect(isBusinessReportChart(matrix(12))).toBe(true)
     expect(businessChartOption(matrix(12), "horizontal_bar")).toMatchObject({
       yAxis: { type: "category", inverse: true },
     })
     expect(isBusinessReportChart(matrix(13))).toBe(false)
     expect(businessGroupedOption(matrix(13))).toBeNull()
+  })
+
+  it("同一图的来源重排保留图例和缩放，数值更正仍重绘，来源更换重置交互", async () => {
+    const report = reactive(matrix(12))
+    const app = createSSRApp(ChatResultChart as Component, { report })
+    type ChartState = { chartElement: { clientWidth: number }; renderChart(): Promise<void> }
+    let state: ChartState | undefined
+    app.mixin({
+      created(this: ComponentPublicInstance) {
+        if (!this.$parent) state = Reflect.get(this.$, "setupState") as ChartState
+      },
+    })
+    await renderToString(app)
+    if (!state) throw new Error("图表组件未初始化")
+    // 用 ECharts 自带的 SVG 渲染器隔离浏览器画布，保留组件的重绘与交互逻辑。
+    const instance = init(null, undefined, { renderer: "svg", ssr: true, width: 860, height: 340 })
+    const initChart = vi.spyOn(chartEngine, "initBusinessChart").mockReturnValue(instance)
+    const setOption = vi.spyOn(instance, "setOption")
+    try {
+      state.chartElement = { clientWidth: 860 }
+      await state.renderChart()
+      const name = report.series[0]!.name
+      instance.dispatchAction({ type: "legendUnSelect", name })
+      instance.dispatchAction({ type: "dataZoom", dataZoomIndex: 0, start: 20, end: 80 })
+      const zoom = { start: 20, end: 80 }
+      const selection = {
+        legend: [{ selected: { [name]: false } }],
+        dataZoom: [zoom, zoom],
+      }
+      expect(instance.getOption()).toMatchObject(selection)
+      setOption.mockClear()
+      report.source_refs.reverse()
+      await state.renderChart()
+      expect(instance.getOption()).toMatchObject(selection)
+      expect(setOption).not.toHaveBeenCalled()
+      report.series[1]!.points[0] = { value: "99", display: "99元" }
+      await state.renderChart()
+      expect(instance.getOption()).toMatchObject(selection)
+      expect(instance.getOption().series).toMatchObject([{}, { data: { 0: 99 } }])
+      report.source_refs[0] = "another-source"
+      await state.renderChart()
+      expect(instance.getOption().legend).not.toMatchObject(selection.legend)
+      expect(instance.getOption().dataZoom).not.toMatchObject(selection.dataZoom)
+    } finally {
+      setOption.mockRestore()
+      initChart.mockRestore()
+      instance.dispose()
+    }
   })
 
   it("真实组件可渲染分组图且在历史报告的指定段落后展示", async () => {

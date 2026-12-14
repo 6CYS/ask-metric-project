@@ -1,3 +1,4 @@
+import { RoundDiagnostics } from "../src/inquiryDiagnostics.js";
 import {
   BACKGROUND_CONTEXT,
   operationResult,
@@ -175,7 +176,7 @@ function fixture(snapshotAnswer = false, database = false) {
       endedAt: 0,
     });
   };
-  const open = (method: "GET" | "POST", declared = true) =>
+  const open = (method: "GET" | "POST", declared = true, evaluationRequest = false) =>
     app.request(`/sessions/session-1/${method === "GET" ? "stream" : "prompt"}`, {
       method,
       headers: {
@@ -188,7 +189,7 @@ function fixture(snapshotAnswer = false, database = false) {
             body: JSON.stringify({ protocol_version: 3, request_id: "req-1", message: "查询指标" }),
           }
         : {}),
-    });
+    }, evaluationRequest ? {evaluationRequest: true} : {});
   const detail = () =>
     app.request("/sessions/session-1", {
       headers: { Authorization: "Bearer current-token" },
@@ -249,6 +250,27 @@ describe("正文 SSE 的观察边界", () => {
     await vi.waitFor(() => expect(preview).toHaveBeenCalledOnce());
     await test.finish();
     expect(await body).toContain("event: answer_delta");
+  });
+
+  it.each([false, true])("文件配置按内部调用身份提供测评用量，普通聊天不附带（%s）", async (internal) => {
+    const test = fixture();
+    const collector = RoundDiagnostics.create({
+      session_id:"session-1", request_id:"req-1",operation_id:"op-1",model_name:"test",
+      model_context_window:1000,model_max_tokens:100,first_response_timeout_ms:null,
+      stream_idle_timeout_ms:null,max_retries:0,config_version:null,skill_version:null,
+      topic_version:null,app_version:null,
+    }, () => Promise.resolve());
+    if (!collector) throw new Error("missing collector");
+    test.request.diagnostics = collector;
+    collector.startModel({});
+    const response = await test.open("POST", true, internal);
+    const reading = response.text();
+    await test.ready;
+    await test.finish();
+    const terminal = (await reading).split("\n\n").find(frame => frame.startsWith("event: run_terminal\n"));
+    expect(terminal).toBeDefined();
+    expect(terminal?.includes('"usage":')).toBe(internal);
+    await collector.finish("completed");
   });
 
   it("数据库版本禁用正文预览时不调用报告服务", async () => {

@@ -2408,6 +2408,71 @@ describe("普通取值按逐项格式交付", () => {
     expect(test.analysisReport).not.toHaveBeenCalled();
   });
 
+  describe("同一金额展示冲突的末次恢复", () => {
+    const body = "甲行{{e1.v1|format=money|unit=元}}，即{{e1.v1|format=money|unit=万元}}，再列{{e1.v1|format=money|unit=万元}}。";
+    const prior: AgentMessage = {...failedAnswer, role: "toolResult", isError: true,
+      details: {kind: "analysis_answer", status: "ARGUMENT_ERROR", error_code: "ANALYSIS_REPORT_FORMAT"}};
+    function single(operation = "op-1", unit = "元") {
+      const receipt = source("run-1", operation);
+      receipt.org_codes = ["A"];
+      receipt.evidence_items = receipt.evidence_items.slice(0, 1);
+      receipt.metric_descriptors[0]!.unit = unit;
+      receipt.evidence_items[0]!.unit = unit;
+      return receipt;
+    }
+
+    it("初次冲突允许纠正，耗尽后只按事实引用送后端重验，不保留草稿或猜测单位", async () => {
+      const test = harness([{ref: "e1", evidence: single()}]);
+      const tool = createInquiryAnswerTool();
+      const input = {body, charts: []};
+      expect(await runTool(tool, input, test.request)).toMatchObject({
+        details: {status: "ARGUMENT_ERROR", error_code: "ANALYSIS_REPORT_FORMAT"},
+      });
+      expect(test.analysisReport).not.toHaveBeenCalled();
+      test.request.turnMessages = () => Promise.resolve([prior]);
+      const recovered: unknown = await runTool(tool, input, test.request);
+      expect(recovered).toMatchObject({
+        terminate: true, details: {kind: "business_report", partial_analysis: true,
+          fallback_reason: "corrections_exhausted"},
+      });
+      expect(recovered).toHaveProperty("details.public_answer", expect.stringContaining(answer));
+      expect(test.analysisReport).toHaveBeenCalledOnce();
+      const payload = test.analysisReport.mock.calls[0]![0];
+      expect(payload).toMatchObject({fallback: true, concise_incomplete: true, run_refs: ["run-1"],
+        focus_refs: ["run-1.f1"], summary: "", sections: [], fact_bindings: []});
+      expect(payload).not.toHaveProperty("value_formats");
+      expect(test.analysisExecute).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["混入原值", body + "{{e1.v1|format=raw}}", single()],
+      ["不同机构", body + "{{e1.v2}}", source()],
+      ["计数", body, single("op-1", "户")],
+      ["历史来源", body, single("old-op")],
+      ["无有效引用", body.replaceAll("e1.v1", "missing"), single()],
+    ] as const)("%s 不得套用末次金额恢复", async (_, draft, receipt) => {
+      const test = harness([{ref: "e1", evidence: receipt}]);
+      test.request.turnMessages = () => Promise.resolve([prior]);
+      expect(await runTool(createInquiryAnswerTool(), {body: draft}, test.request))
+        .toMatchObject({details: {status: "ARGUMENT_ERROR"}});
+      expect(test.analysisReport).not.toHaveBeenCalled();
+    });
+
+    it("仍有来源错误时停止恢复，重验拒绝时不交付本地金额", async () => {
+      const test = harness([{ref: "e1", evidence: single()}]);
+      test.request.turnMessages = () => Promise.resolve([{...prior, details: {kind: "analysis_answer",
+        status: "ARGUMENT_ERROR", error_code: "ANALYSIS_REPORT_SCOPE"}}]);
+      const tool = createInquiryAnswerTool();
+      expect(await runTool(tool, {body}, test.request)).toMatchObject({details: {status: "ARGUMENT_ERROR"}});
+      expect(test.analysisReport).not.toHaveBeenCalled();
+      test.request.turnMessages = () => Promise.resolve([prior]);
+      const denied = new BackendApiError(403, "无权读取来源", "ANALYSIS_FORBIDDEN");
+      test.analysisReport.mockRejectedValueOnce(denied);
+      await expect(runTool(tool, {body}, test.request)).rejects.toBe(denied);
+      expect(test.analysisReport).toHaveBeenCalledOnce();
+    });
+  });
+
   it("旧证据的模型金额提示不能换算金额或传播到同项差额", async () => {
     const receipt = source();
     const hint = {topic: "deposits", metric_id: "balance"};

@@ -1,5 +1,6 @@
 import { clearAccessToken, getAccessToken, setAuthFailureReason } from "./authSession"
 import { agentApiBase } from "./apiBase"
+import { withAdminSignal } from "./adminRequestSignal"
 import type {
   DiagnosticModelResponse,
   DiagnosticProgress,
@@ -33,22 +34,8 @@ function abortReason(signal: AbortSignal): Error {
     ? signal.reason
     : new DOMException("已停止检测", "AbortError")
 }
-function timedSignal(timeoutMs: number, external?: AbortSignal) {
-  const controller = new AbortController()
-  const forwardAbort = () => controller.abort(external ? abortReason(external) : undefined)
-  const timer = setTimeout(
-    () => controller.abort(new ModelDiagnosticError("检测连接超时，请稍后重试。")),
-    timeoutMs,
-  )
-  external?.addEventListener("abort", forwardAbort, { once: true })
-  if (external?.aborted) forwardAbort()
-  return {
-    signal: controller.signal,
-    dispose: () => {
-      clearTimeout(timer)
-      external?.removeEventListener("abort", forwardAbort)
-    },
-  }
+function diagnosticTimeout() {
+  return new ModelDiagnosticError("检测连接超时，请稍后重试。")
 }
 function target(value: unknown): DiagnosticTarget {
   if (
@@ -183,13 +170,13 @@ async function request(method: "GET" | "POST", signal: AbortSignal) {
   return response
 }
 
-export async function getDiagnosticTarget(signal?: AbortSignal): Promise<DiagnosticTarget> {
-  const timed = timedSignal(15000, signal)
-  try {
-    return target(await (await request("GET", timed.signal)).json())
-  } finally {
-    timed.dispose()
-  }
+export function getDiagnosticTarget(signal?: AbortSignal): Promise<DiagnosticTarget> {
+  return withAdminSignal(
+    signal,
+    async (timed) => target(await (await request("GET", timed)).json()),
+    15_000,
+    diagnosticTimeout,
+  )
 }
 
 function readChunk(reader: ReadableStreamDefaultReader<Uint8Array>, signal: AbortSignal) {
@@ -207,22 +194,33 @@ function readChunk(reader: ReadableStreamDefaultReader<Uint8Array>, signal: Abor
   })
 }
 
-export async function runModelDiagnostic(
+export function runModelDiagnostic(
   signal: AbortSignal,
   onProgress: (event: DiagnosticProgress) => void,
 ): Promise<DiagnosticResult> {
-  const timed = timedSignal(75000, signal)
+  return withAdminSignal(
+    signal,
+    (timed) => readDiagnosticStream(timed, onProgress),
+    75_000,
+    diagnosticTimeout,
+  )
+}
+
+async function readDiagnosticStream(
+  signal: AbortSignal,
+  onProgress: (event: DiagnosticProgress) => void,
+): Promise<DiagnosticResult> {
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
   const decoder = new TextDecoder()
   let buffer = ""
   let identity: DiagnosticStarted | undefined
   try {
-    const response = await request("POST", timed.signal)
+    const response = await request("POST", signal)
     if (!response.headers.get("content-type")?.includes("text/event-stream") || !response.body)
       return invalid()
     reader = response.body.getReader()
     while (true) {
-      const chunk = await readChunk(reader, timed.signal)
+      const chunk = await readChunk(reader, signal)
       if (chunk.done) break
       buffer += decoder.decode(chunk.value, { stream: true })
       // 两段返回文本各有 8192 字符上限，JSON 转义后仍需容纳完整的结果事件。
@@ -272,7 +270,6 @@ export async function runModelDiagnostic(
     }
     throw new ModelDiagnosticError("诊断连接中断，未收到完整检测结果，请重新检测。")
   } finally {
-    timed.dispose()
     if (reader) {
       await reader.cancel().catch(() => {})
       reader.releaseLock()

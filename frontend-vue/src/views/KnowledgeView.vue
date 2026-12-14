@@ -1,22 +1,13 @@
 <script setup lang="ts">
 import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import { computed, onActivated, onDeactivated, ref, watch } from "vue"
-import {
-  Check,
-  Library,
-  LoaderCircle,
-  Pencil,
-  Plus,
-  Power,
-  PowerOff,
-  RefreshCw,
-  X,
-} from "@lucide/vue"
+import { Check, Library, LoaderCircle, Plus, RefreshCw, X } from "@lucide/vue"
 import { useRoute, useRouter } from "vue-router"
 import { TabsContent, TabsList, TabsRoot, TabsTrigger } from "reka-ui"
 
 import AppShell from "@/components/AppShell.vue"
 import ListPagination from "@/components/ListPagination.vue"
+import ManagementRowActions from "@/components/ManagementRowActions.vue"
 import ManagementListPanel from "@/components/ManagementListPanel.vue"
 import PageHeader from "@/components/PageHeader.vue"
 import BusinessKnowledgeEditor from "@/components/knowledge/BusinessKnowledgeEditor.vue"
@@ -93,6 +84,11 @@ const tabItems = computed(() =>
   items.value.filter((item) => (item.batch_query_enabled === true) === isPlanTab.value),
 )
 const metricByCode = computed(() => new Map(metrics.value.map((item) => [item.metric_code, item])))
+function linkWarning(item: BusinessKnowledgeItem) {
+  if (!item.metric_codes?.length) return ""
+  if (!metricsLoaded.value || metricsError.value) return "关联指标待核对"
+  return item.metric_codes.some(code => !metricByCode.value.get(code)?.enabled) ? "含已停用或不存在的指标" : ""
+}
 const relatedMetricName = computed(
   () => metricByCode.value.get(relatedMetric.value)?.metric_name || relatedMetric.value,
 )
@@ -412,14 +408,14 @@ onDeactivated(() => {
           <template #emptyIcon><Library class="size-5" /></template>
           <div class="overflow-hidden rounded-lg border">
             <div class="overflow-x-auto">
-              <table class="w-full min-w-[720px] table-fixed text-sm">
+              <table class="w-full min-w-[880px] table-fixed text-sm">
                 <thead>
                   <tr class="border-b bg-muted/45">
                     <th class="table-head w-64">{{ isPlanTab ? "方案名称" : "标题" }}</th>
                     <th class="table-head">{{ isPlanTab ? "适用场景与回答说明" : "知识内容" }}</th>
                     <th class="table-head w-56">关联指标</th>
                     <th class="table-head w-24">状态</th>
-                    <th class="table-head w-24 text-right">操作</th>
+                    <th scope="col" class="table-head w-36 text-center!">操作</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -474,32 +470,27 @@ onDeactivated(() => {
                       <BaseBadge :variant="item.enabled ? 'default' : 'secondary'">{{
                         item.enabled ? "启用" : "停用"
                       }}</BaseBadge>
+                      <p v-if="linkWarning(item)" class="mt-1 text-xs text-muted-foreground">{{ linkWarning(item) }}</p>
                     </td>
                     <td class="table-cell">
-                      <div class="flex justify-end gap-1">
-                        <BaseTooltip :content="`编辑${entryName}`"
-                          ><BaseButton
-                            variant="ghost"
-                            size="icon"
-                            :disabled="isMutating || isRefreshing"
-                            :aria-label="`编辑${entryName}：${item.title}`"
-                            @click="openEdit(item)"
-                          >
-                            <Pencil /> </BaseButton
-                        ></BaseTooltip>
-                        <BaseTooltip :content="`${item.enabled ? '停用' : '启用'}${entryName}`"
-                          ><BaseButton
-                            variant="ghost"
-                            size="icon"
-                            :disabled="isMutating || isRefreshing"
-                            :aria-label="`${item.enabled ? '停用' : '启用'}${entryName}：${item.title}`"
-                            @click="toggleEnabled(item)"
-                          >
-                            <LoaderCircle v-if="togglingId === item.id" class="animate-spin" />
-                            <PowerOff v-else-if="item.enabled" />
-                            <Power v-else /> </BaseButton
-                        ></BaseTooltip>
-                      </div>
+                      <ManagementRowActions>
+                        <BaseButton
+                          variant="ghost"
+                          :disabled="isMutating || isRefreshing"
+                          :aria-label="`编辑${entryName}：${item.title}`"
+                          @click="openEdit(item)"
+                          >编辑</BaseButton
+                        >
+                        <BaseButton
+                          variant="ghost"
+                          :disabled="isMutating || isRefreshing"
+                          :aria-label="`${item.enabled ? '停用' : '启用'}${entryName}：${item.title}`"
+                          @click="toggleEnabled(item)"
+                        >
+                          <LoaderCircle v-if="togglingId === item.id" class="animate-spin" />
+                          <span v-else>{{ item.enabled ? "停用" : "启用" }}</span>
+                        </BaseButton>
+                      </ManagementRowActions>
                     </td>
                   </tr>
                 </tbody>
@@ -525,6 +516,8 @@ onDeactivated(() => {
       :metrics-loading="metricsLoading"
       :metrics-error="metricsError"
       :editing="Boolean(editingId)"
+      :entries="items"
+      :editing-id="editingId"
       :reset-key="editorVersion"
       :busy="editorBusy"
       :conflict="hasConflict"

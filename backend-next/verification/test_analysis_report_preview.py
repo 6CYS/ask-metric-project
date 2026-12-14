@@ -383,3 +383,15 @@ def test_preview_http_reuses_saved_calculation_without_committing_or_changing_st
     with pytest.raises(ApplicationError) as caught:
         compose_analysis_report(service, actor, invalid)
     assert caught.value.code == "ANALYSIS_CALCULATION_SOURCE"
+
+
+@pytest.mark.parametrize("preview", [True, False])
+def test_gap_citation_consumes_only_repeated_sentence_ending(preview):
+    source, service, request = setup_preview("余额为{{total}}。{{gap}}。")
+    gap = "其他统计日未取得有效值。"
+    source["gaps"] = [gap]
+    source["evidence_items"].append({"ref": "gap", "type": "gap", "display": gap})
+    request.preview = preview
+    result = compose_analysis_report(service, object(), request)
+    body = result["preview_text"] if preview else result["report"]["summary"]
+    assert body == f"余额为100元。{gap}"

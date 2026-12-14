@@ -11,7 +11,6 @@ import {
   Power,
   PowerOff,
   RefreshCw,
-  Trash2,
 } from "@lucide/vue"
 
 import AppShell from "@/components/AppShell.vue"
@@ -92,6 +91,7 @@ const previousLabel = computed(() => {
   return prior && metric ? detailLabel(metric, prior) : ""
 })
 let directoryScroll = 0
+let detailTrigger: HTMLElement | null = null
 const auth = useAuth()
 const canManage = computed(() => auth.user.value?.role_code === "SYSTEM_ADMIN")
 type RefreshablePanel = { refresh(): Promise<unknown> }
@@ -109,7 +109,7 @@ const routeError = ref("")
 const isDialogOpen = ref(false)
 const formError = ref("")
 const editingMetric = ref<MetricItem | null>(null)
-const deletingMetric = ref<MetricItem | null>(null)
+const disablingMetric = ref<MetricItem | null>(null)
 const togglingMetricCode = ref<string | null>(null)
 const refreshingWorkspace = ref(false)
 const form = reactive({
@@ -125,11 +125,14 @@ const workspaceBusy = computed(
     relationsBusy.value ||
     knowledgeBusy.value ||
     isDialogOpen.value ||
-    Boolean(deletingMetric.value) ||
+    Boolean(disablingMetric.value) ||
     resource.isMutating.value ||
     resource.isRefreshing.value ||
     refreshingWorkspace.value,
 )
+
+// 写入成功、目录重读失败时，旧记录中的启停状态不能随编辑再次提交。
+const catalogReadOnly = computed(() => !canManage.value || resource.isRefreshError.value)
 
 function detailQuery(code: string, tab = "info", child = "", filter = ""): LocationQuery {
   const query = { ...route.query }
@@ -224,7 +227,7 @@ async function refreshWorkspace() {
 }
 
 function exportCatalog() {
-  if (!canManage.value || workspaceBusy.value) return
+  if (catalogReadOnly.value || workspaceBusy.value) return
   const data = { format: "ask-metric.metric-catalog.v1", items: resource.items.value }
   downloadBlob(
     new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }),
@@ -232,8 +235,14 @@ function exportCatalog() {
   )
 }
 
+function closeEditor() {
+  if (resource.isMutating.value) return
+  isDialogOpen.value = false
+  resource.clearMutationError()
+}
+
 function openCreateDialog() {
-  if (!canManage.value || workspaceBusy.value) return
+  if (catalogReadOnly.value || workspaceBusy.value) return
   formError.value = ""
   Object.assign(form, {
     metricCode: "",
@@ -248,8 +257,8 @@ function openCreateDialog() {
   isDialogOpen.value = true
 }
 
-function openEditDialog(metric: MetricItem) {
-  if (!canManage.value || workspaceBusy.value) return
+function openEditDialog(metric: MetricItem, event?: MouseEvent) {
+  if (catalogReadOnly.value || workspaceBusy.value) return
   formError.value = ""
   Object.assign(form, {
     metricCode: metric.metric_code,
@@ -259,12 +268,22 @@ function openEditDialog(metric: MetricItem) {
     description: metric.description,
     synonyms: metric.synonyms.join("，"),
   })
+  if (event && event.currentTarget instanceof HTMLElement) detailTrigger = event.currentTarget
   editingMetric.value = metric
   resource.clearMutationError()
   isDialogOpen.value = true
 }
 
-async function restoreDirectoryFocus(event: Event) {
+async function restoreDialogFocus(event: Event) {
+  // 弹窗打开会禁用原按钮，关闭后须等列表和按钮恢复可用再归还焦点。
+  const trigger = detailTrigger
+  detailTrigger = null
+  if (trigger) {
+    event.preventDefault()
+    await nextTick()
+    if (trigger.isConnected) trigger.focus({ preventScroll: true })
+    return
+  }
   if (!selectedMetric.value && directory.value) {
     event.preventDefault()
     await directory.value.restoreFocus()
@@ -295,7 +314,7 @@ function buildPayload(current: MetricItem | null): MetricPayload {
 }
 
 async function submitForm() {
-  if (!canManage.value) return
+  if (catalogReadOnly.value || resource.isMutating.value) return
   formError.value = ""
   if (!form.metricCode.trim() || !form.metricName.trim()) {
     formError.value = "请填写指标编号和指标名称。"
@@ -317,8 +336,14 @@ async function submitForm() {
   await relationsPanel.value?.refresh()
 }
 
-async function toggleEnabled(metric: MetricItem) {
-  if (!canManage.value || workspaceBusy.value) return
+async function toggleEnabled(metric: MetricItem, event?: MouseEvent) {
+  if (catalogReadOnly.value || workspaceBusy.value) return
+  if (metric.enabled) {
+    if (event && event.currentTarget instanceof HTMLElement) detailTrigger = event.currentTarget
+    resource.clearMutationError()
+    disablingMetric.value = metric
+    return
+  }
   togglingMetricCode.value = metric.metric_code
   const payload: MetricPayload = {
     metric_code: metric.metric_code,
@@ -326,7 +351,7 @@ async function toggleEnabled(metric: MetricItem) {
     metric_explanation: metric.metric_explanation,
     description: metric.description,
     synonyms: metric.synonyms,
-    enabled: !metric.enabled,
+    enabled: true,
   }
   try {
     const ok = await resource.mutate(() => updateMetric(metric.metric_code, payload))
@@ -336,19 +361,18 @@ async function toggleEnabled(metric: MetricItem) {
   }
 }
 
-function openDeleteDialog(metric: MetricItem) {
-  if (!canManage.value || workspaceBusy.value) return
+function closeDisable() {
+  if (resource.isMutating.value) return
+  disablingMetric.value = null
   resource.clearMutationError()
-  deletingMetric.value = metric
 }
 
-async function confirmDelete() {
-  const metric = deletingMetric.value
-  if (!canManage.value || !metric) return
-  const ok = await resource.mutate(() => deleteMetric(metric.metric_code))
-  if (!ok) return
-  deletingMetric.value = null
-  await returnToDirectory()
+async function confirmDisable() {
+  const metric = disablingMetric.value
+  if (catalogReadOnly.value || !metric || resource.isMutating.value) return
+  if (!(await resource.mutate(() => deleteMetric(metric.metric_code)))) return
+  disablingMetric.value = null
+  await relationsPanel.value?.refresh()
 }
 
 onMounted(() => resource.load())
@@ -399,7 +423,7 @@ onActivated(async () => {
     </BaseAlert>
     <BaseAlert v-if="routeError" title="指标定位提示">{{ routeError }}</BaseAlert>
     <BaseAlert
-      v-if="resource.mutationError.value && !isDialogOpen"
+      v-if="resource.mutationError.value && !isDialogOpen && !disablingMetric"
       title="操作未完成"
       variant="destructive"
       >{{ resource.mutationError.value }}</BaseAlert
@@ -425,6 +449,7 @@ onActivated(async () => {
         :items="resource.items.value"
         :initial-view="route.query.record === '1' ? 'all' : 'base'"
         :can-manage="canManage"
+        :read-only="catalogReadOnly"
         :busy="workspaceBusy"
         @open="openDirectoryMetric"
         @create="openCreateDialog"
@@ -469,8 +494,8 @@ onActivated(async () => {
           v-if="canManage"
           variant="outline"
           size="sm"
-          :disabled="workspaceBusy"
-          @click="openEditDialog(selectedMetric)"
+          :disabled="workspaceBusy || catalogReadOnly"
+          @click="openEditDialog(selectedMetric, $event)"
           ><Pencil />{{ isBase ? "编辑基础指标" : "编辑指标" }}</BaseButton
         >
       </header>
@@ -580,29 +605,17 @@ onActivated(async () => {
                   : "此指标已停用，可重新启用或继续维护。"
               }}
             </p>
-            <div class="flex gap-1">
-              <BaseButton
-                variant="ghost"
-                size="sm"
-                :disabled="workspaceBusy"
-                @click="toggleEnabled(selectedMetric)"
-              >
-                <LoaderCircle
-                  v-if="togglingMetricCode === selectedCode"
-                  class="animate-spin"
-                /><PowerOff v-else-if="selectedMetric.enabled" /><Power v-else />{{
-                  selectedMetric.enabled ? "停用" : "启用"
-                }}
-              </BaseButton>
-              <BaseButton
-                variant="ghost"
-                size="sm"
-                class="text-destructive"
-                :disabled="workspaceBusy"
-                @click="openDeleteDialog(selectedMetric)"
-                ><Trash2 />删除</BaseButton
-              >
-            </div>
+            <BaseButton
+              variant="ghost"
+              size="sm"
+              :disabled="workspaceBusy || catalogReadOnly"
+              @click="toggleEnabled(selectedMetric, $event)"
+            >
+              <LoaderCircle v-if="togglingMetricCode === selectedCode" class="animate-spin" />
+              <PowerOff v-else-if="selectedMetric.enabled" />
+              <Power v-else />
+              {{ selectedMetric.enabled ? "停用" : "启用" }}
+            </BaseButton>
           </footer>
         </TabsContent>
         <TabsContent v-if="isBase" value="derived">
@@ -644,7 +657,8 @@ onActivated(async () => {
       </TabsRoot>
     </article>
     <BaseModal
-      v-model:open="isDialogOpen"
+      :open="isDialogOpen"
+      @update:open="!$event && closeEditor()"
       :busy="resource.isMutating.value"
       size="lg"
       :title="
@@ -655,7 +669,7 @@ onActivated(async () => {
           : '新增指标'
       "
       description="维护指标定义和常用叫法。同义词可使用中文或英文逗号分隔。"
-      @close-auto-focus="restoreDirectoryFocus"
+      @close-auto-focus="restoreDialogFocus"
     >
       <form id="metric-form" class="grid gap-4" novalidate @submit.prevent="submitForm">
         <label class="form-field"
@@ -712,17 +726,14 @@ onActivated(async () => {
         </p>
       </form>
       <template #footer>
-        <BaseButton
-          variant="outline"
-          :disabled="resource.isMutating.value"
-          @click="isDialogOpen = false"
+        <BaseButton variant="outline" :disabled="resource.isMutating.value" @click="closeEditor"
           >取消</BaseButton
         >
         <BaseButton
           type="submit"
           form="metric-form"
           :disabled="
-            !form.metricCode.trim() || !form.metricName.trim() || resource.isMutating.value
+            catalogReadOnly || !form.metricCode.trim() || !form.metricName.trim() || resource.isMutating.value
           "
           ><LoaderCircle v-if="resource.isMutating.value" class="animate-spin" />{{
             resource.isMutating.value ? "保存中…" : "保存指标"
@@ -731,14 +742,18 @@ onActivated(async () => {
       </template>
     </BaseModal>
     <ConfirmDialog
-      :open="Boolean(deletingMetric)"
-      title="删除指标"
+      :open="Boolean(disablingMetric)"
+      title="停用指标"
+      confirm-label="确认停用"
+      busy-label="停用中…"
       :busy="resource.isMutating.value"
-      @update:open="!$event && (deletingMetric = null)"
-      @confirm="confirmDelete"
-      >删除「{{
-        deletingMetric?.metric_name
-      }}」后，它将从可用指标中移除，已有业务数据保留。若只是暂时不用，建议取消并选择停用。
+      @update:open="!$event && closeDisable()"
+      @confirm="confirmDisable"
+      @close-auto-focus="restoreDialogFocus"
+    >
+      停用「{{
+        disablingMetric?.metric_name
+      }}」后，它将从可用指标中移除。已有定义和数据保留，可在“全部启停状态”中重新启用。
       <p v-if="resource.mutationError.value" class="mt-3 text-destructive" role="alert">
         {{ resource.mutationError.value }}
       </p></ConfirmDialog

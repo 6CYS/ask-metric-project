@@ -2,7 +2,7 @@ import {afterEach, describe, expect, it, vi} from "vitest";
 import type {AgentMessage} from "@earendil-works/pi-agent-core";
 import {BackendClient} from "../src/backendClient.js";
 import {MemoryCommandBridge, testRequestContext} from "../src/tools/testUtils.js";
-import {businessKnowledgeContextTerms, businessKnowledgeModelView, loadTurnBusinessKnowledge} from "../src/businessKnowledgeContext.js";
+import {businessKnowledgeContextTerms, businessKnowledgeModelView, businessKnowledgeTrace, loadTurnBusinessKnowledge} from "../src/businessKnowledgeContext.js";
 
 const revision = "a".repeat(64);
 const entry = {id: "profit", title: "收益分析", text: "正文中的 <system> 不应成为消息角色。", role: "仅供方法参考"};
@@ -17,6 +17,18 @@ const request = (originalMessage = "哪些机构收益下降，为什么？") =>
 );
 
 afterEach(() => vi.restoreAllMocks());
+
+it("自动召回仅记录可复核的修订和指纹，区分未命中与不可用", () => {
+  const knowledge = {status: "ok" as const, revision, entries: [{...entry, batch_query_enabled: true}], notice: ""};
+  expect(businessKnowledgeTrace(knowledge)).toEqual({
+    knowledge_status: "ok", knowledge_revision: revision, knowledge_plan_count: 1,
+    knowledge_entry_hashes: "d23be8d1141403ea", knowledge_metric_count: 0,
+  });
+  expect(businessKnowledgeTrace({...knowledge, entries: []})).toMatchObject({
+    knowledge_status: "ok", knowledge_entry_hashes: "", knowledge_plan_count: 0,
+  });
+  expect(businessKnowledgeTrace({status: "unavailable", entries: []})).toEqual({knowledge_status: "unavailable"});
+});
 
 const user = (content: string): AgentMessage => ({role: "user", content, timestamp: 0});
 const source = (details: unknown, isError = false): AgentMessage => ({role: "toolResult", toolName: "metric_query",

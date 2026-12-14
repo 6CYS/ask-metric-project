@@ -71,7 +71,8 @@ export interface DiagnosticRound {
   }
 }
 export interface DiagnosticDetail extends DiagnosticRound {
-  context?: {round_number:number|null; question:string|null; history:{round_number:number;question:string;answer_excerpt:string;request_id:string|null}[];history_status:string;question_truncated:boolean;history_truncated:boolean}
+  context_trace?: Record<string, number | string | boolean | null>
+  context?: {trace?: import("./queryLogs").LogTrace & {steps: import("./queryLogs").LogStep[]};round_number:number|null; question:string|null; history:{round_number:number;question:string;answer_excerpt:string;request_id:string|null}[];history_status:string;question_truncated:boolean;history_truncated:boolean}
   explanation?: {
     business_goal:string;round_number:number|null;execution:string;business_result:string
     issues:{event_id:string;location:string;confirmed_fact:string;expected:string;recovery:string;recovery_event_id:string|null;cause_status:string;cause:string;code:string}[]

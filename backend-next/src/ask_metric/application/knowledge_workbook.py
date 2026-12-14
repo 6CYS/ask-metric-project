@@ -6,16 +6,15 @@ import re
 from datetime import date, datetime
 from io import BytesIO
 from typing import Literal
-from zipfile import ZipFile
 
 import openpyxl  # type: ignore[import-untyped]
 
 from ask_metric.application.business_knowledge import KnowledgeEntry, QueryPolicy
 from ask_metric.application.knowledge_import import ImportRow, content_digest
+from ask_metric.application.workbook_io import open_workbook
 from ask_metric.core.errors import ApplicationError
 
 WorkbookKind = Literal["knowledge", "plan"]
-MAX_WORKBOOK_BYTES = 4 * 1024 * 1024
 _MAX_ENTRIES = 2000
 _SHEETS = {"knowledge": "业务知识", "plan": "查询方案"}
 _DATE_POLICIES = {
@@ -163,19 +162,6 @@ def encode_workbook(kind: WorkbookKind, items: list[dict]) -> bytes:
     return output.getvalue()
 
 
-def _check_archive(data: bytes) -> None:
-    if len(data) > MAX_WORKBOOK_BYTES:
-        raise _invalid("Excel 文件大小超过 4 MiB。")
-    with ZipFile(BytesIO(data)) as archive:
-        parts = archive.infolist()
-        if len(parts) > 256 or sum(item.file_size for item in parts) > 32 * 1024 * 1024:
-            raise _invalid("Excel 文件解压后过大，请减少文件内容。")
-        for item in parts:
-            name = item.filename.lower()
-            if name.startswith(("xl/externallinks/", "xl/embeddings/")) or "vbaproject" in name:
-                raise _invalid("请使用不含宏、嵌入对象或外部工作簿引用的 xlsx 文件。")
-
-
 def _rows(sheet, headers: tuple[str, ...], limit: int, optional: tuple[str, ...] = ()):
     # Excel 文档的预估尺寸可能过大或过小，按实际单元格和行数校验。
     sheet.reset_dimensions()
@@ -317,32 +303,20 @@ def _import_row(kind: WorkbookKind, number: int, row: dict[str, str]) -> ImportR
 
 
 def decode_workbook(kind: WorkbookKind, data: bytes) -> list[ImportRow]:
-    try:
-        _check_archive(data)
-        book = openpyxl.load_workbook(
-            BytesIO(data), read_only=True, data_only=False, keep_links=False
-        )
-        try:
-            name = _SHEETS[kind]
-            legacy_plan = kind == "plan" and set(book.sheetnames) == {name, "报告章节"}
-            if set(book.sheetnames) != {name} and not legacy_plan:
-                raise _invalid(f"请使用「{name}」导出的工作簿，并保留原工作表。")
-            optional: tuple[str, ...] = _IMPORT_COLUMNS
-            headers = _headers(kind)
-            if kind == "plan":
-                headers = (*headers, "报告标题")
-                optional = tuple(key for key in headers if key not in _PLAN_MAIN)
-            rows = [
-                _import_row(kind, number, row)
-                for number, row in _rows(book[name], headers, _MAX_ENTRIES, optional)
-            ]
-            if legacy_plan:
-                _read_legacy_sections(book["报告章节"], rows)
-            return rows
-        finally:
-            book.close()
-    except ApplicationError:
-        raise
-    except Exception as error:
-        # openpyxl 解析不同损坏部件可能抛出 XML、ZIP、类型等多类异常。
-        raise _invalid("无法读取 Excel 文件，请使用完整的 .xlsx 导出模板。") from error
+    with open_workbook(data, "KNOWLEDGE_WORKBOOK_INVALID") as book:
+        name = _SHEETS[kind]
+        legacy_plan = kind == "plan" and set(book.sheetnames) == {name, "报告章节"}
+        if set(book.sheetnames) != {name} and not legacy_plan:
+            raise _invalid(f"请使用「{name}」导出的工作簿，并保留原工作表。")
+        optional: tuple[str, ...] = _IMPORT_COLUMNS
+        headers = _headers(kind)
+        if kind == "plan":
+            headers = (*headers, "报告标题")
+            optional = tuple(key for key in headers if key not in _PLAN_MAIN)
+        rows = [
+            _import_row(kind, number, row)
+            for number, row in _rows(book[name], headers, _MAX_ENTRIES, optional)
+        ]
+        if legacy_plan:
+            _read_legacy_sections(book["报告章节"], rows)
+        return rows

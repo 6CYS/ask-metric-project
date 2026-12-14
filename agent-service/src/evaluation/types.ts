@@ -35,6 +35,7 @@ export interface ExecutionIdentity {
   operation_id: string | null;
 }
 export interface ExecutionResult extends ExecutionIdentity {
+  usage?: ReturnType<import("../inquiryDiagnostics.js").RoundDiagnostics["evaluationUsage"]>;
   status: "completed" | "failed" | "cancelled";
   run_status: string | null;
   answer_status: string | null;

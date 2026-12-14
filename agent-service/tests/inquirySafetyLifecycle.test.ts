@@ -35,7 +35,7 @@ type Scenario = "clarification-fields" | "forbidden" | "delivered" | "batched-de
   | "calculation-stalled-answer" | "calculation-stalled-query";
 
 // 使用真实Harness、交付工具和投影，仅隔离外部模型与业务HTTP边界。
-async function runScenario(scenario: Scenario) {
+async function runScenario(scenario: Scenario, followups: string[] = []) {
   const directory = await mkdtemp(join(tmpdir(), "inquiry-safety-"));
   const store = new NativeSessionStore(directory);
   const log = vi.spyOn(console, "info").mockImplementation(() => {});
@@ -47,7 +47,7 @@ async function runScenario(scenario: Scenario) {
     ({type: "toolCall" as const, id, name, arguments: args});
   const stream: ProviderStreams["streamSimple"] = () => {
     modelCalls++;
-    const maxCalls = scenario === "forbidden" ? 1 : scenario === "schema-evidence-progress" ? 5
+    const maxCalls = followups.length ? 5 : scenario === "forbidden" ? 1 : scenario === "schema-evidence-progress" ? 5
       : ["query-schema-varying", "query-schema-invalid", "query-schema-stalled-evidence"].includes(scenario) ? 17
       : scenario === "query-schema-late-corrected" ? 5
       : scenario === "calculation-stalled-query" ? 5
@@ -95,6 +95,10 @@ async function runScenario(scenario: Scenario) {
       ? [call(CONVERSATION_REPLY, `reply-${modelCalls}`,
           scenario === "clarification-corrected" && modelCalls === 2 ? clarificationArgs
             : {reply_type: "business_explanation", answer: invalidReply})]
+      : scenario === "clarification-fields" && modelCalls > 1
+      ? modelCalls <= followups.length + 1
+        ? [call("metric_query", `query-${modelCalls}`, {phase: `第${modelCalls}轮`})]
+        : [call("analysis_answer", "final", {body: "本期存款余额为{{e1.v1}}。"})]
       : scenario === "clarification-fields"
       ? [call(CONVERSATION_REPLY, "clarification", {reply_type: "clarification", missing: ["organization", "period", "organization"]})]
       : scenario === "clarification"
@@ -142,7 +146,13 @@ async function runScenario(scenario: Scenario) {
       }},
     createInquiryAnswerTool(), createConversationReplyTool(), createInquiryCalculationTool(), createPartialAnalysisTool(),
   ];
-  const backend = {analysisReport: (payload: Record<string, unknown>) => {
+  const backend = {
+    orgCatalog: () => Promise.resolve({items: [
+      {code: TEST_ACTOR.org_code, name: TEST_ACTOR.org_name, aliases: ["甲行", "重名"]},
+      {code: "O2", name: "乙行", aliases: ["重名"]},
+    ]}),
+    resolveBusinessField: (_entity: string, codes: string[]) => Promise.resolve({status: "resolved", value: {codes}}),
+    analysisReport: (payload: Record<string, unknown>) => {
     reportCalls++;
     if (scenario === "report-fallback" && reportCalls <= 2)
       throw new BackendApiError(422, "草稿数字无依据", "ANALYSIS_REPORT_NUMBER");
@@ -180,6 +190,10 @@ async function runScenario(scenario: Scenario) {
     const result = await pending;
     expect(result).toMatchObject({ok: true, outcome: {kind: "settled"}});
     expect(await host.isRunning(session.sessionId)).toBe(false);
+    for (const [index, message] of followups.entries()) {
+      const next = await host.runPrompt(session, {protocol_version: 3, request_id: `followup-${index}`, message}, {actor: TEST_ACTOR, backend});
+      expect(next).toMatchObject({ok: true, outcome: {kind: "settled"}});
+    }
     const entries = await session.lane.findEntries({type: "message", order: "oldestFirst", limit: 60}, BACKGROUND_CONTEXT);
     const receipts = entries.flatMap(entry => entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : []);
     const answers = projectEntries(entries).filter(message => message.role === "assistant").map(message => message.text);
@@ -234,9 +248,24 @@ describe("普通调查终态与无证据回答的实际链路", () => {
 
   it("多个待确认条件按顺序提示并允许分次补充，不提前查询", async () => {
     const result = await runScenario("clarification-fields");
+    expect(result.receipts[0]?.details).toMatchObject({reply_type: "clarification", missing: ["organization", "period"]});
     expect(result.answers).toContain("可以分开提供。请先确认机构或范围，再补充查询日期或期间。");
     expect(result.queryPhases).toEqual([]);
     expect(result.modelCalls).toBe(1);
+  });
+
+  it.each(["甲行。", "测试机构", "甲行、乙行"])("前轮约定分批补充时，目录中唯一可核对的机构回复 %s 不能提前查最新", async input => {
+    const result = await runScenario("clarification-fields", [input, "最新有数据的那天"]);
+    expect(result.queryPhases).toEqual(["第3轮"]);
+    expect(result.receipts[1]?.details).toMatchObject({reply_type: "clarification", missing: ["period"]});
+    expect(result.answers.filter(Boolean)[1]).toContain("查询日期或期间");
+    expect(result.answers.filter(Boolean)[2]).toBe(confirmed);
+  });
+
+  it.each(["甲行，查2026-07-31", "改看乙行最近一期利润"])("已补齐条件或转向新目标时不拦截正常查询 %s", async input => {
+    const result = await runScenario("clarification-fields", [input]);
+    expect(result.queryPhases).toEqual(["第2轮"]);
+    expect(result.answers.filter(Boolean)[1]).toBe(confirmed);
   });
 
   it("尚未取数时带用户日期的口径澄清一次交付，不反复重试或强制报告", async () => {

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { AgentMessage, HookMap } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { currentTurnEvidence, isCurrentAnalysisEvidence } from "../answerEvidence.js";
@@ -32,15 +33,23 @@ export function normalizeInquiryArguments(tool: string, args: Record<string, unk
   const fields: string[] = [];
   const current = currentInquiryTarget(messages, request.operationId);
   let change = inputRecord(args.target_change);
-  // 首次声明只有一个期间入口时可以归位。局部取数、独立补查和冲突字段仍交给原契约拒绝。
+  // 只归位首次声明中无歧义的字段。局部范围、独立补查和冲突的名单仍交给原契约拒绝。
   if (!current && !args.independent && args.target_ref === undefined &&
-      (change.mode === "new" || change.mode === "update") &&
-      args.time !== undefined && args.date === undefined && args.date_calendar === undefined &&
-      change.time === undefined && change.date === undefined && change.date_calendar === undefined) {
-    const {time, ...rest} = args;
-    change = {...change, time};
-    normalized = {...rest, target_change: change};
-    fields.push("time");
+      (change.mode === "new" || change.mode === "update")) {
+    if (args.time !== undefined && args.date === undefined && args.date_calendar === undefined &&
+        change.time === undefined && change.date === undefined && change.date_calendar === undefined) {
+      const {time, ...rest} = normalized;
+      change = {...change, time};
+      normalized = {...rest, target_change: change};
+      fields.push("time");
+    }
+    if (args.organizations !== undefined && args.scope === undefined && args.org_names === undefined &&
+        (change.organizations === undefined || isDeepStrictEqual(change.organizations, args.organizations))) {
+      const {organizations, ...rest} = normalized;
+      change = {...change, organizations};
+      normalized = {...rest, target_change: change};
+      fields.push("organizations");
+    }
   }
   const time = inputRecord(change.time);
   if (["exact", "latest", "latest_common", "latest_in_range", "all_in_range", "available_in_range"].includes(String(time.selection)) &&
@@ -98,6 +107,15 @@ function isRouteCorrectionReceipt(message: AgentMessage): message is Extract<Age
 function receipts(messages: AgentMessage[]) {
   return currentTurnMessages(messages).filter((message): message is Extract<AgentMessage, {role: "toolResult"}> =>
     message.role === "toolResult" && !isRouteCorrectionReceipt(message));
+}
+
+/** 只依据最后一次实际查询的明确待确认回执；准入拦下的重复调用没有新的执行状态。 */
+function unresolvedPeriodChoice(messages: AgentMessage[]) {
+  const last = receipts(messages).reverse().find(receipt =>
+    receipt.details !== undefined && ["metric_query", "topic_query", "metric_availability", "analysis_read"].includes(receipt.toolName));
+  const details = inputRecord(last?.details);
+  return details.code === "ANALYSIS_DATE_UNRESOLVED" && details.resolution_status === "needs_confirmation" &&
+    inputRecord(inputRecord(details.resolution).metadata).reason === "period_expression_not_grounded";
 }
 
 function hasInquiryEvidence(messages: AgentMessage[]): boolean {
@@ -370,6 +388,14 @@ export function inquiryPayload(
     const schema = inputRecord(definition[field]), originalProperties = inputRecord(schema.properties);
     const {target_ref: _acceptedTarget, ...properties} = originalProperties;
     if (!properties.target_change) return raw;
+    // 新期间契约执行时已拒绝旧声明。只精简发送副本，保留局部补查的 date/date_calendar。
+    const change = inputRecord(properties.target_change);
+    if (!target && request.inquiryTargetContext?.time_contract && change.properties) {
+      const fields = {...inputRecord(change.properties)};
+      delete fields.date;
+      delete fields.date_calendar;
+      properties.target_change = {...change, properties: fields};
+    }
     const required: unknown[] = Array.isArray(schema.required) ? schema.required : [];
     const {target_change: _declaredTarget, ...localProperties} = properties;
     const parameters = target
@@ -475,7 +501,9 @@ export function inquiryToolAdmission(
     return {
       block: {
         reason:
-          "相同输入已重复失败或复用已有结果，本次不再执行。" + (hasEvidence
+          !hasEvidence && unresolvedPeriodChoice(messages)
+            ? "这组时点的换算未获确认。用clarification和missing列出period，period_choices按原文逐项给出两个时间表达原文，不再提交相同换算。"
+            : "相同输入已重复失败或复用已有结果，本次不再执行。" + (hasEvidence
             ? "已有正式查询结果（含空结果）时可用analysis_answer交付，确有必要的新事实仍可补查。"
             : "本轮检索后没有适用指标或新线索时，直接用respond_without_business_action简短说明缺口，无需耗尽预算；仍有明确新线索或尚未查询的其他目标时可继续必要调查。"),
         terminate: false,
@@ -521,10 +549,11 @@ export function createInquiryAnswerTool(): ReturnType<typeof createInquiryReport
       const result = await tool.execute(id, input, update, request, invocation, context);
       const details = result.details as {
         error_code?: string; status?: string; draft_reference_error?: boolean; empty_draft_run_ref?: string;
+        draft_money_conflict?: boolean;
       } | undefined;
       if (
         details?.status !== "ARGUMENT_ERROR" ||
-        (details.error_code !== "ANALYSIS_REPORT_NUMBER" && !details.draft_reference_error) ||
+        (details.error_code !== "ANALYSIS_REPORT_NUMBER" && !details.draft_reference_error && !details.draft_money_conflict) ||
         context.abortSignal?.aborted
       )
         return result;
@@ -535,6 +564,8 @@ export function createInquiryAnswerTool(): ReturnType<typeof createInquiryReport
         hasUnresolvedReportEvidenceError(messages)
       )
         return result;
+      if (details.draft_money_conflict)
+        return executeInquiryReport(input, request, context.abortSignal, true);
       return executeInquiryReport(input, request, context.abortSignal, true, details.empty_draft_run_ref, true);
     },
   };
@@ -781,6 +812,12 @@ export function inquiryResponse(
       stopReason: "toolUse",
     };
   }
+  if (repeatingFailure && !hasInquiryEvidence(messages) && unresolvedPeriodChoice(messages)) {
+    return {...message, stopReason: "toolUse", content: [{
+      type: "toolCall", id: `clarification-${request.operationId}`, name: CONVERSATION_REPLY,
+      arguments: {reply_type: "clarification", missing: ["period"]},
+    }]};
+  }
   if (exhausted || actionIncomplete || repeatingFailure) return recoveryReply(message, request, "incomplete");
   if (calls.length) return message;
   const body = message.content
@@ -815,7 +852,7 @@ export function inquirySystemPrompt(
     ? "已有正式查询结果（含空结果）时，直接调用analysis_answer，普通取值和比较用body，要求解释原因或贡献时用diagnosis，图表按需提供charts。不先输出assistant正文。"
     : "已有正式查询结果（含空结果）时，普通取值和比较直接写正常assistant正文，要求解释原因或贡献时用diagnosis字段调用analysis_answer。";
   const targetProtocol = targetContextEnabled
-    ? "普通问数参考资料中的current_target是当前业务目标。首次取数用target_change声明新目标或更新已改变的条件，明确要求解释变化或下钻时设置attribution_request=true。归因时同时在target_change.chart_preference选择本轮交付形式：用户要求仅作叙述或只用表格等不配图的形式时选none，允许配图时选auto；不沿用上一轮的图表偏好。普通比较追问用comparisons声明本轮所问期间，直接读取正式变动额时也一样。解释上轮变化时，从该轮comparison_conclusions选取用户指向的全部结论ref填入target_change.attribution_refs，按实际指标、期间和升降方向选择。追问总项时选总项；明确转问某个分项时可单选分项。同一指标、机构和统计日有多项同向变化时，用户指定某个期间或某一项，用attribution_selection=selected；用户追问整体增减，用inherit沿用同向的各期间。引用已选全或没有同向歧义时可省略。不同方向按本轮所指选择，指代仍无法区分时再澄清。独立的新归因可传空数组。后续同目标取数省略target_change；局部查询用scope/org_names/date，不改变主目标。首次未指定机构使用账号机构。各项最近可用值用target_change.selection=latest；普通跨机构比较按指标对齐。只有明确要求全部机构和指标统一一个统计日才用latest_common；分别查看声明organization_alignment=independent。跨轮延续最新策略需用update指定selection；若指上次实际统计期，用历史来源的实际日期填写time.expression，无法确认时先澄清。已接纳可信选择用target_ref，由宿主绑定。"
+    ? "普通问数参考资料中的current_target是当前业务目标。首次取数用target_change声明新目标或更新已改变的条件，明确要求解释变化或下钻时设置attribution_request=true。归因时同时在target_change.chart_preference选择本轮交付形式：用户要求仅作叙述或只用表格等不配图的形式时选none，允许配图时选auto；不沿用上一轮的图表偏好。普通比较追问用comparisons声明本轮所问期间，直接读取正式变动额时也一样。解释上轮变化时，从该轮comparison_conclusions选取用户指向的全部结论ref填入target_change.attribution_refs，按实际指标、期间和升降方向选择。追问总项时选总项；明确转问某个分项时可单选分项。同一指标、机构和统计日有多项同向变化时，用户指定某个期间或某一项，用attribution_selection=selected；用户追问整体增减，用inherit沿用同向的各期间。引用已选全或没有同向歧义时可省略。不同方向按本轮所指选择，指代仍无法区分时再澄清。独立的新归因可传空数组。后续同目标取数省略target_change；局部查询用scope/org_names/date，不改变主目标。首次未指定机构使用账号机构。各项最近可用值用target_change.selection=latest。以最近有数期为截止的月度走势直接用trend、time:null、selection:latest，在metric_query顶层填trend_window。年初起用year_to_date；只有明确滚动时长才填月数。按trend_windows列出实际窗口、有效点和缺月，单点无法判断走势。普通跨机构比较按指标对齐。只有明确要求全部机构和指标统一一个统计日才用latest_common；分别查看声明organization_alignment=independent。跨轮延续最新策略用update指定selection。沿用上次统计日时用update、time.expression填来源实际日期，省略selection。单家追问该日名次仅改方法为ranking，保留主机构，默认按当日有数者排名。追问原榜单中严格高低或相等家数，优先analysis_read回读该榜单，引用该机构排名行的higher_count、lower_count或equal_count，不用已舍入金额筛选。已接纳可信选择用target_ref，由宿主绑定。"
     : "按旧协议使用scope/org_names/date；连续追问继承未改变条件，已接纳可信选择使用target_ref。";
   const topicProtocol = topicsEnabled
     ? "适用已开启批量方案时可用topic_query；按问题自主选择，明确指标或口径用metric_query。方案执行完成只代表该批取数，完整报告仍需覆盖所问主题。"
@@ -829,9 +866,9 @@ export function inquirySystemPrompt(
 每批结果返回后，结合用户目标、已取得的事实、实际比较期间、已核验发现和后续指标候选，决定是否已能回答。能实质改善判断且具有可行方向时，合并补查尚缺的关键证据；已有证据充分或没有有效补查方向时及时交付。目录候选仍需实际取数核验。复用已有事实、计算和目录引用，正常缺数不重复查询。明确要求变化的指标须有可比基期或正式变化证据。数据缺口影响当前结论时，结合相关结论说明其影响。
 
 ${targetProtocol}
-正式指标口径依据目录定义，只有关键条件仍有歧义且影响查询时才澄清。指定期间缺数可用metric_availability核实覆盖，清楚说明原统计期无法回答；其他日期只能作为标明的参考。不同实际日期不得当作同日比较。用户要求在原回答上补充内容时，保留原答中仍适用的事实。用analysis_read核验所指历史来源（answer_source_refs标明原正文直接引用过的查询），再取缺少的指标，将原事实与新增结果一起引用成文。仅追问某个新指标时聚焦该指标。换机构或期间后按新范围取所需各项。较早回指可用session_history_read定位；复述历史数值也须先核验来源。新增业务计算使用analysis_calculate，正式变化和已有计算直接复用。数值大小不能证明异常、单位或因果。
+核对目录定义、排除项及阈值是否含等号。条件有实质差异时明确区分；定义空缺或与名称矛盾时说明限制，不能自行补全统计范围、累计口径或比较基期。指定期间缺数可用metric_availability核实覆盖，清楚说明原统计期无法回答；其他日期只能作为标明的参考。不同实际日期不得当作同日比较。用户要求在原回答上补充内容时，保留原答中仍适用的事实。用analysis_read核验所指历史来源（answer_source_refs标明原正文直接引用过的查询），再取缺少的指标，将原事实与新增结果一起引用成文。仅追问某个新指标时聚焦该指标。换机构或期间后按新范围取所需各项。较早回指可用session_history_read定位；复述历史数值也须先核验来源。新增业务计算使用analysis_calculate，正式变化和已有计算直接复用。数值大小不能证明异常、单位或因果。
 
-根据本轮问题和证据自由组织正文，重点回答用户关心的内容。简单查询直接给出结果，复杂分析围绕关键发现展开，默认提供有层次的解释，只有用户明确要求简略时才压缩；不要把结构化明细逐项改写成正文。将相互独立的结论放在独立段落或章节中，每项结论引用直接支持它的证据；提交前核对引用、机构、指标、期间、单位和比较方向。仅说明影响当前结论的必要限制，历史回答的结构和措辞无需沿用。用户要求编写报告，或把上文整理成报告时，通过analysis_answer交付。整理上文先用analysis_read重验所指来源，沿用对应机构、指标和期间。查询方案的说明用于指导本轮分析，结合实际问题与可用事实组织正文。专题报告用body（归因用diagnosis）并传document_kind="report"，首行写 Markdown 一级标题。普通问题用自然正文。正文所有业务数值（包括摘要、分析和结论中的重复引用）使用{{e1.v1}}等受控占位符，依据实际机构、指标、日期和口径。正文遵循analysis_answer的格式；回执reference_usage=change_or_value时可用|change自动生成完整方向和幅度，勿再写增减词。value_only只能引用数值，缺少正式比较依据时不声称变化。只问升降可用正式比较引用|direction；单位来自正式指标定义，由服务端换算展示；单位未维护或比例编码未确认时说明相应缺口。measurement_period=unconfirmed时不可把报表日累计值当成期间发生额；不手写换算的数字或单位。评价和因果解释依据实际证据，不凭绝对数值断定高低。只在具备合适证据时选择图表，正文不逐行抄录明细、不写内部工具或校验过程。
+根据本轮问题和证据自由组织正文，重点回答用户关心的内容。简单查询直接给出结果，复杂分析围绕关键发现展开，默认提供有层次的解释，只有用户明确要求简略时才压缩；不要把结构化明细逐项改写成正文。将相互独立的结论放在独立段落或章节中，每项结论引用直接支持它的证据；提交前核对引用、机构、指标、期间、单位和比较方向。按原值判断对账差额，展示舍入为零仍须说明非零尾差。仅说明影响当前结论的必要限制，历史回答的结构和措辞无需沿用。用户要求编写报告，或把上文整理成报告时，通过analysis_answer交付。整理上文先用analysis_read重验所指来源，沿用对应机构、指标和期间。查询方案的说明用于指导本轮分析，结合实际问题与可用事实组织正文。专题报告用body（归因用diagnosis）并传document_kind="report"，首行写 Markdown 一级标题。普通问题用自然正文。正文所有业务数值（包括摘要、分析和结论中的重复引用）使用{{e1.v1}}等受控占位符，依据实际机构、指标、日期和口径。正文遵循analysis_answer的格式；回执reference_usage=change_or_value时可用|change自动生成完整方向和幅度，勿再写增减词。value_only只能引用数值，缺少正式比较依据时不声称变化。只问升降可用正式比较引用|direction；单位来自正式指标定义，由服务端换算展示；单位未维护或比例编码未确认时说明相应缺口。date_role=observation_only仅能证明报表日取值，不能据此认定累计起点。期间金额须另有覆盖该期间的明确定义或经核验计算；不足时将报表日取值和无法确定的期间金额分开回答；不手写换算的数字或单位。评价限于取到的样本和已核实分母。分类、缺数或算术差额都不能证明成因。只在具备合适证据时选择图表，正文不逐行抄录明细、不写内部工具或校验过程。
 
-${answerChannel} 最终自然正文由服务端核验。按实际校验反馈纠正引用、条件或内容，必要时定向补查，不重新调查已取得的事实。用户仅要求将刚才的回答导出或下载为 PDF 时，直接调用respond_without_business_action，reply_type=export_previous_pdf。若同时要求调整范围、补充分析、改写或生成报告，先按本轮业务要求交付新回答，供用户下载。只有整轮仅寒暄等普通对话时才用respond_without_business_action的greeting等类型；需补充查询条件时用respond_without_business_action的clarification，已读取正式资料的解释用business_explanation和answer，已检索无适用资料用catalog_gap；业务数值须有正式查询证据。`;
+${answerChannel} 最终自然正文由服务端核验。按实际校验反馈纠正引用、条件或内容，必要时定向补查，不重新调查已取得的事实。用户仅要求将刚才的回答导出或下载为 PDF 时，直接调用respond_without_business_action，reply_type=export_previous_pdf。若同时要求调整范围、补充分析、改写或生成报告，先按本轮业务要求交付新回答，供用户下载。只有整轮仅寒暄等普通对话时才用respond_without_business_action的greeting等类型；需要补充条件或用户约定分步提供时，用respond_without_business_action的clarification，missing按顺序列全尚缺条件，不写answer，不用默认值代填。日期冲突给period_choices二选一，超出周期给period_limit。已读取正式资料的解释用business_explanation和answer，已检索无适用资料用catalog_gap；业务数值须有正式查询证据。`;
 }

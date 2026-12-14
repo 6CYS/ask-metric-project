@@ -144,3 +144,45 @@ def test_reports_unsupported_values_across_table_paragraphs():
         )
     assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
     assert "999元" in str(caught.value) and "1000元" in str(caught.value)
+
+
+@pytest.mark.parametrize("cell", ["{{total}}", "{{total|signed}}", "**100元**（{{total|cite}}）"])
+@pytest.mark.parametrize("org,metric", [
+    ("测试乙农村商业银行", "各项存款余额当日数"),
+    ("测试甲农村商业银行", "个人存款余额当日数"),
+])
+def test_missing_row_or_wrong_column_cannot_borrow_a_fact(cell, org, metric):
+    with pytest.raises(ApplicationError) as caught:
+        report(f"| 机构 | {metric}（元） |\n|---|---|\n| {org} | {cell} |",
+               source=institution_evidence(), bindings=[])
+    assert caught.value.code == "ANALYSIS_REPORT_REFERENCE"
+
+
+def test_comparison_row_is_not_owned_by_first_institution():
+    result = report(
+        "| 机构 | 对照 | 各项存款余额当日数 |\n|---|---|---|\n"
+        "| 测试乙农村商业银行 | 测试甲农村商业银行 | 100元{{total|cite}} |",
+        source=institution_evidence(), bindings=[],
+    )
+    assert result["status"] == "succeeded"
+
+
+@pytest.mark.parametrize("cell", ["{{total}}", "{{total|signed}}", "100元{{total|cite}}"])
+@pytest.mark.parametrize("org,metric", [
+    ("测试乙农村商业银行", "各项存款余额当日数"),
+    ("测试甲农村商业银行", "个人存款余额当日数"),
+])
+def test_vertical_row_only_uses_the_issued_institution_metric_pair(cell, org, metric):
+    with pytest.raises(ApplicationError) as caught:
+        report(f"| 机构 | 指标 | 数值 |\n|---|---|---|\n| {org} | {metric} | {cell} |",
+               source=institution_evidence(), bindings=[])
+    assert caught.value.code == "ANALYSIS_REPORT_REFERENCE"
+
+
+@pytest.mark.parametrize("label", ["各项存款余额当日数", "余额简称"])
+def test_vertical_row_preserves_correct_or_unresolved_labels(label):
+    result = report(
+        f"| 机构 | 指标 | 数值 |\n|---|---|---|\n| 测试甲农村商业银行 | {label} | {{{{total}}}} |",
+        source=institution_evidence(), bindings=[],
+    )
+    assert result["status"] == "succeeded"

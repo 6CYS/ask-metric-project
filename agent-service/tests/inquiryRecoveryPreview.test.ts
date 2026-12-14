@@ -261,3 +261,18 @@ describe("下一步重复调查只依据真实完整回执", () => {
     expect(f.preview(ask)).toBe(false);
   });
 });
+
+it("完整日期并集只陈述记录边界，缩小期间复用时仍提醒按目标取数，不能由单个日期推定有效值", async () => {
+  const f = await fixture({ordinary: true});
+  const original = await f.call("metric_availability", {metric_refs: ["k1"]});
+  const slice = await f.call("metric_availability", {metric_refs: ["k1"], start: "2026-03-01", end: "2026-03-31"});
+  expect(JSON.parse(original.content[0].text)).toMatchObject({
+    record_boundary: {earliest: "2026-07-31", latest: "2026-07-31", full_range: true},
+  });
+  const reuse: unknown = JSON.parse(slice.content[0].text);
+  expect(reuse).toHaveProperty("next_action", expect.stringContaining("metric_query"));
+  expect(reuse).toMatchObject({
+    reused: true, record_boundary: {earliest: null, latest: null, full_range: false},
+  });
+  expect(f.backend.dataAvailability).toHaveBeenCalledTimes(1);
+});

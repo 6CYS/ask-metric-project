@@ -9,6 +9,8 @@ import {
   type OperationResultRecord,
   type StoredValue,
 } from "@earendil-works/pi-agent-core";
+import { queryLogTrace } from "./queryLogTrace.js";
+import { modelUsage } from "./modelUsage.js";
 import { Hono } from "hono";
 import type { BackendUser } from "./backendClient.js";
 import type { AgentServiceConfig } from "./config.js";
@@ -34,6 +36,7 @@ export interface LogStep {
   status: LogStatus;
   duration_ms: number | null;
   note: string;
+  usage?: ReturnType<typeof modelUsage>;
 }
 export interface LogRound {
   id: string;
@@ -53,6 +56,10 @@ export interface LogRound {
   steps: LogStep[];
   query_started: boolean;
   access_restricted: boolean;
+  trace?: NonNullable<ReturnType<typeof queryLogTrace>> & {
+    first_visible_ms: number | null;
+    model_first_token_ms: number[];
+  };
   context: { organizations: string[]; dates: string[]; metrics: string[] };
 }
 export interface LogSession {
@@ -262,6 +269,7 @@ export function projectLogRounds(
                 ? "cancelled"
                 : "success",
           duration_ms: duration(modelDurations[modelIndex]),
+          usage: modelUsage(message.usage),
           note:
             message.stopReason === "error"
               ? "模型调用失败"
@@ -322,6 +330,9 @@ export function projectLogRounds(
       MODEL_STREAM_IDLE_EXCEEDED,
     ].find((code) => modelError?.startsWith(code));
     const error = timeout ?? result?.error?.code ?? (publicError ? "MODEL_RESPONSE_FAILED" : null);
+    const trace = !receipt.restricted && operationId && request && user?.role === "user" &&
+      (!user.request_id || request.address.key === "request/" + user.request_id)
+      ? queryLogTrace(visible, operationId) : undefined;
     return {
       id: user?.entry_id ?? `legacy-${index}`,
       number: index + 1,
@@ -340,6 +351,8 @@ export function projectLogRounds(
           : null,
       error_code: error ?? (status === "failed" ? "EXECUTION_FAILED" : null),
       task_ids: receipt.restricted ? [] : receipt.task_ids,
+      ...(trace ? {trace: {...trace, first_visible_ms: duration(timings?.first_visible_ms),
+        model_first_token_ms: timings?.model_first_token_ms?.filter(value => duration(value) !== null) ?? []}} : {}),
       context: receipt.restricted ? { organizations: [], dates: [], metrics: [] } : receipt.context,
       steps,
       query_started: receipt.task_ids.length > 0,

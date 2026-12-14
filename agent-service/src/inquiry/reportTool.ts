@@ -31,7 +31,7 @@ import { currentTurnMessages } from "../tools/turnContract.js";
 import { isInquiryCalculation, type InquiryCalculation } from "./calculationTool.js";
 import type { TimeAlternative } from "../business-context/types.js";
 import { currentInquiryAnswerIntent, currentInquiryTarget, inquirySourceContext, inquiryTargetCoverage, readInquiryTargetSnapshot } from "./target.js";
-import { commonDateGapRefs } from "./view.js";
+import { verifiedCommonDateGaps } from "./view.js";
 
 const lineageChartSchema = Type.Object({
   type: Type.Literal("lineage"),
@@ -98,11 +98,8 @@ function attributionParentRefs(messages: readonly AgentMessage[], sources: Sourc
 
 function commonGapForDraft(main: Source, sources: Source[], excludedRefs: string[], targetRef: string) {
   const {evidence} = main;
-  const gapByRequirement = commonDateGapRefs({...evidence});
-  const gaps = new Set(gapByRequirement.values());
-  if (!gaps.size || gapByRequirement.size !== evidence.requirement_dispositions?.length ||
-      !evidence.plan?.requirements.length || !evidence.plan.requirements.every(item => gapByRequirement.has(item.id)) ||
-      !evidence.evidence_items?.every(atom => gaps.has(atom.ref))) return;
+  const gaps = verifiedCommonDateGaps({...evidence});
+  if (!gaps) return;
   const localFacts = new Set<string>();
   for (const source of sources) {
     if (source === main) continue;
@@ -245,6 +242,8 @@ function omitRequestedLiteral(body: string, request: AskMetricRequestContext, so
 function reportHeading(markdown: string): string | undefined {
   return /^# [ \t]*([^\s][^\r\n]*)\r?\n(?=\s*\S)/u.exec(markdown)?.[1]?.trim();
 }
+
+class ConflictingMoneyUnits extends NarrativeReferenceError {}
 
 function readDraftParagraph(text: string, rawRef: (ref: string) => string) {
   try {
@@ -463,16 +462,19 @@ async function prepareInquiryReport(
   }> = [];
   const requestedFormats = new Map<string, NonNullable<ReturnType<typeof parseNarrativeReference>["format"]>>();
   let usesAnalysisModifier = false;
+  let conflictingUnits = false;
+  let explicitMoneyOnly = true;
   const summary = narrative.summary.replace(/\{\{([^{}]+)\}\}/gu, (_full, value: string) => {
     const { ref, citation, binding, format, comparison } = parseNarrativeReference(value);
     // change 只展示正式差额的方向和幅度，原子、取数方法和格式仍按来源核验。
     if (comparison && comparison !== "signed" && comparison !== "change") usesAnalysisModifier = true;
     const canonicalRef = rawRef(ref);
+    explicitMoneyOnly &&= format?.kind === "money" && Boolean(format.unit) && !binding && !comparison && !citation;
     if (binding) factBindings.push({ ...binding, ref: canonicalRef });
     if (format) {
       const previous = requestedFormats.get(canonicalRef);
       if (previous && (previous.unit || format.unit) && (previous.kind !== format.kind || previous.unit !== format.unit))
-        throw new NarrativeReferenceError("同一数值只指定一种展示单位，保留用户要求的单位后再提交。");
+        conflictingUnits = true;
       requestedFormats.set(canonicalRef, format);
     }
     const modifier = citation ? "cite" : comparison;
@@ -487,6 +489,24 @@ async function prepareInquiryReport(
     })
     && usable.every(({evidence}) => !("topic_execution" in evidence) && !evidence.plan?.inquiry
       && evidence.plan?.steps?.length && evidence.plan.steps.every(step => step.method === "observe"));
+
+  if (conflictingUnits) {
+    // 只丢弃同一个本轮金额事实的互斥展示要求。不能任选一个单位，也不能沿用草稿中的换算或判断。
+    const message = "同一数值只指定一种展示单位，保留用户要求的单位后再提交。";
+    const source = usable.length === 1 ? usable[0]?.evidence : undefined;
+    const facts = source?.evidence_items?.filter(atom => atom.type === "fact") ?? [];
+    const fact = facts[0];
+    const metric = source?.metric_descriptors?.find(item => item.code === fact?.metric_code);
+    if (!explicitMoneyOnly || !directObservation || topicalReport || input.diagnosis !== undefined ||
+        attributionRequest || chartChoices.length || lineageRefs.size || !source || reuseOnly ||
+        facts.length !== 1 || !fact || refs.length !== 1 || fact.ref !== refs[0] ||
+        !metric?.unit || !["元", "万元", "亿元"].includes(metric.unit) ||
+        ("unit" in fact && fact.unit !== metric.unit) ||
+        metric.value_policy === "source_raw_v1" || fact.value_policy === "source_raw_v1")
+      throw new NarrativeReferenceError(message);
+    if (!fallback || preserveValidConclusions) throw new ConflictingMoneyUnits(message);
+    requestedFormats.clear();
+  }
 
   type Metric = AnalysisEvidence["metric_descriptors"][number];
   const unconfirmedRatio = (metric: Metric) => !metric.source_value_encoding && (
@@ -1050,6 +1070,7 @@ export async function executeInquiryReport(
         kind: "analysis_answer",
         status: invalid ? "ARGUMENT_ERROR" : "error",
         retryable: invalid,
+        ...(caught instanceof ConflictingMoneyUnits ? { draft_money_conflict: true } : {}),
         ...(error instanceof BackendApiError && error.code === "INQUIRY_TARGET_INCOMPLETE"
           ? { validation_stage: "prerequisite", target_coverage: error.details }
           : {}),

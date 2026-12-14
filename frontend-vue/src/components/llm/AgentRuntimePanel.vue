@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue"
+import { computed, onActivated, ref } from "vue"
 import BaseAlert from "@/components/ui/BaseAlert.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
+import ConfirmDialog from "@/components/ui/ConfirmDialog.vue"
 import BaseNumberField from "@/components/ui/BaseNumberField.vue"
 import { getAgentRuntime, updateAgentRuntime } from "@/lib/api"
 import type { AgentRuntimeSnapshot } from "@/types/api"
@@ -12,12 +13,33 @@ const loading = ref(false)
 const saving = ref(false)
 const error = ref("")
 const message = ref("")
+const savedDocument = ref("")
+const confirmRefresh = ref(false)
+const busy = computed(() => loading.value || saving.value)
+const dirty = computed(
+  () => snapshot.value && JSON.stringify(snapshot.value.document) !== savedDocument.value,
+)
+
+function accept(result: AgentRuntimeSnapshot) {
+  snapshot.value = result
+  savedDocument.value = JSON.stringify(result.document)
+}
+
+async function requestRefresh() {
+  if (busy.value) return
+  if (dirty.value) {
+    confirmRefresh.value = true
+  } else await load()
+}
 
 async function load() {
+  if (busy.value) return
+  confirmRefresh.value = false
   loading.value = true
+  message.value = ""
   error.value = ""
   try {
-    snapshot.value = await getAgentRuntime()
+    accept(await getAgentRuntime())
   } catch (reason) {
     error.value = reason instanceof Error ? reason.message : "问数模型配置读取失败。"
   } finally {
@@ -26,15 +48,13 @@ async function load() {
 }
 
 async function save() {
-  if (!snapshot.value || !props.canWrite || saving.value) return
+  if (!snapshot.value || !props.canWrite || busy.value) return
   saving.value = true
   error.value = ""
   message.value = ""
   try {
-    snapshot.value = await updateAgentRuntime(
-      snapshot.value.document,
-      snapshot.value.revision,
-      props.adminToken,
+    accept(
+      await updateAgentRuntime(snapshot.value.document, snapshot.value.revision, props.adminToken),
     )
     message.value = "已保存到共享应用库，将用于新的问数轮次。"
   } catch (reason) {
@@ -44,7 +64,10 @@ async function save() {
   }
 }
 
-onMounted(load)
+// 切回问数模型时只刷新未编辑的快照，保留草稿提交所需的原修订号。
+onActivated(async () => {
+  if (!dirty.value) await load()
+})
 </script>
 
 <template>
@@ -56,13 +79,13 @@ onMounted(load)
           各实例共用应用库中的配置。模型未配置时仍可管理系统，问数将提示补齐参数。
         </p>
       </div>
-      <BaseButton variant="outline" :disabled="loading || saving" @click="load">刷新</BaseButton>
+      <BaseButton variant="outline" :disabled="busy" @click="requestRefresh">刷新</BaseButton>
     </header>
     <BaseAlert v-if="error" title="操作未完成" variant="destructive">{{ error }}</BaseAlert>
     <BaseAlert v-if="message" title="保存成功">{{ message }}</BaseAlert>
     <p v-if="loading" class="text-sm text-muted-foreground">正在读取模型配置…</p>
     <form v-if="snapshot" class="space-y-5" @submit.prevent="save">
-      <fieldset :disabled="!canWrite || saving" class="grid gap-4 md:grid-cols-2">
+      <fieldset :disabled="!canWrite || busy" class="grid gap-4 md:grid-cols-2">
         <label class="form-field"
           >模型服务地址<input
             v-model="snapshot.document.model.baseUrl"
@@ -94,9 +117,18 @@ onMounted(load)
       <p class="text-xs leading-5 text-muted-foreground">
         认证密钥继续使用部署时的安全配置，此处不展示密钥。保存地址和名称不会改变已有密钥。
       </p>
-      <BaseButton type="submit" :disabled="!canWrite || saving">{{
+      <BaseButton type="submit" :disabled="!canWrite || busy">{{
         saving ? "正在保存…" : "保存问数模型配置"
       }}</BaseButton>
     </form>
+    <ConfirmDialog
+      v-model:open="confirmRefresh"
+      title="放弃未保存的修改？"
+      confirm-label="放弃修改并刷新"
+      :busy="busy"
+      @confirm="load"
+    >
+      刷新将重新读取问数模型配置，未保存的参数将丢失。
+    </ConfirmDialog>
   </section>
 </template>

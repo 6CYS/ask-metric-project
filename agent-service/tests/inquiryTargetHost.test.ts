@@ -672,6 +672,27 @@ describe("普通问数目标的原生分支与恢复", () => {
     expect(result.request.inquiryTargetContext).toEqual({ version: 1, time_contract: 3 });
   });
 
+  it("压缩裁掉上一轮时仍能核实尚缺字段，不恢复旧正文", async () => {
+    await session.lane.appendMessage(
+      {role: "user", content: "上一条原问", timestamp: 0},
+      BACKGROUND_CONTEXT,
+    );
+    await session.lane.appendMessage({
+      role: "toolResult", toolName: CONVERSATION_REPLY, toolCallId: "clarify", content: [],
+      isError: false, timestamp: 1,
+      details: {
+        kind: "conversation_reply", status: "answered", reply_type: "clarification",
+        missing: ["organization", "period"], answer: "上一条澄清正文",
+        history_sources: {tasks: [], organizationScopes: []},
+      },
+    }, BACKGROUND_CONTEXT);
+    await splitCurrentTurn();
+    const result = await host.runPrompt(session, input(), deps);
+    expect(result.ok).toBe(true);
+    expect(userTexts[0]).toContain('【上轮约定待补条件】{"missing":["organization","period"]}');
+    expect(userTexts[0]).not.toMatch(/上一条原问|上一条澄清正文/);
+  });
+
   it.each([false, true])("三轮历史不附原问索引（压缩=%s）", async (compressed) => {
     for (let index = 0; index < 3; index++) await appendTurn(target(`active-${index}`));
     if (compressed) await splitCurrentTurn();
@@ -722,6 +743,9 @@ describe("普通问数目标的原生分支与恢复", () => {
       expect(result.ok).toBe(true);
       expect(prompts[0]?.current_target).toMatchObject(aligned);
       expect(userTexts[0]).toContain('{"turn":1,"names":["授权O1","授权O2"]}');
+      expect(userTexts[0]).toContain('{"turn":4,"names":["授权O1","授权O3"]}');
+      expect(userTexts[0]).toContain('{"added":["授权O3"],"removed":["授权O2"]}');
+      expect(userTexts[0]).toContain('"mode":"replace","scope":"named","names":["授权O1","授权O2"]');
       const text =
         modelMessages[0]
           ?.flatMap((item) => {
@@ -733,6 +757,7 @@ describe("普通问数目标的原生分支与恢复", () => {
       const first = text.indexOf(original);
       expect(first).toBeGreaterThanOrEqual(0);
       expect(first).toBeLessThan(text.indexOf("第二家改成丙行"));
+      if (!compressed) expect(text).toContain("【历史第2轮】第二家改成丙行");
       expect(first).toBeLessThan(text.indexOf("【本轮用户输入】"));
       expect(text).not.toContain('"ref":"first"');
       expect(text).toContain('"prior_turns":4');
@@ -743,6 +768,28 @@ describe("普通问数目标的原生分支与恢复", () => {
       );
     },
   );
+
+  it("十轮以上仍能区分首轮、改口和最近目标，不引入旧值或越权选项", async () => {
+    for (let turn = 1; turn <= 12; turn++) {
+      const question = `历史问题${turn}`;
+      const codes = turn === 1 ? ["O1", "O2"] : turn === 10 ? ["O1", "O4"] : ["O1", "O3"];
+      await appendTurn({ ...target("old-" + turn, codes), sourceQuestion: question }, { content: question });
+    }
+    const result = await host.runPrompt(session, input(), {
+      ...deps,
+      backend: Object.assign(Object.create(backend) as BackendClient, {
+        orgCatalog: () => Promise.resolve({
+          items: ["O1", "O2", "O3"].map((code) => ({ code, name: "授权" + code, aliases: [] })),
+        }),
+      }),
+    });
+    expect(result.ok).toBe(true);
+    expect(userTexts[0]).toContain('{"turn":1,"names":["授权O1","授权O2"]}');
+    expect(userTexts[0]).toContain('{"turn":12,"names":["授权O1","授权O3"]}');
+    expect(userTexts[0]).not.toContain('{"turn":10,"names"');
+    expect(userTexts[0]).not.toContain("机构O4");
+    expect(prompts[0]?.current_target).toMatchObject({ ref: "old-12" });
+  });
 
   it("旧目标少一项机构权限时不提供部分名单，也不采用历史显示名", async () => {
     const first = target("original", ["O1", "O2"]);

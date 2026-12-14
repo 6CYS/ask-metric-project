@@ -91,10 +91,22 @@ export function commonDateGapRefs(evidence: Row): Map<string, string> {
   return refs;
 }
 
+/** 单条正式查询的全部要求均由缺口闭合，不能用空行、部分回执或执行失败推断。 */
+export function verifiedCommonDateGaps(evidence: Row): Set<string> | undefined {
+  const refs = commonDateGapRefs(evidence);
+  const gaps = new Set(refs.values());
+  const required = record(evidence.plan) ? rows(evidence.plan.requirements) : [];
+  if (gaps.size && refs.size === rows(evidence.requirement_dispositions).length &&
+      required.length && required.every(item => refs.has(text(item.id))) &&
+      rows(evidence.evidence_items).every(atom => atom.type === "gap" && gaps.has(text(atom.ref))))
+    return gaps;
+  return undefined;
+}
+
 /** 只改变模型读取形式；原子身份、权限、原始精度及审计记录仍由原回执维护。 */
 export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object {
   const scope = pick(evidence, ["kind", "status", "run_ref", "scope_id", "frame_id", "execution_turn_id", "actual_dates", "analysis_date",
-    "date_selection", "organization_alignment", "common_date_status", "requested_start", "requested_end", "checked_on", "row_count", "gaps", "limitations",
+    "date_selection", "trend_windows", "organization_alignment", "common_date_status", "requested_start", "requested_end", "checked_on", "row_count", "gaps", "limitations",
     "source_notice", "snapshot_notice", "defaults_applied", "plan"]);
   if (record(scope.plan) && Array.isArray(scope.plan.steps)) {
     const plan = scope.plan;
@@ -163,13 +175,13 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
     const unconfirmedCatalogValue = !formalChange && metric.value_policy === "source_raw_v1" &&
       metric.semantic_status === "catalog_only" && !metric.source_value_encoding && !metric.source_amount_base_code &&
       !metric.analysis_hint && !metric.value_basis && !unit;
-    const undocumentedPeriod = atom.type === "fact" && metric.value_basis === "当日数"
-      && metric.semantic_status === "catalog_only" && !metric.quantity_kind
-      && !text(metric.description).trim() && !text(metric.explanation).trim();
+    // 目录描述可能只给出公式。日期本身只定位观测，定义中另有明确期间时仍按定义使用。
+    const observationDateOnly = atom.type === "fact" && basis === "当日数"
+      && metric.semantic_status === "catalog_only" && !metric.quantity_kind && !metric.frequency;
     const header = {metric_code: metricCode, metric_name: text(atom.metric_name) || text(metric.name), date, unit,
       ...((atom.value_policy ?? metric.value_policy) === "source_raw_v1" && !metric.source_value_encoding
         ? {source_unit_notice: "历史原值缺少已核验的源单位，不可自行换算。"} : {}),
-      ...(undocumentedPeriod ? {measurement_period: "unconfirmed"} : {}),
+      ...(observationDateOnly ? {date_role: "observation_only", measurement_period: "unconfirmed"} : {}),
       ...pick(compactInquiryMetric(metric), ["source_metric_code", "base_name", "description", "explanation", "quantity_kind", "frequency",
         "semantic_source", "semantic_status", "limitations", "source_value_encoding"]),
       ...(atom.value_policy ?? metric.value_policy ? {value_policy: atom.value_policy ?? metric.value_policy} : {}),
@@ -253,25 +265,35 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
   // 后续指标是目录入口而非已查询数值；仅发送本回执注册过的短引用描述。
   const followupMetrics = rows(evidence.candidate_map).filter(metric => followupCodes.has(text(metric.code))).map(compactInquiryMetric);
   const recovery = [...new Set([...missing.values()].map(metric => unavailableRecovery(metric.reason, metric.data_status)))];
-  // 两期观测缺基数时，余额的日期覆盖不能代替正式增量。仅提示本次比较期间对应的可查候选。
-  const periods = new Set(record(evidence.plan) ? rows(evidence.plan.steps)
-    .flatMap(step => step.method === "compare" ? strings(step.comparisons) : []) : []);
-  if (periods.size && evidence.result_completeness === "partial") {
+  // 排名按所选指标执行。仅依据本次回执里的正式候选提示补查，不能把余额榜解释成增速榜。
+  const steps = record(evidence.plan) ? rows(evidence.plan.steps) : [];
+  const ranking = steps.some(step => step.method === "ranking" && strings(step.comparisons).length);
+  const periods = new Set(steps.flatMap(step =>
+    step.method === "compare" || step.method === "ranking" ? strings(step.comparisons) : []));
+  if (periods.size && (ranking || evidence.result_completeness === "partial")) {
     const queried = new Set(numericAtoms.map(atom => text(atom.metric_code)));
-    const alternatives = followupMetrics.flatMap(metric => {
+    const rates = new Set(rows(evidence.followup_metrics)
+      .filter(metric => queried.has(text(metric.base_metric_code)) && periods.has(text(metric.growth_period)))
+      .map(metric => text(metric.code)));
+    const alternatives: string[] = [];
+    let hasRate = false;
+    for (const metric of followupMetrics) {
       const hint = record(metric.analysis_hint) ? metric.analysis_hint : undefined;
-      return hint?.comparison_role === "difference" && periods.has(text(hint.comparison))
-        && queried.has(text(metric.source_metric_code)) && !queried.has(text(metric.code)) && text(metric.binding_ref)
-        ? [text(metric.binding_ref)] : [];
-    });
-    if (alternatives.length)
+      if (queried.has(text(metric.code)) || !text(metric.binding_ref)) continue;
+      if (rates.has(text(metric.code))) hasRate = true;
+      if (!hint || !periods.has(text(hint.comparison)) || !queried.has(text(metric.source_metric_code))) continue;
+      if (hint.comparison_role === "difference") alternatives.push(text(metric.binding_ref));
+      if (hint.comparison_role === "rate") hasRate = true;
+    }
+    if (ranking && (alternatives.length || hasRate))
+      recovery.push("comparisons 只标记比较期间，这份排名仍按所选指标排序。若问排名的口径不同，改用对应的正式指标重新 ranking。");
+    if (hasRate)
+      recovery.push("若问增速，followup_metrics 有同期间正式增幅候选。取值用 observe，跨机构排位直接用 ranking 核验增幅。不能用当期余额替代基期分母。");
+    if (!ranking && alternatives.length)
       recovery.push(`两期观测未能完整比较。若需回答变动额，先用 observe 核验对应正式增量 ${alternatives.join("、")}。不能仅凭余额缺少基期记录断定没有增量；增量不能代替增幅。`);
   }
-  if ([...tables.values()].some(table => table.measurement_period === "unconfirmed"))
-    recovery.push("measurement_period=unconfirmed 表示不能从报表日推断累计区间。普通查值可直接回答；报表所属季度可按日期确定。即使报表日在季度首月，全年累计也不能直接当作季内发生额。回答期间发生额须有覆盖该期间的正式指标，或用起算口径一致的累计值减去该期间开始前的期末基数。缺少依据时说明所问期间的金额无法确定。");
-  else if (!periods.size && evidence.result_completeness === "complete" && [...tables.values()].some(table => table.basis === "当日数" && table.semantic_status === "catalog_only"
-      && table.frequency === null && !table.quantity_kind))
-    recovery.push("报表日和累计区间须分别核实。核对目录描述是否明确起算日，缺少区间定义时仅报告时点值。年内累计不能直接当作季内或单月发生额，须有对应区间的正式指标或同口径期初前基数。");
+  if ([...tables.values()].some(table => table.date_role === "observation_only"))
+    recovery.push("observation_only 的引用只证明该机构在报表日的指标值。普通查值和报表日所属时期可直接回答。若还问期间发生额，单独核对目录描述是否明确起算日、截止日和累计口径，并与所问区间逐一对齐。公式、报表来源、报表所在月份和有数天数均不能证明累计区间。未核实前不能假设按日或按年累计，不能把该值写成区间金额或擅自相减；说明区间金额无法确认及缺少的依据。");
   if (evidence.common_date_status === "missing" || evidence.common_date_status === "unverified")
     recovery.push("当前没有已核实的整组共同日。各自最新取值仅供参考，须使用各自实际统计日。");
   if (evidence.organization_alignment === "per_metric" && !atoms.some(atom => atom.judgment_kind === "organization_comparison" && !inputs(atom).some(ref => unavailable.has(ref))))

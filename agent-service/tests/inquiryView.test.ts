@@ -402,21 +402,42 @@ describe("调查模型紧凑证据视图", () => {
     expect(result.tables[0]).toMatchObject({date: "2026-07-31", measurement_period: "unconfirmed"});
     expect(result.tables[0]?.rows[0]).toEqual(["e1.v1", "A", "1.23亿元"]);
     expect(source.requirement_dispositions[0]).toEqual(requirement);
-    for (const defined of [{quantity_kind: "flow"}, {description: "本季度初至报表日累计发生额"}]) {
-      const described = {...source, metric_descriptors: [{...source.metric_descriptors[0], ...defined}]};
-      expect(view(described).tables[0]).not.toHaveProperty("measurement_period");
-    }
+    const described = {...source, metric_descriptors: [{...source.metric_descriptors[0], quantity_kind: "flow"}]};
+    expect(view(described).tables[0]).not.toHaveProperty("measurement_period");
   });
   it("目录描述存在但频率明确未审核时，仍需区分报表值和期间发生额", () => {
     const descriptor = {code: "M1", value_basis: "当日数", semantic_status: "catalog_only",
       quantity_kind: null, frequency: null, description: "利润总金额扣除费用的净额，来自损益表。"};
     const source = {...evidence(), result_completeness: "complete", metric_descriptors: [descriptor],
       evidence_items: [fact("r.f1", "M1", "A", "1.23亿元")]};
-    expect(view(source).recovery?.join("")).toContain("核对目录描述是否明确起算日");
+    const result = view(source);
+    expect(result.tables[0]).toMatchObject({date_role: "observation_only", description: descriptor.description,
+      reference_usage: "value_only", rows: [["e1.v1", "A", "1.23亿元"]]});
+    expect(result.recovery?.join("")).toContain("核对目录描述是否明确起算日");
+    expect(result.tables[0]).toHaveProperty("measurement_period", "unconfirmed");
+    const partial = view({...source, result_completeness: "partial",
+      plan: {steps: [{method: "compare", comparisons: ["mom"]}]}});
+    expect(partial.recovery?.join("")).toContain("不能假设");
     const stock = view({...source, metric_descriptors: [{...descriptor, quantity_kind: "stock"}]});
     expect(stock.recovery?.join("")).not.toContain("核对目录描述是否明确起算日");
   });
-  it("比较缺基期优先提示同一正式指标的对应增量，不能推荐其他期间、其他指标或增幅", () => {
+  it("报表日不能自动界定期间，明确的区间定义、频率和正式比较口径仍可用", () => {
+    const descriptor = {code: "M1", value_basis: "当日数", semantic_status: "catalog_only",
+      frequency: null, quantity_kind: null};
+    const table = (extra: Record<string, unknown>) => view({...evidence(),
+      metric_descriptors: [{...descriptor, ...extra}], evidence_items: [fact("r.f1", "M1", "A", "1.23亿元")]}).tables[0];
+    const documented = table({explanation: "自本月初至统计日的累计发生额"});
+    expect(documented).toMatchObject({date_role: "observation_only", explanation: "自本月初至统计日的累计发生额"});
+    // 保留定义原文用于核对，但不能从“有文字”反推已核实的结构化期间。
+    expect(documented).toHaveProperty("measurement_period", "unconfirmed");
+    for (const known of [{frequency: "monthly"}, {quantity_kind: "flow"}, {value_basis: "较上月"},
+      {analysis_hint: {comparison: "yoy", comparison_role: "difference"}}, {semantic_status: "approved"}]) {
+      const result = table(known);
+      expect(result).not.toHaveProperty("date_role");
+      expect(result).not.toHaveProperty("measurement_period");
+    }
+  });
+  it("比较缺基期区分同源同期间的正式增量和增幅，不能串用", () => {
     const extra = (code: string, base: string, comparison: string, role = "difference") => ({
       code, source_metric_code: base, name: code, binding_ref: code,
       analysis_hint: {comparison, comparison_role: role},
@@ -432,6 +453,15 @@ describe("调查模型紧凑证据视图", () => {
     const notice = view(source).recovery?.join("");
     expect(notice).toContain("k1");
     expect(notice).not.toMatch(/k2|k3|k4|季内/);
+    expect(notice).toContain("跨机构排位直接用 ranking 核验增幅");
+    const ranked = view({...source, plan: {steps: [{method: "ranking", comparisons: ["mom"]}]},
+      candidate_map: [{code: "rate", binding_ref: "r"}],
+      followup_metrics: [{code: "rate", growth_period: "mom", base_metric_code: "M1"}]});
+    expect(ranked.recovery?.join("")).toContain("仍按所选指标排序");
+    expect(ranked.recovery?.join("")).toContain("跨机构排位直接用 ranking 核验增幅");
+    expect(ranked.recovery?.join("")).not.toContain("两期观测未能完整比较");
+    const differencesOnly = view({...source, followup_metrics: candidates.slice(0, 3)});
+    expect(differencesOnly.recovery?.join("")).not.toContain("ranking");
     for (const changes of [{result_completeness: "complete"}, {followup_metrics: []}])
       expect(view({...source, ...changes}).recovery?.join("")).not.toContain("k1");
   });

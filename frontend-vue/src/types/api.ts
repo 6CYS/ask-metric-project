@@ -15,6 +15,12 @@ export type InquiryPromptHistory = {
   history: InquiryPromptVersion[]
 }
 
+export type BusinessSkillHistory = {
+  version_id: string
+  skipped: number
+  items: { version_id: string; version_number: number; created_ms: number; content: string }[]
+}
+
 export type BusinessSkillItem = {
   version_id?: string
   version_number?: number

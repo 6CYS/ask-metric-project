@@ -84,16 +84,17 @@ def _rows_with_source_facts(sources: list[dict]) -> Iterator[tuple[dict, list[di
             yield row, facts, distinguishable
 
 
-def focused_sources(sources: list[dict], references: list[str]) -> list[dict]:
-    """按所选事实及完整依据链投影，不扩入同指标的其他机构或期间。"""
-    atoms = {atom["ref"]: atom for source in sources for atom in source["evidence_items"]}
+def expanded_report_refs(
+    atoms: dict[str, dict], references: Collection[str] | None = None
+) -> set[str]:
+    """正文、追问及恢复都须从判断回溯到完整依据，拒绝缺失引用或循环依赖。"""
     selected, visiting = set(), set()
 
-    def visit(ref):
+    def visit(ref: str) -> None:
         if ref not in atoms or ref in visiting:
             raise ApplicationError(
                 "ANALYSIS_REPORT_REFERENCE",
-                "追问引用不属于所选证据或依据链不完整。",
+                "判断证据链不完整，请重新取数。",
                 status_code=422,
             )
         if ref in selected:
@@ -104,8 +105,15 @@ def focused_sources(sources: list[dict], references: list[str]) -> list[dict]:
         visiting.remove(ref)
         selected.add(ref)
 
-    for ref in references:
+    for ref in atoms if references is None else references:
         visit(ref)
+    return selected
+
+
+def focused_sources(sources: list[dict], references: list[str]) -> list[dict]:
+    """按所选事实及完整依据链投影，不扩入同指标的其他机构或期间。"""
+    atoms = {atom["ref"]: atom for source in sources for atom in source["evidence_items"]}
+    selected = expanded_report_refs(atoms, references)
     codes = {atoms[ref]["metric_code"] for ref in selected if atoms[ref].get("metric_code")}
     if not codes and not any(atoms[ref].get("type") == "gap" for ref in selected):
         raise ApplicationError(
@@ -199,6 +207,11 @@ def focused_sources(sources: list[dict], references: list[str]) -> list[dict]:
             projected_atoms,
             observations,
         )
+        if source.get("trend_windows"):
+            source["trend_windows"] = [
+                window for window in source["trend_windows"]
+                if window["metric_code"] in source_codes
+            ]
         # 原计划完整保留作审计依据，投影视图不是一份可再次执行的缩减计划。
         # 所选历史事实不继承原计划的未完成项；本轮查询覆盖由调用方保留原始来源。
         source["requirement_dispositions"] = []
@@ -304,7 +317,9 @@ def calculation_paragraph(atom: dict, atoms: dict, metric: dict, org_name: str) 
     reference = "{{" + atom["ref"] + "|signed}}"
     label = atom.get("metric_name") or atom.get("label") or "已核验计算"
     inputs = [atoms.get(ref, {}) for ref in atom.get("input_refs", [])]
-    operation = {"current-base": "取值差额", "(current-base)/base": "相对差异率"}.get(atom.get("formula"))
+    operation = {"current-base": "取值差额", "(current-base)/base": "相对差异率"}.get(
+        atom.get("formula", "")
+    )
     if atom.get("name") in {"amount_difference", "amount_ratio", "reconcile"}:
         operator = " ÷ " if atom["name"] == "amount_ratio" else " − "
         formula = operator.join(item["metric_name"] for item in inputs)

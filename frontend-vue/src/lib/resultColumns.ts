@@ -147,8 +147,12 @@ export function formatResultTableValue(value: unknown, column: string, row: Reco
 }
 
 /** 数值列右对齐并使用等宽数字，便于纵向比较大小；表头与单元格共用同一对齐。 */
+export function getResultColumnAlignment(column: string) {
+  return numericResultColumns.has(normalizeResultColumn(column)) ? "right" : "left"
+}
+
 export function getResultColumnAlignClass(column: string) {
-  return numericResultColumns.has(normalizeResultColumn(column)) ? "text-right tabular-nums" : "text-left"
+  return getResultColumnAlignment(column) === "right" ? "text-right tabular-nums" : "text-left"
 }
 
 export function getResultColumnClass(column: string) {

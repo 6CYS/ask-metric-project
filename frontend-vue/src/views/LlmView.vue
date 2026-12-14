@@ -10,6 +10,7 @@ import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseNumberField from "@/components/ui/BaseNumberField.vue"
 import BaseSelect from "@/components/ui/BaseSelect.vue"
 import BaseSwitch from "@/components/ui/BaseSwitch.vue"
+import ConfirmDialog from "@/components/ui/ConfirmDialog.vue"
 import LoadingSkeleton from "@/components/ui/LoadingSkeleton.vue"
 import InquiryPromptPanel from "@/components/llm/InquiryPromptPanel.vue"
 import InquiryToolsPanel from "@/components/llm/InquiryToolsPanel.vue"
@@ -39,6 +40,17 @@ const modelDraft = ref<ModelRuntimeConfig | null>(null)
 const selectedPromptName = ref("")
 const promptDraft = ref<PromptTemplateConfig | null>(null)
 const versions = ref<ConfigVersion[]>([])
+const historyError = ref("")
+const historyLoading = ref(false)
+let historyRequest = 0
+const stalePrompts = ref(new Set<string>())
+const revisionMissing = computed(() => stalePrompts.value.has(selectedPromptName.value))
+const pending = ref<
+  | { kind: "refresh" }
+  | { kind: "select"; name: string }
+  | { kind: "rollback"; version: ConfigVersion }
+  | null
+>(null)
 const adminToken = ref("")
 const apiKeys = ref<Record<ModelRole, string>>({ chat: "", embedding: "", reranker: "" })
 const extraBodyDrafts = ref<Record<ModelRole, string>>({ chat: "{}", embedding: "{}", reranker: "{}" })
@@ -79,6 +91,36 @@ const canWrite = computed(() => Boolean(
   && (!(configResponse.value ?? setupStatus.value)?.write_token_required || adminToken.value.trim()),
 ))
 
+const busy = computed(
+  () =>
+    isLoading.value ||
+    isRefreshing.value ||
+    isSaving.value ||
+    initializing.value ||
+    testingRole.value !== null,
+)
+const promptDirty = computed(() => {
+  const saved = configResponse.value?.prompts.prompts[selectedPromptName.value]
+  const draft = promptDraft.value
+  if (!saved || !draft) return false
+  return (
+    draft.enable_thinking !== saved.enable_thinking ||
+    promptFields.some(({ key }) => draft[key] !== saved[key])
+  )
+})
+const modelDirty = computed(() => {
+  const model = configResponse.value?.config
+  if (!model) return false
+  return (
+    JSON.stringify(modelDraft.value) !== JSON.stringify(model) ||
+    modelRoles.some(
+      ({ key }) =>
+        apiKeys.value[key] ||
+        extraBodyDrafts.value[key] !== JSON.stringify(model.models[key].extra_body ?? {}, null, 2),
+    )
+  )
+})
+
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
 }
@@ -115,18 +157,40 @@ function applyExtraBodyDrafts() {
   }
 }
 
-async function loadAll(refresh = false) {
-  if (refresh) isRefreshing.value = true
-  else isLoading.value = true
+async function loadAll(refresh = false, discard = false) {
+  if (isRefreshing.value || isSaving.value || initializing.value || testingRole.value) return
+  isRefreshing.value = true
   clearStatus()
   try {
-    const [configResult, statusResult] = await Promise.allSettled([getSmartConfig(), getConfigurationSetupStatus()])
-    setupStatus.value = statusResult.status === "fulfilled" ? statusResult.value : null
+    const [configResult, statusResult] = await Promise.allSettled([
+      getSmartConfig(),
+      getConfigurationSetupStatus(),
+    ])
+    if (statusResult.status === "fulfilled") setupStatus.value = statusResult.value
     if (configResult.status === "rejected") throw configResult.reason
-    const nextConfig = configResult.value
-    configResponse.value = nextConfig
-    setModelDraft(nextConfig.config)
-    selectPrompt(selectedPromptName.value || Object.keys(nextConfig.prompts.prompts)[0] || "")
+    const previous = configResponse.value
+    const next = { ...configResult.value }
+    // 自动重读权限时，编辑中的内容和原修订必须同时保留，否则会覆盖别人的更新。
+    const keepPrompt = !discard && promptDirty.value
+    if (previous && !discard && modelDirty.value) {
+      next.config = previous.config
+      next.model_revision = previous.model_revision
+    } else {
+      setModelDraft(next.config)
+      apiKeys.value = { chat: "", embedding: "", reranker: "" }
+    }
+    if (previous && keepPrompt) {
+      next.prompts = previous.prompts
+      next.prompt_revisions = previous.prompt_revisions
+    } else {
+      stalePrompts.value.clear()
+    }
+    configResponse.value = next
+    const selected = selectedPromptName.value
+    if (!keepPrompt) {
+      const prompts = next.prompts.prompts
+      applySelection(prompts[selected] ? selected : (Object.keys(prompts)[0] ?? ""))
+    }
     if (refresh) skillRefreshKey.value++
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : "配置加载失败。"
@@ -136,37 +200,63 @@ async function loadAll(refresh = false) {
   }
 }
 
-function selectPrompt(name: string) {
+async function requestRefresh() {
+  if (busy.value) return
+  if (promptDirty.value || modelDirty.value) pending.value = { kind: "refresh" }
+  else await loadAll(true)
+}
+
+function applySelection(name: string) {
   const value = configResponse.value?.prompts.prompts[name]
-  if (!value) return
   selectedPromptName.value = name
-  promptDraft.value = clone(value)
-  versions.value = []
+  promptDraft.value = value ? clone(value) : null
   clearStatus()
-  loadPromptHistory().catch((reason: unknown) => {
-    if (name === selectedPromptName.value) {
-      errorMessage.value = reason instanceof Error ? reason.message : "提示词历史读取失败。"
-    }
-  })
+  loadPromptHistory(name)
+}
+
+function selectPrompt(name: string) {
+  if (
+    busy.value ||
+    name === selectedPromptName.value ||
+    !configResponse.value?.prompts.prompts[name]
+  )
+    return
+  if (promptDirty.value) pending.value = { kind: "select", name }
+  else applySelection(name)
+}
+
+async function confirmAction() {
+  const action = pending.value
+  pending.value = null
+  if (!action || busy.value) return
+  if (action.kind === "refresh") await loadAll(true, true)
+  else if (action.kind === "select") applySelection(action.name)
+  else await rollbackPrompt(action.version)
 }
 
 async function initializeMissing() {
-  if (!canWrite.value || initializing.value) return
+  if (!canWrite.value || busy.value) return
   initializing.value = true
   clearStatus()
   try {
-    await initializeManagementConfiguration(adminToken.value)
-    await loadAll(true)
-    if (!errorMessage.value) message.value = "已初始化缺失的模型管理配置，请填写实际模型参数。已有配置保持不变。"
+    const result = await initializeManagementConfiguration(adminToken.value)
+    if (setupStatus.value) setupStatus.value.missing_resources = result.missing_resources
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : "配置初始化失败。"
+    return
   } finally {
     initializing.value = false
   }
+  await loadAll(true)
+  message.value = errorMessage.value
+    ? "已初始化缺失的模型管理配置，暂时无法读取最新配置，请刷新页面后核对。"
+    : "已初始化缺失的模型管理配置，请填写实际模型参数。已有配置保持不变。"
+  errorMessage.value = ""
 }
 
 async function saveModel() {
-  if (!modelDraft.value || !canWrite.value || isSaving.value) return
+  const current = configResponse.value
+  if (!current || !modelDraft.value || !canWrite.value || busy.value) return
   isSaving.value = true
   clearStatus()
   try {
@@ -174,8 +264,19 @@ async function saveModel() {
     const changedKeys = Object.fromEntries(
       Object.entries(apiKeys.value).filter(([, value]) => value.trim()),
     ) as Partial<Record<ModelRole, string>>
-    configResponse.value = await updateSmartModel(modelDraft.value, adminToken.value, changedKeys, configResponse.value?.model_revision)
-    setModelDraft(configResponse.value.config)
+    const saved = await updateSmartModel(
+      modelDraft.value,
+      adminToken.value,
+      changedKeys,
+      current.model_revision,
+    )
+    // 保存模型不能给尚未发布的提示词草稿换上其他人刚写入的修订号。
+    configResponse.value = {
+      ...saved,
+      prompts: current.prompts,
+      prompt_revisions: current.prompt_revisions,
+    }
+    setModelDraft(saved.config)
     apiKeys.value = { chat: "", embedding: "", reranker: "" }
     message.value = "模型配置已保存。"
   } catch (error) {
@@ -186,7 +287,7 @@ async function saveModel() {
 }
 
 async function testModel(role: ModelRole) {
-  if (!modelDraft.value || !canWrite.value || testingRole.value) return
+  if (!modelDraft.value || !canWrite.value || busy.value) return
   testingRole.value = role
   clearStatus()
   try {
@@ -203,56 +304,74 @@ async function testModel(role: ModelRole) {
   }
 }
 
-async function savePrompt() {
-  if (!configResponse.value || !promptDraft.value || !selectedPromptName.value || !canWrite.value || isSaving.value) return
-  isSaving.value = true
-  clearStatus()
-  try {
-    const saved = await updatePromptConfig(selectedPromptName.value, promptDraft.value, adminToken.value, configResponse.value?.prompt_revisions?.[selectedPromptName.value])
-    configResponse.value.prompts.prompts[selectedPromptName.value] = saved
-    promptDraft.value = clone(saved)
-    message.value = "提示词已校验并发布，新版本已记录。"
-    await loadPromptHistory()
-    await refreshPromptRevisions()
-  } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : "提示词发布失败。"
-  } finally {
-    isSaving.value = false
-  }
-}
-
-async function loadPromptHistory() {
-  const name = selectedPromptName.value
+function loadPromptHistory(name: string) {
+  // 同一节点可重复进入，单靠名称不能识别第一次进入时尚未完成的请求。
+  const request = ++historyRequest
+  versions.value = []
+  historyError.value = ""
+  historyLoading.value = Boolean(name)
   if (!name) return
-  const result = await listPromptVersions(name)
-  if (selectedPromptName.value === name) versions.value = result
+  listPromptVersions(name)
+    .then((result) => {
+      if (request === historyRequest) versions.value = result
+    })
+    .catch(() => {
+      if (request === historyRequest) historyError.value = "暂时无法读取历史版本，请重试。"
+    })
+    .finally(() => {
+      if (request === historyRequest) historyLoading.value = false
+    })
 }
 
-async function refreshPromptRevisions() {
-  const current = await getSmartConfig()
+function savePrompt() {
+  return writePrompt()
+}
+
+function rollbackPrompt(version: ConfigVersion) {
+  const available = versions.value.some(
+    (row) => row.id === version.id && row.resource_key === selectedPromptName.value,
+  )
+  if (promptDirty.value || !available) return
+  return writePrompt(version)
+}
+
+async function writePrompt(version?: ConfigVersion) {
+  const config = configResponse.value
   const name = selectedPromptName.value
-  if (!configResponse.value || !current.prompts.prompts[name]) return
-  configResponse.value.prompts.prompts[name] = current.prompts.prompts[name]
-  configResponse.value.prompt_revisions = {
-    ...configResponse.value.prompt_revisions,
-    [name]: current.prompt_revisions?.[name] ?? "",
-  }
-  promptDraft.value = clone(current.prompts.prompts[name])
-}
-
-async function rollbackPrompt(version: ConfigVersion) {
-  if (!configResponse.value || !canWrite.value || isSaving.value) return
+  const draft = promptDraft.value
+  if (!config || !draft || !name || !canWrite.value || busy.value || revisionMissing.value) return
+  if (!version && !draft.editable_fields.length) return
+  const revision = config.prompt_revisions?.[name]
   isSaving.value = true
   clearStatus()
   try {
-    const restored = await rollbackPromptConfig(selectedPromptName.value, version.id, adminToken.value, configResponse.value?.prompt_revisions?.[selectedPromptName.value])
-    configResponse.value.prompts.prompts[selectedPromptName.value] = restored
-    promptDraft.value = clone(restored)
-    message.value = `已回滚到版本 v${version.version_number}，并生成新的回滚记录。`
-    await loadPromptHistory()
-    await refreshPromptRevisions()
-  } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : "提示词回滚失败。"
+    const write = version
+      ? rollbackPromptConfig(name, version.id, adminToken.value, revision)
+      : updatePromptConfig(name, draft, adminToken.value, revision)
+    const saved = await write.catch((error: unknown) => {
+      const fallback = version ? "提示词回滚失败。" : "提示词发布失败。"
+      errorMessage.value = error instanceof Error ? error.message : fallback
+    })
+    if (!saved) return
+    config.prompts.prompts[name] = saved
+    promptDraft.value = clone(saved)
+    message.value = version
+      ? `已回滚到版本 v${version.version_number}，并生成新的回滚记录。`
+      : "提示词已校验并发布，新版本已记录。"
+    // 写入回执只有正文。历史读取失败不影响修订同步，回读不一致时禁止继续使用旧修订。
+    loadPromptHistory(name)
+    const current = await getSmartConfig().catch(() => null)
+    const nextRevision = current?.prompt_revisions?.[name]
+    if (current) {
+      config.write_enabled = current.write_enabled
+      config.write_token_required = current.write_token_required
+    }
+    const latest = current?.prompts?.prompts?.[name]
+    if ((revision && !nextRevision) || JSON.stringify(latest) !== JSON.stringify(saved)) {
+      stalePrompts.value.add(name)
+    } else if (nextRevision) {
+      config.prompt_revisions = { ...config.prompt_revisions, [name]: nextRevision }
+    }
   } finally {
     isSaving.value = false
   }
@@ -270,7 +389,7 @@ onActivated(() => loadAll())
 <template>
   <AppShell>
     <PageHeader eyebrow="Runtime Configuration" title="智能配置" description="集中管理模型、业务提示词与 Skill 分析方法。" :stats="stats">
-      <template #actions><BaseButton variant="outline" :disabled="isRefreshing" @click="loadAll(true)"><RefreshCw :class="isRefreshing && 'animate-spin'" />刷新</BaseButton></template>
+      <template #actions><BaseButton variant="outline" :disabled="busy" @click="requestRefresh"><RefreshCw :class="isRefreshing && 'animate-spin'" />刷新</BaseButton></template>
     </PageHeader>
 
     <div class="mb-5 flex flex-wrap items-center justify-between gap-3 border-b">
@@ -287,13 +406,28 @@ onActivated(() => loadAll())
     <BaseAlert v-if="(configResponse ?? setupStatus)?.write_enabled === false" class="mb-4" title="配置当前为只读">请在后端启用 MODEL_ADMIN_WRITE_ENABLED；本机开发可同时设置 MODEL_ADMIN_TOKEN_REQUIRED=false，生产环境必须使用管理令牌。</BaseAlert>
     <LoadingSkeleton v-if="isLoading && activeTab !== 'diagnostics'" :rows="6" row-class="h-14" />
     <BaseAlert v-if="!isLoading && needsSetup" class="mb-4" title="模型管理配置尚未初始化">
-      <p>初始化只补齐缺少的模型管理项和标准提示词，不覆盖已有配置。之后可填写实际模型地址与名称。</p>
-      <BaseButton class="mt-3" :disabled="!canWrite || initializing" @click="initializeMissing">{{ initializing ? "正在初始化…" : "初始化模型管理入口" }}</BaseButton>
+      <p>
+        初始化只补齐缺少的模型管理项和标准提示词，不覆盖已有配置。之后可填写实际模型地址与名称。
+      </p>
+      <BaseButton class="mt-3" :disabled="!canWrite || busy" @click="initializeMissing">{{
+        initializing ? "正在初始化…" : "初始化模型管理入口"
+      }}</BaseButton>
     </BaseAlert>
-    <AgentRuntimePanel v-if="!isLoading && activeTab === 'agent'" :key="setupStatus?.missing_resources.join(',')" :can-write="canWrite" :admin-token="adminToken" />
-    <ModelDiagnosticsPanel v-else-if="activeTab === 'diagnostics'" />
+    <KeepAlive>
+      <AgentRuntimePanel
+        v-if="!isLoading && activeTab === 'agent'"
+        :key="String(setupStatus?.missing_resources.includes('agent-runtime') ?? false)"
+        :can-write="canWrite"
+        :admin-token="adminToken"
+      />
+    </KeepAlive>
+    <ModelDiagnosticsPanel v-if="activeTab === 'diagnostics'" />
 
-    <section v-if="!isLoading && activeTab === 'model' && modelDraft" class="grid gap-5">
+    <fieldset
+      v-if="!isLoading && activeTab === 'model' && modelDraft"
+      :disabled="busy || !canWrite"
+      class="grid min-w-0 gap-5"
+    >
       <div class="grid gap-4 border-b pb-5 md:grid-cols-2">
         <label class="form-field">Provider 标识<input v-model="modelDraft.provider" class="form-control" placeholder="openai_compatible" /></label>
         <div class="flex items-end text-xs leading-5 text-muted-foreground">三个模型角色相互独立，可分别接入统一网关、底层模型服务或停用。密钥只写入外部环境文件，不保存到此配置。</div>
@@ -302,7 +436,7 @@ onActivated(() => loadAll())
       <article v-for="role in modelRoles" :key="role.key" class="grid gap-4 rounded-lg border p-5">
         <header class="flex flex-wrap items-start justify-between gap-3">
           <div><h2 class="font-semibold">{{ role.label }}</h2><p class="mt-1 text-xs text-muted-foreground">{{ role.description }}</p></div>
-          <div class="flex items-center gap-3"><BaseButton variant="outline" size="sm" :disabled="!canWrite || !modelDraft.models[role.key].enabled || testingRole != null" @click="testModel(role.key)"><LoaderCircle v-if="testingRole === role.key" class="animate-spin" /><Activity v-else />连接测试</BaseButton><BaseBadge :variant="configResponse?.api_key_configured[role.key] ? 'success' : 'outline'">{{ modelDraft.models[role.key].authentication.type === 'none' ? '无需密钥' : (configResponse?.api_key_configured[role.key] ? '密钥已配置' : '密钥未配置') }}</BaseBadge><BaseSwitch v-model="modelDraft.models[role.key].enabled" label="启用" /></div>
+          <div class="flex items-center gap-3"><BaseButton variant="outline" size="sm" :disabled="!canWrite || !modelDraft.models[role.key].enabled || busy" @click="testModel(role.key)"><LoaderCircle v-if="testingRole === role.key" class="animate-spin" /><Activity v-else />连接测试</BaseButton><BaseBadge :variant="configResponse?.api_key_configured[role.key] ? 'success' : 'outline'">{{ modelDraft.models[role.key].authentication.type === 'none' ? '无需密钥' : (configResponse?.api_key_configured[role.key] ? '密钥已配置' : '密钥未配置') }}</BaseBadge><BaseSwitch v-model="modelDraft.models[role.key].enabled" label="启用" /></div>
         </header>
         <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
           <label class="form-field xl:col-span-2">Base URL<input v-model="modelDraft.models[role.key].base_url" class="form-control" placeholder="http://model-gateway.internal" /></label>
@@ -341,8 +475,8 @@ onActivated(() => loadAll())
           <textarea v-model="extraBodyDrafts[role.key]" class="form-control min-h-28 resize-y py-2 font-mono text-xs leading-5" spellcheck="false" placeholder="{}" />
         </label>
       </article>
-      <div class="flex items-center justify-between gap-3"><div class="flex gap-2 text-xs text-muted-foreground"><ShieldCheck class="size-4 shrink-0" />模型只参与语义解析和候选匹配，数据查询由服务端按权限和查询规则执行。</div><BaseButton :disabled="!canWrite || isSaving" @click="saveModel"><LoaderCircle v-if="isSaving" class="animate-spin" /><Save v-else />保存全部模型配置</BaseButton></div>
-    </section>
+      <div class="flex items-center justify-between gap-3"><div class="flex gap-2 text-xs text-muted-foreground"><ShieldCheck class="size-4 shrink-0" />模型只参与语义解析和候选匹配，数据查询由服务端按权限和查询规则执行。</div><BaseButton :disabled="!canWrite || busy" @click="saveModel"><LoaderCircle v-if="isSaving" class="animate-spin" /><Save v-else />保存全部模型配置</BaseButton></div>
+    </fieldset>
 
     <div v-if="activeTab === 'prompts'" class="mb-4 flex gap-2">
       <BaseButton :variant="inquiryPrompts ? 'default' : 'outline'" :aria-pressed="inquiryPrompts" @click="inquiryPrompts = true">问数通用提示词</BaseButton>
@@ -355,22 +489,133 @@ onActivated(() => loadAll())
 
     <section v-if="activeTab === 'prompts' && !inquiryPrompts" class="grid min-h-[560px] gap-5 lg:grid-cols-[260px_minmax(0,1fr)_300px]">
       <nav class="border-r pr-4">
-        <button v-for="[name, prompt] in promptEntries" :key="name" type="button" :disabled="isSaving" class="mb-1 w-full border-l-2 px-3 py-2 text-left" :class="selectedPromptName === name ? 'border-primary bg-muted' : 'border-transparent hover:bg-muted/60'" @click="selectPrompt(name)"><span class="block text-sm font-medium">{{ prompt.display_name || name }}</span><span class="mt-1 block text-xs text-muted-foreground">{{ name }}</span></button>
+        <button
+          v-for="[name, prompt] in promptEntries"
+          :key="name"
+          type="button"
+          :disabled="busy"
+          class="mb-1 w-full border-l-2 px-3 py-2 text-left"
+          :class="
+            selectedPromptName === name
+              ? 'border-primary bg-muted'
+              : 'border-transparent hover:bg-muted/60'
+          "
+          @click="selectPrompt(name)"
+        >
+          <span class="block text-sm font-medium">{{ prompt.display_name || name }}</span
+          ><span class="mt-1 block text-xs text-muted-foreground">{{ name }}</span>
+        </button>
       </nav>
       <div v-if="promptDraft" class="grid content-start gap-4">
-        <div><div class="flex flex-wrap items-center gap-2"><h2 class="font-semibold">{{ promptDraft.display_name }}</h2><BaseBadge variant="outline">{{ promptDraft.version }}</BaseBadge></div><p class="mt-1 text-sm text-muted-foreground">{{ promptDraft.description }}</p></div>
-        <BaseSwitch v-if="promptDraft.system != null || promptDraft.user_template != null" v-model="promptDraft.enable_thinking" label="开启该节点的深度思考" />
-        <label v-for="field in visiblePromptFields" :key="field.key" class="form-field">{{ field.label }}
-          <span v-if="!promptDraft.editable_fields.includes(field.key)" class="text-xs font-normal text-muted-foreground">核心约束，只读保护</span>
-          <textarea v-model="promptDraft[field.key]" class="form-control min-h-40 resize-y py-2 font-mono text-xs leading-5" :disabled="!promptDraft.editable_fields.includes(field.key)" />
+        <div>
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="font-semibold">{{ promptDraft.display_name }}</h2>
+            <BaseBadge variant="outline">{{ promptDraft.version }}</BaseBadge>
+          </div>
+          <p class="mt-1 text-sm text-muted-foreground">{{ promptDraft.description }}</p>
+        </div>
+        <BaseAlert v-if="revisionMissing" title="当前版本待核对"
+          >写入已完成，但无法确认最新修订。请刷新配置后再编辑或回滚。</BaseAlert
+        >
+        <BaseSwitch
+          v-if="promptDraft.system != null || promptDraft.user_template != null"
+          :disabled="!canWrite || busy || revisionMissing"
+          v-model="promptDraft.enable_thinking"
+          label="开启该节点的深度思考"
+        />
+        <label v-for="field in visiblePromptFields" :key="field.key" class="form-field"
+          >{{ field.label }}
+          <span
+            v-if="!promptDraft.editable_fields.includes(field.key)"
+            class="text-xs font-normal text-muted-foreground"
+            >核心约束，只读保护</span
+          >
+          <textarea
+            v-model="promptDraft[field.key]"
+            class="form-control min-h-40 resize-y py-2 font-mono text-xs leading-5"
+            :disabled="
+              !canWrite ||
+              busy ||
+              revisionMissing ||
+              !promptDraft.editable_fields.includes(field.key)
+            "
+          />
         </label>
-        <div class="flex flex-wrap items-center justify-between gap-3 border-t pt-4"><div class="flex flex-wrap gap-1"><BaseBadge v-for="variable in currentPromptVariables" :key="variable" variant="secondary">{{ variable }}</BaseBadge></div><BaseButton :disabled="!canWrite || isSaving || !promptDraft.editable_fields.length" @click="savePrompt"><Save />校验并发布</BaseButton></div>
+        <div class="flex flex-wrap items-center justify-between gap-3 border-t pt-4">
+          <div class="flex flex-wrap gap-1">
+            <BaseBadge
+              v-for="variable in currentPromptVariables"
+              :key="variable"
+              variant="secondary"
+              >{{ variable }}</BaseBadge
+            >
+          </div>
+          <BaseButton
+            :disabled="!canWrite || busy || revisionMissing || !promptDraft.editable_fields.length"
+            @click="savePrompt"
+            ><Save />校验并发布</BaseButton
+          >
+        </div>
       </div>
-      <aside class="border-l pl-4"><h2 class="flex items-center gap-2 text-sm font-semibold"><History class="size-4" />版本记录</h2><p v-if="!versions.length" class="mt-4 text-xs text-muted-foreground">首次发布时将自动保存系统基线。</p><div class="mt-3 grid gap-2"><div v-for="version in versions" :key="version.id" class="rounded-md border p-3 text-xs"><div class="flex items-center justify-between gap-2"><span class="font-medium">v{{ version.version_number }} · {{ version.action === 'rollback' ? '回滚' : '发布' }}</span><BaseButton variant="ghost" size="sm" :disabled="!canWrite || isSaving" @click="rollbackPrompt(version)"><RotateCcw />回滚</BaseButton></div><p class="mt-1 text-muted-foreground">{{ version.created_by }} · {{ formatDate(version.created_at) }}</p></div></div></aside>
+      <aside class="border-l pl-4">
+        <h2 class="flex items-center gap-2 text-sm font-semibold">
+          <History class="size-4" />版本记录
+        </h2>
+        <p v-if="historyLoading" class="mt-4 text-xs text-muted-foreground">正在读取历史版本…</p>
+        <div v-else-if="historyError" role="status" class="mt-4 text-xs">
+          {{ historyError }}
+          <BaseButton
+            variant="outline"
+            size="sm"
+            :disabled="busy"
+            @click="loadPromptHistory(selectedPromptName)"
+            >重试</BaseButton
+          >
+        </div>
+        <p v-else-if="!versions.length" class="mt-4 text-xs text-muted-foreground">
+          首次发布时将自动保存系统基线。
+        </p>
+        <p v-else-if="promptDirty" class="mt-4 text-xs text-muted-foreground">
+          当前草稿尚未发布，请先发布或放弃修改后再回滚。
+        </p>
+        <div class="mt-3 grid gap-2">
+          <div v-for="version in versions" :key="version.id" class="rounded-md border p-3 text-xs">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-medium"
+                >v{{ version.version_number }} ·
+                {{ version.action === "rollback" ? "回滚" : "发布" }}</span
+              ><BaseButton
+                variant="ghost"
+                size="sm"
+                :disabled="!canWrite || busy || revisionMissing || promptDirty"
+                @click="pending = { kind: 'rollback', version }"
+                ><RotateCcw />回滚</BaseButton
+              >
+            </div>
+            <p class="mt-1 text-muted-foreground">
+              {{ version.created_by }} · {{ formatDate(version.created_at) }}
+            </p>
+          </div>
+        </div>
+      </aside>
     </section>
 
     <KeepAlive>
       <SkillConfigPanel v-if="!isLoading && activeTab === 'skills'" :can-write="canWrite" :admin-token="adminToken" :refresh-key="skillRefreshKey" />
     </KeepAlive>
+    <ConfirmDialog
+      :open="Boolean(pending)"
+      :title="pending?.kind === 'rollback' ? '回滚提示词' : '放弃未保存的修改？'"
+      :confirm-label="pending?.kind === 'rollback' ? '确认回滚' : '放弃修改'"
+      :busy="busy"
+      @update:open="!$event && (pending = null)"
+      @confirm="confirmAction"
+    >
+      <template v-if="pending?.kind === 'rollback'"
+        >将使用 v{{ pending.version.version_number }} 的内容生成新版本。</template
+      >
+      <template v-else-if="pending?.kind === 'select'">切换节点将放弃当前辅助提示词草稿。</template>
+      <template v-else>刷新将放弃未保存的辅助模型参数和辅助提示词草稿。</template>
+    </ConfirmDialog>
   </AppShell>
 </template>

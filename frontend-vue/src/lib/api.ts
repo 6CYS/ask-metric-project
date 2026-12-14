@@ -25,6 +25,7 @@ import type {
   KnowledgeWorkbookKind,
   KnowledgeWorkbookPreview,
   BusinessSkillItem,
+  BusinessSkillHistory,
   InquiryPromptDocument,
   InquiryPromptHistory,
   ConfigurationSetupStatus,
@@ -33,7 +34,12 @@ import type {
 } from "@/types/api"
 import { encryptLoginPassword } from "@/lib/gm"
 import type { QuerySqlDetail, QuerySqlReference } from "@/types/querySql"
-import type { MetricRelationList, MetricRelationWrite, MetricRelationWriteResult } from "@/types/metricRelationships"
+import type {
+  MetricRelationList,
+  MetricRelationWrite,
+  MetricRelationWriteResult,
+  MetricRelationshipWorkbook,
+} from "@/types/metricRelationships"
 import {
   clearAccessToken,
   getAccessToken,
@@ -51,6 +57,24 @@ const metricRelationshipsPath = "/api/v1/catalog/metric-relationships"
 
 export function listMetricRelationships() {
   return request<MetricRelationList>(apiUrl(backendNextBase, metricRelationshipsPath), { cache: "no-store" })
+}
+
+const relationshipWorkbookUrl = apiUrl(backendNextBase, metricRelationshipsPath + "/workbook")
+
+export function exportRelationshipWorkbook(signal: AbortSignal) {
+  return downloadAuthenticated(relationshipWorkbookUrl, "指标关系.xlsx", signal)
+}
+
+export function previewRelationshipWorkbook(file: File, revision: string, signal: AbortSignal) {
+  return request<MetricRelationshipWorkbook>(
+    `${relationshipWorkbookUrl}/preview?revision=${encodeURIComponent(revision)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
+      body: file,
+      signal,
+    },
+  )
 }
 
 export function createMetricRelationship(payload: MetricRelationWrite) {
@@ -120,9 +144,10 @@ async function request<T>(path: string, init?: RequestInit, authenticated = true
   return response.json() as Promise<T>
 }
 
-async function downloadAuthenticated(path: string, fallbackName: string) {
+async function downloadAuthenticated(path: string, fallbackName: string, signal?: AbortSignal) {
   const token = getAccessToken()
   const response = await fetch(path, {
+    ...(signal ? { signal } : {}),
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   })
   if (!response.ok) throw new Error(await getRequestErrorMessage(response))
@@ -289,6 +314,21 @@ export function listInquiryTools(signal: AbortSignal) {
 
 export function listBusinessSkills(signal?: AbortSignal) {
   return request<{ items: BusinessSkillItem[] }>(`${agentApiBase}/skills`, { cache: "no-store", ...(signal ? { signal } : {}) })
+}
+
+export function listBusinessSkillVersions(name: string, signal: AbortSignal) {
+  return request<BusinessSkillHistory>(
+    apiUrl(backendNextBase, `/api/v1/business-skills/${encodeURIComponent(name)}/versions`),
+    { cache: "no-store", signal },
+  )
+}
+
+export function rollbackBusinessSkill(skill: BusinessSkillItem, versionId: string, adminToken: string) {
+  return request<BusinessSkillItem>(`${agentApiBase}/skills/${encodeURIComponent(skill.name)}`, {
+    method: "PUT",
+    headers: configAdminHeaders(adminToken),
+    body: JSON.stringify({ rollback_version_id: versionId, revision: skill.revision }),
+  })
 }
 
 export function updateBusinessSkill(skill: BusinessSkillItem, content: string, adminToken: string) {

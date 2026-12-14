@@ -603,7 +603,8 @@ class MetricSemantics:
             if (hint := item.get("analysis_hint")) and not hint.get("comparison")
         }
         result = []
-        for period in ("mom", "yoy"):
+        # 主题比较和普通目录沿用同一组期间，避免缺少较年初入口时改查其他基期。
+        for period in ("mom", "yoy", "ytd"):
             for code, attributes in self.topic_attributes.items():
                 hint = attributes.get("analysis_hint", {})
                 if (
@@ -619,10 +620,10 @@ class MetricSemantics:
         # 未纳入领域主题的原值金额同样可从正式目录找到差额；发现候选不等于查到该期数值。
         catalog_bases = [item["code"] for item in descriptors
                          if not item.get("analysis_hint") and is_raw_amount_base(item)]
-        if catalog_bases and len(result) < 24:
+        if catalog_bases and len(result) < DISCOVERY_RELATED_METRIC_LIMIT:
             result.extend(item for item in self.bind_comparisons(catalog_bases)
                           if item["code"] not in selected)
-        return result[:24]
+        return result[:DISCOVERY_RELATED_METRIC_LIMIT]
 
     def relations(self, descriptors: list[dict]) -> list[dict]:
         codes = {item["code"] for item in descriptors}
