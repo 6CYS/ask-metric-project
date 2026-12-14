@@ -201,9 +201,11 @@ function toggle(next: "timing" | "debug") { mode.value = mode.value === next ? n
 <template>
   <div class="mb-3 text-xs text-muted-foreground">
     <button type="button" class="inline-flex min-h-6 items-center gap-1.5 rounded-sm py-1 text-left transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30" aria-label="执行过程" :aria-expanded="expanded" :aria-controls="stepsId" @click="expanded = !expanded">
-      <ChevronRight class="size-3.5 shrink-0 transition-transform" :class="expanded && 'rotate-90'" aria-hidden="true" />
-      <span class="size-3 shrink-0" aria-hidden="true"><LoaderCircle v-if="running" class="size-3 motion-safe:animate-spin" /></span>
-      <span aria-live="polite">{{ currentStage }}</span>
+      <span class="relative ml-1.5 border-l border-transparent pl-4">
+        <ChevronRight class="absolute left-0 top-1/2 size-3 -translate-x-1/2 -translate-y-1/2 transition-transform" :class="expanded && 'rotate-90'" aria-hidden="true" />
+        <span aria-live="polite" :class="{ 'font-semibold': !running }">{{ currentStage }}</span>
+      </span>
+      <LoaderCircle v-if="running" class="size-3 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
     </button>
     <div v-if="expanded" :id="stepsId" class="pt-1">
       <ol class="ml-1.5 list-none border-l border-border/60 pl-4">
