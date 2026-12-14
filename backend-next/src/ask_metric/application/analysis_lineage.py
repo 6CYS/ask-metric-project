@@ -5,14 +5,19 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 
+from ask_metric.application.analysis_report_view import NarrativeParagraph
 from ask_metric.application.business_overview import month_end
 from ask_metric.application.metric_semantics import MetricSemantics
-from ask_metric.application.verified_findings import PERIODS, comparison_direction
+from ask_metric.application.verified_findings import (
+    PERIODS,
+    analysis_comparison,
+    comparison_direction,
+)
 from ask_metric.domain.value_formatting import ValueFormat, format_value
 from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
 
 
-def _baseline(day: date, period: str, topic: bool) -> date | None:
+def formal_comparison_baseline(day: date, period: str, topic: bool) -> date | None:
     if period == "ytd":
         return date(day.year - 1, 12, 31)
     # 领域正式差额沿用经营概览的上月末及上年同期口径。其他目录仅在完整月末核对。
@@ -187,10 +192,10 @@ def _percent(value: Decimal) -> str:
 def _contributions(
     proof: dict[str, tuple[Decimal, Decimal, Decimal]],
     parent: str, components: frozenset[str],
-) -> dict[str, str]:
+) -> tuple[dict[str, str], str]:
     codes = [parent, *components]
     if any(code not in proof for code in codes):
-        return {}
+        return {}, ""
     with localcontext() as context:
         # 同时覆盖金额的整数位与小数位，核对使用源精度，最后才舍入展示的占比。
         values = [value for code in codes for value in proof[code]]
@@ -199,12 +204,18 @@ def _contributions(
         for code in codes:
             current, prior, difference = proof[code]
             if current - prior != difference:
-                return {}
+                return {}, ""
         total = proof[parent][2]
-        if not total or any(sum(proof[code][i] for code in components) != proof[parent][i]
-                            for i in (0, 1)):
-            return {}
-        return {code: _percent(proof[code][2] * 100 / total) for code in components}
+        residual = total - sum(proof[code][2] for code in components)
+        if residual:
+            return {}, (
+                f"总项变动减去已核定分项变动后，未解释差额为{residual:,f}元，暂不列贡献占比。"
+            )
+        if any(sum(proof[code][i] for code in components) != proof[parent][i] for i in (0, 1)):
+            return {}, "两期余额未能分别对平，暂不列贡献占比。"
+        if not total:
+            return {}, ""
+        return {code: _percent(proof[code][2] * 100 / total) for code in components}, ""
 
 
 @dataclass
@@ -215,6 +226,7 @@ class LineageEvidence:
     org_code: str
     amounts: dict[str, Decimal]
     leading_child: str | None
+    reconciliation: str = ""
 
     def paragraph(self, *, detail_only: bool = False) -> str:
         graph = self.graph
@@ -232,7 +244,7 @@ class LineageEvidence:
             parts.append(detail)
         scope = f'{graph["date"]}，{graph["org_name"]}的'
         main = f'{parent["metric_name"]}{graph["comparison"]}{change(parent)}。'
-        details = main + "分项来看，" + "，".join(parts) + "。"
+        details = main + "分项来看，" + "，".join(parts) + "。" + self.reconciliation
         return details if detail_only else scope + details + self.comparison_note
 
 
@@ -338,7 +350,9 @@ def report_lineage_evidence(
         and r.get("status") == "approved" and r.get("usage") != "navigation_only"
     }
     period = bindings[parent]["comparison_period"]
-    baseline = _baseline(date.fromisoformat(actual_date), period, bool(metric.get("analysis_hint")))
+    baseline = formal_comparison_baseline(
+        date.fromisoformat(actual_date), period, bool(metric.get("analysis_hint"))
+    )
     # 已授权的背景余额只参与两期核对，不扩展本轮展示的指标或余额。
     history_balances = {}
     prior_date = baseline.isoformat() if baseline else None
@@ -378,9 +392,11 @@ def report_lineage_evidence(
                 and change_unit in MONEY_UNIT_SCALES):
             proof[code] = (_yuan(current, base_unit), _yuan(prior, base_unit),
                            _yuan(difference, change_unit))
+    reconciliation = ""
     if len(composition_groups) == 1:
         components = next(iter(composition_groups))
-        for code, percent in _contributions(proof, parent, components).items():
+        percentages, reconciliation = _contributions(proof, parent, components)
+        for code, percent in percentages.items():
             nodes[code]["contribution_pct"] = percent
     graph = {
         "org_name": anchor["org_name"], "date": actual_date, "comparison": basis,
@@ -402,7 +418,7 @@ def report_lineage_evidence(
             comparison_note += f'，{"、".join(opposite)}则逆向{direction}'
         comparison_note += "。"
     return LineageEvidence(
-        graph, changes, comparison_note, anchor["org_code"], amounts, leading_child,
+        graph, changes, comparison_note, anchor["org_code"], amounts, leading_child, reconciliation,
     )
 
 
@@ -415,3 +431,102 @@ def build_report_lineage(
         presentations=presentations,
     )
     return evidence.graph if evidence else None
+
+
+def comparison_anchors(sources: list[dict]) -> list[dict]:
+    """比较目标来自已授权的执行步骤，不能要求正文再展示一次当期值。"""
+    anchors: list[dict] = []
+    for source in sources:
+        bindings = {ref for step in source["plan"]["steps"] if step["method"] == "compare"
+                    for ref in step["metric_refs"]}
+        codes = {m["code"] for m in source["metric_descriptors"] if m["binding_ref"] in bindings}
+        anchors.extend(fact for fact in source["evidence_items"]
+                       if fact["type"] == "fact" and fact.get("metric_code") in codes)
+    return anchors
+
+
+def period_observations(
+    facts: list[dict], metrics: dict[str, dict], anchors: list[dict],
+) -> list[NarrativeParagraph]:
+    """同一时点按基期分组的观察只描述变动关系，不根据分项名称认定加减公式或原因。"""
+    if not facts or len({(f.get("org_code"), f.get("date")) for f in facts}) != 1:
+        return []
+    periods: dict[str, list[dict]] = {}
+    balances = []
+    for fact in facts:
+        if fact["type"] != "fact" or fact.get("value") is None:
+            return []
+        metric = metrics[fact["metric_code"]]
+        period = analysis_comparison(fact, metric)
+        if period and period[1] == "difference":
+            periods.setdefault(period[0], []).append(fact)
+        elif metric.get("value_basis") == "当日数":
+            balances.append(fact)
+        elif (metric.get("value_basis") or "").removesuffix("增幅") not in PERIODS.values():
+            return []
+    if not periods:
+        return []
+
+    def family(fact: dict) -> tuple:
+        metric = metrics[fact["metric_code"]]
+        return metric.get("source_metric_code"), metric.get("base_name")
+
+    parents = {family(f) for f in anchors if f["type"] == "fact"
+               and f["org_code"] == facts[0]["org_code"] and f["date"] == facts[0]["date"]}
+    if len(parents) != 1:
+        return []
+    parent = next(iter(parents))
+    if not all(parent):
+        return []
+    rows: list[NarrativeParagraph] = []
+    directions = {}
+    for period, group in periods.items():
+        basis = PERIODS[period]
+        main = [f for f in group if family(f) == parent]
+        if len(main) != 1:
+            return []
+        first = main[0]
+        direction = comparison_direction(Decimal(first["value"]))
+        directions[period] = direction
+        title = {"yoy": "同比", "mom": "环比", "ytd": "年初以来"}[period]
+        text = f"**{title}**　{parent[1]}{basis}" + "{{" + first["ref"] + "|change}}"
+        rates = [f for f in facts if family(f) == parent
+                 and metrics[f["metric_code"]].get("value_basis") == basis + "增幅"]
+        refs = [first["ref"]]
+        if len(rates) == 1:
+            text += "，增幅为{{" + rates[0]["ref"] + "|signed}}"
+            refs.append(rates[0]["ref"])
+        text += "。"
+        movements: dict[str, list[str]] = {}
+        for fact in group:
+            if fact is first:
+                continue
+            name = family(fact)[1]
+            if not name:
+                return []
+            sign = comparison_direction(Decimal(fact["value"]))
+            movements.setdefault(sign, []).append(name + "{{" + fact["ref"] + "|change}}")
+            refs.append(fact["ref"])
+        for sign, parts in movements.items():
+            relation = ("另看" if "持平" in (sign, direction) else
+                        "与其同向的有" if sign == direction else "与其反向的有")
+            text += relation + "，".join(parts) + "。"
+        rows.append({"text": text, "evidence_refs": refs})
+    if len(directions) > 1:
+        conclusion = (f"{parent[1]}在不同基期下均{direction}。"
+                      if len(set(directions.values())) == 1
+                      else "两者比较的基期不同，方向不能相互替代。" if len(directions) == 2
+                      else "比较基期不同，变动方向不完全一致。")
+        rows[-1]["text"] += conclusion
+        for group in list(periods.values())[:-1]:
+            other = next(f["ref"] for f in group if family(f) == parent)
+            rows[-1]["text"] += "{{" + other + "|cite}}"
+            rows[-1]["evidence_refs"].append(other)
+    if balances:
+        rows.insert(0, {"text": "，".join(
+            family(f)[1] + "为{{" + f["ref"] + "|signed}}" for f in balances if family(f)[1]
+        ) + "。", "evidence_refs": [f["ref"] for f in balances]})
+    # 不支持的引用（例如另一个分项的增幅）交回原有逐项展示，不静默丢弃。
+    if {f["ref"] for f in facts} != {ref for row in rows for ref in row["evidence_refs"]}:
+        return []
+    return rows

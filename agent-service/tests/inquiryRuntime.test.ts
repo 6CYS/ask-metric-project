@@ -995,6 +995,21 @@ describe("连续无进展的原生工具批次", () => {
     expect(inquiryResponse({...next, stopReason: "toolUse"}, request, messages)).toEqual(next);
   });
 
+  it.each(["analysis_calculate", "analysis_read"])("连续复用相同输入先引导交付，保留新请求 %s", name => {
+    const source = {kind: "analysis_evidence", status: "succeeded", execution_turn_id: "op-1",
+      run_ref: "current", row_count: 1, evidence_items: []};
+    const reused = {name, args: {current_ref: "e1.v1", base_ref: "e1.v2"}, failed: false,
+      details: {kind: "inquiry_calculation_reuse", status: "succeeded", no_new_evidence: true}};
+    const messages = [...batch("source", [{failed:false, details:source}]), ...batch("a", [reused]), ...batch("b", [reused])];
+    const repeat = batch("repeat", [reused])[0];
+    const next = batch("fresh", [reused, {args:{metric_refs:["k2"]}}])[0];
+    if (repeat?.role !== "assistant" || next?.role !== "assistant") throw new Error("缺少模型调用");
+    const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
+    expect(inquiryResponse({...next, stopReason:"toolUse"}, request, messages)).toEqual(next);
+    expect(inquiryResponse({...repeat, stopReason:"toolUse"}, request, messages)?.content)
+      .toMatchObject([{name:CONVERSATION_REPLY, arguments:{reply_type:"runtime_recovery"}}]);
+  });
+
   it("局部重复计算只拒绝原输入，正常取数及修正引用仍进入工具执行", () => {
     const args = { current_ref: "e1.v1", base_ref: "e1.v2" };
     const failure = {

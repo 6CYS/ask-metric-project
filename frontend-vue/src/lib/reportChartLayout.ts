@@ -11,6 +11,7 @@ import {
 type ReportPart =
   | { kind: "markdown"; key: string; block: string; tokens: Token[] }
   | { kind: "chart"; key: string; chart: BusinessReportChart }
+  | { kind: "lineage"; key: string }
 type MarkdownBlock = { tag: string; startLine: number; startToken: number; endToken: number }
 
 export function reportChartKey(chart: BusinessReportChart): string {
@@ -80,13 +81,25 @@ function contentParts(text: ReturnType<typeof prepareText>, section: string): Re
 
 /** 按完整 Markdown 的顶层块插图，保留跨段引用链接、列表和代码块。 */
 export function layoutReportCharts(
-  report: Pick<AnalysisReportView, "summary" | "sections" | "charts" | "changes">,
+  report: Pick<AnalysisReportView, "summary" | "sections" | "charts" | "changes" | "lineage">,
 ) {
   const changes = Array.isArray(report.changes) ? report.changes.filter(Boolean) : []
   const summary = prepareText(report.summary, changes.filter((change) => change.section_index === undefined))
   const sections = report.sections.map((section, index) =>
     prepareText(section.text, changes.filter((change) => change.section_index === index)),
   )
+  function anchor(text: ReturnType<typeof prepareText> | undefined, paragraph: unknown) {
+    if (!text || typeof paragraph !== "number" || !Number.isInteger(paragraph) || paragraph < 1) return
+    const endLine = paragraphEndLine(text.normalized, paragraph)
+    if (endLine === undefined) return
+    // 段落可能属于列表、表格或代码块，图表只放在完整块后。
+    let block: MarkdownBlock | undefined
+    for (const candidate of text.blocks) {
+      if (candidate.startLine >= endLine) break
+      block = candidate
+    }
+    return block
+  }
   const trailingCharts: BusinessReportChart[] = []
   const seen = new Set<string>()
   for (const chart of report.charts ?? []) {
@@ -98,10 +111,7 @@ export function layoutReportCharts(
       !placement ||
       typeof placement !== "object" ||
       Array.isArray(placement) ||
-      !("after_paragraph" in placement) ||
-      typeof placement.after_paragraph !== "number" ||
-      !Number.isInteger(placement.after_paragraph) ||
-      placement.after_paragraph < 1
+      !("after_paragraph" in placement)
     ) {
       trailingCharts.push(chart)
       continue
@@ -113,15 +123,7 @@ export function layoutReportCharts(
         : typeof sectionIndex === "number" && Number.isInteger(sectionIndex) && sectionIndex >= 0
           ? sections[sectionIndex]
           : undefined
-    const endLine = text && paragraphEndLine(text.normalized, placement.after_paragraph)
-    // 空行可能位于列表或代码块内部，锚点须推迟到包含该段落的整个块结束。
-    let block: MarkdownBlock | undefined
-    if (endLine !== undefined) {
-      for (const candidate of text?.blocks ?? []) {
-        if (candidate.startLine >= endLine) break
-        block = candidate
-      }
-    }
+    const block = anchor(text, placement.after_paragraph)
     if (!text || !block) {
       trailingCharts.push(chart)
       continue
@@ -130,8 +132,16 @@ export function layoutReportCharts(
     charts.push(chart)
     text.charts.set(block.endToken, charts)
   }
+  const parts = contentParts(summary, "summary")
+  if (report.lineage) {
+    const placement = "placement" in report.lineage ? report.lineage.placement : undefined
+    const block = placement && typeof placement === "object" && "after_paragraph" in placement
+      ? anchor(summary, placement.after_paragraph) : undefined
+    const index = block ? parts.findIndex(part => part.key === `summary:block:${block.startLine}`) : -1
+    parts.splice(index < 0 ? parts.length : index + 1, 0, { kind: "lineage", key: "lineage" })
+  }
   return {
-    summary: contentParts(summary, "summary"),
+    summary: parts,
     sections: sections.map((text, index) => contentParts(text, `section:${index}`)),
     trailingCharts,
   }

@@ -775,7 +775,12 @@ export function inquiryResponse(
     const attempts = inquiryAttempts(messages);
     repeatingFailure = calls.every(call => {
       const key = inquiryCallKey(call.name, call.arguments, attempts.bindings);
-      return key !== undefined && (attempts.requests.get(key)?.failures ?? 0) > MAX_ANSWER_ATTEMPTS;
+      if (key === undefined) return false;
+      const repeated = attempts.requests.get(key);
+      // 复用已签发计算或历史切片不会增加证据。连续整批复用才纠偏，换输入和混合批照常执行。
+      if (["analysis_calculate", "analysis_read"].includes(call.name) && repeated?.failures === 0)
+        return repeated.count >= MAX_ANSWER_ATTEMPTS;
+      return (repeated?.failures ?? 0) > MAX_ANSWER_ATTEMPTS;
     });
   }
   if (!exhausted && !investigationClosed &&

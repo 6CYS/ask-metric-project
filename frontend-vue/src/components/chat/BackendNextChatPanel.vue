@@ -494,6 +494,14 @@ function showIndividualResults(message: DisplayMessage) {
   return count > 1
 }
 
+function showAnswerDetails(message: DisplayMessage) {
+  // 分析报告里的计算只解释部分数据，仍需保留整份报告的明细与导出入口。
+  return !showIndividualResults(message)
+    && (Boolean(message.response?.analysis_report)
+      || message.metricAskDetails?.fallback_reason === "model_timeout"
+      || !message.calculations?.some(item => item.status === "succeeded"))
+}
+
 function clarificationResponse(clarification: BackendNextClarification, prompt: string): ChatResponse {
   return {
     message_id: createId(),
@@ -1638,7 +1646,7 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
                   <ChatResultContent :response="{ ...chatMessage.response, answer: '', answer_blocks: undefined }" :question="questionForMessage(chatMessage)" />
                 </div>
                 <CalculationResult v-for="(calculation, index) in chatMessage.calculations" :key="calculation.calculation_id ?? index" :calculation="calculation" />
-                <ChatResultContent :response="chatMessage.response" :report-export-enabled="chatMessage.status === 'done' && !chatMessage.clarification && chatMessage.exportSourceRequestId === undefined" :pending="isBodyPending(chatMessage)" :provisional-text="pendingAnswer(chatMessage)" :provisional-charts="chatMessage.provisionalCharts" :fallback-text="chatMessage.content" :show-data-details="!showIndividualResults(chatMessage) && (chatMessage.metricAskDetails?.fallback_reason === 'model_timeout' || !chatMessage.calculations?.some(item => item.status === 'succeeded'))" :clarification-resolved="!chatMessage.clarification" :question="questionForMessage(chatMessage)">
+                <ChatResultContent :response="chatMessage.response" :report-export-enabled="chatMessage.status === 'done' && !chatMessage.clarification && chatMessage.exportSourceRequestId === undefined" :pending="isBodyPending(chatMessage)" :provisional-text="pendingAnswer(chatMessage)" :provisional-charts="chatMessage.provisionalCharts" :fallback-text="chatMessage.content" :show-data-details="showAnswerDetails(chatMessage)" :clarification-resolved="!chatMessage.clarification" :question="questionForMessage(chatMessage)">
                   <template v-if="chatMessage.status !== 'pending' && chatMessage.querySqlReferences?.length" #actions>
                     <QuerySqlButton :references="chatMessage.querySqlReferences" />
                   </template>

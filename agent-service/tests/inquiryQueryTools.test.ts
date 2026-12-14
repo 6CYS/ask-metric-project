@@ -1683,6 +1683,29 @@ describe("从上轮比较事实下钻", () => {
 
 describe("普通追问的执行目标绑定", () => {
   const goalQuery = { purpose: "读取余额", metric_refs: ["k1"], method: "observe" };
+  it("首次比较兼归因用已签发的主项和期间，不让补查改变对象", async () => {
+    const {baseline} = await declared();
+    const f = fixture();
+    f.request.operationId = "op-2";
+    f.request.originalMessage = "比较上月和去年同期，解释变化";
+    f.request.inquiryTargetContext = { version: 1, baseline };
+    const changes = ["较上月", "较同期", "较年初"].map((value_basis, i) => ({
+      code: "D" + i, name: "余额" + value_basis, value_basis, base_metric_code: "M1",
+      source_metric_code: "M1", base_name: "余额", binding_ref: "signed:D" + i,
+    }));
+    f.backend.analysisExecute.mockResolvedValueOnce(evidence({followup_metrics: changes}));
+    await f.call("metric_search", {keywords: ["余额"]});
+    const first = await f.call("metric_query", {...goalQuery, method: "compare", comparisons: ["mom", "yoy"],
+      target_change: {mode: "continue", base_ref: baseline.ref, attribution_request: true}});
+    expect(first.details.inquiry_attribution_anchors).toEqual(["D0", "D1"].map(metric_code =>
+      ({metric_code, org_code: "3200", date: "2026-08-27"})));
+    const extra = await f.call("metric_query", {...goalQuery, metric_refs: ["D0", "D1", "D2"]});
+    expect(extra.details.code).toBe("INQUIRY_COMPARISON_PERIODS_REQUIRED");
+    const follow = await f.call("metric_query", {...goalQuery, metric_refs: ["D0", "D1"]});
+    expect(follow.isError).not.toBe(true);
+    expect(follow.details).not.toHaveProperty("inquiry_attribution_anchors");
+  });
+
   it.each([
     {question:"和上个月、去年同期比较呢", periods:["mom","yoy"], selected:["D1","D2"]},
     {question:"都对比一下，包括年初", periods:["mom","yoy","ytd"], selected:["D1","D2","D3"]},

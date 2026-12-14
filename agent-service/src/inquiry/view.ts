@@ -237,7 +237,7 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
       // 每行保留排名对象，避免模型沿用首行名次。依据列表仍只展示该行对应的事实引用。
       return {ref: aliases.get(text(atom.ref)) ?? text(atom.ref),
         ...pick(atom, ["judgment_kind", "display", "rank", "position", "org_code", "date", "step_ids",
-          "higher_count", "lower_count", "equal_count", "mean", "difference_from_mean"]),
+          "higher_count", "lower_count", "equal_count", "mean", "difference_from_mean", "median", "difference_from_median"]),
         ...(subject ? {metric_code: subject.metric_code} : pick(atom, ["metric_code"])),
         input_refs: (subject ? [text(subject.ref)] : refs).map(ref => aliases.get(ref) ?? ref)};
     });
@@ -272,25 +272,28 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
     step.method === "compare" || step.method === "ranking" ? strings(step.comparisons) : []));
   if (periods.size && (ranking || evidence.result_completeness === "partial")) {
     const queried = new Set(numericAtoms.map(atom => text(atom.metric_code)));
-    const rates = new Set(rows(evidence.followup_metrics)
-      .filter(metric => queried.has(text(metric.base_metric_code)) && periods.has(text(metric.growth_period)))
-      .map(metric => text(metric.code)));
+    // 目录候选的比较期间来自正式绑定；旧专题才需要 analysis_hint 补充。
+    const followups = new Map(rows(evidence.followup_metrics)
+      .filter(metric => queried.has(text(metric.base_metric_code)))
+      .map(metric => [text(metric.code), metric]));
     const alternatives: string[] = [];
     let hasRate = false;
     for (const metric of followupMetrics) {
       const hint = record(metric.analysis_hint) ? metric.analysis_hint : undefined;
       if (queried.has(text(metric.code)) || !text(metric.binding_ref)) continue;
-      if (rates.has(text(metric.code))) hasRate = true;
-      if (!hint || !periods.has(text(hint.comparison)) || !queried.has(text(metric.source_metric_code))) continue;
-      if (hint.comparison_role === "difference") alternatives.push(text(metric.binding_ref));
-      if (hint.comparison_role === "rate") hasRate = true;
+      const binding = followups.get(text(metric.code));
+      const matchingHint = hint && periods.has(text(hint.comparison)) && queried.has(text(metric.source_metric_code));
+      if (periods.has(text(binding?.comparison_period)) || (matchingHint && hint.comparison_role === "difference"))
+        alternatives.push(text(metric.binding_ref));
+      if (periods.has(text(binding?.growth_period)) || (matchingHint && hint.comparison_role === "rate"))
+        hasRate = true;
     }
     if (ranking && (alternatives.length || hasRate))
       recovery.push("comparisons 只标记比较期间，这份排名仍按所选指标排序。若问排名的口径不同，改用对应的正式指标重新 ranking。");
     if (hasRate)
       recovery.push("若问增速，followup_metrics 有同期间正式增幅候选。取值用 observe，跨机构排位直接用 ranking 核验增幅。不能用当期余额替代基期分母。");
     if (!ranking && alternatives.length)
-      recovery.push(`两期观测未能完整比较。若需回答变动额，先用 observe 核验对应正式增量 ${alternatives.join("、")}。不能仅凭余额缺少基期记录断定没有增量；增量不能代替增幅。`);
+      recovery.push(`两期观测未能完整比较。若需回答变动额，按实际统计日用 observe 核验对应正式增量 ${alternatives.join("、")}。可同批选增幅，comparisons 填所选期间（本次 ${[...periods].join("、")}）。缺基期原值仅限制复算，增量不能代替增幅。`);
   }
   if ([...tables.values()].some(table => table.date_role === "observation_only"))
     recovery.push("observation_only 的引用只证明该机构在报表日的指标值。普通查值和报表日所属时期可直接回答。若还问期间发生额，单独核对目录描述是否明确起算日、截止日和累计口径，并与所问区间逐一对齐。公式、报表来源、报表所在月份和有数天数均不能证明累计区间。未核实前不能假设按日或按年累计，不能把该值写成区间金额或擅自相减；说明区间金额无法确认及缺少的依据。");
@@ -327,6 +330,8 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
   }
   const availability = record(evidence.data_availability) ? evidence.data_availability : undefined;
   const missingScopes = rows(availability?.queries).flatMap(query=>rows(query.missing));
+  if (steps.some(step => step.method === "ranking") && missingScopes.length && strings(evidence.gaps).length)
+    recovery.push("排名只覆盖有有效值的机构。交付时系统会附缺数说明和已核实的名单，正文只需说明实际参评范围及对结论的影响，不要再次列名单。");
   // 原始缺数范围仍在回执；模型仅接收有界摘要，避免缺数名单挤占上下文。
   const money = [...tables.values()].find(table => table.unit === "元" && table.value_policy !== "source_raw_v1"
     && table.rows[0]?.[0] && sourceValues[table.rows[0][0]])?.rows[0]?.[0];

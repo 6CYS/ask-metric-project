@@ -885,6 +885,38 @@ describe("问数正文预览复用报告来源转换", () => {
     expect(createInquiryReportTool().parameters.properties).not.toHaveProperty("preview");
   });
 
+  it.each([true, false])("对账三项均在本轮正文中才带回已签发的差额，完整=%s", async complete => {
+    const query = source();
+    query.evidence_items = ["f1", "f2", "f3"].map((id, index) => ({
+      ...query.evidence_items[0]!, ref: "run-1." + id, metric_code: "M" + index,
+    }));
+    const test = harness([{ref: "e1", evidence: query}]);
+    test.request.turnMessages = () => Promise.resolve([{
+      role: "toolResult", toolName: "metric_query", toolCallId: "observe", timestamp: 0,
+      isError: false, content: [], details: {...query, inquiry_attribution_request: "分项核对",
+        inquiry_target_snapshot: {version: 1, ref: "target:op-1", operationId: "op-1",
+          sourceQuestion: "分项核对", topic: "存款", organizations: {codes: ["A"], names: ["甲行"]},
+          time: {date_selection: "exact", start: "2026-08-27", end: "2026-08-27"}}},
+    }]);
+    const fact = {task_id: "task", fact_id: "one"};
+    test.request.answerEvidence = () => Promise.resolve([
+      {ref: "e1", evidence: query},
+      {ref: "e2", evidence: {
+        kind: "metric_calculate", status: "succeeded", execution_turn_id: "op-1",
+        calculation_ref: {task_id: "task", calculation_id: "calc"}, run_refs: ["run-1"],
+        inputs: {current: fact, base: {...fact, fact_id: "two"}, check: {...fact, fact_id: "three"}},
+        limitations: [], evidence_items: [{ref: "calculation.calc.reconcile", name: "reconcile",
+          type: "calculation", value: "-0.001", display: "负值，绝对值小于0.01元", unit: "元",
+          input_refs: query.evidence_items.map(item => item.ref)}],
+      }},
+    ]);
+    const body = "总额{{e1.v1}}，分项{{e1.v2}}" + (complete ? "和{{e1.v3}}" : "") + "。";
+    await executeInquiryReport({body}, test.request);
+    const payload = test.analysisReport.mock.lastCall?.[0];
+    if (complete) expect(payload).toHaveProperty("calculation_refs", [{task_id: "task", calculation_id: "calc"}]);
+    else expect(payload).not.toHaveProperty("calculation_refs");
+  });
+
   it("历史追问复用计算身份及父事实，不重新计算或扩展历史目标", async () => {
     const test = harness([{ ref: "e1", evidence: source("history", "old-op") }]);
     test.request.answerEvidence = () =>

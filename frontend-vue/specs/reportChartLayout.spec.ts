@@ -78,6 +78,17 @@ function expectOrder(html: string, ...parts: string[]) {
 }
 
 describe("报告图表随对应正文展示", () => {
+  it.each([1, undefined, 10])("下钻图随核实的段落定位，旧快照与越界位置留在末尾 %s", after => {
+    const node = { metric_code: "M", metric_name: "总额", change_display: "1元", change_raw: "1" }
+    const lineage = {
+      parent: node, children: [{ ...node, metric_code: "N", metric_name: "分项" }],
+      date: "2026-08-31", org_name: "甲机构", comparison: "较上月", placement: { after_paragraph: after },
+    }
+    const parts = layoutReportCharts({ summary: "本期变化。\n\n核实建议。", sections: [], lineage }).summary
+    expect(parts.map(part => part.kind)).toEqual(after === 1
+      ? ["markdown", "lineage", "markdown"] : ["markdown", "markdown", "lineage"])
+  })
+
   it("流式长文仅为图表实际锚定的段落处理前缀", () => {
     const summary = Array.from({ length: 100 }, (_, i) => "第" + i + "段。").join("\n\n")
     const normalize = vi.spyOn(markdown, "normalizeAssistantParagraphs")

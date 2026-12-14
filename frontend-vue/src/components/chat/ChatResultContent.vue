@@ -216,8 +216,10 @@ function formatCell(value: unknown, column: string, row: ResultDetailRow) {
     const code = getResultCellValue(row, "org_code")
     if (typeof code === "string" && code) return `${value}（${code}）`
   }
-  return (column === "metric_value" ? formatResultTableValue(value, row.valueColumn, row.source) : null)
-    ?? (typeof value === "object" ? JSON.stringify(value) : String(value))
+  const formatted = column === "metric_value" ? formatResultTableValue(value, row.valueColumn, row.source) : null
+  if (formatted !== null && formatted !== undefined) return formatted
+  return typeof value === "string" || typeof value === "number" || typeof value === "boolean" || typeof value === "bigint"
+    ? String(value) : JSON.stringify(value) ?? "-"
 }
 
 // 明细展开时导出这条回答的完整结果，页面翻页只影响屏幕。
@@ -283,11 +285,11 @@ async function copyAnswer() {
       <template v-if="reportContent">
         <template v-for="part in summaryParts" :key="part.key">
           <ChatMarkdown v-if="part.kind === 'markdown'" :tokens="part.tokens" :data-report-block="part.block" />
-          <ChatResultChart v-else :report="part.chart" data-report-block="chart" />
+          <ChatResultChart v-else-if="part.kind === 'chart'" :report="part.chart" data-report-block="chart" />
+          <InquiryLineageGraph v-else-if="analysisReport?.lineage" :key="response.message_id" :lineage="analysisReport.lineage" />
         </template>
       </template>
       <ChatMarkdown v-else :source="bodyMarkdown" :class="!pending && !props.response && 'leading-6'" />
-      <InquiryLineageGraph v-if="analysisReport?.lineage" :key="response.message_id" :lineage="analysisReport.lineage" />
       <span v-if="pending && provisionalText" class="inline-block h-4 w-0.5 animate-pulse rounded-full bg-[#52789C] align-middle" aria-hidden="true" />
       <BaseTooltip v-if="!pending && props.response && !analysisReport && answerMarkdown" :content="isAnswerCopied ? '已复制' : '复制回答'"><button type="button" class="absolute -top-1 right-0 flex size-7 items-center justify-center rounded-md text-muted-foreground opacity-40 transition-all hover:bg-muted hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30" :aria-label="isAnswerCopied ? '回答已复制' : '复制回答'" @click="copyAnswer"><Check v-if="isAnswerCopied" class="size-3.5 text-emerald-600" /><Copy v-else class="size-3.5" /></button></BaseTooltip>
     </section>
@@ -352,7 +354,7 @@ async function copyAnswer() {
           <h3 data-answer-pdf class="font-semibold" data-report-block="h3">{{ section.title }}</h3>
           <template v-for="part in reportContent?.sections[index] ?? []" :key="part.key">
             <ChatMarkdown v-if="part.kind === 'markdown'" :tokens="part.tokens" :data-report-block="part.block" />
-            <ChatResultChart v-else :report="part.chart" data-report-block="chart" />
+            <ChatResultChart v-else-if="part.kind === 'chart'" :report="part.chart" data-report-block="chart" />
           </template>
         </section>
         <ChatResultChart v-for="chart in trailingReportCharts" :key="reportChartKey(chart)"

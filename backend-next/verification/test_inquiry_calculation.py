@@ -237,11 +237,11 @@ def test_report_can_render_a_temporal_change_from_an_authorized_difference():
     assert atom["ref"] in report["report"]["body_evidence"][0]["evidence_refs"]
 
 
-def amount_inputs():
+def amount_inputs(current="120.001"):
     service, actor, request, source, saved = setup_comparison(
         unit="元",
         encoding=None,
-        current="120.001",
+        current=current,
         base="100",
     )
     with service.execution.uow_factory() as uow:
@@ -344,6 +344,25 @@ def test_incompatible_amounts_rejected_before_persistence(problem):
     with pytest.raises(ApplicationError):
         calculate_analysis_results(service, actor, request, "bad")
     assert not saved
+
+
+@pytest.mark.parametrize("negative", [True, False])
+def test_signed_reconciliation_is_delivered_even_when_draft_only_mentions_inputs(negative):
+    service, actor, request, source, saved = amount_inputs("119.999" if negative else "120.001")
+    request.operation = "reconcile"
+    request.check_ref = "check.f3"
+    receipt = calculate_analysis_results(service, actor, request, "first")
+    atom, = receipt["evidence_items"]
+    summary = "、".join("{{" + ref + "}}" for ref in atom["input_refs"])
+    answer = compose_analysis_report(service, actor, AnalysisReportRequest(
+        run_refs=request.run_refs,
+        calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
+        explicit_comparison_values=True, summary=summary,
+    ))
+    assert len(saved) == 1
+    assert "原值差额" in answer["public_answer"] and "非零" in answer["public_answer"]
+    assert ("负值" in answer["public_answer"]) == negative
+    assert atom["ref"] in answer["report"]["body_evidence"][-1]["evidence_refs"]
 
 
 def test_reconciled_amount_is_not_returned_when_authorized_snapshot_disagrees():

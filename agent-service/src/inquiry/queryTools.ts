@@ -204,7 +204,7 @@ function currentDrillScope(messages: readonly AgentMessage[], operationId: strin
 }
 
 /** 正式比较指标本身就是两期比较结果，按本轮的期间选择取数，无须再次计算差额。 */
-function selectReportedComparisons(input: QueryInput, request: AskMetricRequestContext) {
+function selectReportedComparisons(input: QueryInput, request: AskMetricRequestContext, messages: AgentMessage[]) {
   const catalog = analysisCandidates(request);
   const entries = input.metric_refs.map(ref => {
     const metric = catalog.find(item => item.binding_ref === ref || item.code === ref);
@@ -217,8 +217,18 @@ function selectReportedComparisons(input: QueryInput, request: AskMetricRequestC
   if (!input.comparisons) {
     const families = new Set(entries.map(({metric}) => metric?.source_metric_code && metric.base_name
       ? JSON.stringify([metric.source_metric_code, metric.base_name]) : undefined));
-    if (available.size > 1 && families.size === 1 && !families.has(undefined))
+    if (available.size > 1 && families.size === 1 && !families.has(undefined)) {
+      // 同轮同一主项的比较任务已指明全部期间。只复用本次签发的正式指标，不从上轮猜选。
+      if (!input.target_change && !input.independent && currentTurnMessages(messages).some(message => {
+        if (message.role !== "toolResult" || message.toolName !== "metric_query" || message.isError) return false;
+        const receipt = record(message.details);
+        if (readInquiryTargetSnapshot(receipt.inquiry_target_snapshot)?.operationId !== request.operationId ||
+            !receipt.inquiry_attribution_request) return false;
+        const codes = new Set(records(receipt.inquiry_attribution_anchors).map(a => a.metric_code));
+        return [...available].every(period => entries.some(e => e.period === period && codes.has(e.metric?.code)));
+      })) return input;
       return error("INQUIRY_COMPARISON_PERIODS_REQUIRED", "请在comparisons中声明本轮要回答的比较期间。metric_refs可包含目录候选，系统只取选定期间。", undefined, ["comparisons"]);
+    }
     return input;
   }
   if (input.comparisons.some(period => !available.has(period)))
@@ -1177,7 +1187,7 @@ function reused(source: EvidenceReference, primary = false, requestedMetricCodes
 async function executeWithInquiryTarget(
   input: Pick<
     QueryInput,
-    "target_change" | "independent" | "date" | "date_calendar" | "scope" | "org_names" | "trend_window"
+    "target_change" | "independent" | "date" | "date_calendar" | "scope" | "org_names" | "trend_window" | "comparisons"
   > & { method?: QueryInput["method"] },
   request: AskMetricRequestContext,
   signal: AbortSignal | undefined,
@@ -1436,6 +1446,16 @@ async function executeWithInquiryTarget(
   if (record(result.details).code === "INQUIRY_ATTRIBUTION_SCOPE") return result;
   const declaration = input.target_change?.attribution_request;
   const attribution = inquiryAttributionSource(declaration, request.originalMessage);
+  // 首次同时问比较与归因时，以明确的主查询为锚。之后的分项 compare 不再改变主项。
+  const data = record(result.details);
+  const anchors = attribution && input.method === "compare" && data.status === "succeeded"
+    ? records(data.evidence_items).flatMap(fact => {
+        if (fact.type !== "fact" || fact.value === null || fact.value === undefined || fact.date !== data.analysis_date) return [];
+        return records(data.followup_metrics).filter(metric => {
+          const period = typeof metric.value_basis === "string" && formalDifferencePeriod(metric.value_basis);
+          return period && input.comparisons?.includes(period) && metric.base_metric_code === fact.metric_code;
+        }).map(metric => ({metric_code: metric.code, org_code: fact.org_code, date: fact.date}));
+      }) : [];
   const ungroundedLegacyRequest = typeof declaration === "string" && !attribution;
   return {
     ...result,
@@ -1446,6 +1466,7 @@ async function executeWithInquiryTarget(
     details: {
       ...record(result.details), inquiry_target_snapshot: target,
       ...(attribution ? { inquiry_attribution_request: attribution } : {}),
+      ...(anchors.length ? {inquiry_attribution_anchors: anchors} : {}),
       ...(input.target_change?.chart_preference ? { inquiry_chart_preference: input.target_change.chart_preference } : {}),
     },
   };
@@ -1770,7 +1791,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
       let drillScope: AttributionMetricScope | undefined;
       if (input.method === "observe" && !attribution && !inheritedDrill && !request.inquiryAdmission &&
           (input.comparisons || request.inquiryTargetContext?.baseline && !input.independent)) {
-        const comparisonQuery = selectReportedComparisons(input, request);
+        const comparisonQuery = selectReportedComparisons(input, request, messages);
         if ("isError" in comparisonQuery) return comparisonQuery;
         input = comparisonQuery;
       }

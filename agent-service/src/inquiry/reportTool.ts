@@ -48,14 +48,14 @@ const parameters = Type.Object(
     })),
     diagnosis: Type.Optional(Type.String({
       minLength: 1, maxLength: 24000,
-      description: "用户要求说明变化的原因或贡献时，在此填写归因分析正文。引用格式同 body，指出已证实的同期间线索与仍缺少的依据。普通取值和比较用 body。",
+      description: "用户要求说明变化的原因或贡献时，在此填写归因分析正文。引用格式同 body，按比较基期说明总项、已核定的直接分项和对账差额。无正式关系不扩大查询范围，不为补公式反复试探目录。缺基期原值仍可用正式变动额。仅凭同向变化不得断言成因。普通取值和比较用 body。",
     })),
     body: Type.Optional(
       Type.String({
         minLength: 1,
         maxLength: 24000,
         description:
-          "自然回答原问题。数值使用回执引用。未指定单位时用{{e1.v1}}，服务端按正式定义展示。明确指定金额展示单位或保留两位小数时用{{e1.v1|format=money|unit=亿元}}，unit按题意用元、万元或亿元，未指定时选万元。要求未经换算的精确原值才用{{e1.v1|format=raw}}。同一数值只报一次。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。只问升降时用正式比较事实{{e1.v1|direction}}；问幅度时用{{e1.v1|change}}生成方向和幅度，或用{{e1.v1|signed}}展示有符号值。{{e1.v1|cite}}关联与回执展示一致的数值。按每行事实的 input_refs 找到对应的排名引用，例如{{e1.j1|format=ranking}}（已含第和名）。仅在问及均值且金额排名回执有mean时，用{{e1.j1|mean}}引用同日有数机构均值（含本机构），用{{e1.j1|difference_from_mean}}表示“本机构减均值”的有符号差额，避免重复写高低方向，不能用单家差额代替。排名计数用{{e1.j1|higher_count}}、{{e1.j1|lower_count}}、{{e1.j1|equal_count}}（相同值家数含该机构）；直接引用已核验筛选结论{{e1.j1}}。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
+          "自然回答原问题。数值使用回执引用。未指定单位时用{{e1.v1}}，服务端按正式定义展示。明确指定金额展示单位或保留两位小数时用{{e1.v1|format=money|unit=亿元}}，unit按题意用元、万元或亿元，未指定时选万元。要求未经换算的精确原值才用{{e1.v1|format=raw}}。同一数值、日期、方向各说一次。两项相等只说明本次取值相等，不能据此断定第三项为零。报表日取值未注明起算日时只称报表值。增幅直接引用有符号值，变动额引用 change。只查到一天且另问其他期间时，先说明请求期间是否有数，再给参考值和唯一统计日。缺数原因只解释一次。结论、建议与表格也须引用，差额和倍数须用已签发计算值。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。只问升降时用正式比较事实{{e1.v1|direction}}；问幅度时用{{e1.v1|change}}生成方向和幅度，或用{{e1.v1|signed}}展示有符号值。{{e1.v1|cite}}关联与回执展示一致的数值。按每行事实的 input_refs 找到对应的排名引用，例如{{e1.j1|format=ranking}}（已含第和名）。仅在问及均值且金额排名回执有mean时，用{{e1.j1|mean}}引用同日有数机构均值（含本机构），用{{e1.j1|difference_from_mean}}表示“本机构减均值”的有符号差额，避免重复写高低方向，不能用单家差额代替。问中位数时用{{e1.j1|median}}及{{e1.j1|difference_from_median}}（本机构减中位数），不得用均值或名次代替。排名计数用{{e1.j1|higher_count}}、{{e1.j1|lower_count}}、{{e1.j1|equal_count}}（相同值家数含该机构）；直接引用已核验筛选结论{{e1.j1}}。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
       }),
     ),
     chart: Type.Optional(reportChartSchema),
@@ -182,7 +182,7 @@ export function createInquiryReportTool(): AgentHarnessTool<
     label: "回答业务问题",
     parameters,
     description:
-      "完成必要调查后依据真实结果交付自然正文。结合原问题、适用方案的说明和已取得的数据，用body回答，需解释原因或贡献时用diagnosis。按本轮问题和方案说明决定配图：需要比较时用 charts 选择图形和真实引用，仅需文字或表格时传空数组。来源自动采用本轮成功查询或已鉴权读取的结果；历史结果须先analysis_read。校验错误按所指问题修正，已有数据不重复查询，确实缺少依据时可定向补查。图表只引用现有结果，不提交手写数值。",
+      "完成必要调查后依据真实结果交付自然正文。结合原问题、适用方案的说明和已取得的数据，用body回答，需解释原因或贡献时用diagnosis。综合分析先概括差异，再分主题引用。比较有可比数据时优先在此一次选 charts（同日同单位分组柱、趋势折线、排名条形），或省略让系统自动选图，无需先调用 analysis_chart。仅需文字或表格时传空数组。来源自动采用本轮成功查询或已鉴权读取的结果；历史结果须先analysis_read。校验错误按所指问题修正，已有数据不重复查询，确实缺少依据时可定向补查。图表只引用现有结果，不提交手写数值。",
     prepareArguments: (args) => {
       if (!args || typeof args !== "object" || Array.isArray(args))
         throw new Error("回答参数必须是对象。");
@@ -432,6 +432,20 @@ async function prepareInquiryReport(
     ]),
   ];
   const referenced = new Set(focusRefs);
+  // 显式归因任务保留本轮完整三项核对的余差。普通试算、历史和仅选图不扩大交付范围。
+  if (attributionRequest && !fallback) {
+    const cited = new Set(available.filter(({evidence}) =>
+      isCurrentAnalysisEvidence(evidence, request.operationId) && evidence.inquiry_scope_role !== "reference",
+    ).flatMap(({evidence}) => (evidence.evidence_items ?? []).filter(a =>
+      a.type === "fact" && refs.includes(a.ref),
+    ).map(a => a.ref)));
+    for (const { evidence } of calculations) {
+      for (const atom of evidence.evidence_items) {
+        if (atom.name === "reconcile" && atom.input_refs.length === 3 && atom.input_refs.every(ref => cited.has(ref)))
+          referenced.add(atom.ref);
+      }
+    }
+  }
   const selectedCalculations = calculations.filter((item) =>
     item.evidence.evidence_items.some((atom) => referenced.has(atom.ref)),
   );
@@ -642,7 +656,7 @@ async function prepareInquiryReport(
     run_refs: runRefs,
     context_run_refs: contextRefs,
     focus_refs: reuseOnly ? focusRefs : fallbackFocus,
-    ...(!preview && parentRefs.length ? {attribution_refs: parentRefs} : {}),
+    ...(parentRefs.length ? {attribution_refs: parentRefs} : {}),
     ...(!preview && lineageRef ? {lineage_ref: lineageRef} : {}),
     // 保留正文与引用的邻接关系供后端复核，简短收尾在发送时统一清空草稿。
     summary,
@@ -922,13 +936,14 @@ export async function executeInquiryReport(
     const verifiedRefs = verifiedNarrativeRefs(report, refs, automaticCharts) ?? [];
     const charts: BusinessReportChart[] = [];
     const chartNotices = new Set<string>();
-    if (automaticCharts) {
+    if (automaticCharts || (payload.lineage_ref && !report.lineage && !selections.length)) {
       const generated = await buildInquiryChart(
         usable,
         undefined,
         request,
         verifiedRefs.filter((ref) => !calculationAtomRefs.has(ref)),
         signal,
+        details.value_presentations,
       );
       charts.push(...generated.charts);
       if (generated.notice) chartNotices.add(generated.notice);

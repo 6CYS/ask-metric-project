@@ -5,9 +5,14 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from typing import Any
 
+RANK_AMOUNT_FIELDS = ("mean", "difference_from_mean", "median", "difference_from_median")
+
 # 捕获整个数值词元，避免把非法符号、科学计数或错误分组的尾部当作合法值。
 _NUMBER = r"[+-]*\d(?:[\d.,，eE/+-]*\d)?"
-QUANTITY_UNIT_PATTERN = r"(?:个百分点|亿元|万元|元|[%％]|名|户|笔|倍|家|位|个|人|张|台|次|天)"
+MONEY_LITERAL_UNIT = r"(?:万亿元|亿元|万元|元)"
+QUANTITY_UNIT_PATTERN = (
+    rf"(?:个百分点|{MONEY_LITERAL_UNIT}|万亿|亿|[%％]|名|户|笔|倍|家|位|个|人|张|台|次|天)"
+)
 QUANTITY_PATTERN = rf"{_NUMBER}[ \t]*{QUANTITY_UNIT_PATTERN}"
 
 
@@ -35,7 +40,7 @@ def normalize_amount_literals(text: str) -> str:
             shown = format(abs(rounded) if not rounded else rounded, ",f").rstrip("0").rstrip(".")
             return shown + "万元"
 
-    return re.sub(rf"({_NUMBER})[ \t]*(万亿元|亿元|万元|元)", convert, text)
+    return re.sub(rf"({_NUMBER})[ \t]*({MONEY_LITERAL_UNIT})", convert, text)
 
 
 @dataclass(frozen=True)

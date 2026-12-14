@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import TYPE_CHECKING, NoReturn
 
+from ask_metric.application.analysis_execution import (
+    comparison_day_for,
+    missing_comparison_baseline,
+)
+from ask_metric.application.analysis_lineage import formal_comparison_baseline
 from ask_metric.application.data_availability import AvailabilityRequest, execute_availability
 from ask_metric.application.ports import PermissionDeniedError
 from ask_metric.application.query_result_status import is_null_value_row
+from ask_metric.application.verified_findings import PERIODS, analysis_comparison
 from ask_metric.core.errors import ApplicationError
 
 if TYPE_CHECKING:
@@ -271,3 +278,120 @@ def shared_trend_window(sources: list[dict]) -> tuple[str, str, int] | None:
         for item in source["trend_windows"]:
             windows.add((item["start"], item["end"], item["months"]))
     return next(iter(windows)) if len(windows) == 1 else None
+
+
+def comparison_gaps(sources: list[dict], displayed: set[str]) -> list[str]:
+    """按同机构、期间、指标族核对已交付的正式增量，仅合并执行器实际产生的基期缺口。"""
+    changes = set()
+    for source in sources:
+        metrics = {item["code"]: item for item in source["metric_descriptors"]}
+        for atom in source["evidence_items"]:
+            if atom["ref"] not in displayed or atom["type"] != "fact" or atom.get("value") is None:
+                continue
+            metric = metrics[atom["metric_code"]]
+            period = analysis_comparison(atom, metric)
+            if period and period[1] == "difference" and metric.get("source_metric_code"):
+                # 正式变动额的月末口径未必等于普通比较查询的上月同日。
+                day = date.fromisoformat(atom["date"])
+                prior = formal_comparison_baseline(day, period[0], bool(metric.get("analysis_hint")))
+                if prior is not None and prior == comparison_day_for(day, period[0]):
+                    changes.add((atom["org_code"], atom["date"], metric["source_metric_code"],
+                                 metric.get("base_name"), period[0]))
+    output = []
+    baselines: dict[tuple, list[str]] = {}
+    for source in sources:
+        gaps = list(source["gaps"])
+        if (not changes or not gaps or source.get("inquiry_issues")
+                or source.get("has_fact_conflicts")
+                or len(source["org_codes"]) != 1):
+            output.extend(gaps)
+            continue
+        for step in source["plan"]["steps"]:
+            if step["method"] != "compare":
+                continue
+            for metric in source["metric_descriptors"]:
+                if metric["binding_ref"] not in step["metric_refs"] or not metric.get("base_name"):
+                    continue
+                for atom in source["evidence_items"]:
+                    if (atom["type"] != "fact" or atom.get("metric_code") != metric["code"]
+                            or atom.get("value") is None):
+                        continue
+                    day = date.fromisoformat(atom["date"])
+                    periods = {}
+                    for period in step.get("comparisons", []):
+                        key = (atom["org_code"], atom["date"], metric.get("source_metric_code"),
+                               metric["base_name"], period)
+                        if key not in changes:
+                            continue
+                        prior = comparison_day_for(day, period)
+                        note = missing_comparison_baseline(metric["name"], atom["date"], prior)
+                        if note in gaps:
+                            periods[prior] = PERIODS[period]
+                            gaps.remove(note)
+                    if periods:
+                        dates = "、".join(str(d) for d in sorted(periods))
+                        aggregate = f"{metric['name']}在{dates}没有可用数据。"
+                        scoped = f"{atom['org_name']}的{metric['name']}在{dates}未取得可用数值。"
+                        for duplicate in (aggregate, scoped):
+                            if duplicate in gaps:
+                                gaps.remove(duplicate)
+                        basis = "、".join(periods.values())
+                        scope = (atom["org_code"], atom["date"], basis, dates)
+                        baselines.setdefault(scope, []).append(metric["base_name"])
+        output.extend(gaps)
+    for (_, _, basis, dates), labels in baselines.items():
+        output.append(f"{'、'.join(dict.fromkeys(labels))}{basis}的变动额采用正式指标。"
+                      f"缺少基期原值（{dates}），无法独立复算。")
+    return output
+
+
+def grouped_report_gaps(sources: list[dict], gaps: list[str]) -> list[str]:
+    """只折叠同日、同原因且缺报机构集合完全相同的提示，保留回执中的逐项明细。"""
+    remaining = dict.fromkeys(gaps)
+    by_scope: dict[tuple, list[str]] = {}
+    unavailable: dict[tuple, list[str]] = {}
+    for source in sources:
+        if source.get("inquiry_issues") or source.get("has_fact_conflicts"):
+            continue
+        orgs = dict(zip(source["org_codes"], source["org_names"], strict=True))
+        metrics = {metric["code"]: metric["name"] for metric in source["metric_descriptors"]}
+        if len(orgs) == 1:
+            for day in source.get("actual_dates", []):
+                for metric in metrics.values():
+                    note = f"{metric}在{day}没有可用数据。"
+                    if note in remaining:
+                        del remaining[note]
+                        unavailable.setdefault((tuple(orgs), day), []).append(metric)
+        for query in source.get("data_availability", {}).get("queries", []):
+            if query.get("missing_scope_truncated"):
+                continue
+            missing: dict[tuple, set[str]] = {}
+            for row in query.get("missing", []):
+                if row.get("reason") == "no_value" and row.get("date") and row["org_code"] in orgs:
+                    missing.setdefault(
+                        (row["metric_code"], row["date"]), set()
+                    ).add(row["org_code"])
+            for (code, day), codes in missing.items():
+                if code not in metrics or len(codes) < 2:
+                    continue
+                names = tuple(orgs[key] for key in sorted(codes))
+                metric = metrics[code]
+                items = {f"{name}的{metric}在{day}未取得可用数值。" for name in names}
+                ranking = (
+                    f"{metric}在{day}有{len(names)}家机构未取得有效值。"
+                    "排名仅覆盖实际有数据的机构。"
+                )
+                if (len(items) != len(codes) or not items <= remaining.keys()
+                        or ranking not in remaining):
+                    continue
+                for item in (*items, ranking):
+                    del remaining[item]
+                by_scope.setdefault((day, tuple(sorted(codes)), names), []).append(metric)
+    for (_, day), labels in unavailable.items():
+        remaining[f"{'、'.join(labels)}在{day}没有可用数据。"] = None
+    for (day, _, names), labels in by_scope.items():
+        remaining[
+            f"{day}，{'、'.join(names)}共{len(names)}家未取得"
+            f"{'、'.join(labels)}的有效值，未纳入相应排名。"
+        ] = None
+    return list(remaining)

@@ -70,10 +70,9 @@ function calculationUsage(atom: InquiryCalculation["evidence_items"][number], re
     const finding = zero
       ? "原值差额严格为零，仅说明本次所选输入按此公式相符。"
       : "原值差额非零。保留差额符号，不能因显示舍入而称完全一致或推断差异原因。";
-    // 正文只引用三项输入时，报告不会自动加入试算结果。
     return {
       raw_is_zero: zero,
-      usage: ref ? finding + `用户要求对账时在结论中直接引用{{${ref}}}。仅用于试算时可省略。` : finding,
+      usage: ref ? finding + `对账结论直接引用{{${ref}}}。归因分析列出本轮三项输入时会保留核对结果。` : finding,
     };
   }
   if (atom.name === "change_rate")

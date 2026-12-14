@@ -457,3 +457,32 @@ def test_attached_formal_rank_is_a_fact_for_the_same_organization_and_day(previe
     rank.update(org_code=balance["org_code"], org_name=balance["org_name"], date="2026-08-26")
     with pytest.raises(ApplicationError, match="名次"):
         report(body, **options)
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_ranked_display_uses_the_verified_median_and_does_not_repeat_the_observation(preview):
+    source = _with_ranking_counts(amount_ranking())
+    body = (
+        "本期第1位{{rank-1}}，中位数{{rank-1|median}}，"
+        "与中位数差额{{rank-1|difference_from_median}}。"
+    )
+    result = report(body, source=source, preview=preview)
+    text = result["preview_text"] if preview else result["report"]["summary"]
+    assert text == "本期第1位，中位数1.01万元，与中位数差额负值，绝对值小于0.01万元。"
+    source["tasks"][0]["truncated"] = True
+    with pytest.raises(ApplicationError):
+        report(body, source=_with_ranking_counts(source), preview=preview)
+
+
+def test_ranking_uses_middle_amount_of_odd_group_not_mean_or_top_n():
+    source = amount_ranking()
+    other = next(row for row in source["evidence_items"] if row["ref"] == "other_mom")
+    extra = dict(other, org_code="O3", ref="third_mom", fact_id="third", value="90000")
+    source["org_codes"].append("O3")
+    source["observations"][-1]["comparison_fact_refs"].append("third")
+    source["evidence_items"].append(extra)
+    ranking = next(row for row in source["evidence_items"] if row["ref"] == "rank-1")
+    ranking["input_refs"].append("third_mom")
+    source = _with_ranking_counts(source)
+    observation = next(row for row in source["evidence_items"] if row["ref"] == "rank-1")
+    assert observation["median"] == "1.01万元" and observation["median"] != observation["mean"]

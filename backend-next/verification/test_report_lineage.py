@@ -798,3 +798,23 @@ def test_selected_attribution_uses_only_matching_current_supplemental_difference
         assert "对公存款余额减少金额最大" in report["summary"]
     else:
         assert "lineage" not in report
+
+
+@pytest.mark.parametrize("kind", ["composition", "classification", "incomplete"])
+def test_report_residual_requires_verified_two_period_composition(kind):
+    from ask_metric.application.analysis_lineage import report_lineage_evidence
+
+    semantics, source, ref = evidence(
+        "classification" if kind == "classification" else "composition"
+    )
+    facts = source["evidence_items"]
+    for fact in facts:
+        if fact["ref"] == ref:
+            fact["value"] = "-100.03"
+        if fact["ref"] == "total:2026-08-31":
+            fact["value"] = "999.97"
+    if kind == "incomplete":
+        facts[:] = [fact for fact in facts if fact["ref"] != "company:2026-07-31"]
+    result = report_lineage_evidence(semantics, [source], ref)
+    assert result and not any("contribution_pct" in node for node in result.graph["children"])
+    assert ("未解释差额为-0.03元" in result.paragraph(detail_only=True)) == (kind == "composition")

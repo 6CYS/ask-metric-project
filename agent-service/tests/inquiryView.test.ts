@@ -454,6 +454,15 @@ describe("调查模型紧凑证据视图", () => {
     expect(notice).toContain("k1");
     expect(notice).not.toMatch(/k2|k3|k4|季内/);
     expect(notice).toContain("跨机构排位直接用 ranking 核验增幅");
+    const catalog = view({...source, candidate_map: [
+      {code: "delta", binding_ref: "registered"}, {code: "other", binding_ref: "unrelated"},
+    ], followup_metrics: [
+      {code: "delta", base_metric_code: "M1", comparison_period: "mom"},
+      {code: "other", base_metric_code: "M1", comparison_period: "yoy"},
+    ]}).recovery?.join("");
+    expect(catalog).toContain("registered");
+    expect(catalog).toContain("comparisons");
+    expect(catalog).not.toContain("unrelated");
     const ranked = view({...source, plan: {steps: [{method: "ranking", comparisons: ["mom"]}]},
       candidate_map: [{code: "rate", binding_ref: "r"}],
       followup_metrics: [{code: "rate", growth_period: "mom", base_metric_code: "M1"}]});

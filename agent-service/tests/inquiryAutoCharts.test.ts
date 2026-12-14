@@ -9,6 +9,7 @@ function fixture(organizations = ["A"]) {
   const values = ["100.0000", "60.0000", "40.0000"];
   const evidence = {
     kind: "analysis_evidence",
+    run_ref: "run-1",
     status: "succeeded",
     metric_descriptors: ids.map((id) => ({
       code: id.toUpperCase(),
@@ -118,4 +119,17 @@ describe("按已有事实和正式关系自动选图", () => {
     expect(result.charts).toMatchObject([{ type: "bar", source_refs: refs }]);
     expect(test.businessTopic).not.toHaveBeenCalled();
   });
+});
+
+it("单机构变动额按比较基期分别配柱图，保留负值并排除未引用的指标", async () => {
+  const test = fixture();
+  test.evidence.metric_descriptors.forEach((metric, i) => Object.assign(metric, {
+    value_basis: i === 2 ? "较同期" : "较上月", unit: "元", analysis_hint: null,
+  }));
+  Object.assign(test.evidence.evidence_items[1]!, {value: "-60", display: "-60元"});
+  const result = await buildInquiryChart(test.sources, undefined, test.request, test.refs);
+  expect(result.charts).toMatchObject([{type: "bar", title: "较上月变动额", source_refs: test.refs.slice(0, 2),
+    points: [{value: "100.0000"}, {value: "-60"}]}]);
+  expect((await buildInquiryChart(test.sources, undefined, test.request, test.refs.slice(1))).charts).toEqual([]);
+  expect(test.businessTopic).not.toHaveBeenCalled();
 });

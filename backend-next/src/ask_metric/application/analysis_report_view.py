@@ -324,6 +324,15 @@ def calculation_paragraph(atom: dict, atoms: dict, metric: dict, org_name: str) 
         operator = " ÷ " if atom["name"] == "amount_ratio" else " − "
         formula = operator.join(item["metric_name"] for item in inputs)
         text = f"{atom['date']}，{org_name}按原值测算，{formula} 的结果为{reference}。"
+        if atom["name"] == "reconcile":
+            value = Decimal(atom["value"])
+            status = "为零" if not value else "非零"
+            scale = MONEY_UNIT_SCALES.get(atom.get("unit", ""))
+            if scale and 0 < value.copy_abs() * scale < Decimal("0.01"):
+                sign = "负值" if value < 0 else "正值"
+                reference = sign + "，绝对值小于0.01元{{" + atom["ref"] + "|cite}}"
+            text = (f"{atom['date']}，{org_name}按{formula}核对，原值差额{status}（{reference}）。"
+                    "此项只核对所选输入，不能据此认定完整组成或经营原因。")
     elif operation and len(inputs) == 2 and all(item.get("type") == "fact" for item in inputs):
         current, base = inputs
         text = (

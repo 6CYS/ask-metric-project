@@ -43,6 +43,7 @@ from ask_metric.application.query_result_status import (
     query_execution_status,
     result_completeness,
 )
+from ask_metric.application.report_quantities import RANK_AMOUNT_FIELDS
 from ask_metric.application.requests import IncomingRequest
 from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.analysis_methods import AnalysisPlan
@@ -145,6 +146,16 @@ def shift_month(day: date, months: int) -> date:
     year, month = divmod(index, 12)
     month += 1
     return date(year, month, min(day.day, calendar.monthrange(year, month)[1]))
+
+
+def comparison_day_for(day: date, period: str) -> date:
+    if period == "ytd":
+        return date(day.year - 1, 12, 31)
+    return shift_month(day, -1 if period == "mom" else -12)
+
+
+def missing_comparison_baseline(metric_name: str, day: str, prior: date) -> str:
+    return f"{metric_name}缺少{prior}的观测值，无法用两期取值计算{day}与该日的差额。"
 
 
 def month_ranges(start: date, end: date):
@@ -1196,11 +1207,7 @@ class GeneralAnalysisService:
             if step.method == "compare":
                 for current in dates:
                     for comparison in step.comparisons:
-                        comparison_day = (
-                            shift_month(current, -1 if comparison == "mom" else -12)
-                            if comparison != "ytd"
-                            else date(current.year - 1, 12, 31)
-                        )
+                        comparison_day = comparison_day_for(current, comparison)
                         comparison_dates[(current, comparison)] = comparison_day
                         query_dates.add(comparison_day)
             org_codes = context["org_codes"]
@@ -1351,8 +1358,9 @@ class GeneralAnalysisService:
                         if not base:
                             if (current["org_code"], str(base_day)) not in conflict_coordinates:
                                 result["gaps"].append(
-                                    f"{metric['name']}缺少{base_day}的观测值，"
-                                    f"无法用两期取值计算{current['date']}与该日的差额。"
+                                    missing_comparison_baseline(
+                                        metric["name"], current["date"], base_day
+                                    )
                                 )
                             continue
                         gap_count = len(result["gaps"])
@@ -2019,7 +2027,7 @@ def _ranked_facts(rows, reverse):
 
 
 def _ranking_amounts(evidence, row, group, values) -> dict[str, tuple[int, dict]]:
-    """按本次实际参评的全部机构求均值，榜单截取的名额不改变分母。"""
+    """按本次实际参评的全部机构求均值和中位数，榜单截取不改变样本范围。"""
     step_id = row.get("step_id")
     steps = evidence.get("plan", {}).get("steps", [])
     metrics = evidence.get("metric_descriptors", [])
@@ -2055,10 +2063,14 @@ def _ranking_amounts(evidence, row, group, values) -> dict[str, tuple[int, dict]
         context.prec = 60
         mean = sum(values, Decimal(0)) / len(values)
         mean_display = display(mean)
+        median = (values[(len(values) - 1) // 2] + values[len(values) // 2]) / 2
+        median_display = display(median)
         ranked = _ranked_facts(group, step["position"] == "top")[:step["top_n"]]
         return {
             fact["fact_id"]: (rank, {
                 "mean": mean_display,
+                "median": median_display,
+                "difference_from_median": display(Decimal(fact["value"]) - median),
                 "difference_from_mean": display(Decimal(fact["value"]) - mean),
             })
             for rank, fact in enumerate(ranked, 1)
@@ -2094,11 +2106,11 @@ def _add_growth_candidates(context, evidence):
 
 
 def _with_ranking_counts(evidence):
-    """用已鉴权的完整比较集合计算严格大小、同值家数和金额均值，兼容历史回执。"""
+    """用已鉴权的完整比较集合计算严格大小、同值家数和金额统计量，兼容历史回执。"""
     rankings = [o for o in evidence.get("observations", []) if o["type"] == "ranking"
                 and o.get("metric") and o.get("comparison_fact_refs") and o.get("fact_refs")]
     if not rankings and not any(
-        "mean" in item or "difference_from_mean" in item
+        any(key in item for key in RANK_AMOUNT_FIELDS)
         for item in evidence.get("evidence_items", [])
     ):
         return evidence
@@ -2139,8 +2151,9 @@ def _with_ranking_counts(evidence):
                 except (InvalidOperation, ValueError, TypeError):
                     values = []
                 if values and all(v.is_finite() for v in values):
+                    values.sort()
                     amounts = _ranking_amounts(evidence, row, group, values)
-                    distributions[key] = sorted(values), {f["ref"] for f in group}, amounts
+                    distributions[key] = values, {f["ref"] for f in group}, amounts
             distributions.setdefault(key, None)
         distribution = distributions[key]
         if not distribution or len(row["fact_refs"]) != 1:
@@ -2165,8 +2178,8 @@ def _with_ranking_counts(evidence):
             return item
         # 历史展示串不能代替重验，组内任一依据缺失时撤下旧均值。
         row = item.copy()
-        row.pop("mean", None)
-        row.pop("difference_from_mean", None)
+        for key in RANK_AMOUNT_FIELDS:
+            row.pop(key, None)
         return {**row, **counts.get(item["ref"], {})}
 
     return {**evidence, **{
