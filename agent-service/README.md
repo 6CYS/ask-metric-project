@@ -213,6 +213,7 @@ Nacos 中的健康状态表示临时实例仍在续约，应用就绪状态通�
 - 批量删除沿用逐条接口及账号归属、活动状态校验；同一用户文件仓库的目录扫描与删除按序执行，避免并发删除使扫描遇到已移除文件。不同用户独立排队，不改变问数执行方式；部分失败仍由前端保留失败项供重试。
 - `POST /sessions/{id}/prompt`：提问，SSE 事件流。请求体为 `{protocol_version: 3, request_id, message, answers?, clarification_target?, selected_answers?, time_override?}`；`request_id` 由浏览器每次确认发送生成，重试不变。旧协议请求返回 `CLIENT_UPGRADE_REQUIRED`。
 - `GET /sessions/{id}/stream`：只读观察流（断线重连：快照 + 实时事件），不接纳新输入。
+- `GET /sessions?view=active` 只返回当前账号正在执行的普通会话，格式为 `{active: [{session_id, operation_id}]}`。空数组表示没有活动操作，不能据此判断上一轮成功或失败。此查询不打开会话、不触发续跑，已加载会话的最终消息通过 `GET /sessions/{id}?resume=false` 读取。普通列表接口保持兼容。
 - `POST /sessions/{id}/cancel`：传operation_id停止指定操作，或传request_id取消尚未收到accepted的请求；两者恰好一个。本机模式返回 204；共享库模式返回 202 表示停止信号已接收，持有写租约的实例随后执行。
 
 `answers` 是前端点选已发布字段问题的结构化输入，元素仅含 `question_id`、`version` 和 `choice`，不得携带模型证据、channel 或正式编码。纯点选允许 `message=""`，但必须有非空 `answers`；空文本且无回答仍拒收。实时工具回执携带 `pending_questions` / `answer_receipts`，会话详情及 accepted/snapshot 快照携带当前 `question_states`。

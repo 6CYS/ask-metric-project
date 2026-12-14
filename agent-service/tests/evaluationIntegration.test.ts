@@ -57,7 +57,12 @@ describe("测评与原会话路由的集成边界", () => {
     const sessionTitle = vi.fn((_owner: string, metadata: { id: string }) =>
       Promise.resolve(metadata.id === "chat-session" ? "普通问数" : "测评会话"),
     );
+    const activeSessions = vi.fn(() => Promise.resolve([
+      { session_id: "chat-session", operation_id: "op-1" },
+      { session_id: "evaluation-session", operation_id: "op-2" },
+    ]));
     const host = {
+      activeSessions,
       openSession: () => Promise.resolve(hosted),
       viewSession: () => Promise.resolve(hosted),
       releaseView: () => Promise.resolve(),
@@ -89,6 +94,7 @@ describe("测评与原会话路由的集成边界", () => {
     return {
       app: createApp(config, host, store, evaluations),
       resumeOpenOperations,
+      activeSessions,
       list,
       listSessionIds,
       sessionTitle,
@@ -96,6 +102,20 @@ describe("测评与原会话路由的集成边界", () => {
   }
 
   const headers = { Authorization: "Bearer isolated-request" };
+
+  it("运行状态批量查询只读本人活动会话，不打开历史、恢复任务或返回测评记录", async () => {
+    const test = fixture();
+    const url = "/sessions?view=active";
+    expect((await test.app.request(url)).status).toBe(401);
+    const response = await test.app.request(url, { headers });
+    expect(await response.json()).toEqual({
+      active: [{ session_id: "chat-session", operation_id: "op-1" }],
+    });
+    expect(test.activeSessions).toHaveBeenCalledWith(actor.id);
+    expect(test.list).not.toHaveBeenCalled();
+    expect(test.sessionTitle).not.toHaveBeenCalled();
+    expect(test.resumeOpenOperations).not.toHaveBeenCalled();
+  });
 
   it("测评只读快照不恢复未完成操作，普通详情保留原有恢复行为", async () => {
     const test = fixture();

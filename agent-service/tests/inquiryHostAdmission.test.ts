@@ -63,6 +63,23 @@ describe("统一入口的持久身份与旧输入迁移", () => {
     await rm(directory, { recursive: true, force: true });
   });
 
+  it("活动会话归属隔离，停止一轮后不再返回，空闲会话不入列", async () => {
+    const session = await host.createSession(TEST_ACTOR);
+    await host.createSession(TEST_ACTOR);
+    const admitted = await host.admitPrompt(
+      session,
+      { protocol_version: 3, request_id: "status", message: "测试会话状态" },
+      { actor: TEST_ACTOR, backend: {} as BackendClient },
+    );
+    if (!admitted.ok) throw new Error(admitted.message);
+    expect(await host.activeSessions("other-owner")).toEqual([]);
+    expect(await host.activeSessions(TEST_ACTOR.id)).toEqual([
+      { session_id: session.sessionId, operation_id: admitted.operationId },
+    ]);
+    await stopLegacyOperation(session.lane, admitted.operationId, admitted.context);
+    expect(await host.activeSessions(TEST_ACTOR.id)).toEqual([]);
+  });
+
   it("已发布旧目录选择进入 inquiry，忙碌不占请求，已结束重放不重新校验旧卡片", async () => {
     const session = await host.createSession(TEST_ACTOR);
     const task = {

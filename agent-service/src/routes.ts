@@ -124,6 +124,13 @@ export function createApp(
 
   app.get("/sessions", async (c) => {
     const user = c.get("user");
+    // 状态核对不打开历史会话、不恢复执行，也不逐个查询标题。
+    if (c.req.query("view") === "active") {
+      const active = await host.activeSessions(user.id);
+      const excluded = new Set(active.length ? await evaluations?.listSessionIds(user.id) : []);
+      c.header("Cache-Control", "no-store");
+      return c.json({ active: active.filter(item => !excluded.has(item.session_id)) });
+    }
     const items: Array<Record<string, unknown>> = [];
     let evaluationSessions = new Set<string>();
     try {

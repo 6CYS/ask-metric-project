@@ -154,6 +154,16 @@ export class DatabaseSessionStore extends NativeSessionStore {
   async running(owner: string, id: string): Promise<boolean> {
     return Boolean((await this.state(owner, id))?.current_operation_id);
   }
+  async activeSessions(owner: string) {
+    const rows = await this.database.query(
+      "SELECT session_id, current_operation_id FROM agent_sessions WHERE owner_user_id = ? AND deleted = 0 AND current_operation_id IS NOT NULL",
+      [owner],
+    );
+    return rows.map((row) => ({
+      session_id: String(row.session_id),
+      operation_id: String(row.current_operation_id),
+    }));
+  }
   isWriter(id: string): boolean {
     return Boolean(this.opened.get(id) && !this.opened.get(id)!.lease.lost);
   }

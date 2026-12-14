@@ -4,6 +4,7 @@ import { renderToString } from "vue/server-renderer"
 import { groupBusinessSteps } from "../src/lib/toolCallSummary"
 import BackendNextChatPanel from "../src/components/chat/BackendNextChatPanel.vue"
 import AgentMessageDiagnostics from "../src/components/chat/AgentMessageDiagnostics.vue"
+import { mergeConversationHistory } from "../src/lib/conversationHistory"
 import {
   cancelAgentOperation,
   cancelAgentRequest,
@@ -89,6 +90,7 @@ type ChatState = {
     loaded: boolean
     persisted: boolean
     running: boolean
+    checking?: boolean
     activeOperationId: string
     questionStates: []
     messages: Array<{
@@ -108,6 +110,7 @@ type ChatState = {
   activeConversationId: string
   prepareQuestionRetry(message: ChatState["conversations"][number]["messages"][number]): Promise<void>
   activeConversationIsStopping: boolean
+  refreshRunningSessions(signal: AbortSignal): Promise<void>
   abortControllers: Map<string, AbortController>
   markConversationSending(id: string, sending: boolean): void
   stopActiveConversation(): Promise<void>
@@ -157,6 +160,99 @@ async function chat() {
   state.abortControllers.set("one", controller)
   return { state, controller }
 }
+
+describe("后台会话运行状态同步", () => {
+  it("列表在终态之前发出、之后返回，不复活后台会话的转圈", async () => {
+    const { state } = await chat()
+    const started = new Set(state.conversations)
+    const stale = state.conversations.map((item) => ({ ...item }))
+    state.activeConversationId = "two"
+    state.handleStreamEvent("one", "answer", terminal)
+    state.markConversationSending("one", false)
+    const merged = mergeConversationHistory(state.conversations, stale, "two", new Set(), started)
+    expect(merged.find((item) => item.id === "one")?.running).toBe(false)
+  })
+
+  it("未打开的会话结束后自动停转，正常接收事件的另一会话不受影响", async () => {
+    const { state } = await chat()
+    state.conversations[1]!.loaded = false
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ active: [] }))
+    vi.stubGlobal("fetch", fetcher)
+    await state.refreshRunningSessions(new AbortController().signal)
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    expect(fetcher.mock.calls[0]?.[0]).toBe("/agent-api/sessions?view=active")
+    expect(state.conversations.map((item) => item.running)).toEqual([true, false])
+  })
+
+  it("断线后先保持待确认，恢复时只读回填最终结果，不重发提问", async () => {
+    const { state } = await chat()
+    state.activeConversationId = "two"
+    const fetcher = vi.fn<typeof fetch>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(Response.json({ active: [] }))
+      .mockResolvedValueOnce(Response.json({
+        session_id: "two", running: false, operation_id: null,
+        messages: [{ role: "assistant", business_protocol: "frame_v1", text: "已完成" }],
+      }))
+    vi.stubGlobal("fetch", fetcher)
+    const { signal } = new AbortController()
+    await state.refreshRunningSessions(signal)
+    expect(state.conversations[1]).toMatchObject({ checking: true, running: true })
+    await state.refreshRunningSessions(signal)
+    expect(state.conversations[1]).toMatchObject({
+      running: false, activeOperationId: null, messages: [{ content: "已完成", status: "done" }],
+    })
+    expect(state.conversations[1]?.checking).toBeFalsy()
+    expect(fetcher.mock.calls[2]?.[0]).toBe("/agent-api/sessions/two?resume=false")
+  })
+
+  it("迟到的空闲回执不能中断新一轮执行", async () => {
+    const { state } = await chat()
+    let respond!: (value: Response) => void
+    const response = new Promise<Response>((resolve) => { respond = resolve })
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockReturnValue(response))
+    const request = state.refreshRunningSessions(new AbortController().signal)
+    state.markConversationSending("two", true)
+    state.conversations[1]!.activeOperationId = "new-operation"
+    respond(Response.json({ active: [] }))
+    await request
+    expect(state.conversations[1]).toMatchObject({ running: true, activeOperationId: "new-operation" })
+  })
+
+  it("旧操作的结束事件不能清除正在执行的新操作", async () => {
+    const { state } = await chat()
+    state.handleStreamEvent("one", "answer", { ...terminal, operation_id: "previous-operation" })
+    expect(state.conversations[0]).toMatchObject({
+      running: true, activeOperationId: "operation-one", messages: [{ status: "pending" }],
+    })
+  })
+
+  it("旧服务列表仍可确认运行状态，缺失字段不能判为结束", async () => {
+    const { state } = await chat()
+    state.conversations[1]!.loaded = false
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ active: [{ session_id: "two" }] }))
+      .mockResolvedValueOnce(Response.json({ items: [{ session_id: "two", running: true }] }))
+      .mockResolvedValueOnce(Response.json({ items: [{ session_id: "two", running: false }] }))
+    vi.stubGlobal("fetch", fetcher)
+    const { signal } = new AbortController()
+    await state.refreshRunningSessions(signal)
+    expect(state.conversations[1]).toMatchObject({ checking: true, running: true })
+    await state.refreshRunningSessions(signal)
+    expect(state.conversations[1]).toMatchObject({ checking: false, running: true })
+    await state.refreshRunningSessions(signal)
+    expect(state.conversations[1]?.running).toBe(false)
+  })
+
+  it("当前会话断线后，已有消息不能让旧的运行状态盖过新列表", async () => {
+    const { state } = await chat()
+    const current = state.conversations
+    const fresh = current.map((item) => ({ ...item, running: false, loaded: false, messages: [] }))
+    const merged = mergeConversationHistory(current, fresh, "two", new Set(["one"]), new Set(current))
+    expect(merged.find((item) => item.id === "two")).toMatchObject({ running: false, loaded: false })
+    expect(merged.find((item) => item.id === "one")?.running).toBe(true)
+  })
+})
 
 describe("聊天停止的异步确认", () => {
   it("202 保留观察与待完成状态，重复点击不重发，终态才清除停止提示", async () => {

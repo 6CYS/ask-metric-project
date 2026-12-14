@@ -249,6 +249,8 @@ export type AgentStreamEvent =
   | { type: "activity"; activity_id: string; label: string; status: "running" | "done" | "error" | "interrupted"; note?: string; conditions?: { label: string; value: string }[] }
   | {
       type: "run_terminal"
+      operation_id?: string
+      request_id?: string
       executions?: import("@/types/roundExecution").RoundExecutionSnapshot[]
       run_status: string
       answer_status: string
@@ -353,8 +355,38 @@ export function listAgentSessions() {
   return request<{ items: AgentSessionItem[] }>("/sessions", { cache: "no-store" })
 }
 
-export function getAgentSession(sessionId: string) {
-  return request<AgentSessionDetail>(`/sessions/${encodeURIComponent(sessionId)}`, { cache: "no-store" })
+/** 新版只返回当前账号的活动操作。滚动升级时旧服务会忽略 view，仍返回普通列表。 */
+export async function listActiveAgentSessions(signal: AbortSignal) {
+  const data = await request<{ active?: unknown; items?: unknown }>("/sessions?view=active", {
+    cache: "no-store",
+    signal,
+  })
+  const active = new Map<string, string | null>()
+  const rows = data?.active !== undefined ? data.active : data?.items
+  if (!Array.isArray(rows)) throw new AgentApiError("未取得会话运行状态", 502)
+  const entries: unknown[] = rows
+  for (const row of entries) {
+    if (!row || typeof row !== "object" || !("session_id" in row) ||
+      typeof row.session_id !== "string" || !row.session_id)
+      throw new AgentApiError("会话标识无效", 502)
+    if (data.active !== undefined) {
+      if (!("operation_id" in row) || typeof row.operation_id !== "string" || !row.operation_id)
+        throw new AgentApiError("会话操作标识无效", 502)
+      active.set(row.session_id, row.operation_id)
+    } else {
+      if (!("running" in row) || typeof row.running !== "boolean")
+        throw new AgentApiError("会话运行状态无效", 502)
+      if (row.running) active.set(row.session_id, null)
+    }
+  }
+  return active
+}
+
+export function getAgentSession(sessionId: string, options?: { resume?: boolean; signal?: AbortSignal }) {
+  const suffix = options?.resume === false ? "?resume=false" : ""
+  return request<AgentSessionDetail>(`/sessions/${encodeURIComponent(sessionId)}${suffix}`, {
+    cache: "no-store", signal: options?.signal,
+  })
 }
 
 export function deleteAgentSession(sessionId: string) {

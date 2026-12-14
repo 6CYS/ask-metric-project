@@ -1,12 +1,14 @@
 import { computed, ref, type Ref } from "vue"
 
 import { AgentSessionNotFoundError, deleteAgentSession, renameAgentSession } from "@/lib/agentApi"
+import { isExecutionBusy } from "@/lib/conversationHistory"
 
 export interface ManagedConversation {
   id: string
   serverId: string | null
   title: string
   running: boolean
+  checking?: boolean
   legacy?: boolean
   createdAt?: string | number | null
 }
@@ -45,7 +47,7 @@ export function useConversationManagement<T extends ManagedConversation>(options
   let generation = 0
 
   const canDelete = (conversation: ManagedConversation) =>
-    !conversation.legacy && !conversation.running && !options.sending.value.has(conversation.id)
+    !conversation.legacy && !isExecutionBusy(conversation) && !options.sending.value.has(conversation.id)
   const eligible = computed(() => options.history.value.filter(canDelete))
   const visibleEligible = computed(() => options.visible.value.filter(canDelete))
   const selected = computed(() => eligible.value.filter((item) => selectedIds.value.has(item.id)))

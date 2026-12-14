@@ -1763,6 +1763,19 @@ export class HarnessHost {
     return pending ? (await pending.catch(() => undefined))?.readOnlyReason : undefined;
   }
 
+  /** 与列表使用相同的执行来源；单机只检查已打开且属于当前账号的会话。 */
+  async activeSessions(owner: string) {
+    if (this.store.cluster) return this.store.cluster.activeSessions(owner);
+    const active: { session_id: string; operation_id: string }[] = [];
+    for (const pending of [...this.live.values()]) {
+      const hosted = await pending;
+      if (hosted.ownerUserId !== owner || hosted.readOnlyReason) continue;
+      const { current } = await hosted.lane.inspectExecution(BACKGROUND_CONTEXT);
+      if (current) active.push({ session_id: hosted.sessionId, operation_id: current.id });
+    }
+    return active;
+  }
+
   async isRunning(sessionId: string): Promise<boolean> {
     const pending = this.live.get(sessionId);
     if (!pending) return false;

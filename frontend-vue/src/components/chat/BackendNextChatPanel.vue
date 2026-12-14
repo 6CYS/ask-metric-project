@@ -27,6 +27,7 @@ import BaseCheckbox from "@/components/ui/BaseCheckbox.vue"
 import ConversationRenameField from "@/components/chat/ConversationRenameField.vue"
 import ConversationDeleteDialog from "@/components/chat/ConversationDeleteDialog.vue"
 import { useConversationManagement } from "@/composables/useConversationManagement"
+import { useConversationSync } from "@/composables/useConversationSync"
 import {
   AgentApiError,
   AgentSessionNotFoundError,
@@ -36,6 +37,7 @@ import {
   renameAgentSession,
   getAgentSession,
   isAgentAbortError,
+  listActiveAgentSessions,
   listAgentSessions,
   promptAgentSession,
   observeAgentSession,
@@ -56,7 +58,7 @@ import { useAuth } from "@/composables/useAuth"
 import { useQueryReadiness } from "@/composables/useQueryReadiness"
 import { copyText } from "@/lib/clipboard"
 import { archiveClarificationResponse, archiveTimeVariantsResponse } from "@/lib/conversationMessages"
-import { formatConversationDate, mergeConversationHistory, sameConversation } from "@/lib/conversationHistory"
+import { formatConversationDate, isExecutionBusy, mergeConversationHistory, sameConversation } from "@/lib/conversationHistory"
 import { composeQuestion, selectedClarificationAnswer, type ComposerEntity } from "@/lib/composerEntities"
 import { friendlyQueryError, withFailureNotice } from "@/lib/queryErrors"
 import { currentRetryReason, isRunningModelRetry } from "@/lib/executionStagePresentation"
@@ -135,6 +137,8 @@ type DisplayConversation = {
   loaded: boolean
   persisted: boolean
   running: boolean
+  /** 观察中断后等待核对，不能从连接状态推断任务成败。 */
+  checking?: boolean
   createdAt?: string | number | null
   /** 旧格式只读会话：不可提问，仅供查看 */
   legacy?: boolean
@@ -178,7 +182,7 @@ watch(activeConversationId, () => {
 const sendingConversationIds = ref(new Set<string>())
 const stoppingConversationIds = ref(new Set<string>())
 const abortControllers = new Map<string, AbortController>()
-const pendingPrompts = new Map<string, {requestId: string; cancelFailure?: Error}>()
+const pendingPrompts = new Map<string, {requestId: string; cancelUnconfirmed?: boolean}>()
 const pendingSessionCreations = new Map<string, Promise<string>>()
 const isHistoryLoading = ref(true)
 const isConversationLoading = ref(false)
@@ -204,6 +208,7 @@ const loadedUserId = ref<string | null>(null)
 /** 兼容既有本机标题与尚未创建服务端会话的草稿；正式改名由服务端保存。 */
 const titleOverrides = ref<Record<string, string>>({})
 let historyLoadVersion = 0
+let selectionVersion = 0
 
 function formatMessageTime(value?: string) {
   if (!value) return ""
@@ -214,13 +219,18 @@ function formatMessageTime(value?: string) {
 
 const activeConversation = computed(() => conversations.value.find((item) => item.id === activeConversationId.value) ?? conversations.value[0])
 const activeConversationIsSending = computed(() => Boolean(activeConversation.value && sendingConversationIds.value.has(activeConversation.value.id)))
+const activeExecutionBusy = computed(() => Boolean(activeConversation.value && isExecutionBusy(activeConversation.value)))
+useConversationSync(
+  () => conversations.value.some(item => needsStatusCheck(item)),
+  refreshRunningSessions,
+)
 const activeConversationIsStopping = computed(() => Boolean(activeConversation.value && stoppingConversationIds.value.has(activeConversation.value.id)))
 /** 只有会话中最新、已完成的答案消息可以切换口径。 */
 function isActiveTimeVariant(chatMessage: DisplayMessage): boolean {
   const conversation = activeConversation.value
   const messages = conversation?.messages ?? []
   return Boolean(chatMessage.response?.time_variants?.length) && messages[messages.length - 1]?.id === chatMessage.id
-    && chatMessage.status === "done" && !conversation?.running && !activeConversationIsSending.value && queryReady.value
+    && chatMessage.status === "done" && !activeExecutionBusy.value && !activeConversationIsSending.value && queryReady.value
 }
 
 /** 点选备选口径：携带显式 time_override 走既有提问链路重查，原消息口径 chips 归档为只读。 */
@@ -720,6 +730,7 @@ function conversationFromDetail(
 
 async function loadHistory(expectedUserId = auth.user.value?.id ?? null) {
   const requestVersion = ++historyLoadVersion
+  const atRequestStart = new Set(conversations.value)
   isHistoryLoading.value = true
   historyError.value = ""
   try {
@@ -744,7 +755,7 @@ async function loadHistory(expectedUserId = auth.user.value?.id ?? null) {
         questionStates: [],
       }))
     // 草稿 id 用于实时流更新，服务端 id 用于历史去重；保留后台仍在执行的会话。
-    const merged = mergeConversationHistory(conversations.value, loadedHistory, previousActive?.id, sendingConversationIds.value)
+    const merged = mergeConversationHistory(conversations.value, loadedHistory, previousActive?.id, sendingConversationIds.value, atRequestStart)
     conversations.value = merged
     const currentActive = previousActive ? merged.find(item => sameConversation(item, previousActive)) : undefined
     // 刷新后优先恢复上次打开的会话。
@@ -752,6 +763,8 @@ async function loadHistory(expectedUserId = auth.user.value?.id ?? null) {
     const saved = savedServerId ? merged.find((item) => item.serverId === savedServerId) : undefined
     if (saved && !currentActive?.messages.length) {
       await selectConversation(saved.id)
+    } else if (currentActive && (!currentActive.loaded || needsStatusCheck(currentActive))) {
+      await selectConversation(currentActive.id)
     } else if (currentActive) {
       activeConversationId.value = currentActive.id
       persistActiveConversation()
@@ -766,10 +779,80 @@ async function loadHistory(expectedUserId = auth.user.value?.id ?? null) {
   }
 }
 
+function needsStatusCheck(item: DisplayConversation, includeIdle = false) {
+  return Boolean(item.serverId && !item.legacy && !sendingConversationIds.value.has(item.id)
+    && !(isConversationLoading.value && activeConversationId.value === item.id)
+    && (includeIdle || isExecutionBusy(item)))
+}
+
+async function refreshRunningSessions(signal: AbortSignal, includeIdle = false) {
+  const targets = conversations.value.filter(item => needsStatusCheck(item, includeIdle))
+  if (!targets.length) return
+  const userId = auth.user.value?.id
+  // 列表替换、终态、重新提问或重新连接后，旧请求不得更新新一轮状态。
+  const valid = (item: DisplayConversation) => !presentationDisposed && userId === auth.user.value?.id
+    && conversations.value.includes(item) && needsStatusCheck(item, true)
+  function unconfirmed(item: DisplayConversation) {
+    if (signal.aborted && signal.reason !== "timeout") return
+    if (isExecutionBusy(item) && !item.checking && valid(item)) markExecutionUnconfirmed(item.id)
+  }
+  let active: Map<string, string | null>
+  try {
+    active = await listActiveAgentSessions(signal)
+  } catch {
+    targets.forEach(unconfirmed)
+    return
+  }
+  const changed = targets.filter(item => isExecutionBusy(item) || (item.serverId && active.has(item.serverId)))
+  await Promise.all(changed.map(async item => {
+    if (!item.serverId || signal.aborted || !valid(item)) return
+    const operation = active.get(item.serverId)
+    if (operation !== undefined) {
+      if (!item.running || item.checking || (operation && operation !== item.activeOperationId)) {
+        updateConversation(item.id, current => ({
+          ...current, running: true, checking: false, activeOperationId: operation ?? current.activeOperationId,
+        }))
+      }
+      if (includeIdle && item.id === activeConversationId.value) observeConversation(item.id)
+      return
+    }
+    if (!isExecutionBusy(item)) return
+    if (!item.loaded) {
+      updateConversation(item.id, current => ({ ...current, running: false, checking: false, activeOperationId: null }))
+      return
+    }
+    // 仅对已经展示过的会话补齐最终消息。状态核对不接纳输入，也不触发后端恢复执行。
+    try {
+      const detail = await getAgentSession(item.serverId, { resume: false, signal })
+      if (signal.aborted || !valid(item)) return
+      if (detail.session_id !== item.serverId || typeof detail.running !== "boolean" || !Array.isArray(detail.messages))
+        throw new Error("会话详情不完整")
+      applyAgentSnapshot(item.id, detail)
+      if (detail.running && item.id === activeConversationId.value) observeConversation(item.id)
+    } catch (error) {
+      if (error instanceof AgentSessionNotFoundError && !signal.aborted && valid(item)) {
+        await forgetMissingConversation(item.id)
+        return
+      }
+      unconfirmed(item)
+    }
+  }))
+}
+
+async function forgetMissingConversation(conversationId: string) {
+  conversations.value = conversations.value.filter(item => item.id !== conversationId)
+  if (activeConversationId.value !== conversationId) return
+  const nextConversation = visibleConversations.value[0]
+  if (nextConversation) await selectConversation(nextConversation.id)
+  else handleNewConversation()
+  historyError.value = "该会话在服务端已不存在，已从列表移除。"
+}
+
 async function selectConversation(conversationId: string) {
   const expectedUserId = auth.user.value?.id ?? null
   const requestVersion = historyLoadVersion
-  const selectionIsCurrent = () => requestVersion === historyLoadVersion
+  const selection = ++selectionVersion
+  const selectionIsCurrent = () => selection === selectionVersion && requestVersion === historyLoadVersion
     && auth.user.value?.id === expectedUserId && activeConversationId.value === conversationId
   autoOpenClarificationId.value = undefined
   activeConversationId.value = conversationId
@@ -777,7 +860,7 @@ async function selectConversation(conversationId: string) {
   const conversation = conversations.value.find((item) => item.id === conversationId)
   if (!conversation || conversation.loaded || !conversation.serverId) {
     isConversationLoading.value = false
-    if (conversation?.running && conversation.serverId) observeConversation(conversationId)
+    if (conversation && needsStatusCheck(conversation)) observeConversation(conversationId)
     scrollToBottom()
     return
   }
@@ -785,11 +868,12 @@ async function selectConversation(conversationId: string) {
   historyError.value = ""
   try {
     const detail = await getAgentSession(conversation.serverId)
-    if (!selectionIsCurrent()) return
+    if (!selectionIsCurrent() || sendingConversationIds.value.has(conversationId)) return
     const loaded: DisplayConversation = {
       ...conversation,
       loaded: true,
       running: detail.running,
+      checking: false,
       activeOperationId: detail.operation_id ?? null,
       legacy: detail.legacy === true ? true : conversation.legacy,
       messages: conversationFromDetail(detail).messages,
@@ -809,12 +893,7 @@ async function selectConversation(conversationId: string) {
   } catch (error) {
     if (!selectionIsCurrent()) return
     if (error instanceof AgentSessionNotFoundError) {
-      // 服务端会话已被删除（或存储被清理），直接从列表移除。
-      conversations.value = conversations.value.filter((item) => item.id !== conversationId)
-      historyError.value = "该会话在服务端已不存在，已从列表移除。"
-      const nextConversation = visibleConversations.value[0]
-      if (nextConversation) await selectConversation(nextConversation.id)
-      else handleNewConversation()
+      await forgetMissingConversation(conversationId)
     } else {
       historyError.value = error instanceof Error ? error.message : "会话内容加载失败。"
     }
@@ -881,7 +960,7 @@ function canPrepareQuestionRetry(chatMessage: DisplayMessage) {
 
 async function prepareQuestionRetry(chatMessage: DisplayMessage) {
   if (!canPrepareQuestionRetry(chatMessage) || message.value.trim()
-    || activeConversationIsSending.value || activeConversation.value?.running || isDeletingConversation.value) return
+    || activeConversationIsSending.value || activeExecutionBusy.value || isDeletingConversation.value) return
   message.value = questionForMessage(chatMessage)
   await nextTick()
   questionComposer.value?.focus()
@@ -955,7 +1034,7 @@ function handleSubmit(text: string, entities: ComposerEntity[] = []) {
   const label = composeQuestion(text, entities)
   if (!activeConversation.value) handleNewConversation()
   const conversation = activeConversation.value
-  if (!conversation || !label || activeConversationIsSending.value || conversation.running) return
+  if (!conversation || !label || isConversationLoading.value || activeConversationIsSending.value || isExecutionBusy(conversation)) return
   if (conversation.legacy) return
   const activeCard = activeClarificationMessage.value
   const selectedAnswer = activeCard?.clarification && activeCard.clarificationTarget
@@ -1009,33 +1088,21 @@ async function runQuestion(conversationId: string, question: string, kind: strin
     await streamPrompt(conversationId, serverId, input, assistantId, controller)
   } catch (error) {
     if (abortControllers.get(conversationId) !== controller) return
-    const cancelFailure = pendingPrompts.get(conversationId)?.cancelFailure
+    const cancelUnconfirmed = pendingPrompts.get(conversationId)?.cancelUnconfirmed
     // 404 不自动新建会话并重发：输入保留在消息里，由用户决定下一步
-    if (cancelFailure) failMessage(conversationId, assistantId, cancelFailure)
+    if (cancelUnconfirmed) markExecutionUnconfirmed(conversationId)
     else if (error instanceof AgentApiError && error.message.includes("QUESTION_SUPERSEDED")) {
       await selectConversation(conversationId)
     } else if (error instanceof AgentApiError && (error.status === 0 || error.status === 409)) {
       await reconnectConversation(conversationId, assistantId, controller)
     } else failMessage(conversationId, assistantId, error)
   } finally {
-    // 观察流结束不等于后台执行结束；用服务端快照确认，不能把断线改记为本轮失败。
-    const stuck = conversations.value
-      .find((item) => item.id === conversationId)
-      ?.messages.find((item) => item.id === assistantId)
-    if (stuck?.status === "pending" && !controller.signal.aborted) {
-      const serverId = conversations.value.find(item => item.id === conversationId)?.serverId
-      try {
-        if (serverId) {
-          const snapshot = await getAgentSession(serverId)
-          if (abortControllers.get(conversationId) === controller) applyAgentSnapshot(conversationId, snapshot, assistantId)
-        }
-      } catch {
-        if (abortControllers.get(conversationId) === controller && activeConversationId.value === conversationId) {
-          historyError.value = "连接暂时中断，当前执行状态尚未确认。重新打开此会话可查看最终结果。"
-        }
-      }
-    }
     if (abortControllers.get(conversationId) === controller) {
+      const current = conversations.value.find(item => item.id === conversationId)
+      if (current?.messages.some(item => item.id === assistantId && item.status === "pending")) {
+        if (current.serverId) markExecutionUnconfirmed(conversationId)
+        else failMessage(conversationId, assistantId, new Error("创建会话失败，请稍后重试。"))
+      }
       abortControllers.delete(conversationId)
       pendingPrompts.delete(conversationId)
       markConversationSending(conversationId, false)
@@ -1086,7 +1153,11 @@ async function ensureServerSession(conversationId: string) {
 async function streamPrompt(conversationId: string, serverId: string, input: AgentPromptInput, assistantId: string, controller: AbortController) {
   await promptAgentSession(serverId, input, {
     signal: controller.signal,
-    onEvent: (event) => handleStreamEvent(conversationId, assistantId, event),
+    onEvent: (event) => {
+      if (abortControllers.get(conversationId) !== controller || controller.signal.aborted) return
+      if (event.type === "run_terminal" && event.request_id && event.request_id !== input.request_id) return
+      handleStreamEvent(conversationId, assistantId, event)
+    },
   })
 }
 
@@ -1098,6 +1169,10 @@ function finishRunningStep<T extends { status: string; summary?: ToolCallSummary
 
 function handleStreamEvent(conversationId: string, assistantId: string, event: AgentStreamEvent) {
   if (presentationDisposed) return
+  if (event.type === "run_terminal" && event.operation_id) {
+    const operation = conversations.value.find(item => item.id === conversationId)?.activeOperationId
+    if (operation && operation !== event.operation_id) return
+  }
   if (event.type === "run_terminal" || event.type === "error" || event.type === "snapshot" && !event.running) {
     stoppingConversationIds.value.delete(conversationId)
   }
@@ -1191,7 +1266,7 @@ function handleStreamEvent(conversationId: string, assistantId: string, event: A
     if (finished?.clarification && activeConversationId.value === conversationId) {
       autoOpenClarificationId.value = finished.clarification.id
     }
-    updateConversation(conversationId, (item) => ({ ...item, preview: finished?.content ?? item.preview, running: false, activeOperationId: null }))
+    updateConversation(conversationId, (item) => ({ ...item, preview: finished?.content ?? item.preview, running: false, checking: false, activeOperationId: null }))
     restoreTables(conversationId)
     scrollToBottom(false, conversationId)
     return
@@ -1271,12 +1346,18 @@ function applyAgentSnapshot(conversationId: string, snapshot: AgentSnapshot, ass
       ...item,
       loaded: true,
       running: snapshot.running,
-      activeOperationId: snapshot.operation_id,
+      checking: false,
+      activeOperationId: snapshot.operation_id ?? null,
+      preview: !snapshot.running && assistant?.role === "assistant" && assistant.content ? assistant.content : item.preview,
       messages: restored,
       questionStates: snapshot.question_states ?? [],
     }
   })
   restoreTables(conversationId)
+}
+
+function markExecutionUnconfirmed(conversationId: string) {
+  updateConversation(conversationId, item => ({ ...item, checking: true }))
 }
 
 function observeConversation(conversationId: string) {
@@ -1298,6 +1379,7 @@ async function reconnectConversation(conversationId: string, assistantId?: strin
         await observeAgentSession(conversation.serverId, {
           signal: controller.signal,
           onEvent: event => {
+            if (abortControllers.get(conversationId) !== controller || controller.signal.aborted) return
             const current = conversations.value.find(item => item.id === conversationId)
             const last = current?.messages[current.messages.length - 1]
             // 新一轮尚未落盘助手消息时，不得复用上一轮气泡的身份。
@@ -1312,8 +1394,10 @@ async function reconnectConversation(conversationId: string, assistantId?: strin
         await new Promise(resolve => window.setTimeout(resolve, 500 * (attempt + 1)))
       }
     }
-  } catch (error) {
-    if (!isAgentAbortError(error) && conversationId === activeConversationId.value) historyError.value = "连接暂时中断，后台任务可能仍在执行。重新打开此会话可继续查看。"
+  } catch {
+    if (abortControllers.get(conversationId) === controller && !presentationDisposed) {
+      markExecutionUnconfirmed(conversationId)
+    }
   } finally {
     if (!existingController && abortControllers.get(conversationId) === controller) {
       abortControllers.delete(conversationId)
@@ -1343,7 +1427,7 @@ function failMessage(conversationId: string, messageId: string, error: unknown) 
       toolCalls: finalized.toolCalls?.map((call) => finishRunningStep(call, "interrupted")),
     }
   })
-  updateConversation(conversationId, (conversation) => ({ ...conversation, preview: content, running: false }))
+  updateConversation(conversationId, (conversation) => ({ ...conversation, preview: content, running: false, checking: false, activeOperationId: null }))
 }
 
 /** 结果表数据只从后端不可变快照读取：工具明细只带引用，行数据按 task_id 拉取后回填。 */
@@ -1423,9 +1507,8 @@ async function stopActiveConversation() {
     } catch {
       if (abortControllers.get(conversation.id) !== controller) return
       // 停止观察不代表后台已取消；保留未确认状态，不能交付“已停止”的成功说明。
-      const notice = "停止请求尚未确认，后台任务可能仍在执行，请重新打开会话核对状态。"
-      if (pending && pendingPrompts.get(conversation.id) === pending) pending.cancelFailure = new Error(notice)
-      else if (activeConversationId.value === conversation.id) historyError.value = notice
+      if (pending && pendingPrompts.get(conversation.id) === pending) pending.cancelUnconfirmed = true
+      markExecutionUnconfirmed(conversation.id)
     }
     stoppingConversationIds.value.delete(conversation.id)
   }
@@ -1475,7 +1558,10 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
             <BaseCheckbox v-if="isManagingConversations" class="mt-1" :model-value="selectedConversationIds.has(conversation.id) && management.canDelete(conversation)" :disabled="!management.canDelete(conversation) || isDeletingConversation" :aria-label="`选择会话：${conversation.title}`" @update:model-value="management.toggleSelected(conversation, $event)" />
             <ConversationRenameField v-if="renameTargetId === conversation.id && renameSource === 'list'" :title="conversation.title" :busy="isRenaming" :error="renameError" @save="management.saveRename" @cancel="management.cancelRename" />
             <BaseTooltip v-else :content="`${conversation.title} · ${formatConversationDate(conversation.createdAt)}`"><button type="button" class="min-w-0 flex-1 px-1 text-left text-sm" :data-conversation-open="conversation.id" :aria-current="conversation.id === activeConversation?.id ? 'true' : undefined" :disabled="isDeletingConversation || (isManagingConversations && !management.canDelete(conversation))" @click="isManagingConversations ? management.toggleSelected(conversation, !selectedConversationIds.has(conversation.id)) : selectConversation(conversation.id)" @keydown.f2.prevent="openRenameConversation(conversation)">
-              <span class="flex items-center gap-1.5"><span data-conversation-title class="line-clamp-1 min-w-0 flex-1 font-medium" @dblclick.stop="!isManagingConversations && openRenameConversation(conversation)">{{ conversation.title }}</span><span v-if="conversation.legacy" class="shrink-0 rounded bg-muted px-1 text-[10px] text-muted-foreground">旧会话</span><LoaderCircle v-if="sendingConversationIds.has(conversation.id) || conversation.running" role="status" aria-label="分析中" class="size-3.5 animate-spin" /></span>
+              <span class="flex items-center gap-1.5"><span data-conversation-title class="line-clamp-1 min-w-0 flex-1 font-medium" @dblclick.stop="!isManagingConversations && openRenameConversation(conversation)">{{ conversation.title }}</span><span v-if="conversation.legacy" class="shrink-0 rounded bg-muted px-1 text-[10px] text-muted-foreground">旧会话</span>
+                <span v-if="conversation.checking" role="status" class="shrink-0 text-xs text-muted-foreground">状态确认中</span>
+                <LoaderCircle v-else-if="sendingConversationIds.has(conversation.id) || conversation.running" role="status" aria-label="分析中" class="size-3.5 animate-spin" />
+              </span>
               <span data-conversation-preview class="mt-0.5 block h-4 truncate text-xs text-muted-foreground">{{ conversation.preview || conversation.title }}</span>
               <span data-conversation-time class="mt-1.5 block text-[11px] text-muted-foreground/80">{{ formatConversationDate(conversation.createdAt) }}</span>
             </button></BaseTooltip>
@@ -1553,7 +1639,7 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
                 </ChatResultContent>
                 <ReportDownloadButton v-if="chatMessage.status === 'done' && chatMessage.exportSourceRequestId" v-bind="exportSourceProps(chatMessage)" />
                 <div v-if="canPrepareQuestionRetry(chatMessage)" class="mt-2 flex flex-wrap items-center gap-2">
-                  <BaseButton variant="outline" size="sm" :disabled="Boolean(message.trim()) || activeConversationIsSending || Boolean(activeConversation?.running) || !queryReady || isDeletingConversation" @click="prepareQuestionRetry(chatMessage)">重新提问</BaseButton>
+                  <BaseButton variant="outline" size="sm" :disabled="Boolean(message.trim()) || activeConversationIsSending || activeExecutionBusy || !queryReady || isDeletingConversation" @click="prepareQuestionRetry(chatMessage)">重新提问</BaseButton>
                   <span class="text-xs text-muted-foreground">{{ message.trim() ? '输入框已有内容，发送或清空后可重新提问。' : '将原问题填入输入框，确认后发送。' }}</span>
                 </div>
                 <template v-if="chatMessage.status !== 'pending' && showIndividualResults(chatMessage)">
@@ -1586,9 +1672,10 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
           <AlertTriangle v-else class="size-4 shrink-0" />
           <span>{{ queryReadiness.message }}<span v-if="queryReadiness.total > 0">（{{ queryReadiness.completed }}/{{ queryReadiness.total }}）</span></span></div>
         <p v-else-if="activeConversation?.legacy" class="mb-3 text-sm text-muted-foreground">旧格式会话仅支持查看，请新建对话继续提问。</p>
-        <p v-else-if="activeConversation?.running && !activeConversationIsSending" class="mb-3 text-sm text-muted-foreground">该会话正在其他窗口运行，请稍候或新建对话。</p>
+        <p v-else-if="activeConversation?.checking" class="mb-3 text-sm text-muted-foreground">连接暂时中断，正在确认任务状态。</p>
+        <p v-else-if="activeConversation?.running && !activeConversationIsSending" class="mb-3 text-sm text-muted-foreground">该会话仍在运行，正在同步进度。</p>
         <p v-if="activeConversationIsStopping" role="status" class="mb-3 text-sm text-muted-foreground">正在停止，请稍候。</p>
-        <CatalogQuestionComposer ref="questionComposer" :key="auth.user.value?.id" v-model="message" :context-key="`${activeConversationId}:${activeClarificationMessage?.clarification?.id ?? activeConversation?.messages.length ?? 0}`" :clarification="activeClarificationMessage?.clarification" :auto-open-clarification-id="autoOpenClarificationId" :is-submitting="activeConversationIsSending" :disabled="isDeletingConversation || !queryReady || Boolean(activeConversation?.legacy) || Boolean(activeConversation?.running && !activeConversationIsSending)" :placeholder="composerPlaceholder" @submit="handleSubmit" @stop="stopActiveConversation" />
+        <CatalogQuestionComposer ref="questionComposer" :key="auth.user.value?.id" v-model="message" :context-key="`${activeConversationId}:${activeClarificationMessage?.clarification?.id ?? activeConversation?.messages.length ?? 0}`" :clarification="activeClarificationMessage?.clarification" :auto-open-clarification-id="autoOpenClarificationId" :is-submitting="activeConversationIsSending" :disabled="isDeletingConversation || !queryReady || Boolean(activeConversation?.legacy) || isConversationLoading || (activeExecutionBusy && !activeConversationIsSending)" :placeholder="composerPlaceholder" @submit="handleSubmit" @stop="stopActiveConversation" />
       </div>
     </div>
   </section>

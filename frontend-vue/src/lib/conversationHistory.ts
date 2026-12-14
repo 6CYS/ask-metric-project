@@ -15,22 +15,31 @@ export function formatConversationDate(value: ConversationDate): string {
 
 type ConversationIdentity = { id: string; serverId: string | null }
 
+export function isExecutionBusy(item: { running: boolean; checking?: boolean }) {
+  return item.running || Boolean(item.checking)
+}
+
 /** 首次提问后草稿 id 保持稳定，历史列表按正式 serverId 合并。 */
 export function sameConversation(left: ConversationIdentity, right: ConversationIdentity): boolean {
   return left.id === right.id || (left.serverId !== null && left.serverId === right.serverId)
 }
 
-export function mergeConversationHistory<T extends ConversationIdentity>(
+export function mergeConversationHistory<T extends ConversationIdentity & { running: boolean; checking?: boolean }>(
   current: readonly T[],
   incoming: readonly T[],
   activeId: string | undefined,
   sendingIds: ReadonlySet<string>,
+  atRequestStart: ReadonlySet<T>,
 ): T[] {
-  // 优先保留正在接收 SSE 的会话，其次保留当前页面已加载的消息或草稿。
-  const preserved = [
-    ...current.filter(item => sendingIds.has(item.id)),
-    ...current.filter(item => item.id === activeId),
-  ]
+  // 面板按不可变对象更新会话。请求发出后收到的终态、新一轮及新建草稿均优先于旧列表。
+  const preserved = current.filter(item => sendingIds.has(item.id) || !atRequestStart.has(item))
+  const selected = current.find(item => item.id === activeId)
+  if (selected && !preserved.includes(selected)) {
+    const fresh = incoming.find(item => sameConversation(item, selected))
+    // 活动状态变更时重新读取详情，保留首次提问前的本地标识。
+    preserved.push(fresh && (fresh.running !== selected.running || selected.checking)
+      ? { ...fresh, id: selected.id } : selected)
+  }
   const result: T[] = []
   const seen = new Set<string>()
   for (const item of [...preserved, ...incoming]) {
