@@ -1305,9 +1305,11 @@ function applyAgentSnapshot(conversationId: string, snapshot: AgentSnapshot, ass
       // accepted 快照整体替换消息列表，重建待答气泡时必须保留本地协议标记：
       // 丢失 nativeAnswer 会让工具回执的确定性答案提前填进气泡，与模型最终正文形成“两次回答”。
       const localPending = assistantId ? item.messages.find(message => message.id === assistantId) : undefined
+      const requestId = last?.requestId ?? localPending?.requestId
       restored.push({
         id: assistantId ?? createId(), role: "assistant", content: "", status: "pending", toolCalls: [],
-        requestId: last?.requestId ?? localPending?.requestId,
+        requestId,
+        execution: snapshot.executions?.find(execution => execution.request_id === requestId),
         nativeAnswer: localPending?.nativeAnswer ?? true,
         ...(localPending?.createdAt ? { createdAt: localPending.createdAt } : {}),
       })
@@ -1584,7 +1586,7 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
                     <span class="text-xs" :class="executionStatus(chatMessage).titleClass">{{ executionStatus(chatMessage).title }}</span>
                   </template>
                 </div>
-                <AgentMessageDiagnostics :question="questionForMessage(chatMessage)" :task-ids="chatMessage.taskIds ?? []" :pending="chatMessage.status === 'pending'" :has-answer="Boolean(chatMessage.provisionalContent || chatMessage.answerStreaming)" :started-at="chatMessage.createdAt" :elapsed-ms="chatMessage.elapsedMs" :tools="chatMessage.toolCalls ?? []" :activities="chatMessage.activities ?? []" :run-timings="chatMessage.runTimings" :execution="chatMessage.execution" :model-wait="chatMessage.modelWait" />
+                <AgentMessageDiagnostics :key="chatMessage.requestId" :question="questionForMessage(chatMessage)" :task-ids="chatMessage.taskIds ?? []" :pending="chatMessage.status === 'pending'" :has-answer="Boolean(chatMessage.provisionalContent || chatMessage.answerStreaming)" :started-at="chatMessage.createdAt" :elapsed-ms="chatMessage.elapsedMs" :tools="chatMessage.toolCalls ?? []" :activities="chatMessage.activities ?? []" :run-timings="chatMessage.runTimings" :execution="chatMessage.execution" :model-wait="chatMessage.modelWait" />
                 <div v-if="chatMessage.status === 'pending' && chatMessage.response?.result" class="mt-2">
                   <p class="mb-2 text-xs text-muted-foreground">已取得步骤结果，正在继续处理本轮问题…</p>
                   <ChatResultContent :response="{ ...chatMessage.response, answer: '', answer_blocks: undefined }" :question="questionForMessage(chatMessage)" />

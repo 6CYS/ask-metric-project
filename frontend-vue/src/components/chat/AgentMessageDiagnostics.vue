@@ -6,6 +6,7 @@ import BackendNextDebugPanel from "@/components/chat/BackendNextDebugPanel.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseSelect from "@/components/ui/BaseSelect.vue"
 import { getBackendNextTask } from "@/lib/api"
+import { useExecutionStageTitle } from "@/lib/executionStagePresentation"
 import { groupBusinessSteps, toolCallLabel, type ToolCallStep, type ToolCallSummary } from "@/lib/toolCallSummary"
 import type { BackendNextTaskResult } from "@/types/api"
 import type {RoundExecutionSnapshot} from "@/types/roundExecution"
@@ -28,23 +29,8 @@ const props = defineProps<{
 }>()
 // 新提问和历史记录均默认展开；后续进度和完成状态不覆盖用户的选择。
 const expanded = ref(true)
-const currentActivity = computed(() => props.activities?.find(item => item.status === "running"))
-// 状态栏复用真实工具状态；没有运行中的工具时显示模型处理阶段。
-const currentStage = computed(() => {
-  if (!props.pending) return "执行过程"
-  const running = props.tools.find(call => call.status === "running")
-  const activity = currentActivity.value
-  const execution = props.execution
-  const slow = execution ? execution.slow_phase : props.modelWait
-  if (!running && (execution?.model_phase || slow)) {
-    if (execution?.model_phase === "retry_wait") return "正在等待模型重试"
-    if (slow) return "正在等待模型响应，耗时稍长"
-    return execution?.model_phase === "streaming" ? "正在生成回答" : "正在等待模型响应"
-  }
-  if (!running && activity) return activity.label
-  if (!running) return props.hasAnswer ? "正在生成回答" : props.tools.length ? "正在整理结果" : "正在理解问题"
-  return `正在${toolCallLabel(running.tool)}`
-})
+const currentStage = useExecutionStageTitle(props)
+const running = computed(() => props.pending && typeof props.execution?.ended_at !== "number")
 // 标题是唯一的实时进度；时间线只列已结束的步骤，进行中的步骤由标题说明，避免同一阶段出现两次。
 // 理解阶段步骤的耗时仅在明显时显示，避免“12 毫秒”一类噪声。
 const allSteps = computed(() => [
@@ -54,7 +40,8 @@ const allSteps = computed(() => [
 const finishedSteps = computed<ToolCallStep[]>(() => {
   const timeouts = (props.execution?.timeouts ?? []).map(item => ({id: item.id, tool: "model_timeout", status: "info",
     occurredAt: item.occurred_at, label: item.recovery === "recovered" ? "模型响应超时，重试后已恢复"
-      : item.recovery === "retrying" ? "模型响应超时，正在重试" : "模型响应超时，本次调用未完成"}))
+      : item.recovery === "retrying" ? (props.execution?.model_phase === "retry_wait"
+        ? "模型响应超时，即将重试" : "模型响应超时，正在重试") : "模型响应超时，本次调用未完成"}))
   const steps: ToolCallStep[] = [...allSteps.value, ...timeouts]
   steps.sort((a,b) => a.occurredAt !== undefined && b.occurredAt !== undefined ? a.occurredAt - b.occurredAt : 0)
   return groupBusinessSteps(steps, props.pending)
@@ -210,9 +197,9 @@ function toggle(next: "timing" | "debug") { mode.value = mode.value === next ? n
 
 <template>
   <div class="mb-3 text-xs text-muted-foreground">
-    <button type="button" class="inline-flex items-center gap-1.5 rounded-sm py-1 text-left transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30 disabled:cursor-default disabled:hover:text-muted-foreground" aria-label="执行过程" :aria-expanded="hasDetails ? expanded : undefined" :aria-controls="hasDetails ? stepsId : undefined" :disabled="!hasDetails" @click="expanded = !expanded">
+    <button type="button" class="inline-flex min-h-6 items-center gap-1.5 rounded-sm py-1 text-left transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30 disabled:cursor-default disabled:hover:text-muted-foreground" aria-label="执行过程" :aria-expanded="hasDetails ? expanded : undefined" :aria-controls="hasDetails ? stepsId : undefined" :disabled="!hasDetails" @click="expanded = !expanded">
       <ChevronRight class="size-3.5 shrink-0 transition-transform" :class="[expanded && 'rotate-90', !hasDetails && 'invisible']" aria-hidden="true" />
-      <LoaderCircle v-if="pending" class="size-3 shrink-0 animate-spin" aria-hidden="true" />
+      <span class="size-3 shrink-0" aria-hidden="true"><LoaderCircle v-if="running" class="size-3 motion-safe:animate-spin" /></span>
       <span aria-live="polite">{{ currentStage }}</span>
       <span v-if="finishedSteps.length">· {{ finishedSteps.length }} 个步骤</span>
     </button>
