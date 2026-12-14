@@ -34,7 +34,7 @@ const execution: RoundExecutionSnapshot = {
 }
 
 describe("执行过程展示", () => {
-  it("执行中默认展开已结束的步骤，标题使用真实工具动作", async () => {
+  it("执行中默认展开已结束的步骤，标题只显示当前动作", async () => {
     const html = await render(
       [
         { tool: "metric_search", status: "done" },
@@ -44,8 +44,9 @@ describe("执行过程展示", () => {
     )
     expect(html).toContain('aria-label="执行过程" aria-expanded="true"')
     expect(html).toContain("正在查询指标数据")
-    expect(html).toContain("1 个步骤")
+    expect(html).not.toContain("个步骤")
     expect(html).toContain("<ol")
+    expect(html).toContain("查找相关指标")
   })
 
   it("历史记录默认展开，展示同轮服务端终态耗时，旧观测与未结束请求不补算", async () => {
@@ -55,7 +56,9 @@ describe("执行过程展示", () => {
     ]
     const html = await render(tools, { execution })
     expect(html).toContain('aria-label="执行过程" aria-expanded="true"')
-    expect(html).toContain("2 个步骤")
+    expect(html).not.toContain("个步骤")
+    expect(html).toContain("查找相关指标")
+    expect(html).toContain("查询指标数据")
     expect(html).toContain("本轮总耗时 22 秒 · 其中模型耗时 19 秒")
     for (const props of [
       { runTimings: { total_ms: 22000 } },
@@ -72,7 +75,7 @@ describe("执行过程展示", () => {
     expect(noModel).not.toContain("本轮总耗时")
   })
 
-  it("只归并相邻目录步骤，内部重试隔开归并，可见步骤数与列表一致", async () => {
+  it("只归并相邻目录步骤，内部重试隔开归并", async () => {
     const search = (id: string, candidateCount: number) => ({
       id,
       tool: "metric_search",
@@ -101,7 +104,6 @@ describe("执行过程展示", () => {
       search("last", 0),
     ]
     const html = await render(tools)
-    expect(html).toContain("2 个步骤")
     expect(html).toContain("找到可能相关的指标")
     expect(html).toContain("暂未找到符合问题的指标")
     expect(html).toContain("累计耗时 20 毫秒")
@@ -141,7 +143,7 @@ describe("执行过程展示", () => {
     expect(html).not.toContain("指标选择需调整")
     expect(html).not.toContain("内部异常")
     expect(html).not.toContain("执行失败")
-    expect(html).toContain("1 个步骤")
+    expect(html.match(/<li class="relative py-1">/g)).toHaveLength(1)
     expect(tools[0]?.summary?.failed).toBe(true)
   })
 

@@ -204,7 +204,6 @@ function toggle(next: "timing" | "debug") { mode.value = mode.value === next ? n
       <ChevronRight class="size-3.5 shrink-0 transition-transform" :class="expanded && 'rotate-90'" aria-hidden="true" />
       <span class="size-3 shrink-0" aria-hidden="true"><LoaderCircle v-if="running" class="size-3 motion-safe:animate-spin" /></span>
       <span aria-live="polite">{{ currentStage }}</span>
-      <span v-if="finishedSteps.length">· {{ finishedSteps.length }} 个步骤</span>
     </button>
     <div v-if="expanded" :id="stepsId" class="pt-1">
       <ol class="ml-1.5 list-none border-l border-border/60 pl-4">
