@@ -5,8 +5,10 @@ import {
   operationResult,
   value,
   type Entry,
+  type JsonlSessionMetadata,
   type OperationMeta,
   type OperationResultRecord,
+  type Session,
   type StoredValue,
 } from "@earendil-works/pi-agent-core";
 import { queryLogTrace } from "./queryLogTrace.js";
@@ -16,10 +18,10 @@ import type { BackendUser } from "./backendClient.js";
 import type { AgentServiceConfig } from "./config.js";
 import type { EvaluationService } from "./evaluation/service.js";
 import type { HarnessHost, RequestAssociation } from "./harnessHost.js";
-import { getLegacySession, listLegacySessions, projectLegacyMessages } from "./legacySessions.js";
+import { getLegacySession, listLegacySessions, projectLegacyMessages, type LegacySession } from "./legacySessions.js";
 import type { NativeSessionStore } from "./nativeSessions.js";
 import { NativeSemanticTaskStore } from "./semantic-task/store.js";
-import { terminalDisplayStatus } from "./executionPresentation.js";
+import { terminalDisplayStatus, type ExecutionDisplayStatus } from "./executionPresentation.js";
 import { deliveryRevisions, regressionGroup, regressionName, regressionPreview, type RevisionNote } from "./logReview.js";
 import { EvaluationError, evaluationIdentity, evaluationRecord, evaluationVersion } from "./evaluation/store.js";
 import { canReadAllLogs, auditOwner, auditSessionRows, localAuditOwner, type AuditOwner } from "./auditOwnership.js";
@@ -31,7 +33,7 @@ import {
   MODEL_STREAM_IDLE_EXCEEDED,
 } from "./models.js";
 
-export type LogStatus = "success" | "failed" | "cancelled" | "waiting_user" | "running" | "unknown";
+export type LogStatus = ExecutionDisplayStatus;
 export interface LogStep {
   id: string;
   name: string;
@@ -75,7 +77,9 @@ export interface LogSession {
   rounds: LogRound[];
   legacy: boolean;
 }
-type Variables = { user: BackendUser; token: string };
+type ListRound = Pick<LogRound, "status" | "duration_ms" | "question"> & { answers?: string[] };
+type ListSession = Omit<LogSession, "rounds"> & { rounds: ListRound[] };
+type Variables = { user: BackendUser; token: string; startedAt: number; authMs: number };
 type Redact = (
   messages: ProjectedMessage[],
   token: string,
@@ -186,7 +190,55 @@ function operationFor(
     ?.operationId;
 }
 
-/** 请求和 operation 按稳定 ID 关联；失败后的下一条提问仍是一轮独立对话。 */
+function groupTurns(messages: ProjectedMessage[]) {
+  const turns: ProjectedMessage[][] = [];
+  for (const message of messages) {
+    if (message.role === "user") turns.push([]);
+    turns.at(-1)?.push(message);
+  }
+  return turns;
+}
+
+function answersOf(turn: ProjectedMessage[]) {
+  return [...new Set(turn.flatMap(message =>
+    message.role === "assistant" && message.text.trim() ? [message.text] : [],
+  ))];
+}
+
+/** 列表和详情按同一条用户消息关联原生终态与计时，不从回复或工具状态推断成功。 */
+function logTurns(
+  entries: Entry[],
+  messages: ProjectedMessage[],
+  metas: OperationMeta[] = [],
+  results: OperationResultRecord[] = [],
+  requests: StoredValue<RequestAssociation>[] = [],
+) {
+  const rawTurns = new Map<string, Entry[]>();
+  let current: Entry[] | undefined;
+  for (const entry of entries) {
+    if (entry.type === "message" && entry.message.role === "user") {
+      current = [];
+      rawTurns.set(entry.id, current);
+    }
+    current?.push(entry);
+  }
+  return groupTurns(messages).map((visible) => {
+    const user = visible.find((message) => message.role === "user");
+    const raw = user ? rawTurns.get(user.entry_id) ?? [] : [];
+    const operationId = operationFor(raw, metas, results);
+    const result = results.find((result) => result.operationId === operationId);
+    const request = requests.find((request) => request.value.operationId === operationId);
+    const execution = request?.value.execution;
+    const status: LogStatus = result ? terminalDisplayStatus(result.status)
+      : execution?.capture_complete && execution.ended_at === null ? "running" : "unknown";
+    const startedAt = result?.startedAt ?? request?.value.createdAt ?? user?.timestamp ?? null;
+    const endedAt = result?.endedAt ?? null;
+    const elapsed = duration(request?.value.timings_ms?.drive_total) ??
+      (startedAt !== null && endedAt !== null ? duration(endedAt - startedAt) : null);
+    return { user, raw, visible, operationId, result, request, status, startedAt, endedAt, elapsed };
+  });
+}
+
 export function projectLogRounds(
   entries: Entry[],
   messages: ProjectedMessage[],
@@ -195,40 +247,19 @@ export function projectLogRounds(
   requests: StoredValue<RequestAssociation>[] = [],
   includeRevisions = false,
 ): LogRound[] {
-  const rawTurns: Entry[][] = [];
-  for (const entry of entries) {
-    if (entry.type === "message" && entry.message.role === "user") rawTurns.push([]);
-    rawTurns.at(-1)?.push(entry);
-  }
-  const visibleTurns: ProjectedMessage[][] = [];
-  for (const message of messages) {
-    if (message.role === "user") visibleTurns.push([]);
-    visibleTurns.at(-1)?.push(message);
-  }
-  return visibleTurns.map((visible, index) => {
-    const user = visible.find((message) => message.role === "user");
-    const raw = rawTurns.find((turn) => turn.some((entry) => entry.id === user?.entry_id)) ?? [];
+  return logTurns(entries, messages, metas, results, requests).map((turn, index) => {
+    const { user, raw, visible, operationId, result, request, status, startedAt, endedAt, elapsed } = turn;
     const prompt = raw[0];
     // 只标记纯文本无法重放的点击，选项标识和原始入参均不对外投影。
     const structured = prompt?.type === "message" && prompt.message.role === "user" &&
       ("clickAnswers" in prompt.message || "displayText" in prompt.message);
-    const operationId = operationFor(raw, metas, results);
-    const result = results.find((result) => result.operationId === operationId);
-    const request = requests.find((request) => request.value.operationId === operationId);
     const receipt = receiptContext(visible);
-    const answers = [...new Set(visible.flatMap((message) =>
-      message.role === "assistant" && message.text.trim() ? [message.text] : [],
-    ))];
+    const answers = answersOf(visible);
     const assistants = raw.filter(
       (entry) => entry.type === "message" && entry.message.role === "assistant",
     );
     const lastAssistant = assistants.at(-1);
     const publicError = visible.some((message) => message.role === "assistant" && message.error);
-    // 原生 operation 终态优先。中间工具错误、缺数和正文均不是整轮终态。
-    // 旧轮次仅有 operation ID 时不能证明仍在运行，保持“未记录”。
-    const execution = request?.value.execution;
-    const status: LogStatus = result ? terminalDisplayStatus(result.status)
-      : execution?.capture_complete && execution.ended_at === null ? "running" : "unknown";
     let retryCount = 0,
       modelIndex = 0,
       toolIndex = 0;
@@ -310,11 +341,6 @@ export function projectLogRounds(
         toolIndex += 1;
       }
     }
-    const startedAt = result?.startedAt ?? request?.value.createdAt ?? user?.timestamp ?? null;
-    const endedAt = result?.endedAt ?? null;
-    const elapsed =
-      duration(timings?.drive_total) ??
-      (startedAt !== null && endedAt !== null ? duration(endedAt - startedAt) : null);
     // 没有生成终态的轮次不推断为成功；老记录缺测量值保持为空。
     if (!steps.length || status === "running")
       steps.push({
@@ -373,32 +399,26 @@ export function projectLogRounds(
   });
 }
 
+function inRange(session: ListSession, since: number, errors: boolean) {
+  return session.rounds.length > 0 && session.last_active_at >= since &&
+    (!errors || session.rounds.some((round) => round.status === "failed"));
+}
+
 export function filterLogSessions(
-  sessions: LogSession[],
+  sessions: ListSession[],
   options: { search: string; range: string; errors: boolean; page: number; pageSize: number },
   now = Date.now(),
 ) {
-  const day = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(now);
-  const today = Date.parse(`${day}T00:00:00+08:00`);
-  const since =
-    options.range === "today" ? today : options.range === "7d" ? today - 6 * 86400_000 : 0;
+  const since = auditSince(options.range, now);
   const query = options.search.trim().toLocaleLowerCase();
   const filtered = sessions
-    .filter((session) => session.rounds.length && session.last_active_at >= since)
-    .filter(
-      (session) => !options.errors || session.rounds.some((round) => round.status === "failed"),
-    )
+    .filter((session) => inRange(session, since, options.errors))
     .filter(
       (session) =>
         !query ||
         [
           session.title,
-          ...session.rounds.flatMap((round) => [round.question, ...round.answers]),
+          ...session.rounds.flatMap((round) => [round.question, ...(round.answers ?? [])]),
         ].some((text) => text.toLocaleLowerCase().includes(query)),
     )
     .sort(
@@ -420,7 +440,7 @@ export function filterLogSessions(
         last_question: rounds.at(-1)?.question ?? "",
         matched_text: query
           ? (rounds
-              .flatMap((round) => [round.question, ...round.answers])
+              .flatMap((round) => [round.question, ...(round.answers ?? [])])
               .find((text) => text.toLocaleLowerCase().includes(query)) ?? null)
           : null,
       };
@@ -439,6 +459,100 @@ export function filterLogSessions(
   };
 }
 
+type NativeLogSession = Session<JsonlSessionMetadata>;
+
+async function readLogRecords(session: NativeLogSession) {
+  const entries = await session.findEntries({ order: "asc" }, BACKGROUND_CONTEXT);
+  const results = (await session.scanValues(operationResult(""), BACKGROUND_CONTEXT)).map(r => r.value);
+  const metas = (await session.scanValues(operationMeta(""), BACKGROUND_CONTEXT)).map(r => r.value);
+  const requests = await session.scanValues(
+    value<RequestAssociation>("askmetric", "request/"),
+    BACKGROUND_CONTEXT,
+  );
+  return { entries, results, metas, requests };
+}
+
+function lastActivity(createdAt: number, rounds: Pick<LogRound, "started_at" | "ended_at">[]) {
+  return rounds.reduce((latest, round) =>
+    Math.max(latest, round.started_at ?? 0, round.ended_at ?? 0), createdAt);
+}
+
+function legacyHeader(actor: BackendUser, legacy: LegacySession) {
+  return {
+    owner: auditOwner({owner_user_id: actor.id, owner_username: actor.username, owner_display_name: actor.display_name, owner_org_code: actor.org_code, owner_org_name: actor.org_name}),
+    session_id: legacy.id,
+    title: legacy.title,
+    created_at: legacy.createdAt,
+    last_active_at: legacy.lastActiveAt,
+    legacy: true,
+  };
+}
+
+/** 搜索只使用本次授权后可见的问答；不构造详情的步骤、指标和工具上下文。 */
+function withSearchText(summary: ListSession, authorized: ProjectedMessage[]): ListSession {
+  const turns = groupTurns(authorized);
+  return {
+    ...summary,
+    rounds: summary.rounds.map((round, index) => {
+      const turn = turns[index] ?? [];
+      const user = turn[0];
+      return { ...round, question: user?.role === "user" ? user.text : "", answers: answersOf(turn) };
+    }),
+  };
+}
+
+/** 只缓存已结束会话的列表字段。正文、工具回执、授权结论均不进入缓存。 */
+function localLogSummaries(host: HarnessHost, redact: Redact) {
+  const cache = new Map<string, { modifiedAt: number; summary: ListSession }>();
+  return async (
+    actor: BackendUser,
+    metadata: JsonlSessionMetadata,
+    eligible: (summary: ListSession) => boolean,
+    searchToken?: string,
+  ) => {
+    // 创建快照不完整时需要用当前账号补充归属，调岗或改名后重新生成。
+    const key = JSON.stringify([actor.id, actor.username, actor.display_name, actor.org_code,
+      actor.org_name, metadata.id, metadata.createdAt]);
+    const cached = cache.get(key);
+    if (cached && cached.modifiedAt === metadata.modifiedAt) {
+      if (!eligible(cached.summary)) return;
+      if (searchToken === undefined) return cached.summary;
+    }
+    return host.readAuditSession(actor, metadata.id, async session => {
+      const { entries, results, metas, requests } = await readLogRecords(session);
+      const users = projectEntries(entries.filter(e => e.type === "message" && e.message.role === "user"));
+      const turns = logTurns(entries, users, metas, results, requests);
+      const rounds = turns.map(({ user, startedAt, endedAt, status, elapsed }, index) => ({
+        question: index === turns.length - 1 ? user?.text ?? "" : "",
+        status, duration_ms: elapsed, started_at: startedAt, ended_at: endedAt,
+      }));
+      const summary = {
+        owner: await localAuditOwner(session, actor),
+        session_id: metadata.id,
+        title: (await session.getName(BACKGROUND_CONTEXT)) ?? "问数会话",
+        created_at: metadata.createdAt,
+        last_active_at: lastActivity(metadata.createdAt, rounds),
+        rounds,
+        legacy: false,
+      };
+      if (rounds.length && Number.isFinite(metadata.modifiedAt) &&
+          rounds.every(r => r.status !== "running" && r.status !== "unknown")) {
+        if (cache.size >= 1000 && !cache.has(key)) {
+          const oldest = cache.keys().next().value;
+          if (oldest !== undefined) cache.delete(oldest);
+        }
+        cache.set(key, { modifiedAt: metadata.modifiedAt, summary });
+      }
+      if (!eligible(summary)) return;
+      if (searchToken === undefined) return summary;
+      const messages = await redact(
+        projectEntries(entries, results), searchToken, new NativeSemanticTaskStore(session),
+      );
+      return withSearchText(summary, messages);
+    }, metadata);
+  };
+}
+
 export function createQueryLogReader(
   config: AgentServiceConfig,
   host: HarnessHost,
@@ -454,17 +568,7 @@ export function createQueryLogReader(
     const ownRows = store.cluster ? await auditSessionRows(store.cluster.database, actor, id) : [];
     if (store.cluster && !ownRows.length) return undefined;
     const native = await host.readAuditSession(actor, id, async (session) => {
-      const entries = await session.findEntries({ order: "asc" }, BACKGROUND_CONTEXT);
-      const results = (await session.scanValues(operationResult(""), BACKGROUND_CONTEXT)).map(
-        (record) => record.value,
-      );
-      const metas = (await session.scanValues(operationMeta(""), BACKGROUND_CONTEXT)).map(
-        (record) => record.value,
-      );
-      const requests = await session.scanValues(
-        value<RequestAssociation>("askmetric", "request/"),
-        BACKGROUND_CONTEXT,
-      );
+      const { entries, results, metas, requests } = await readLogRecords(session);
       const messages = await redact(
         projectEntries(entries, results),
         token,
@@ -476,13 +580,7 @@ export function createQueryLogReader(
         session_id: id,
         title: (await session.getName(BACKGROUND_CONTEXT)) ?? "问数会话",
         created_at: session.metadata.createdAt,
-        last_active_at: Math.max(
-          session.metadata.createdAt,
-          ...rounds.flatMap((round) => [
-            round.started_at ?? 0,
-            round.ended_at ?? round.started_at ?? 0,
-          ]),
-        ),
+        last_active_at: lastActivity(session.metadata.createdAt, rounds),
         rounds,
         legacy: false,
       };
@@ -492,13 +590,8 @@ export function createQueryLogReader(
     if (!legacy) return undefined;
     const messages = await redact(legacySafe(projectLegacyMessages(legacy)), token);
     return {
-      owner: auditOwner({owner_user_id: actor.id, owner_username: actor.username, owner_display_name: actor.display_name, owner_org_code: actor.org_code, owner_org_name: actor.org_name}),
-      session_id: id,
-      title: legacy.title,
-      created_at: legacy.createdAt,
-      last_active_at: legacy.lastActiveAt,
+      ...legacyHeader(actor, legacy),
       rounds: projectLogRounds([], messages),
-      legacy: true,
     };
   };
   return read;
@@ -510,12 +603,21 @@ export function createQueryLogRoutes(
   redact: Redact, legacySafe: (messages: ProjectedMessage[]) => ProjectedMessage[], evaluations?: EvaluationService,
 ) {
   const app = new Hono<{ Variables: Variables }>();
-  app.use("*",async(c,next)=>{
+  app.use("*", async (c, next) => {
     await next();
-    if(c.get("user").role_code==="SYSTEM_ADMIN")console.info(JSON.stringify({event:"query_log_audit_access",actor_id:c.get("user").id,
-      action:c.req.param("id")?"read":"list",session_id:c.req.param("id")??null,http_status:c.res.status,at:new Date().toISOString()}));
+    if (c.get("user").role_code !== "SYSTEM_ADMIN") return;
+    console.info(JSON.stringify({
+      event: "query_log_audit_access",
+      actor_id: c.get("user").id,
+      action: c.req.param("id") ? "read" : "list",
+      session_id: c.req.param("id") ?? null,
+      http_status: c.res.status,
+      timings_ms: { auth_ms: c.get("authMs"), total_ms: Math.round(performance.now() - c.get("startedAt")) },
+      at: new Date().toISOString(),
+    }));
   });
   const read = createQueryLogReader(config, host, store, redact, legacySafe);
+  const summaryFor = localLogSummaries(host, redact);
   app.get("/", async (c) => {
     const page = Number(c.req.query("page") ?? 1),
       size = Number(c.req.query("page_size") ?? 10);
@@ -537,15 +639,18 @@ export function createQueryLogRoutes(
       org_search: c.req.query("org_search"), user_search: c.req.query("user_search")};
     const state = c.req.query("status") ?? "all";
     if (Object.values(ownerFilter).some(v => v && v.length > 255) || !["all","success","failed","cancelled","running","waiting_user","unknown"].includes(state)) return c.json({detail:"日志筛选参数无效"},400);
+    const now = Date.now();
+    const since = auditSince(range, now);
+    const errors = c.req.query("errors_only") === "true";
     if (store.cluster) {
-      let items = (await auditCatalog(store.cluster.database, actor)).filter(item => item.round_count && item.last_active_at >= auditSince(range));
+      let items = (await auditCatalog(store.cluster.database, actor)).filter(item => item.round_count && item.last_active_at >= since);
       if (evaluations) {
         const excluded = new Set<string>();
         for (const owner of new Set(items.map(item=>item.owner.user_id)))
           for (const id of await evaluations.listSessionIds(owner)) excluded.add(id);
         items=items.filter(item=>!excluded.has(item.session_id));
       }
-      if (c.req.query("errors_only") === "true") items = items.filter(item => item.failed_count > 0);
+      if (errors) items = items.filter(item => item.failed_count > 0);
       if (state !== "all") items = items.filter(item => item.status === state);
       // 内容搜索由 SQL 先筛候选；只对命中会话读取和重新授权正文，避免列表全量打开历史。
       const verified = new Map<string, LogSession>();
@@ -578,29 +683,35 @@ export function createQueryLogRoutes(
           average_duration_ms:measured.length?measured.reduce((s,r)=>s+(r.duration_ms??0),0)/measured.length:null}});
     }
     const excluded = new Set((await evaluations?.listSessionIds(actor.id)) ?? []);
-    const ids = (await store.list(actor.id)).map((metadata) => metadata.id);
-    if (!store.cluster)
-      ids.push(...listLegacySessions(config.dataDir, actor.id).map((session) => session.id));
-    const sessions: LogSession[] = [];
-    // 限制并发打开文件/授权请求；统计先覆盖筛选全集，再做分页。
-    for (let offset = 0; offset < ids.length; offset += 4) {
-      const batch = await Promise.all(
-        ids
-          .slice(offset, offset + 4)
-          .filter((id) => !excluded.has(id))
-          .map((id) => read(actor, id, token)),
-      );
-      for (const session of batch) if (session && (!session.owner || matchesOwner(session.owner,ownerFilter)) && (state==="all"||session.rounds.at(-1)?.status===state)) sessions.push(session);
+    const files = (await store.list(actor.id)).filter(file => !excluded.has(file.id));
+    const sessions: ListSession[] = [];
+    const searching = Boolean(search.trim());
+    const eligible = (item: ListSession) => inRange(item, since, errors)
+      && (!item.owner || matchesOwner(item.owner, ownerFilter))
+      && (state === "all" || item.rounds.at(-1)?.status === state);
+    // 时间、状态和归属先筛摘要。只有全文搜索需要读取并按当前权限复核回答。
+    for (let offset = 0; offset < files.length; offset += 4) {
+      const batch = await Promise.all(files.slice(offset, offset + 4).map(file =>
+        summaryFor(actor, file, eligible, searching ? token : undefined),
+      ));
+      for (const item of batch) if (item) sessions.push(item);
     }
-    return c.json(
-      filterLogSessions(sessions, {
-        search,
-        range,
-        errors: c.req.query("errors_only") === "true",
-        page,
-        pageSize: size,
-      }),
-    );
+    const nativeIds = new Set(files.map(file => file.id));
+    for (const legacy of listLegacySessions(config.dataDir, actor.id)) {
+      if (excluded.has(legacy.id) || nativeIds.has(legacy.id) || legacy.lastActiveAt < since) continue;
+      const header = legacyHeader(actor, legacy);
+      const rounds: ListRound[] = projectLegacyMessages(legacy, true).map(message => ({
+        question: message.role === "user" ? message.text : "", status: "unknown", duration_ms: null,
+      }));
+      const summary = { ...header, rounds };
+      if (!eligible(summary)) continue;
+      if (!searching) sessions.push(summary);
+      else {
+        const messages = await redact(legacySafe(projectLegacyMessages(legacy)), token);
+        sessions.push(withSearchText(summary, messages));
+      }
+    }
+    return c.json(filterLogSessions(sessions, { search, range, errors, page, pageSize: size }, now));
   });
   async function authorizedLog(actor: BackendUser, id:string, token:string) {
     const ownerRows = store.cluster?await auditSessionRows(store.cluster.database,actor,id):[];
