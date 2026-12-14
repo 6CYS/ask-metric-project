@@ -59,6 +59,7 @@ import { archiveClarificationResponse, archiveTimeVariantsResponse } from "@/lib
 import { formatConversationDate, mergeConversationHistory, sameConversation } from "@/lib/conversationHistory"
 import { composeQuestion, selectedClarificationAnswer, type ComposerEntity } from "@/lib/composerEntities"
 import { friendlyQueryError, withFailureNotice } from "@/lib/queryErrors"
+import { currentRetryReason, isRunningModelRetry } from "@/lib/executionStagePresentation"
 import type { ToolCallSummary } from "@/lib/toolCallSummary"
 import { projectToolReceipt, type ToolCallDisplay } from "@/lib/chatToolProgress"
 import type {RoundExecutionSnapshot} from "@/types/roundExecution"
@@ -595,7 +596,9 @@ function statesAfterQuestionFeedback(current: QuestionState[], feedback: ReturnT
 }
 
 /** 还原历史消息：连续的助手片段合并为一个气泡，其后的工具明细还原结果表与只读澄清记录。 */
-function conversationFromDetail(detail: AgentSessionDetail): Pick<DisplayConversation, "messages"> {
+function conversationFromDetail(
+  detail: AgentSessionDetail, localAnswer?: DisplayMessage, previousOperationId?: string | null,
+): Pick<DisplayConversation, "messages"> {
   const messages: DisplayMessage[] = []
   for (const item of detail.messages) {
     if (item.role === "user") {
@@ -675,14 +678,30 @@ function conversationFromDetail(detail: AgentSessionDetail): Pick<DisplayConvers
     last.clarification = last.metricAskClarification
     last.response = clarificationResponse(last.clarification, last.clarification.prompt)
   }
+  // 详情和观察流都可能只收到本轮用户消息。保留正式正文协议，避免工具结果提前填入待答气泡。
+  if (detail.running && last?.role !== "assistant") {
+    messages.push({
+      id: localAnswer?.id ?? createId(), role: "assistant", content: "", status: "pending", toolCalls: [],
+      requestId: last?.requestId ?? localAnswer?.requestId,
+      nativeAnswer: localAnswer?.nativeAnswer ?? true,
+      ...(localAnswer?.createdAt ? { createdAt: localAnswer.createdAt } : {}),
+    })
+  }
   // 结果表在最终助手文本合并完成后再构造，保证回答与表格一致。
   let requestId: string | undefined
   for (const item of messages) {
     if (item.role === "user") requestId = item.requestId
     else {
-      item.requestId = requestId
-      item.execution = detail.executions?.find(execution => execution.request_id === requestId)
+      item.requestId ??= requestId
+      item.execution = detail.executions?.find(execution => execution.request_id === item.requestId)
     }
+  }
+  const current = messages[messages.length - 1]
+  if (detail.running && current?.role === "assistant") {
+    current.modelWait = detail.model_wait ?? null
+    messages[messages.length - 1] = reconcileAnswerSnapshot(current, localAnswer, {
+      running: detail.running, operationId: detail.operation_id, previousOperationId, stream: detail.answer_stream,
+    })
   }
   return {
     messages: messages.map((item) => {
@@ -1162,7 +1181,8 @@ function handleStreamEvent(conversationId: string, assistantId: string, event: A
         runTimings: event.timings_ms ?? item.runTimings,
         execution: event.executions?.find(execution => execution.request_id === item.requestId) ?? item.execution,
         toolCalls: item.toolCalls?.map((call) => finishRunningStep(call, unfinishedStatus === "done" ? "unknown" : unfinishedStatus)),
-        activities: item.activities?.map((activity) => finishRunningStep(activity, unfinishedStatus)),
+        activities: item.activities?.filter(activity => unfinishedStatus !== "done" || !isRunningModelRetry(activity))
+          .map(activity => finishRunningStep(activity, unfinishedStatus)),
       }
     })
     const finished = conversations.value
@@ -1221,41 +1241,22 @@ function handleStreamEvent(conversationId: string, assistantId: string, event: A
 function applyAgentSnapshot(conversationId: string, snapshot: AgentSnapshot, assistantId?: string) {
   updateConversation(conversationId, item => {
     const detail: AgentSessionDetail = { session_id: item.serverId ?? item.id, created_at: item.createdAt ?? "", ...snapshot }
-    const restored = conversationFromDetail(detail).messages
+    const localAnswer = assistantId ? item.messages.find(message => message.id === assistantId) : undefined
+    const restored = conversationFromDetail(detail, localAnswer, item.activeOperationId).messages
     // 持久历史未变化时保留组件身份，避免重连重建图表、折叠项和阅读位置。
     for (const [index, message] of restored.entries()) {
       const previous = item.messages[index]
       if (previous?.role === message.role && previous.content === message.content) message.id = previous.id
     }
-    const last = restored[restored.length - 1]
-    if (snapshot.running && last?.role !== "assistant") {
-      // accepted 快照整体替换消息列表，重建待答气泡时必须保留本地协议标记：
-      // 丢失 nativeAnswer 会让工具回执的确定性答案提前填进气泡，与模型最终正文形成“两次回答”。
-      const localPending = assistantId ? item.messages.find(message => message.id === assistantId) : undefined
-      const requestId = last?.requestId ?? localPending?.requestId
-      restored.push({
-        id: assistantId ?? createId(), role: "assistant", content: "", status: "pending", toolCalls: [],
-        requestId,
-        execution: snapshot.executions?.find(execution => execution.request_id === requestId),
-        nativeAnswer: localPending?.nativeAnswer ?? true,
-        ...(localPending?.createdAt ? { createdAt: localPending.createdAt } : {}),
-      })
-    }
     const assistant = restored[restored.length - 1]
     if (assistant?.role === "assistant" && assistantId) {
       assistant.id = assistantId
-      // 快照不含理解阶段步骤，替换消息时保留本轮已收到的播报。
-      const localAnswer = item.messages.find(message => message.id === assistantId)
-      if (localAnswer?.activities?.length) assistant.activities = localAnswer.activities
-      restored[restored.length - 1] = reconcileAnswerSnapshot(assistant, localAnswer, {
-        running: snapshot.running,
-        operationId: snapshot.operation_id,
-        previousOperationId: item.activeOperationId,
-        stream: snapshot.answer_stream,
-      })
+      // 断线可能漏掉重试结束事件。保留已收到的步骤，当前重试以恢复快照为准。
+      if (localAnswer?.activities?.length && localAnswer.requestId === assistant.requestId) {
+        const retrying = snapshot.running && Boolean(currentRetryReason(assistant.execution))
+        assistant.activities = localAnswer.activities.filter(activity => retrying || !isRunningModelRetry(activity))
+      }
     }
-    const current = restored[restored.length - 1]
-    if (snapshot.running && current?.role === "assistant") current.modelWait = snapshot.model_wait ?? null
     for (const message of restored) {
       const taskId = message.response?.debug?.task_id
       const cached = item.messages.find(old => taskId && old.response?.debug?.task_id === taskId && old.response?.result)

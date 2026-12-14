@@ -19,6 +19,8 @@ export interface RoundExecutionSnapshot {
   model_ms: number | null;
   model_calls: number;
   model_phase: "waiting" | "streaming" | "retry_wait" | null;
+  /** 仅表示当前重试，历史超时的恢复结果独立保留。 */
+  retry_reason?: "timeout" | "other" | null;
   slow_phase: ModelWaitPhase | null;
   timeouts: ModelTimeoutRecord[];
   capture_complete: boolean;
@@ -57,6 +59,8 @@ export class RoundExecution {
   private finalAnswerStarted: boolean;
   /** 自动重试期间不显示“正在生成回答”，直到重试本身再次进入最终交付。 */
   private retrying = false;
+  private retryReason: "timeout" | "other" | null = null;
+  private lastModelError: string | null = null;
   private resumedPhase: "waiting" | "retry_wait" | null;
 
   constructor(
@@ -80,9 +84,14 @@ export class RoundExecution {
     this.totalKnown = previous ? previous.total_ms !== null : !recovering;
     this.baseModel = previous?.model_ms ?? 0;
     this.finalAnswerStarted = previous?.answer_started === true;
+    if (previous?.ended_at === null && (previous.model_phase === "retry_wait" || previous.model_phase === "waiting")) {
+      if (previous.retry_reason !== undefined) this.retryReason = previous.retry_reason;
+      else if (this.timeouts.at(-1)?.recovery === "retrying") this.retryReason = "timeout";
+      else if (previous.model_phase === "retry_wait") this.retryReason = "other";
+    }
     this.retrying =
       previous?.ended_at === null &&
-      (previous.model_phase === "retry_wait" ||
+      (this.retryReason !== null ||
         (this.finalAnswerStarted && previous.model_phase === "waiting"));
     this.resumedPhase =
       previous?.ended_at === null && previous.model_phase && previous.model_phase !== "streaming"
@@ -108,6 +117,7 @@ export class RoundExecution {
     if (this.ended !== null || (this.finalAnswerStarted && !this.retrying)) return;
     this.finalAnswerStarted = true;
     this.retrying = false;
+    this.retryReason = null;
     this.resumedPhase = null;
     this.changed();
   }
@@ -118,6 +128,7 @@ export class RoundExecution {
     this.intervals.push({ start: call.start, end });
     this.calls.delete(id);
     this.slow = null;
+    this.lastModelError = code ?? null;
     if (code) this.retrying = true;
     if (code && timeoutCodes.has(code))
       this.timeouts.push({ id, code, occurred_at: Math.round(end), recovery: "unrecovered" });
@@ -126,6 +137,7 @@ export class RoundExecution {
   retryScheduled(step: string, code?: string | null) {
     if (this.ended !== null || this.waits.has(step)) return;
     this.retrying = true;
+    this.retryReason = code && timeoutCodes.has(code) ? "timeout" : "other";
     this.waits.set(step, this.clock());
     // 后续独立调用也可能因限流等原因重试，此时历史超时应保持原有结果。
     const timeout = this.timeouts.at(-1);
@@ -136,13 +148,19 @@ export class RoundExecution {
   retryStarted(step: string) {
     const start = this.waits.get(step);
     if (start === undefined || this.ended !== null) return;
+    this.lastModelError = null;
     this.intervals.push({ start, end: this.clock() });
     this.waits.delete(step);
     this.retrying = true;
     this.changed();
   }
+  /** 部分交付工具也会让宿主报告成功，模型本身仍以原始调用结果为准。 */
+  get retryFailureCode() {
+    return this.lastModelError;
+  }
   retryEnded(success: boolean) {
     if (this.ended !== null) return;
+    this.retryReason = null;
     // 模型恢复不等于最终正文恢复；由下一份已核验正文恢复交付阶段。
     for (const item of this.timeouts)
       if (item.recovery === "retrying") item.recovery = success ? "recovered" : "unrecovered";
@@ -163,6 +181,7 @@ export class RoundExecution {
     this.waits.clear();
     this.slow = null;
     this.retrying = false;
+    this.retryReason = null;
     for (const item of this.timeouts)
       if (item.recovery === "retrying") item.recovery = "unrecovered";
     this.changed();
@@ -207,6 +226,7 @@ export class RoundExecution {
                     : null)),
       // 正文已开始交付后，瞬时等待不再把公开阶段拉回前置状态；真实超时仍保留在 timeouts。
       slow_phase: this.finalAnswerStarted && !this.retrying ? null : this.slow,
+      retry_reason: this.retryReason,
       timeouts: structuredClone(this.timeouts),
       capture_complete: this.complete,
       answer_started: this.finalAnswerStarted,

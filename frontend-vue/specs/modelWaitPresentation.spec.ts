@@ -168,6 +168,34 @@ it("普通重试、历史已恢复的超时及此后的慢响应使用各自的�
   expect(title()).toBe(slow)
 })
 
+it("同一步连续重试按当前原因展示，重试结束后迟到的活动不能覆盖快照", async () => {
+  const { state, title } = mount(snapshot)
+  const timeouts: RoundExecutionSnapshot["timeouts"] = [
+    { id: "first", code: "MODEL_FIRST_RESPONSE_TIMEOUT", occurred_at: 1000, recovery: "retrying" },
+  ]
+  state.execution = { ...snapshot, model_phase: "retry_wait", retry_reason: "timeout", timeouts }
+  await nextTick()
+  expect(title()).toBe("本次响应超时，即将重试…")
+  state.execution = { ...snapshot, retry_reason: "timeout", timeouts }
+  await nextTick()
+  expect(title()).toBe("本次响应超时，正在重试…")
+
+  for (const model_phase of ["retry_wait", "waiting"] as const) {
+    state.execution = { ...snapshot, model_phase, retry_reason: "other", timeouts }
+    await nextTick()
+    expect(title()).toBe("正在重试…")
+  }
+  state.execution = { ...snapshot, retry_reason: null }
+  state.activities = [{ id: "model-retry:first", label: "重试模型服务", status: "running" }]
+  await nextTick()
+  await advance(350)
+  expect(title()).toBe(waiting)
+  state.execution = { ...snapshot, model_phase: null, retry_reason: null }
+  await nextTick()
+  await advance(350)
+  expect(title()).toBe("正在理解问题")
+})
+
 it("旧协议的慢响应同样过滤短提示，卸载清理未完成的切换", async () => {
   const { state, title } = mount()
   state.modelWait = "first_response"

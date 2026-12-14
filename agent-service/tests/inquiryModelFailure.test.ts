@@ -8,6 +8,7 @@ import {describe, expect, it, vi} from "vitest";
 import {BackendApiError, type BackendClient} from "../src/backendClient.js";
 import {loadConfig} from "../src/config.js";
 import {HarnessHost} from "../src/harnessHost.js";
+import {MODEL_FIRST_RESPONSE_TIMEOUT, wrapStreamsWithAuthorization} from "../src/models.js";
 import {NativeSessionStore} from "../src/nativeSessions.js";
 import type {AskMetricRequestContext} from "../src/requestContext.js";
 import {projectEntries, projectWatchEvent, type ProjectedEvent} from "../src/sessionProjection.js";
@@ -20,7 +21,8 @@ const model: Model<"openai-completions"> = {id: "isolated", name: "isolated", ap
   contextWindow: 128000, maxTokens: 1000, cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}};
 const confirmed = "2026-07-31甲行存款余额12元。";
 type Scenario = "fresh" | "mixed" | "no-source" | "historical" | "cancelled" | "reference-error"
-  | "denied" | "unauthenticated" | "unavailable" | "retry-exhausted" | "rate-limited" | "quota";
+  | "denied" | "unauthenticated" | "unavailable" | "retry-exhausted" | "timeout-exhausted" | "timeout-rate-limited"
+  | "rate-limited" | "quota";
 
 // 真实宿主、原生错误事件和既有部分交付工具；只隔离模型服务与业务 HTTP。
 async function runScenario(scenario: Scenario) {
@@ -37,15 +39,17 @@ async function runScenario(scenario: Scenario) {
     const query = modelCalls === 1 && !["no-source", "rate-limited", "quota"].includes(scenario);
     const report = scenario === "reference-error" && modelCalls === 2;
     const failed = !query && !report;
+    const timeout = scenario === "timeout-exhausted" || (scenario === "timeout-rate-limited" && modelCalls === 2);
     const message: AssistantMessage = {role: "assistant",
       content: query ? [{type: "toolCall", id: "query", name: "metric_query", arguments: {}}]
         : report ? [{type: "toolCall", id: "bad-report", name: "analysis_answer", arguments: {}}]
-          : [{type: "text", text: "未核验的模型草稿987654元。"}],
+          : timeout ? [] : [{type: "text", text: "未核验的模型草稿987654元。"}],
       api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
       stopReason: failed ? scenario === "cancelled" ? "aborted" : "error" : "toolUse",
-      ...(failed ? {errorMessage: scenario === "retry-exhausted" ? "503 service unavailable"
-        : scenario === "rate-limited" ? "429 rate_limit_exceeded QPM"
-          : scenario === "quota" ? "429 insufficient_quota" : "upstream unavailable"} : {}),
+      ...(failed ? {errorMessage: timeout ? `${MODEL_FIRST_RESPONSE_TIMEOUT}: first response timeout`
+        : scenario === "retry-exhausted" ? "503 service unavailable"
+          : scenario === "rate-limited" || scenario === "timeout-rate-limited" ? "429 rate_limit_exceeded QPM"
+            : scenario === "quota" ? "429 insufficient_quota" : "upstream unavailable"} : {}),
       usage: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
         cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0}}};
     const events = createAssistantMessageEventStream();
@@ -65,8 +69,10 @@ async function runScenario(scenario: Scenario) {
     return events;
   };
   const models = createModels();
+  const api = {stream, streamSimple: stream};
   models.setProvider(createProvider({id: model.provider, name: model.name, models: [model],
-    auth: {apiKey: {name: "isolated", resolve: async () => ({auth: {apiKey: "unused"}})}}, api: {stream, streamSimple: stream}}));
+    auth: {apiKey: {name: "isolated", resolve: async () => ({auth: {apiKey: "unused"}})}},
+    api: wrapStreamsWithAuthorization(api, () => true)}));
   const evidence = (operation: string, historical: boolean) => ({kind: "analysis_evidence", status: "succeeded",
     run_ref: historical ? "old-run" : "current-run", scope_id: historical ? "old-operation" : operation,
     execution_turn_id: historical ? "old-operation" : operation, result_reused: historical,
@@ -96,14 +102,17 @@ async function runScenario(scenario: Scenario) {
   });
   const config = loadConfig({AGENT_MODEL_API_KEY: "unused", AGENT_MODEL_BASE_URL: model.baseUrl,
     AGENT_MODEL_NAME: model.id, AGENT_DATA_DIR: directory, AGENT_COMPACTION_ENABLED: "false",
-    AGENT_MODEL_RETRY_ENABLED: ["retry-exhausted", "rate-limited", "quota"].includes(scenario) ? "true" : "false",
+    AGENT_MODEL_RETRY_ENABLED: ["retry-exhausted", "timeout-exhausted", "timeout-rate-limited", "rate-limited", "quota"].includes(scenario) ? "true" : "false",
     AGENT_MODEL_MAX_RETRIES: "1", AGENT_MODEL_RETRY_BASE_DELAY_MS: "1"});
   const host = new HarnessHost(config, () => ({models, model}), store, tools);
   try {
     const session = await host.createSession(TEST_ACTOR);
     const activities: ProjectedEvent[] = [];
     const watch = await host.watch(session);
-    watch.start(event => {const projected = projectWatchEvent(event); if (projected?.type === "activity") activities.push(projected);});
+    watch.start(event => {
+      const projected = projectWatchEvent(event, session.activeRequest?.execution);
+      if (projected?.type === "activity") activities.push(projected);
+    });
     const pending = host.runPrompt(session, {protocol_version: 3, request_id: scenario, message: "看看存款情况和原因"},
       {actor: TEST_ACTOR, backend: {analysisReport} as unknown as BackendClient});
     if (scenario === "cancelled") {await modelWaiting; await host.abort(session, operationId);}
@@ -115,11 +124,29 @@ async function runScenario(scenario: Scenario) {
     const answers = projectEntries(entries).filter(message => message.role === "assistant").map(message => message.text).join("\n");
     expect(answers).not.toMatch(/987654|O_SECRET|internal upstream/);
     for (const payload of payloads) expect(JSON.stringify(payload.tools)).not.toContain(PARTIAL_ANALYSIS);
-    return {result, modelCalls, queryCalls, reports: analysisReport.mock.calls, receipts, answers, activities};
+    const [execution] = await host.requestExecutions(session);
+    return {result, modelCalls, queryCalls, reports: analysisReport.mock.calls, receipts, answers, activities, execution};
   } finally {await host.close(); await store.close(); log.mockRestore(); await rm(directory, {recursive: true, force: true});}
 }
 
 describe("问数中途模型异常的有界交付", () => {
+  it.each([
+    ["timeout-exhausted", "model_timeout", 2],
+    ["timeout-rate-limited", "model_failure", 1],
+  ] as const)("%s 取数后重试仍失败，交付已核验的部分结果不代表模型恢复", async (scenario, reason, count) => {
+    const result = await runScenario(scenario);
+    expect(result.modelCalls).toBe(3);
+    expect(result.queryCalls).toBe(1);
+    expect(result.reports).toHaveLength(1);
+    expect(result.receipts.at(-1)).toMatchObject({toolName: PARTIAL_ANALYSIS, details: {
+      status: "succeeded", partial_analysis: true, fallback_reason: reason,
+    }});
+    expect(result.answers).toContain(confirmed);
+    expect(result.activities).toMatchObject([{status: "running"}, {status: "running"}, {status: "error"}]);
+    expect(result.execution?.timeouts).toHaveLength(count);
+    for (const item of result.execution?.timeouts ?? [])
+      expect(item).toMatchObject({code: MODEL_FIRST_RESPONSE_TIMEOUT, recovery: "unrecovered"});
+  });
   it.each(["rate-limited", "quota"] as const)("%s真实宿主按预算重试，额度故障立即收尾", async scenario => {
     const result = await runScenario(scenario);
     expect(result.modelCalls).toBe(scenario === "rate-limited" ? 2 : 1);

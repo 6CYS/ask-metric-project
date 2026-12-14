@@ -10,6 +10,8 @@ export interface RoundExecutionSnapshot {
   model_ms: number | null
   model_calls: number
   model_phase: "waiting" | "streaming" | "retry_wait" | null
+  /** null 表示当前没有重试，旧快照缺省时才按超时记录和活动兼容展示。 */
+  retry_reason?: "timeout" | "other" | null
   slow_phase: "first_response" | "stream_idle" | null
   timeouts: { id: string; code: string; occurred_at: number; recovery: "unrecovered" | "retrying" | "recovered" }[]
   capture_complete: boolean

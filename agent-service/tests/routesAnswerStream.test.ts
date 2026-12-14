@@ -262,6 +262,40 @@ describe("正文 SSE 的观察边界", () => {
     expect(preview).not.toHaveBeenCalled();
   });
 
+  it("刷新及重连只暂缓本轮在重试的模型错误，保留上轮失败和重试耗尽的终态", async () => {
+    const test = fixture();
+    const execution = new RoundExecution({request_id: test.request.requestId, operation_id: "op-1"}, Date.now());
+    test.request.execution = execution;
+    const code = "MODEL_FIRST_RESPONSE_TIMEOUT";
+    for (const id of ["old", test.request.requestId]) {
+      test.snapshot.transcript.push({id, parentId: id === "old" ? null : "old-failed", seq: 1, timestamp: 0,
+        type: "message", message: {role: "user", content: "查询", timestamp: 0, requestId: id,
+          businessProtocol: "semantic_v2"}} as Entry,
+      {id: `${id}-failed`, parentId: id, seq: 2, timestamp: 1, type: "message", message: {
+        ...message, content: [], stopReason: "error", errorMessage: code,
+      }});
+    }
+    execution.endModel(execution.startModel(), code);
+    execution.retryScheduled("step", code);
+    const detail = await (await test.detail()).json() as {messages: {entry_id: string}[]};
+    execution.retryStarted("step");
+    const waiting = await (await test.detail()).json() as {messages: {entry_id: string}[]};
+    // 已推送第一段正文，但原生助手响应还未落盘，重连仍只能读到前一次失败。
+    execution.markFinalAnswer();
+    const body = (await test.open("GET")).text();
+    await test.ready;
+    execution.retryEnded(false);
+    execution.finish();
+    await test.emit({type: "run_end", lane: "main", runId: "op-1", status: "failed", fromTipId: "old-failed",
+      tipId: `${test.request.requestId}-failed`, endedAt: 1, error: {code, message: "failed"}});
+    const [pending, final] = snapshots(await body);
+    expect(detail.messages.map(item => item.entry_id)).toEqual(["old", "old-failed", test.request.requestId]);
+    expect(waiting.messages).toEqual(detail.messages);
+    expect(pending?.messages).toEqual(detail.messages);
+    expect(final?.messages).toHaveLength(4);
+    expect(final?.messages).toContainEqual(expect.objectContaining({entry_id: `${test.request.requestId}-failed`, error_code: code}));
+  });
+
   it.each(["GET", "POST"] as const)("%s 的限流终态与历史使用相同的安全错误分类", async method => {
     const test = fixture();
     test.snapshot.transcript.push({id: "user", parentId: null, seq: 1, timestamp: 0, type: "message",

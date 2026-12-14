@@ -35,6 +35,21 @@ function delivery(parentId = "recovered"): Entry {
 }
 
 describe("同轮模型重试的历史投影", () => {
+  it("同一步超时后又限流，以最新重试原因显示，最终成功仍能恢复本轮超时", () => {
+    const round = new RoundExecution({request_id: "req", operation_id: "operation"}, Date.now());
+    round.endModel(round.startModel(), MODEL_FIRST_RESPONSE_TIMEOUT);
+    round.retryScheduled("step", MODEL_FIRST_RESPONSE_TIMEOUT);
+    expect(round.snapshot()).toMatchObject({retry_reason: "timeout", model_phase: "retry_wait"});
+    round.retryStarted("step");
+    round.endModel(round.startModel(), "MODEL_RATE_LIMITED");
+    round.retryScheduled("step", "MODEL_RATE_LIMITED");
+    expect(round.snapshot()).toMatchObject({retry_reason: "other", model_phase: "retry_wait"});
+    round.retryStarted("step");
+    expect(round.snapshot()).toMatchObject({retry_reason: "other", model_phase: "waiting"});
+    round.endModel(round.startModel());
+    round.retryEnded(true);
+    expect(round.snapshot()).toMatchObject({retry_reason: null, timeouts: [{recovery: "recovered"}]});
+  });
   it("超时恢复只随对应调用的重试更新，后续限流重试不改写已有记录", () => {
     const round = new RoundExecution({request_id: "req", operation_id: "operation"}, Date.now());
     round.endModel(round.startModel(), MODEL_FIRST_RESPONSE_TIMEOUT);

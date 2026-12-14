@@ -770,8 +770,11 @@ export class HarnessHost {
       invalidateAnswerStream(request);
     });
     harness.events.on("retry_end", (event, context) => {
-      requireRequestContext(context).execution?.retryEnded(event.success);
-      activeDiagnostic()?.record("retry.end",{attempt:event.attempt,step:event.step,error_code:errorCode(event.finalError)},event.success?"success":"failed");
+      const execution = requireRequestContext(context).execution;
+      const success = event.success && !execution?.retryFailureCode;
+      execution?.retryEnded(success);
+      activeDiagnostic()?.record("retry.end",{attempt:event.attempt,step:event.step,
+        error_code:execution?.retryFailureCode ?? errorCode(event.finalError)},success?"success":"failed");
     });
     harness.events.on("run_start", (event) => { activeDiagnostic()?.record("harness.run.start",{run_id:event.runId}); });
     harness.events.on("run_resume", (event) => { activeDiagnostic()?.record("harness.run.resume",{run_id:event.runId}); });
@@ -1590,7 +1593,7 @@ export class HarnessHost {
         "execution", {execution: snapshot}).catch(() => {});
       // 只保存阶段/真实超时的变化，不按输出片段写库；串行收尾防止旧检查点覆盖最终快照。
       const phase = snapshot.answer_started || snapshot.model_phase === "retry_wait" ? snapshot.model_phase : "processing";
-      const key = JSON.stringify([phase, snapshot.answer_started, snapshot.ended_at, snapshot.timeouts]);
+      const key = JSON.stringify([phase, snapshot.answer_started, snapshot.ended_at, snapshot.retry_reason, snapshot.timeouts]);
       if (key !== checkpointKey) {
         checkpointKey = key;
         this.checkpointExecution(hosted, request, snapshot);

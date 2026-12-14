@@ -17,34 +17,48 @@ const modelWaiting: Stage = { kind: "model_wait", title: "正在处理问题…"
 const stageStabilizationMs = 200
 const modelWaitStabilizationMs = 350
 
+export function isRunningModelRetry(activity: { id: string; status: string }) {
+  return activity.status === "running" && activity.id.startsWith("model-retry:")
+}
+
+export function currentRetryReason(execution?: RoundExecutionSnapshot) {
+  if (!execution || execution.retry_reason !== undefined) return execution?.retry_reason
+  // 旧快照不区分同一步的多次重试，只能在等待阶段沿用最后一次超时记录。
+  if (execution.model_phase !== "waiting" && execution.model_phase !== "retry_wait")
+    return undefined
+  const timeouts = execution.timeouts ?? []
+  if (timeouts[timeouts.length - 1]?.recovery === "retrying") return "timeout"
+  return execution.model_phase === "retry_wait" ? "other" : undefined
+}
+
 export function useExecutionStageTitle(input: ExecutionStageInput) {
   const nextStage = computed<Stage>(() => {
     const execution = input.execution
     if (!input.pending || typeof execution?.ended_at === "number")
       return { kind: "immediate", title: "执行过程" }
-    const timeouts = execution?.timeouts ?? []
-    const timeoutRetry = timeouts[timeouts.length - 1]?.recovery === "retrying"
-    if (execution?.model_phase === "retry_wait") {
-      return { kind: "immediate", title: timeoutRetry ? "本次响应超时，即将重试…" : "正在重试…" }
-    }
-    if (execution?.model_phase === "waiting" && timeoutRetry)
-      return { kind: "immediate", title: "本次响应超时，正在重试…" }
+    const reason = currentRetryReason(execution)
+    if (reason === "timeout")
+      return {
+        kind: "immediate",
+        title:
+          execution?.model_phase === "retry_wait"
+            ? "本次响应超时，即将重试…"
+            : "本次响应超时，正在重试…",
+      }
+    if (reason === "other") return { kind: "immediate", title: "正在重试…" }
     if (execution?.model_phase === "streaming" || input.hasAnswer)
       return { kind: "immediate", title: "正在生成回答…" }
-    if (
-      input.activities?.some(
-        (item) => item.status === "running" && item.id.startsWith("model-retry:"),
-      )
-    )
-      return { kind: "immediate", title: "正在重试…" }
-
     const running = input.tools.find((call) => call.status === "running")
     if (running) return { kind: "progress", title: `正在${toolCallLabel(running.tool)}` }
+    if (reason === undefined && input.activities?.some(isRunningModelRetry))
+      return { kind: "immediate", title: "正在重试…" }
     if (execution ? execution.slow_phase : input.modelWait)
       return { kind: "slow", title: "仍在处理，耗时较长" }
     if (execution?.model_phase === "waiting") return modelWaiting
 
-    const activity = input.activities?.find((item) => item.status === "running")
+    const activity = input.activities?.find(
+      (item) => item.status === "running" && !isRunningModelRetry(item),
+    )
     return {
       kind: "progress",
       title: activity?.label ?? (input.tools.length ? "正在整理结果" : "正在理解问题"),

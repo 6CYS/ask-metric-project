@@ -18,7 +18,7 @@ import {LEGACY_OPERATION_INTERRUPTED_MESSAGE} from "./inquiry/legacyRecovery.js"
 import {AUTHENTICATION_REQUIRED, authenticationFailure} from "./runtime/authentication.js";
 import {isConversationRouteCorrection} from "./tools/turnContract.js";
 import {isAnswerDeliveryTool} from "./executionPresentation.js";
-import type {RoundExecutionSnapshot} from "./roundExecution.js";
+import type {RoundExecution} from "./roundExecution.js";
 
 /** 同一正式回执同时投影任务状态和结果表；不从模型正文重建业务结果。 */
 function browserToolDetails(details: unknown, isError = false, content?: unknown): unknown {
@@ -379,20 +379,23 @@ export function projectWatchEvent(event: {
   errorMessage?: string;
   finalError?: string;
   success?: boolean;
-}, execution?: RoundExecutionSnapshot): ProjectedEvent | null {
+}, round?: RoundExecution): ProjectedEvent | null {
+  const execution = round?.snapshot();
   // 原生账本仍记录全部调用；冻结前端的 running tool 优先于阶段，不能让内部收尾覆盖交付/终态。
   if (typeof execution?.ended_at === "number" && ["tool_start", "retry_scheduled", "retry_start", "retry_end"].includes(event.type)) return null;
   if (["retry_scheduled", "retry_start", "retry_end"].includes(event.type)) {
     const attempt = Math.max(1, (event.attempt ?? 2) - 1);
+    const success = event.success && !round?.retryFailureCode;
     const interrupted = event.type === "retry_end" && !event.success
       && /^(?:Aborted|Assistant request ended with aborted)$/u.test(event.finalError ?? "");
     return {type: "activity", activity_id: `model-retry:${event.step ?? "generation"}`,
       label: "重试模型服务",
-      status: event.type !== "retry_end" ? "running" : event.success ? "done" : interrupted ? "interrupted" : "error",
+      status: event.type !== "retry_end" ? "running" : success ? "done" : interrupted ? "interrupted" : "error",
       note: event.type === "retry_scheduled"
         ? `${modelFailure(event.errorMessage ?? "").reason}，${Math.ceil((event.delayMs ?? 0) / 1000)} 秒后自动进行第 ${attempt} 次重试。可以停止等待。`
         : event.type === "retry_start" ? `正在进行第 ${attempt} 次重试，可停止等待。`
-          : event.success ? "模型已恢复响应。" : interrupted ? "已停止重试。" : modelFailure(event.finalError ?? "").message};
+          : success ? "模型已恢复响应。" : interrupted ? "已停止重试。"
+            : event.success ? "本次模型重试未成功。" : modelFailure(event.finalError ?? "").message};
   }
   if (event.type === "message_update") {
     // 原生帧不作为正式正文；开启一期时由 AnswerStreamProjector 单独投影可撤回的临时文本。

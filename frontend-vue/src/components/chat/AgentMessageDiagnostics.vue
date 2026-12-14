@@ -6,7 +6,7 @@ import BackendNextDebugPanel from "@/components/chat/BackendNextDebugPanel.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseSelect from "@/components/ui/BaseSelect.vue"
 import { getBackendNextTask } from "@/lib/api"
-import { useExecutionStageTitle } from "@/lib/executionStagePresentation"
+import { currentRetryReason, useExecutionStageTitle } from "@/lib/executionStagePresentation"
 import { groupBusinessSteps, toolCallLabel, type ToolCallStep, type ToolCallSummary } from "@/lib/toolCallSummary"
 import type { BackendNextTaskResult } from "@/types/api"
 import type {RoundExecutionSnapshot} from "@/types/roundExecution"
@@ -36,10 +36,16 @@ const allSteps = computed(() => [
   ...props.tools,
 ])
 const finishedSteps = computed<ToolCallStep[]>(() => {
-  const timeouts = (props.execution?.timeouts ?? []).map(item => ({id: item.id, tool: "model_timeout", status: "info",
-    occurredAt: item.occurred_at, label: item.recovery === "recovered" ? "模型响应超时，重试后已恢复"
-      : item.recovery === "retrying" ? (props.execution?.model_phase === "retry_wait"
-        ? "模型响应超时，即将重试" : "模型响应超时，正在重试") : "模型响应超时，本次调用未完成"}))
+  const records = props.execution?.timeouts ?? []
+  const retryingTimeout = running.value && currentRetryReason(props.execution) === "timeout"
+  const timeouts = records.map((item, index) => {
+    let label = "模型响应超时"
+    if (item.recovery === "recovered") label += "，重试后已恢复"
+    else if (item.recovery === "unrecovered") label += "，本次调用未完成"
+    else if (retryingTimeout && index === records.length - 1)
+      label += props.execution?.model_phase === "retry_wait" ? "，即将重试" : "，正在重试"
+    return { id: item.id, tool: "model_timeout", status: "info", occurredAt: item.occurred_at, label }
+  })
   const steps: ToolCallStep[] = [...allSteps.value, ...timeouts]
   steps.sort((a,b) => a.occurredAt !== undefined && b.occurredAt !== undefined ? a.occurredAt - b.occurredAt : 0)
   return groupBusinessSteps(steps)

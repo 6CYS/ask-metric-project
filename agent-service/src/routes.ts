@@ -199,17 +199,19 @@ export function createApp(
       });
     }
     const title = await hosted.session.getName(BACKGROUND_CONTEXT);
+    const executions = await host.requestExecutions(hosted);
+    const operationId = hosted.readOnlyReason ? null : info.current?.id ?? null;
     return c.json({
       session_id: hosted.sessionId,
       title: title ?? "问数会话",
       created_at: hosted.createdAt,
       running: !hosted.readOnlyReason && Boolean(info.current),
-      operation_id: hosted.readOnlyReason ? null : info.current?.id ?? null,
+      operation_id: operationId,
       answer_stream: answerStreamIdentity(hosted, info.current?.id, true),
       model_wait: activeModelWait(hosted, info.current?.id),
       ...(hosted.readOnlyReason ? {legacy: true, read_only_reason: hosted.readOnlyReason} : {}),
-      messages,
-      executions: await host.requestExecutions(hosted),
+      messages: snapshotMessages(messages, executions, operationId),
+      executions,
       question_states: await projectQuestionStates(messages, new NativeSemanticTaskStore(hosted.session)),
     });
     } finally { await host.releaseView(hosted); }
@@ -469,7 +471,7 @@ export function createApp(
               clearInterval(heartbeat);
             }
             const projected = projectWatchEvent(event, hosted.activeRequest?.operationId === observedOperationId
-              ? hosted.activeRequest?.execution?.snapshot() : undefined);
+              ? hosted.activeRequest?.execution : undefined);
             if (projected) {
               const answer = streamedToolAnswer(projected);
               if (answer) projector.close();
@@ -598,7 +600,7 @@ export function createApp(
       else watch.start((event) => {
         if (stream.aborted && !store.cluster) return;
         if (event.type === "run_end") projector.close();
-        const projected = projectWatchEvent(event, admitted.request.execution?.snapshot());
+        const projected = projectWatchEvent(event, admitted.request.execution);
         if (projected) {
           const answer = streamedToolAnswer(projected);
           if (answer) projector.close();
@@ -898,6 +900,21 @@ function currentTurnStart(messages: ProjectedMessage[]): number {
   return Math.max(start, 0);
 }
 
+/** 原生失败先于重试结果落盘，首段正文也可能先于结果到达。当前请求的可重试错误等终态再展示。 */
+function snapshotMessages(messages: ProjectedMessage[], executions: RoundExecutionSnapshot[], operationId: unknown) {
+  const current = executions.find(item => item.operation_id === operationId);
+  if (!current || current.ended_at !== null) return messages;
+  const question = messages[currentTurnStart(messages)];
+  if (question?.role !== "user" || question.request_id !== current.request_id) return messages;
+  let end = messages.length;
+  while (end > 0) {
+    const last = messages[end - 1];
+    if (last?.role !== "assistant" || !last.retryable || !last.error_code?.startsWith("MODEL_")) break;
+    end--;
+  }
+  return end === messages.length ? messages : messages.slice(0, end);
+}
+
 /** 一条旧证据失权时屏蔽整轮正文及明细，保留问题和稳定消息身份；不修改原生账本。 */
 export async function redactInaccessibleHistory(messages: ProjectedMessage[], authorize: (messages: ProjectedMessage[]) => Promise<void>,
   onCurrentRestricted?: (error: HistoryAuthorizationError) => void): Promise<ProjectedMessage[]> {
@@ -957,8 +974,11 @@ function authorizedSender(authorize: (messages: ProjectedMessage[]) => Promise<v
       const operation = data.operation_id ?? snapshot?.operation_id;
       if (typeof operation === "string") observedOperation = operation;
       for (const execution of executions) rememberExecution(execution);
-      data = type === "accepted" && object(data.snapshot)
-        ? {...data, snapshot: {...object(data.snapshot), executions}} : {...data, executions};
+      const target = snapshot ?? data;
+      const enriched: Record<string, unknown> = {...target, executions};
+      if (target.running && Array.isArray(target.messages))
+        enriched.messages = snapshotMessages(target.messages as ProjectedMessage[], executions, operation);
+      data = snapshot ? {...data, snapshot: enriched} : enriched;
     }
     if (type === "run_terminal" || type === "snapshot" && data.running === false) terminalPublished = true;
     if (type === "run_terminal") terminalEventPublished = true;

@@ -3,12 +3,14 @@ import { createSSRApp, type Component, type ComponentPublicInstance } from "vue"
 import { renderToString } from "vue/server-renderer"
 import { groupBusinessSteps } from "../src/lib/toolCallSummary"
 import BackendNextChatPanel from "../src/components/chat/BackendNextChatPanel.vue"
+import AgentMessageDiagnostics from "../src/components/chat/AgentMessageDiagnostics.vue"
 import {
   cancelAgentOperation,
   cancelAgentRequest,
   getAgentSession,
   observeAgentSession,
   promptAgentSession,
+  type AgentSessionDetail,
   type AgentSnapshot,
   type AgentStreamEvent,
 } from "../src/lib/agentApi"
@@ -95,12 +97,14 @@ type ChatState = {
       content: string
       status: string
       nativeAnswer: boolean
+      execution?: RoundExecutionSnapshot
       toolCalls?: Array<{ id?: string; elapsedMs?: number; tool: string; status: string; summary?: { note?: string; conditions?: Array<{ label: string; value: string }> } }>
       activities?: Array<{ id: string; label: string; status: string; startedAt: number; summary?: { note?: string; conditions?: Array<{ label: string; value: string }> } }>
       retryable?: boolean
     }>
   }>
   message: string
+  conversationFromDetail(detail: AgentSessionDetail): { messages: ChatState["conversations"][number]["messages"] }
   activeConversationId: string
   prepareQuestionRetry(message: ChatState["conversations"][number]["messages"][number]): Promise<void>
   activeConversationIsStopping: boolean
@@ -413,8 +417,7 @@ describe("停止后的进展文案", () => {
   })
 })
 
-it.each(["accepted", "snapshot"] as const)("%s 按本轮请求恢复待答消息的执行统计", async (type) => {
-  const { state } = await chat()
+describe("重连与历史详情恢复模型重试", () => {
   const execution: RoundExecutionSnapshot = {
     schema_version: 1,
     request_id: "current-request",
@@ -436,13 +439,77 @@ it.each(["accepted", "snapshot"] as const)("%s 按本轮请求恢复待答消息
     messages: [{ role: "user", text: "查询指标", request_id: execution.request_id, timestamp: 1000 }],
     executions: [{ ...execution, request_id: "previous-request", ended_at: 1000 }, execution],
   }
-  state.handleStreamEvent("one", "answer", type === "accepted" ? { type, snapshot } : { type, ...snapshot })
-  expect(state.conversations[0]?.messages.slice(-1)[0]).toMatchObject({
-    id: "answer",
-    role: "assistant",
-    status: "pending",
-    requestId: execution.request_id,
-    execution,
+  const failure = {
+    role: "assistant", text: "响应超时，本轮未能生成完整回答。请稍后重试。",
+    error: "响应超时，本轮未能生成完整回答。请稍后重试。",
+    error_code: "MODEL_FIRST_RESPONSE_TIMEOUT", business_protocol: "frame_v1", timestamp: 31000,
+  } as const
+  const retry = {
+    type: "activity", activity_id: "model-retry:step", status: "running", label: "重试模型服务",
+  } as const
+
+  it.each(["accepted", "snapshot"] as const)("%s 按本轮请求恢复待答消息的执行统计", async (type) => {
+    const { state } = await chat()
+    state.handleStreamEvent("one", "answer", type === "accepted" ? { type, snapshot } : { type, ...snapshot })
+    expect(state.conversations[0]?.messages.slice(-1)[0]).toMatchObject({
+      id: "answer",
+      role: "assistant",
+      status: "pending",
+      requestId: execution.request_id,
+      execution,
+    })
+  })
+
+  it.each([true, false])("详情和观察流只将本轮还原为待答，保留历史失败和终态（含失败尝试 %s）", async (withAttempt) => {
+    const { state } = await chat()
+    const messages = [
+      { role: "user", text: "上轮问题", timestamp: 0, request_id: "previous-request" },
+      { ...failure, timestamp: 500 },
+      ...snapshot.messages,
+      ...(withAttempt ? [failure] : []),
+    ]
+    const detail = { ...snapshot, messages, session_id: "one", created_at: 0 }
+    state.handleStreamEvent("one", "answer", { type: "snapshot", ...detail })
+    for (const restored of [state.conversationFromDetail(detail), state.conversations[0]]) {
+      expect(restored?.messages).toHaveLength(4)
+      expect(restored?.messages[1]).toMatchObject({ status: "error", content: failure.text, requestId: "previous-request" })
+      expect(restored?.messages[3]).toMatchObject({ status: "pending", requestId: execution.request_id, execution })
+    }
+    const finished = { ...execution, model_phase: null, ended_at: 32000, timeouts: [] }
+    state.handleStreamEvent("one", "answer", {
+      type: "snapshot", ...detail, running: false, messages: [...messages.slice(0, 3), failure], executions: [finished],
+    })
+    state.handleStreamEvent("one", "answer", {
+      type: "run_terminal", run_status: "failed", answer_status: "failed", error_code: failure.error_code,
+    })
+    expect(state.conversations[0]?.messages[3]).toMatchObject({ status: "error", content: failure.text, execution: finished })
+  })
+
+  it("断线错过重试结束后按恢复快照展示实际查询，终态不补造重试成功", async () => {
+    const { state } = await chat()
+    const send = (event: AgentStreamEvent) => state.handleStreamEvent("one", "answer", event)
+    send({ type: "snapshot", ...snapshot })
+    send({ ...retry, activity_id: "confirmed", label: "确认条件", status: "done" })
+    send(retry)
+    const recovered: RoundExecutionSnapshot = {
+      ...execution, model_phase: "waiting", retry_reason: null,
+      timeouts: execution.timeouts.map(item => ({ ...item, recovery: "recovered" })),
+    }
+    send({ type: "snapshot", ...snapshot, executions: [recovered] })
+    send({ type: "tool_start", tool: "metric_query", tool_call_id: "query" })
+    const answer = state.conversations[0]?.messages[1]
+    const html = await renderToString(createSSRApp(AgentMessageDiagnostics as Component, {
+      question: "查询指标", taskIds: [], pending: answer?.status === "pending",
+      execution: answer?.execution, tools: answer?.toolCalls, activities: answer?.activities,
+    }))
+    expect(html).toContain("正在查询指标数据")
+    expect(html).toContain("模型响应超时，重试后已恢复")
+    expect(html).not.toContain("正在重试…")
+    expect(answer?.activities?.map(item => item.id)).toEqual(["confirmed"])
+    // 共享流可能在恢复快照之后又重放旧的活动，整轮成功不能替代单次重试回执。
+    send(retry)
+    send(terminal)
+    expect(state.conversations[0]?.messages[1]?.activities?.map(item => item.id)).toEqual(["confirmed"])
   })
 })
 

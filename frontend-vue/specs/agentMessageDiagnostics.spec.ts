@@ -221,4 +221,27 @@ describe("共享模型等待提示", () => {
     expect(activity).toContain("正在重试…")
     expect(activity).not.toContain("仍在处理，耗时较长")
   })
+
+  it("超时后因其他原因再次重试，时间线只保留历史超时事实", async () => {
+    const html = await render([], {
+      pending: true,
+      execution: {
+        ...execution,
+        ended_at: null,
+        model_phase: "retry_wait",
+        retry_reason: "other",
+        timeouts: [
+          {
+            id: "first",
+            code: "MODEL_FIRST_RESPONSE_TIMEOUT",
+            occurred_at: 4000,
+            recovery: "retrying",
+          },
+        ],
+      },
+    })
+    expect(html).toContain("正在重试…")
+    expect(html).toContain("模型响应超时")
+    expect(html).not.toContain("超时，即将重试")
+  })
 })
