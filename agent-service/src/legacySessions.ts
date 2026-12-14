@@ -18,7 +18,7 @@ export interface LegacySession {
 }
 
 export function listLegacySessions(dir: string, userId: string): LegacySession[] {
-  let entries: string[] = [];
+  let entries: string[];
   try {
     entries = readdirSync(dir);
   } catch {
@@ -57,7 +57,7 @@ function textOf(content: unknown): string {
 }
 
 /** 旧消息列表 → 页面消息；entry_id 以旧序号合成，仅供展示对齐 */
-export function projectLegacyMessages(session: LegacySession): ProjectedMessage[] {
+export function projectLegacyMessages(session: LegacySession, questionsOnly = false): ProjectedMessage[] {
   const messages: ProjectedMessage[] = [];
   session.messages.forEach((raw, index) => {
     const message = raw as {
@@ -68,6 +68,7 @@ export function projectLegacyMessages(session: LegacySession): ProjectedMessage[
       details?: unknown;
       isError?: boolean;
     };
+    if (questionsOnly && message.role !== "user") return;
     const entryId = `legacy-${index}`;
     const timestamp = message.timestamp ?? null;
     if (message.role === "user") {

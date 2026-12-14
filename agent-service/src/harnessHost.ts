@@ -575,8 +575,9 @@ export class HarnessHost {
 
   /** 日志只读入口：不创建 harness、不恢复 operation，也不争用数据库写租约。 */
   async readAuditSession<T>(actor: BackendUser, sessionId: string,
-    read: (session: Session<JsonlSessionMetadata>) => Promise<T>): Promise<T | undefined> {
-    if (!this.store.cluster || !canReadAllLogs(actor)) return this.readSession(actor, sessionId, read);
+    read: (session: Session<JsonlSessionMetadata>) => Promise<T>,
+    listed?: JsonlSessionMetadata): Promise<T | undefined> {
+    if (!this.store.cluster || !canReadAllLogs(actor)) return this.readSession(actor, sessionId, read, listed);
     const [row] = await this.store.cluster.database.query("SELECT owner_user_id FROM agent_sessions WHERE session_id = ? AND deleted = 0", [sessionId]);
     if (!row || typeof row.owner_user_id !== "string") return undefined;
     // 仅此管理员审计入口选择原 owner 的只读账本；业务取数仍使用调用方真实 token 再授权。
@@ -584,7 +585,8 @@ export class HarnessHost {
   }
 
   async readSession<T>(actor: BackendUser, sessionId: string,
-    read: (session: Session<JsonlSessionMetadata>) => Promise<T>): Promise<T | undefined> {
+    read: (session: Session<JsonlSessionMetadata>) => Promise<T>,
+    listed?: JsonlSessionMetadata): Promise<T | undefined> {
     if (this.store.cluster) {
       const session = await this.store.cluster.observe(actor.id, sessionId);
       if (!session) return undefined;
@@ -598,7 +600,8 @@ export class HarnessHost {
       await this.peeks.get(sessionId)?.catch(() => undefined);
       const live = await this.liveFor(actor, sessionId);
       if (live) return await read(live.session);
-      const metadata = await this.store.findMetadata(actor.id, sessionId);
+      // 列表已按账号枚举过目录，复用本次元数据，打开后仍核验账本中的 owner。
+      const metadata = listed?.id === sessionId ? listed : await this.store.findMetadata(actor.id, sessionId);
       if (!metadata) return undefined;
       const peek = (async () => {
         const session = await this.store.open(actor.id, metadata);

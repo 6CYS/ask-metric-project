@@ -42,6 +42,25 @@ type RouteEnvironment = {
 
 const MESSAGE_MAX_LENGTH = 4000;
 
+type HistoryBackend = Pick<BackendClient, "getTask" | "resolveBusinessField">;
+
+/** 同一 Agent 的日志详情和全文检索共享名额，不让多轮、多个会话的并发相乘。 */
+function limitLogReads(max: number) {
+  let available = max;
+  const waiting: Array<() => void> = [];
+  return async function run<T>(read: () => Promise<T>): Promise<T> {
+    if (available > 0) available--;
+    else await new Promise<void>(resolve => waiting.push(resolve));
+    try {
+      return await read();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else available++;
+    }
+  };
+}
+
 async function storedOperationResults(hosted: HostedSession) {
   const results = await hosted.session.scanValues(operationResult(""), BACKGROUND_CONTEXT);
   return results.map(record => record.value);
@@ -114,8 +133,15 @@ export function createApp(
   if (evaluations) app.route("/evaluations", createEvaluationRoutes(evaluations));
   else app.all("/evaluations/*", c => c.json({code: "EVALUATION_UNAVAILABLE", detail: "测评存储暂不可用，请联系管理员检查"}, 503));
 
-  const redactLog = (messages: ProjectedMessage[], token: string, reader?: NativeSemanticTaskStore) => redactInaccessibleHistory(messages, createHistoryAuthorizer(
-    new BackendClient(config.backendBaseUrl, token, config.backendTimeoutMs), reader));
+  const logRead = limitLogReads(8);
+  const redactLog = (messages: ProjectedMessage[], token: string, reader?: NativeSemanticTaskStore) => {
+    const backend = new BackendClient(config.backendBaseUrl, token, config.backendTimeoutMs);
+    const authorize = createHistoryAuthorizer({
+      getTask: id => logRead(() => backend.getTask(id)),
+      resolveBusinessField: (field, codes) => logRead(() => backend.resolveBusinessField(field, codes)),
+    }, reader);
+    return redactInaccessibleHistory(messages, authorize);
+  };
   const readLog = createQueryLogReader(config, host, store, redactLog, legacyMessagesWithVerifiableAnswers);
   app.route("/query-logs/diagnostics", createDiagnosticRoutes(host, store, readLog));
   app.route("/query-logs", createQueryLogRoutes(config, host, store, redactLog, legacyMessagesWithVerifiableAnswers, evaluations));
@@ -832,7 +858,7 @@ export interface HistoryAuthorizationCache {
 }
 
 /** 缓存的正文不是授权票据；只复核持久化结果引用/范围，绝不重新执行指标 SQL。 */
-export async function authorizeHistory(messages: ProjectedMessage[], backend: BackendClient,
+export async function authorizeHistory(messages: ProjectedMessage[], backend: HistoryBackend,
   cache?: HistoryAuthorizationCache, questionReader?: HistoryQuestionReader): Promise<void> {
   const unknown = (): never => {throw new HistoryAuthorizationError("HISTORY_SCOPE_UNAVAILABLE", 409);};
   const sources = historySources(messages.flatMap(message => message.role === "tool" ? [message.details] : []), unknown);
@@ -887,7 +913,7 @@ export async function authorizeHistory(messages: ProjectedMessage[], backend: Ba
  * 创建一轮提问复用的复核函数：同一轮内（入口复核 + SSE 各事件）已验证的任务/机构范围
  * 不重复请求 backend；下一轮提问使用新实例重新全量复核，撤权在轮间即时生效。
  */
-export function createHistoryAuthorizer(backend: BackendClient, questionReader?: HistoryQuestionReader): (messages: ProjectedMessage[]) => Promise<void> {
+export function createHistoryAuthorizer(backend: HistoryBackend, questionReader?: HistoryQuestionReader): (messages: ProjectedMessage[]) => Promise<void> {
   const cache: HistoryAuthorizationCache = { tasks: new Map(), scopes: new Set() };
   return messages => authorizeHistory(messages, backend, cache, questionReader);
 }
