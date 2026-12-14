@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import brandMark from "@/assets/ask-data.svg?no-inline"
 import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import { LogOut, PanelLeftClose, PanelLeftOpen, UserRound } from "@lucide/vue"
 import { RouterLink, useRoute } from "vue-router"
@@ -82,12 +83,11 @@ async function handleLogout() {
         <div class="flex items-center" :class="isSidebarCollapsed ? 'justify-center' : 'justify-between gap-3'">
           <!-- 折叠后悬停或键盘聚焦品牌标识，显示展开按钮。 -->
           <div v-if="isSidebarCollapsed" class="group/brand relative size-10">
-            <span
-              aria-hidden="true"
-              class="absolute inset-0 flex items-center justify-center rounded-lg border bg-background text-sm font-semibold shadow-sm transition-opacity group-hover/brand:opacity-0 group-focus-within/brand:opacity-0"
-            >
-              AM
-            </span>
+            <img
+              :src="brandMark"
+              alt=""
+              class="size-10 rounded-lg shadow-sm transition-opacity group-hover/brand:opacity-0 group-focus-within/brand:opacity-0 dark:invert"
+            />
             <BaseButton
               variant="ghost"
               size="icon"
@@ -101,11 +101,11 @@ async function handleLogout() {
           </div>
 
           <template v-else>
-            <RouterLink to="/chat" class="group flex min-w-0 items-center gap-3" aria-label="进入指标问数">
-              <span class="flex size-10 items-center justify-center rounded-lg border bg-background text-sm font-semibold shadow-sm">AM</span>
+            <RouterLink to="/chat" class="flex min-w-0 items-center gap-3" aria-label="Ask Data，进入指标问数">
+              <img :src="brandMark" alt="" class="size-10 shrink-0 rounded-lg shadow-sm dark:invert" />
               <span class="min-w-0">
-                <span class="block text-base leading-5 font-semibold">Ask Metric</span>
-                <span class="block text-xs text-muted-foreground">指标问数工作台</span>
+                <span class="block text-base leading-5 font-semibold">Ask Data</span>
+                <span class="block text-xs text-muted-foreground">智能问数工作台</span>
               </span>
             </RouterLink>
             <BaseButton
@@ -179,7 +179,10 @@ async function handleLogout() {
       <!-- lg 断点以下切换为原版紧凑顶部导航，当前路由同样提供选中反馈。 -->
       <header class="shrink-0 border-b bg-background/95 lg:hidden">
         <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-          <RouterLink to="/" class="font-semibold">Ask Metric</RouterLink>
+          <RouterLink to="/" class="flex items-center gap-2 font-semibold whitespace-nowrap">
+            <img :src="brandMark" alt="" class="size-6 dark:invert" />
+            Ask Data
+          </RouterLink>
           <div class="ml-auto flex min-w-0 max-w-full items-center gap-2">
             <BaseTooltip :content="accountTitle">
               <BaseBadge tabindex="0" variant="secondary" class="min-w-0 gap-1">
