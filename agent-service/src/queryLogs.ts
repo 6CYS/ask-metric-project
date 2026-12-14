@@ -20,7 +20,9 @@ import { getLegacySession, listLegacySessions, projectLegacyMessages } from "./l
 import type { NativeSessionStore } from "./nativeSessions.js";
 import { NativeSemanticTaskStore } from "./semantic-task/store.js";
 import { terminalDisplayStatus } from "./executionPresentation.js";
-import { auditOwner, auditSessionRows, localAuditOwner, type AuditOwner } from "./auditOwnership.js";
+import { deliveryRevisions, regressionGroup, regressionName, regressionPreview, type RevisionNote } from "./logReview.js";
+import { EvaluationError, evaluationIdentity, evaluationRecord, evaluationVersion } from "./evaluation/store.js";
+import { canReadAllLogs, auditOwner, auditSessionRows, localAuditOwner, type AuditOwner } from "./auditOwnership.js";
 import { auditCatalog, auditFacets, auditSince, matchesOwner } from "./auditCatalog.js";
 import { projectEntries, type ProjectedMessage } from "./sessionProjection.js";
 import {
@@ -56,7 +58,9 @@ export interface LogRound {
   steps: LogStep[];
   query_started: boolean;
   access_restricted: boolean;
+  structured_input?: boolean;
   trace?: NonNullable<ReturnType<typeof queryLogTrace>> & {
+    revision_notes?: RevisionNote[];
     first_visible_ms: number | null;
     model_first_token_ms: number[];
   };
@@ -189,6 +193,7 @@ export function projectLogRounds(
   metas: OperationMeta[] = [],
   results: OperationResultRecord[] = [],
   requests: StoredValue<RequestAssociation>[] = [],
+  includeRevisions = false,
 ): LogRound[] {
   const rawTurns: Entry[][] = [];
   for (const entry of entries) {
@@ -203,6 +208,10 @@ export function projectLogRounds(
   return visibleTurns.map((visible, index) => {
     const user = visible.find((message) => message.role === "user");
     const raw = rawTurns.find((turn) => turn.some((entry) => entry.id === user?.entry_id)) ?? [];
+    const prompt = raw[0];
+    // 只标记纯文本无法重放的点击，选项标识和原始入参均不对外投影。
+    const structured = prompt?.type === "message" && prompt.message.role === "user" &&
+      ("clickAnswers" in prompt.message || "displayText" in prompt.message);
     const operationId = operationFor(raw, metas, results);
     const result = results.find((result) => result.operationId === operationId);
     const request = requests.find((request) => request.value.operationId === operationId);
@@ -333,7 +342,10 @@ export function projectLogRounds(
     const trace = !receipt.restricted && operationId && request && user?.role === "user" &&
       (!user.request_id || request.address.key === "request/" + user.request_id)
       ? queryLogTrace(visible, operationId) : undefined;
+    const revisions=trace && includeRevisions && user?.role==="user" && user.request_id && status==="success"
+      ? deliveryRevisions(raw,visible) : [];
     return {
+      ...(structured ? {structured_input:true} : {}),
       id: user?.entry_id ?? `legacy-${index}`,
       number: index + 1,
       question: user?.role === "user" ? user.text : "",
@@ -351,7 +363,7 @@ export function projectLogRounds(
           : null,
       error_code: error ?? (status === "failed" ? "EXECUTION_FAILED" : null),
       task_ids: receipt.restricted ? [] : receipt.task_ids,
-      ...(trace ? {trace: {...trace, first_visible_ms: duration(timings?.first_visible_ms),
+      ...(trace ? {trace: {...trace, ...(revisions.length ? {revision_notes: revisions}:{}), first_visible_ms: duration(timings?.first_visible_ms),
         model_first_token_ms: timings?.model_first_token_ms?.filter(value => duration(value) !== null) ?? []}} : {}),
       context: receipt.restricted ? { organizations: [], dates: [], metrics: [] } : receipt.context,
       steps,
@@ -458,7 +470,7 @@ export function createQueryLogReader(
         token,
         new NativeSemanticTaskStore(session),
       );
-      const rounds = projectLogRounds(entries, messages, metas, results, requests);
+      const rounds = projectLogRounds(entries, messages, metas, results, requests, canReadAllLogs(actor));
       return {
         owner: ownRows[0] ? auditOwner(ownRows[0]) : await localAuditOwner(session, actor),
         session_id: id,
@@ -590,14 +602,51 @@ export function createQueryLogRoutes(
       }),
     );
   });
-  app.get("/:id", async (c) => {
-    const actor = c.get("user"),
-      id = c.req.param("id");
+  async function authorizedLog(actor: BackendUser, id:string, token:string) {
     const ownerRows = store.cluster?await auditSessionRows(store.cluster.database,actor,id):[];
     const ownerId = ownerRows[0]?.owner_user_id;
     if ((await evaluations?.listSessionIds(typeof ownerId==="string"?ownerId:actor.id))?.includes(id))
-      return c.json({ detail: "会话日志不存在" }, 404);
-    const session = await read(actor, id, c.get("token"));
+      return undefined;
+    return read(actor,id,token);
+  }
+  app.on(["GET","POST"],"/:id/regression/:round",async c=>{
+    c.header("Cache-Control","no-store");
+    const actor=c.get("user");
+    if(!evaluations) return c.json({detail:"测评服务暂不可用"},503);
+    try {
+      const session=await authorizedLog(actor,c.req.param("id"),c.get("token"));
+      if(!session || (!canReadAllLogs(actor) && session.owner?.user_id!==actor.id))
+        return c.json({detail:"会话日志不存在"},404);
+      const preview=regressionPreview(session,c.req.param("round"));
+      if(c.req.method==="GET") return c.json(preview);
+      if(Number(c.req.header("content-length"))>65536) return c.json({detail:"请求过大"},400);
+      const text = await c.req.text();
+      if (Buffer.byteLength(text)>65536) return c.json({detail:"请求过大"},400);
+      let parsed:unknown;
+      try {parsed=JSON.parse(text);} catch {return c.json({detail:"请求不是有效 JSON"},400);}
+      const body=evaluationRecord(parsed);
+      const group=regressionGroup(preview,body);
+      if(body.dataset_id===undefined) {
+        const name=regressionName(body.name);
+        const created=await evaluations.createDataset(actor.id,{name,description:"问数日志脱敏回归题",groups:[group]});
+        return c.json({id:created.id,version:created.version},201);
+      }
+      const id=evaluationIdentity(body.dataset_id);
+      const version=evaluationVersion(body.version);
+      const existing=(await evaluations.listDatasets(actor.id)).find(d=>d.id===id);
+      if(!existing) return c.json({detail:"问题集不存在"},404);
+      if(existing.version!==version) return c.json({detail:"问题集版本已变化，请刷新重试"},409);
+      if(existing.groups.some(g=>g.id===group.id)) return c.json({detail:"该组问题已在回归集中"},409);
+      const saved=await evaluations.updateDataset(actor.id,id,version,{...existing,groups:[...existing.groups,group]});
+      return c.json({id:saved.id,version:saved.version});
+    } catch(error) {
+      if(error instanceof EvaluationError) return c.json({detail:error.message},error.status);
+      throw error;
+    }
+  });
+  app.get("/:id", async (c) => {
+    c.header("Cache-Control","no-store");
+    const session = await authorizedLog(c.get("user"),c.req.param("id"),c.get("token"));
     return session ? c.json(session) : c.json({ detail: "会话日志不存在" }, 404);
   });
   return app;

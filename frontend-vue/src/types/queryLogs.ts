@@ -8,6 +8,7 @@ export interface LogStep {
   usage?: { input_tokens: number | null; output_tokens: number | null; cache_read_tokens: number | null; cache_write_tokens: number | null; total_tokens: number | null }
 }
 export interface LogTrace {
+  revision_notes?: Array<{before:string;after:string;reason:string}>
   first_visible_ms: number | null
   model_first_token_ms: number[]
   goal?: string

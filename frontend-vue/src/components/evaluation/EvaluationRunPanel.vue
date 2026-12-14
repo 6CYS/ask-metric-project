@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { reviewVerdict,runConsumption,scoreText } from "@/lib/evaluationScoring"
 import { computed } from "vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
@@ -14,7 +15,8 @@ import {
 } from "@/lib/evaluation"
 import type { EvaluationRun } from "@/types/evaluation"
 const props = defineProps<{ run: EvaluationRun; selectedTurnId: string; busy: boolean }>()
-const emit = defineEmits<{ select: [id: string]; cancel: []; rerun: []; delete: [] }>()
+const emit = defineEmits<{ select: [id: string]; cancel: []; rerun: [failedOnly:boolean]; delete: [] }>()
+const usage=computed(()=>runConsumption(props.run))
 const summary = computed(() => evaluationSummary(props.run))
 function turnNumber(groupId: string, turnId: string) {
   return (
@@ -40,12 +42,14 @@ function groupName(id: string) {
           {{ run.version_label || "未登记版本说明" }}
         </p>
       </div>
-      <div class="flex gap-2">
+      <div class="flex flex-wrap gap-2">
+        <BaseButton v-if="run.status!=='deleting' && !isActiveRun(run)" variant="outline"
+          :disabled="busy" @click="emit('rerun',true)">仅重测失败题</BaseButton>
         <BaseButton
           v-if="run.status !== 'deleting'"
           variant="outline"
           :disabled="busy"
-          @click="emit('rerun')"
+          @click="emit('rerun',false)"
           >新建批次重跑</BaseButton
         ><BaseButton
           v-if="isActiveRun(run)"
@@ -100,6 +104,9 @@ function groupName(id: string) {
           <span>执行失败</span><strong>{{ summary.executionFailed }}</strong>
         </div>
       </div>
+      <p class="evaluation-note px-5 py-3">累计耗时 {{usage.duration}} · 总 Token {{usage.tokens}} · 估算成本 {{usage.cost}}
+        <span v-if="run.pricing">（{{run.pricing.source}} · 每百万 Token 综合输入 {{run.pricing.input}} 元、输出 {{run.pricing.output}} 元）</span>
+      </p>
       <BaseDisclosure
         class="border-y bg-muted/20 px-5 py-3 text-xs"
         trigger-class="text-muted-foreground"
@@ -162,16 +169,16 @@ function groupName(id: string) {
               <td>
                 <BaseBadge
                   :variant="
-                    turn.status === 'completed' && turn.review?.verdict === 'passed'
+                    turn.status === 'completed' && reviewVerdict(turn) === 'passed'
                       ? 'success'
-                      : turn.review?.verdict === 'failed'
+                      : reviewVerdict(turn) === 'failed'
                         ? 'destructive'
                         : 'outline'
                   "
-                  >{{ reviewLabel(turn) }}</BaseBadge
+                  >{{ reviewLabel(turn) }} {{ scoreText(turn) }}</BaseBadge
                 >
               </td>
-              <td class="whitespace-nowrap text-xs">{{ turnDuration(turn) }}</td>
+              <td class="whitespace-nowrap text-xs">{{ turnDuration(turn) }}<p class="evaluation-note">{{runConsumption(run,turn).tokens}} Token</p><p class="evaluation-note">{{runConsumption(run,turn).cost}}</p></td>
               <td class="text-center align-middle!">
                 <BaseButton variant="ghost" size="sm" @click="emit('select', turn.id)"
                   >查看并复核</BaseButton

@@ -255,7 +255,8 @@ export class DatabaseEvaluationStore implements EvaluationPersistence {
           throw new EvaluationError(409, "EVALUATION_DELETING", "该批次已开始删除");
         const turn = run.turns.find((item) => item.id === turnId);
         if (!turn) throw new EvaluationError(404, "EVALUATION_TURN_NOT_FOUND", "测评轮次不存在");
-        if (turn.status === "pending" || turn.status === "running")
+        if (turn.status === "pending" || turn.status === "running" ||
+            (turn.status !== "completed" && (review.verdict !== "needs_review" || review.scorecard)))
           throw new EvaluationError(
             409,
             "EVALUATION_REVIEW_NOT_READY",

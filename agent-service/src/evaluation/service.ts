@@ -21,6 +21,7 @@ import type {
   SessionEvaluationClient,
 } from "./types.js";
 
+import { reviewScorecard, runOptions, selectDataset } from "./assessment.js";
 import type { EvaluationPersistence } from "./persistence.js";
 import type { ConfigurationVersions } from "../configurationVersions.js";
 
@@ -96,6 +97,7 @@ function cancellationFailure(error: unknown, identity?: ExecutionIdentity | null
 function runInput(value: unknown): RunInput {
   const body = evaluationRecord(value);
   return {
+    ...runOptions(body),
     dataset_id: evaluationIdentity(body.dataset_id),
     dataset_version: evaluationVersion(body.dataset_version),
     name: evaluationText(body.name, "批次名称", 200),
@@ -110,6 +112,7 @@ function reviewInput(value: unknown, user: BackendUser): EvaluationReview {
     throw new EvaluationError(400, "EVALUATION_REVIEW_INVALID", "人工复核结论无效");
   }
   return {
+    ...reviewScorecard(body.scorecard, body.verdict),
     verdict: body.verdict,
     note: evaluationText(body.note, "复核说明", 4_000, true),
     updated_at: new Date().toISOString(),
@@ -293,13 +296,17 @@ export class EvaluationService {
       throw new EvaluationError(409, "EVALUATION_BUSY", "已有测评批次正在执行或停止");
     this.starting = true;
     try {
-      const dataset = await this.store.getDataset(user.id, input.dataset_id);
-      if (dataset.version !== input.dataset_version)
+      const source = input.source_run_id ? await this.getRun(user.id, input.source_run_id) : undefined;
+      if (source?.status === "deleting")
+        throw new EvaluationError(409, "EVALUATION_DELETING", "批次正在删除");
+      const original = source?.dataset ?? await this.store.getDataset(user.id, input.dataset_id);
+      if (original.id !== input.dataset_id || original.version !== input.dataset_version)
         throw new EvaluationError(
           409,
           "EVALUATION_VERSION_CONFLICT",
           "问题集版本已变化，请刷新后重试",
         );
+      const dataset = selectDataset(original, input.turn_ids);
       if (!token.trim())
         throw new EvaluationError(400, "EVALUATION_TOKEN_REQUIRED", "运行需要当前登录身份");
       const snapshot = await this.options.configuration?.(token);
@@ -327,6 +334,8 @@ export class EvaluationService {
         status: "running",
         dataset: structuredClone(dataset),
         dataset_hash: evaluationHash(dataset),
+        ...(source ? { source_run_id: source.id } : {}),
+        ...(input.pricing ? { pricing: input.pricing } : {}),
         version_label: input.version_label,
         data_label: input.data_label,
         model: model.name,
@@ -677,9 +686,11 @@ export class EvaluationService {
     const run =
       this.batch?.service === this && this.batch.run.id === runId ? this.batch.run : stored;
     const turn = findTurn(run, turnId);
-    if (turn.status === "pending" || turn.status === "running")
+    const review = reviewInput(value, user);
+    if (turn.status === "pending" || turn.status === "running" ||
+            (turn.status !== "completed" && (review.verdict !== "needs_review" || review.scorecard)))
       throw new EvaluationError(409, "EVALUATION_REVIEW_NOT_READY", "该轮尚未结束，不能人工复核");
-    turn.review = reviewInput(value, user);
+    turn.review = review;
     await this.store.saveRun(user.id, run);
     return structuredClone(turn);
   }

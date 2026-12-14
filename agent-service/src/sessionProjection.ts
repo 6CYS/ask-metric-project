@@ -20,12 +20,31 @@ import {isConversationRouteCorrection} from "./tools/turnContract.js";
 import {isAnswerDeliveryTool} from "./executionPresentation.js";
 import type {RoundExecution} from "./roundExecution.js";
 
+// 仅处理正式回执和已知包装，不遍历事实表。公共历史、流式事件和重连均不带管理端片段。
+export function withoutRevisionNotes(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const data = value as Record<string, unknown>;
+  let out = data;
+  if ("revision_notes" in value) {
+    out = { ...value };
+    delete out.revision_notes;
+  }
+  for (const key of ["report", "semantic_task", "state", "evidence", "results", "result", "payloads"]) {
+    const item = data[key];
+    if (!item || typeof item !== "object") continue;
+    const child = Array.isArray(item) ? item.map(withoutRevisionNotes) : withoutRevisionNotes(item);
+    if (child !== item) out = { ...out, [key]: child };
+  }
+  return out;
+}
+
 /** 同一正式回执同时投影任务状态和结果表；不从模型正文重建业务结果。 */
 function browserToolDetails(details: unknown, isError = false, content?: unknown): unknown {
   const block: unknown = Array.isArray(content) && content.length === 1 ? content[0] : undefined;
   if (isError && (details === null || details === undefined) && block && typeof block === "object" &&
       "text" in block && typeof block.text === "string" && block.text.startsWith('Validation failed for tool "'))
     return {kind: "tool_schema_error", status: "error", code: "TOOL_SCHEMA_VALIDATION"};
+  details = withoutRevisionNotes(details);
   if (!isSemanticFeedback(details) || !details.state.evidence) return details;
   return {...details.state.evidence, semantic_task: details};
 }

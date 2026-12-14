@@ -135,3 +135,21 @@ it("接纳中的轮次保留已落盘身份，不误判为终态或拒绝响应"
   expect(received.turns[0]?.result).toEqual(result)
   expect(received.turns[0]?.status).toBe("running")
 })
+
+it("复核只展示可用的三项改写片段，明细缺记录时不推断", async () => {
+  const note = { before: "原片段", after: "已省略", reason: "缺少依据" }
+  const turn = runFixture().turns[0]
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json({
+        turn,
+        messages: [],
+        revision_notes: [{ ...note, other: "仅投影三项" }, { before: "缺少终稿" }],
+      }),
+    )
+    .mockResolvedValueOnce(Response.json({ turn, messages: [] }))
+  vi.stubGlobal("fetch", fetch)
+  expect((await evaluationApi.getTurn("run", "turn")).revision_notes).toEqual([note])
+  expect((await evaluationApi.getTurn("run", "turn")).revision_notes).toBeUndefined()
+})

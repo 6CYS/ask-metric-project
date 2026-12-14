@@ -1,4 +1,5 @@
 import { clearAccessToken, getAccessToken, setAuthFailureReason } from "./authSession"
+import { isScorecard, canPassReview } from "./evaluationScoring"
 import { agentApiBase } from "./apiBase"
 import { isRecord, parseDatasetInput } from "./evaluation"
 import type { AgentSessionMessage } from "./agentApi"
@@ -76,8 +77,11 @@ function decodeReview(value: unknown): EvaluationReview | null {
   const verdict = value.verdict
   if (verdict !== "passed" && verdict !== "failed" && verdict !== "needs_review")
     return invalidResponse()
+  const card=value.scorecard
+  if(card!==undefined && !isScorecard(card)) return invalidResponse()
   return {
-    verdict,
+    ...(card ? {scorecard:card} : {}),
+    verdict:card?.vetoes.length?"failed":card && verdict==="passed" && !canPassReview(card)?"needs_review":verdict,
     note: requiredString(value.note),
     reviewer: requiredString(value.reviewer),
     updated_at: requiredString(value.updated_at),
@@ -182,7 +186,13 @@ function decodeRun(value: unknown): EvaluationRun {
     !isRecord(value.actor)
   )
     return invalidResponse()
+  const price=value.pricing
   return {
+    ...(typeof value.source_run_id==="string"?{source_run_id:value.source_run_id}:{}),
+    ...(isRecord(price) && typeof price.source==="string" && price.source.trim() &&
+      typeof price.input==="number" && Number.isFinite(price.input) && price.input>=0 &&
+      typeof price.output==="number" && Number.isFinite(price.output) && price.output>=0
+      ? {pricing:{input:price.input,output:price.output,source:price.source}}:{}),
     id: requiredString(value.id),
     name: requiredString(value.name),
     status: value.status,
@@ -244,7 +254,10 @@ function decodeDetail(value: unknown): EvaluationTurnDetail {
       timestamp,
     }
   })
-  return { turn: decodeTurn(value.turn), messages }
+  const notes = Array.isArray(value.revision_notes) ? value.revision_notes.slice(0, 8).flatMap((row: unknown) =>
+    isRecord(row) && typeof row.before === "string" && typeof row.after === "string" && typeof row.reason === "string"
+      ? [{ before: row.before, after: row.after, reason: row.reason }] : []) : []
+  return { turn: decodeTurn(value.turn), messages, ...(notes.length ? {revision_notes: notes} : {}) }
 }
 async function request(path: string, init: RequestInit = {}): Promise<unknown> {
   const token = getAccessToken()
@@ -320,7 +333,7 @@ export const evaluationApi = {
     )
   },
   async createRun(input: RunInput) {
-    return decodeRun(await request("/runs", { method: "POST", body: JSON.stringify(input) }))
+    return decodeRun(await request(input.turn_ids?"/runs/selection":"/runs", { method: "POST", body: JSON.stringify(input) }))
   },
   async getRun(id: string, signal?: AbortSignal) {
     return decodeRun(await request(`/runs/${encoded(id)}`, { signal }))
@@ -336,10 +349,10 @@ export const evaluationApi = {
   async reviewTurn(
     runId: string,
     turnId: string,
-    input: Pick<EvaluationReview, "verdict" | "note">,
+    input: Pick<EvaluationReview, "verdict" | "note" | "scorecard">,
   ) {
     return decodeTurn(
-      await request(`/runs/${encoded(runId)}/turns/${encoded(turnId)}/review`, {
+      await request(`/runs/${encoded(runId)}/turns/${encoded(turnId)}/${input.scorecard?"scorecard":"review"}`, {
         method: "PUT",
         body: JSON.stringify(input),
       }),

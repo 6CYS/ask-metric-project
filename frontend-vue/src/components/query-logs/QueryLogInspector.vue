@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ReportRevisions from "./ReportRevisions.vue"
 import { computed, onBeforeUnmount, ref, watch } from "vue"
 import { CheckCircle2, Circle, CircleAlert } from "@lucide/vue"
 import { TabsContent, TabsList, TabsRoot, TabsTrigger } from "reka-ui"
@@ -155,6 +156,7 @@ function pretty(value: unknown) {
           <p v-for="plan in round.trace.plans" :key="plan">执行方案 · {{ plan }}</p>
           <p>回答来源 · {{ round.trace.delivery || "未记录" }}</p>
         </div>
+        <ReportRevisions :notes="round.access_restricted ? undefined : round.trace?.revision_notes" />
         <ol class="am-steps">
           <li
             v-for="step in round.steps"

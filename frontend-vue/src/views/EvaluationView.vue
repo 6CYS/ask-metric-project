@@ -65,6 +65,9 @@ const pendingDelete = ref<PendingDelete | null>(null)
 const deleting = ref(false)
 const activationKey = ref(0)
 const initialDatasetId = ref("")
+const frozenSource = ref("")
+const failedOnly=ref(false)
+const sourceRun=computed(()=>runs.value.find(r=>r.id===frozenSource.value && r.status!=="deleting"))
 const reviewEditor = ref<{ isDirty(): boolean; resetDraft(): void } | null>(null)
 const datasetEditor = ref<{
   saved(dataset: EvaluationDataset): void
@@ -172,12 +175,14 @@ onBeforeRouteUpdate((to, from) => {
   return true
 })
 
-async function openRun(dataset?: EvaluationDataset) {
+async function openRun(dataset?: EvaluationDataset, source?: EvaluationRun, failures=false) {
   if (busy.value || pendingLeave.value || !(await confirmDraft("放弃修改并发起测评"))) return
   // 创建批次先切换本地详情再更新路由，必须在打开对话框前处理原草稿。
   if (datasetEditor.value?.isDirty()) ++activationKey.value
   if (reviewEditor.value?.isDirty()) reviewEditor.value.resetDraft()
-  initialDatasetId.value = dataset?.id ?? selectedRun.value?.dataset.id ?? ""
+  frozenSource.value=source?.id??""
+  failedOnly.value=failures
+  initialDatasetId.value = source?.dataset.id ?? dataset?.id ?? selectedRun.value?.dataset.id ?? ""
   actionError.value = ""
   runDialogOpen.value = true
 }
@@ -276,7 +281,7 @@ async function confirmCancelRun() {
     stoppingRun.value = false
   }
 }
-async function review(input: Pick<EvaluationReview, "verdict" | "note">) {
+async function review(input: Pick<EvaluationReview, "verdict" | "note" | "scorecard">) {
   if (selectedRun.value && detail.value)
     await state.saveReview(selectedRun.value.id, detail.value.turn.id, input)
 }
@@ -380,7 +385,7 @@ function retryDetail() {
           :busy="busy"
           @select="selectTurn"
           @cancel="cancelRun(selectedRun)"
-          @rerun="openRun()"
+          @rerun="openRun(undefined,selectedRun??undefined,$event)"
           @delete="requestDeleteRun(selectedRun)"
         />
         <EvaluationTurnDetail
@@ -420,7 +425,7 @@ function retryDetail() {
       >
         <p v-if="pendingDelete?.kind === 'dataset'">
           确认删除“{{ pendingDelete.value.name }}”？已有测评批次及其题目快照、结果会保留。
-          删除后不能恢复，也不能再用该问题集发起测评。
+          删除后不能恢复原问题集，已有批次仍可按冻结题目重测。
         </p>
         <p v-else>
           确认删除“{{
@@ -451,6 +456,7 @@ function retryDetail() {
         v-model:open="runDialogOpen"
         :datasets="datasets"
         :initial-dataset-id="initialDatasetId"
+        :runs="runs" :source="sourceRun" :frozen="!!frozenSource" :failed-only="failedOnly"
         :busy="busy"
         :error="actionError"
         :blocked="Boolean(activeRun)"

@@ -1,3 +1,4 @@
+import { reviewVerdict,confirmedScore } from "./evaluationScoring"
 import type { ChatResponse } from "../types/api"
 import { businessReportPresentation } from "./businessReportPresentation"
 import type {
@@ -38,16 +39,17 @@ export function cancellationUnconfirmed(run: EvaluationRun) {
 export function reviewLabel(turn?: EvaluationTurn | null) {
   if (!turn) return "—"
   if (turn.status !== "completed") return "未形成可复核结果"
-  return turn.review?.verdict === "passed"
+  return reviewVerdict(turn) === "passed"
     ? "业务通过"
-    : turn.review?.verdict === "failed"
+    : reviewVerdict(turn) === "failed"
       ? "业务未通过"
       : "待复核"
 }
 // 题集冻结时确定分母。缺失、重复或与原题不符的执行记录均不能补成业务通过。
-function indexedRun(run: EvaluationRun) {
+export function indexedRun(run: EvaluationRun) {
   const actual = new Map<string, EvaluationTurn | null>()
   for (const turn of run.turns) actual.set(turn.id, actual.has(turn.id) ? null : turn)
+  const order = new Map(run.turns.map((turn,i)=>[turn.id,i]))
   const frozen = new Map<string, {
     group: EvaluationGroup
     index: number
@@ -57,9 +59,14 @@ function indexedRun(run: EvaluationRun) {
   }>()
   for (const group of run.dataset.groups) {
     let completePrefix = true
+    let last=-1
+    const session=actual.get(group.turns[0]?.id??"")?.session_id
     for (const [index, item] of group.turns.entries()) {
       const turn = actual.get(item.id)
-      const valid = turn?.group_id === group.id && turn.question === item.question && turn.expected === item.expected
+      const position=order.get(item.id)??-1
+      const valid = turn?.group_id === group.id && turn.question === item.question && turn.expected === item.expected &&
+        position>last && (turn.status!=="completed" || (!!session && turn.session_id===session))
+      if(position>=0) last=position
       frozen.set(item.id, {group, index, question: item.question, valid, completePrefix})
       completePrefix = completePrefix && valid && turn?.status === "completed"
     }
@@ -70,15 +77,16 @@ export function evaluationSummary(run: EvaluationRun) {
   const {actual, frozen} = indexedRun(run)
   const valid = run.turns.filter(turn => frozen.get(turn.id)?.valid)
   const completed = valid.filter((turn) => turn.status === "completed")
+  const reviewable=completed.filter(turn=>frozen.get(turn.id)?.completePrefix)
   return {
     total: frozen.size,
     missing: [...frozen.keys()].filter(id => !actual.has(id)),
     inconsistent: [...actual.keys()].filter(id => !frozen.get(id)?.valid),
     completed: completed.length,
-    passed: completed.filter((turn) => turn.review?.verdict === "passed").length,
-    failed: completed.filter((turn) => turn.review?.verdict === "failed").length,
+    passed: reviewable.filter((turn) => reviewVerdict(turn) === "passed").length,
+    failed: reviewable.filter((turn) => reviewVerdict(turn) === "failed").length,
     pendingReview: completed.filter(
-      (turn) => !turn.review || turn.review.verdict === "needs_review",
+      (turn) => !frozen.get(turn.id)?.completePrefix || !turn.review || reviewVerdict(turn) === "needs_review",
     ).length,
     executionFailed: valid.filter((turn) => turn.status === "failed").length,
   }
@@ -97,7 +105,7 @@ export function groupSummary(run: EvaluationRun) {
   const multi = run.dataset.groups.filter(group => group.turns.length > 1)
   const passed = run.dataset.groups.filter(group => group.turns.length && group.turns.every(question => {
     const turn = actual.get(question.id)
-    return frozen.get(question.id)?.valid && turn?.status === "completed" && turn.review?.verdict === "passed"
+    return frozen.get(question.id)?.valid && turn?.status === "completed" && reviewVerdict(turn) === "passed"
   }))
   return { total: run.dataset.groups.length, passed: passed.length, multi: multi.length,
     multiPassed: passed.filter(group => group.turns.length > 1).length }
@@ -216,6 +224,7 @@ export function compareEvaluationRuns(before: EvaluationRun, after: EvaluationRu
       const a = previous.frozen.get(id)
       const b = next.frozen.get(id)
       const changes: string[] = []
+      if (before.dataset.id !== after.dataset.id) changes.push("题集来源不同")
       if (!a && b) changes.push("仅对比批次")
       if (!b && a) changes.push("仅基准批次")
       if (a && !previous.actual.has(id)) changes.push("基准缺执行记录")
@@ -236,16 +245,28 @@ export function compareEvaluationRuns(before: EvaluationRun, after: EvaluationRu
         id, before: left, after: right, comparable: changes.length === 0, changes,
         frozenQuestion: b?.question ?? a?.question,
       }
-      if (row.comparable && left?.status === "completed" && left.review?.verdict === "passed" && right) {
+      if (row.comparable && left?.status === "completed" && reviewVerdict(left) === "passed" && right) {
         if (right.status === "failed") row.regression = "execution"
         else if (right.status !== "completed") row.regression = "unfinished"
-        else if (right.review?.verdict === "failed") row.regression = "business"
-        else if (right.review?.verdict !== "passed") row.regression = "unreviewed"
+        else if (reviewVerdict(right) === "failed") row.regression = "business"
+        else if (reviewVerdict(right) !== "passed") row.regression = "unreviewed"
       }
       return row
     },
   )
-  return { contextDifferences, rows }
+  const reviewed = rows.filter(row=>row.comparable && [row.before,row.after].every(turn=>{
+    const verdict=reviewVerdict(turn)
+    return verdict==="passed" || verdict==="failed"
+  }))
+  // 只在两侧均已复核且适用维度一致时比较分数。历史无分项结论仍单独显示。
+  const scores = reviewed.flatMap(({before,after})=>{
+    const a=confirmedScore(before), b=confirmedScore(after)
+    const left=before?.review?.scorecard?.scores, right=after?.review?.scorecard?.scores
+    if(a===null || b===null || !left || !right || !Object.entries(left).every(([k,v])=>
+      (v==="na")===(Reflect.get(right,k)==="na"))) return []
+    return [{a,b}]
+  })
+  return { contextDifferences, rows, reviewed, scores }
 }
 
 export function downloadDataset(input: DatasetInput) {

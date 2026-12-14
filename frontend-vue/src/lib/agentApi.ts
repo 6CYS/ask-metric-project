@@ -318,6 +318,13 @@ export function listQueryLogSessions(filters: import("@/types/queryLogs").LogFil
   return request<import("@/types/queryLogs").LogSessionList>(`/query-logs?${params}`, { cache: "no-store", signal })
 }
 
+export function logRegression(id:string,round:string,signal:AbortSignal) {
+  return request<{questions:string[];fingerprint:string}>(`/query-logs/${encodeURIComponent(id)}/regression/${encodeURIComponent(round)}`, {cache:"no-store",signal})
+}
+export function addLogRegression(id:string,round:string,input:{fingerprint:string;start:number;expected:string;dataset_id?:string;version?:number;name?:string}) {
+  return request<{id:string;version:number}>(`/query-logs/${encodeURIComponent(id)}/regression/${encodeURIComponent(round)}`, {method:"POST",body:JSON.stringify(input)})
+}
+
 export function getQueryLogSession(id: string, signal?: AbortSignal) {
   return request<import("@/types/queryLogs").LogSession>(`/query-logs/${encodeURIComponent(id)}`, { cache: "no-store", signal })
 }

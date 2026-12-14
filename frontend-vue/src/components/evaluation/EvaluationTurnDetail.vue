@@ -7,6 +7,8 @@ import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
 import BaseRadioGroup from "@/components/ui/BaseRadioGroup.vue"
 import EvaluationStatusBadge from "./EvaluationStatusBadge.vue"
 import EvaluationTurnEvidence from "./EvaluationTurnEvidence.vue"
+import EvaluationScorecard from "./EvaluationScorecard.vue"
+import { blankCard, sameCard, canPassReview } from "@/lib/evaluationScoring"
 import { evaluationDate, reviewLabel, turnDuration } from "@/lib/evaluation"
 import type { EvaluationReview, EvaluationTurnDetail } from "@/types/evaluation"
 const props = defineProps<{
@@ -18,7 +20,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   retry: []
-  review: [input: Pick<EvaluationReview, "verdict" | "note">]
+  review: [input: Pick<EvaluationReview, "verdict" | "note" | "scorecard">]
 }>()
 const verdict = ref<EvaluationReview["verdict"]>("needs_review")
 const verdictOptions: ReadonlyArray<{ value: EvaluationReview["verdict"]; label: string }> = [
@@ -27,6 +29,9 @@ const verdictOptions: ReadonlyArray<{ value: EvaluationReview["verdict"]; label:
   { value: "needs_review", label: "待复核" },
 ]
 const note = ref("")
+const card=ref(blankCard())
+const canPass=computed(()=>canPassReview(card.value))
+watch(()=>card.value.vetoes.length,n=>{if(n) verdict.value="failed"})
 const reviewOutline = ["取数与口径", "回答完整性", "缺数或澄清", "越界推断", "核对依据", "待核实项"].map(label => label + "　").join("\n")
 const usage = computed(() => {
   const result = props.detail?.turn.result
@@ -36,20 +41,27 @@ const dirty = computed(() => {
   const review = props.detail?.turn.review
   return (
     verdict.value !== (review?.verdict ?? "needs_review") ||
-    note.value.trim() !== (review?.note ?? "")
+    note.value.trim() !== (review?.note ?? "") ||
+    !sameCard(card.value,review?.scorecard??blankCard())
   )
 })
 const saved = computed(() => Boolean(props.detail?.turn.review) && !dirty.value)
 function resetDraft() {
   verdict.value = props.detail?.turn.review?.verdict ?? "needs_review"
   note.value = props.detail?.turn.review?.note ?? ""
+  const source=props.detail?.turn.review?.scorecard
+  card.value=source?{scores:{...source.scores},quality:{...source.quality},vetoes:[...source.vetoes]}:blankCard()
 }
 // 同一轮次的回执只更新已保存基线，不能用旧回执覆盖正在输入的内容。
 watch(() => props.detail?.turn.id, resetDraft, { immediate: true })
 defineExpose({ isDirty: () => dirty.value, resetDraft })
 function save() {
   if (props.busy || props.detail?.turn.status !== "completed" || saved.value) return
-  emit("review", { verdict: verdict.value, note: note.value.trim() })
+  if(verdict.value==="passed" && !canPass.value) return
+  const scorecard=card.value
+  emit("review", { verdict: scorecard.vetoes.length?"failed":verdict.value, note: note.value.trim(),
+    ...(!sameCard(scorecard,blankCard()) || props.detail.turn.review?.scorecard ?
+      {scorecard:{scores:{...scorecard.scores},quality:{...scorecard.quality},vetoes:[...scorecard.vetoes]}}:{}) })
 }
 </script>
 <template>
@@ -162,9 +174,10 @@ function save() {
         <p v-if="detail.turn.status !== 'completed'" class="evaluation-note">
           本轮尚未形成执行完成的结果，不能登记业务通过。
         </p>
+        <EvaluationScorecard v-if="detail.turn.status==='completed'" v-model="card" :disabled="busy" />
         <BaseRadioGroup
           v-model="verdict"
-          :options="verdictOptions"
+          :options="verdictOptions.map(v=>({...v,disabled:card.vetoes.length>0 && v.value!=='failed'}))"
           :disabled="busy || detail.turn.status !== 'completed'"
           name="evaluation-verdict"
           aria-label="人工复核结论"
@@ -182,9 +195,10 @@ function save() {
           />
         </label>
         <div class="flex items-center gap-3">
+          <p v-if="verdict==='passed' && !canPass && !saved" class="evaluation-note">请完成评分和检查项。存在未满足的要求时不能判通过，确实不适用时请明确选择。</p>
           <BaseButton
             type="submit"
-            :disabled="busy || detail.turn.status !== 'completed' || saved"
+            :disabled="busy || detail.turn.status !== 'completed' || saved || (verdict==='passed' && !canPass)"
             >{{ busy ? "保存中…" : "保存复核" }}</BaseButton
           ><span v-if="saved" role="status" class="text-xs text-muted-foreground"
             >已记录当前复核</span

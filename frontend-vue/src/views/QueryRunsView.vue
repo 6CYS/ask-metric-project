@@ -14,6 +14,7 @@ import {
   UserRound,
 } from "@lucide/vue"
 import AppShell from "@/components/AppShell.vue"
+import LogRegressionDialog from "@/components/query-logs/LogRegressionDialog.vue"
 import QueryLogInspector from "@/components/query-logs/QueryLogInspector.vue"
 import InquiryDiagnosticsView from "@/components/query-logs/InquiryDiagnosticsView.vue"
 import { useAuth } from "@/composables/useAuth"
@@ -64,6 +65,8 @@ const loading = ref(false),
   refreshing = ref(false)
 const listError = ref(""),
   detailError = ref("")
+const regressionRound=ref("")
+watch([selectedId,showingDiagnostics,()=>auth.user.value?.id],()=>{regressionRound.value=""})
 const inspectorId = computed(() => queryText("round") || null)
 const inspectorTab = computed({
   get: () => (queryText("tab") === "request" ? "request" : "process"),
@@ -513,6 +516,9 @@ async function locateFailure() {
                       ><span class="am-num">{{ logDuration(round.duration_ms) }}</span
                       ><span v-if="round.retry_count">重试 {{ round.retry_count }} 次</span
                       ><BaseButton
+                        v-if="!session.legacy && !round.access_restricted && ['success','failed','waiting_user'].includes(round.status)"
+                        variant="ghost" class="am-btn am-quiet" @click="regressionRound=round.id">加入回归集</BaseButton>
+                      <BaseButton
                         :id="`inspect-${round.id}`"
                         variant="ghost"
                         class="am-btn am-quiet"
@@ -562,6 +568,8 @@ async function locateFailure() {
                 </p>
               </div>
             </div>
+            <LogRegressionDialog v-if="regressionRound" :key="regressionRound" :session-id="session.session_id"
+              :round-id="regressionRound" @close="regressionRound=''" />
             <BaseDrawer ref="drawer" :open="Boolean(inspector)" :title="`第 ${inspector?.number ?? ''} 轮 · 执行详情`"
               :description="session.title" content-class="query-log-page am-reading-drawer"
               @update:open="!$event && closeInspector()" @close-auto-focus="restoreInspectorFocus">

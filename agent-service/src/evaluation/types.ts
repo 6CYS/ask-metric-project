@@ -24,7 +24,19 @@ export interface EvaluationDataset extends DatasetInput {
 export type RunStatus =
   "running" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted" | "deleting";
 export type TurnStatus = "pending" | "running" | "completed" | "failed" | "cancelled" | "skipped";
+export interface EvaluationScorecard {
+  scores: Record<"data" | "definition" | "coverage" | "analysis" | "clarity" | "chart" | "performance", number | "na" | null>
+  quality: Record<"compared" | "explained" | "mechanical" | "unsupported" | "repeated" | "residual" |
+    "chartProvided" | "chartPlacement" | "chartScope" | "noRequery" | "receipt" | "revision" | "page", "yes" | "no" | "na" | null>
+  vetoes: string[]
+}
+export interface EvaluationPricing {
+  input: number
+  output: number
+  source: string
+}
 export interface EvaluationReview {
+  scorecard?: EvaluationScorecard
   verdict: "passed" | "failed" | "needs_review";
   note: string;
   updated_at: string;
@@ -65,6 +77,8 @@ export interface EvaluationTurn {
   review: EvaluationReview | null;
 }
 export interface EvaluationRun {
+  source_run_id?: string
+  pricing?: EvaluationPricing
   id: string;
   name: string;
   status: RunStatus;
@@ -81,6 +95,9 @@ export interface EvaluationRun {
   turns: EvaluationTurn[];
 }
 export interface RunInput {
+  source_run_id?: string
+  turn_ids?: string[]
+  pricing?: EvaluationPricing
   dataset_id: string;
   dataset_version: number;
   name: string;

@@ -1,4 +1,6 @@
 import { Hono } from "hono";
+import { canReadAllLogs } from "../auditOwnership.js";
+import type { QueryLogReader } from "../queryLogs.js";
 import { BackendApiError, type BackendUser } from "../backendClient.js";
 import { EvaluationService } from "./service.js";
 import { EvaluationError, evaluationRecord, evaluationVersion } from "./store.js";
@@ -22,6 +24,7 @@ async function readBody(request: Request): Promise<unknown> {
 /** 挂在现有认证中间件后；每次均使用当次解析的账号与令牌。 */
 export function createEvaluationRoutes(
   service: EvaluationService,
+  readLog?: QueryLogReader,
 ): Hono<{ Variables: EvaluationVariables }> {
   const router = new Hono<{ Variables: EvaluationVariables }>();
   router.onError((error, context) => {
@@ -84,6 +87,16 @@ export function createEvaluationRoutes(
     await service.deleteRun(context.get("user").id, context.get("token"), context.req.param("id"));
     return context.body(null, 204);
   });
+  // 单独的选题入口避免老服务忽略筛选参数后执行整个题集。
+  router.post("/runs/selection", async (context) => {
+    const body = evaluationRecord(await readBody(context.req.raw));
+    if (!Array.isArray(body.turn_ids) || !body.turn_ids.length)
+      throw new EvaluationError(400, "EVALUATION_SELECTION_EMPTY", "请至少选择一组问题");
+    return context.json(
+      await service.startRun(context.get("user"), context.get("token"), body),
+      201,
+    );
+  });
   router.post("/runs", async (context) =>
     context.json(
       await service.startRun(
@@ -106,25 +119,65 @@ export function createEvaluationRoutes(
       ),
     ),
   );
-  router.get("/runs/:id/turns/:turnId", async (context) =>
-    context.json(
-      await service.turnDetail(
-        context.get("user").id,
-        context.get("token"),
-        context.req.param("id"),
-        context.req.param("turnId"),
+  router.get("/runs/:id/turns/:turnId", async (context) => {
+    const actor = context.get("user");
+    const token = context.get("token");
+    const detail = await service.turnDetail(
+      actor.id,
+      token,
+      context.req.param("id"),
+      context.req.param("turnId"),
+    );
+    const { turn, messages } = detail;
+    // 测评专属会话不进入日志列表。只为已授权的报告复核复用同一日志投影，不把草稿落入批次快照。
+    if (
+      readLog &&
+      canReadAllLogs(actor) &&
+      turn.status === "completed" &&
+      turn.session_id &&
+      turn.request_id &&
+      turn.result?.operation_id &&
+      turn.result.user_entry_id &&
+      messages.some(
+        (m) =>
+          m.role === "tool" &&
+          !m.is_error &&
+          m.details &&
+          typeof m.details === "object" &&
+          "kind" in m.details &&
+          m.details.kind === "business_report",
+      )
+    ) {
+      const log = await readLog(actor, turn.session_id, token);
+      const round =
+        log?.owner?.user_id === actor.id && log.session_id === turn.session_id
+          ? log.rounds.find(
+              (r) =>
+                r.id === turn.result?.user_entry_id &&
+                r.operation_id === turn.result?.operation_id &&
+                r.request_id === turn.request_id &&
+                !r.access_restricted &&
+                r.status === "success",
+            )
+          : undefined;
+      if (round?.trace?.revision_notes?.length)
+        return context.json({ ...detail, revision_notes: round.trace.revision_notes });
+    }
+    return context.json(detail);
+  });
+  for (const path of [
+    "/runs/:id/turns/:turnId/review",
+    "/runs/:id/turns/:turnId/scorecard",
+  ] as const)
+    router.put(path, async (context) =>
+      context.json(
+        await service.reviewTurn(
+          context.get("user"),
+          context.req.param("id"),
+          context.req.param("turnId"),
+          await readBody(context.req.raw),
+        ),
       ),
-    ),
-  );
-  router.put("/runs/:id/turns/:turnId/review", async (context) =>
-    context.json(
-      await service.reviewTurn(
-        context.get("user"),
-        context.req.param("id"),
-        context.req.param("turnId"),
-        await readBody(context.req.raw),
-      ),
-    ),
-  );
+    );
   return router;
 }

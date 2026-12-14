@@ -4,7 +4,7 @@
  */
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import type { ProjectedMessage } from "./sessionProjection.js";
+import { type ProjectedMessage, withoutRevisionNotes } from "./sessionProjection.js";
 
 /** 旧持久化格式（SessionStore）的最小只读视图 */
 export interface LegacySession {
@@ -18,7 +18,7 @@ export interface LegacySession {
 }
 
 export function listLegacySessions(dir: string, userId: string): LegacySession[] {
-  let entries: string[] = [];
+  let entries: string[];
   try {
     entries = readdirSync(dir);
   } catch {
@@ -84,7 +84,7 @@ export function projectLegacyMessages(session: LegacySession): ProjectedMessage[
         role: "tool",
         tool: message.toolName ?? "",
         tool_call_id: "",
-        details: message.details ?? null,
+        details: withoutRevisionNotes(message.details) ?? null,
         is_error: Boolean(message.isError),
         timestamp,
         entry_id: entryId,

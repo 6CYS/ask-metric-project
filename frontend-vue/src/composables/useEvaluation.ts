@@ -1,5 +1,6 @@
 import { computed, onScopeDispose, ref, shallowRef } from "vue"
 import { evaluationApi, type EvaluationApi } from "../lib/evaluationApi"
+import { sameCard } from "../lib/evaluationScoring"
 import { isActiveRun } from "../lib/evaluation"
 import type {
   DatasetInput,
@@ -245,7 +246,7 @@ export function useEvaluation(api: EvaluationApi = evaluationApi) {
   async function saveReview(
     runId: string,
     turnId: string,
-    review: Pick<EvaluationReview, "verdict" | "note">,
+    review: Pick<EvaluationReview, "verdict" | "note" | "scorecard">,
   ) {
     const turn =
       selectedRunId.value === runId && detail.value?.turn.id === turnId
@@ -261,7 +262,7 @@ export function useEvaluation(api: EvaluationApi = evaluationApi) {
         (turn &&
           (turn.session_id !== result.session_id || turn.request_id !== result.request_id)) ||
         result.review?.verdict !== review.verdict ||
-        result.review.note !== review.note.trim()
+        result.review.note !== review.note.trim() || !sameCard(review.scorecard,result.review.scorecard)
       )
         throw new Error("复核回执与提交的轮次或内容不符，请刷新核对。")
       return result

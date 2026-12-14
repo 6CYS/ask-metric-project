@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, useId } from "vue"
+import ReportRevisions from "@/components/query-logs/ReportRevisions.vue"
 import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
 import ChatMarkdown from "@/components/chat/ChatMarkdown.vue"
 import ChatResultContent from "@/components/chat/ChatResultContent.vue"
@@ -56,6 +57,7 @@ const evidence = computed(() =>
         }}
       </p>
     </section>
+    <ReportRevisions :notes="detail.revision_notes" />
     <BaseDisclosure
       v-if="evidence.length"
       :default-open="!collapseEvidence"

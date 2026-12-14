@@ -111,12 +111,12 @@ export function createApp(
     finally { release(); await host.releaseIdle(id); }
   });
 
-  if (evaluations) app.route("/evaluations", createEvaluationRoutes(evaluations));
-  else app.all("/evaluations/*", c => c.json({code: "EVALUATION_UNAVAILABLE", detail: "测评存储暂不可用，请联系管理员检查"}, 503));
-
   const redactLog = (messages: ProjectedMessage[], token: string, reader?: NativeSemanticTaskStore) => redactInaccessibleHistory(messages, createHistoryAuthorizer(
     new BackendClient(config.backendBaseUrl, token, config.backendTimeoutMs), reader));
   const readLog = createQueryLogReader(config, host, store, redactLog, legacyMessagesWithVerifiableAnswers);
+  if (evaluations) app.route("/evaluations", createEvaluationRoutes(evaluations, readLog));
+  else app.all("/evaluations/*", c => c.json({code: "EVALUATION_UNAVAILABLE", detail: "测评存储暂不可用，请联系管理员检查"}, 503));
+
   app.route("/query-logs/diagnostics", createDiagnosticRoutes(host, store, readLog));
   app.route("/query-logs", createQueryLogRoutes(config, host, store, redactLog, legacyMessagesWithVerifiableAnswers, evaluations));
 

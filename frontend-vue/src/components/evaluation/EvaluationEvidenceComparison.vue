@@ -4,6 +4,7 @@ import { X } from "@lucide/vue"
 import BaseAlert from "@/components/ui/BaseAlert.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
+import { scoreDetails } from "@/lib/evaluationScoring"
 import { evaluationDate, reviewLabel, turnDuration } from "@/lib/evaluation"
 import type { EvaluationComparisonRow } from "@/lib/evaluation"
 import type {
@@ -105,6 +106,7 @@ const sides = computed(() => [
               </div>
             </BaseDisclosure>
             <div v-if="side.turn.review" class="rounded-md bg-muted/30 p-3 text-xs leading-6">
+              <p v-for="line in scoreDetails(side.turn.review)" :key="line">{{line}}</p>
               <p class="text-muted-foreground">
                 {{ side.turn.review.reviewer }} · {{ evaluationDate(side.turn.review.updated_at) }}
               </p>

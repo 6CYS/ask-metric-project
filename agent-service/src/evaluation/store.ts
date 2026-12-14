@@ -214,6 +214,8 @@ export function frozenRun(run: EvaluationRun): string {
     name: run.name,
     dataset: run.dataset,
     dataset_hash: run.dataset_hash,
+    source_run_id: run.source_run_id,
+    pricing: run.pricing,
     version_label: run.version_label,
     data_label: run.data_label,
     model: run.model,
