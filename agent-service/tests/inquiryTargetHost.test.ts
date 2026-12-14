@@ -484,6 +484,7 @@ describe("普通问数目标的原生分支与恢复", () => {
     expect(compaction.retainedTail.some((entry) => entry.role === "user")).toBe(false);
     expect(userTexts).toHaveLength(1);
     expect(userTexts[0]).toContain("【本轮用户输入】\n" + message);
+    expect(userTexts[0]).not.toContain("【较早用户原问索引");
     expect(modelMessages[0]?.map((entry) => entry.role)).toEqual([
       "user",
       "assistant",
@@ -669,6 +670,93 @@ describe("普通问数目标的原生分支与恢复", () => {
       );
     const result = await admit();
     expect(result.request.inquiryTargetContext).toEqual({ version: 1, time_contract: 3 });
+  });
+
+  it.each([false, true])("三轮历史不附原问索引（压缩=%s）", async (compressed) => {
+    for (let index = 0; index < 3; index++) await appendTurn(target(`active-${index}`));
+    if (compressed) await splitCurrentTurn();
+    const result = await host.runPrompt(session, input(), deps);
+    expect(result.ok).toBe(true);
+    expect(prompts[0]?.current_target).toMatchObject({ ref: "active-2" });
+    expect(userTexts[0]).not.toContain("【较早用户原问索引");
+  });
+
+  it.each([false, true])(
+    "五轮回指只附当前分支原问供定位，保留最新目标和期间（压缩=%s）",
+    async (compressed) => {
+      const original = "甲行七月利润、乙行八月贷款各多少？";
+      const anchor = await appendTurn(
+        { ...target("first", ["O1", "O2"]), sourceQuestion: original },
+        { content: original },
+      );
+      await appendTurn(target("unrelated"), { content: "另一分支的原问" });
+      const navigation = await session.lane.accept(
+        { kind: "navigation", targetId: anchor, options: { summarize: false } },
+        BACKGROUND_CONTEXT,
+      );
+      if (!navigation.ok) throw new Error(navigation.error.message);
+      await session.lane.drive({ operationId: navigation.value.operationId }, BACKGROUND_CONTEXT);
+      await appendTurn(target("changed", ["O1", "O3"]), { content: "第二家改成丙行" });
+      await appendTurn(undefined, { content: "能直接比较吗？" });
+      const aligned = {
+        ...target("aligned", ["O1", "O3"]),
+        topic: "净利润",
+        sourceQuestion: "都按七月底净利润比较",
+      };
+      await appendTurn(aligned, { content: aligned.sourceQuestion });
+      if (compressed) await splitCurrentTurn();
+      const message = "只把机构恢复到最初，其他条件不变";
+      const catalog = {
+        items: ["O1", "O2", "O3"].map((code) => ({ code, name: "授权" + code, aliases: [] })),
+      };
+      const result = await host.runPrompt(
+        session,
+        { ...input(), message },
+        {
+          ...deps,
+          backend: Object.assign(Object.create(backend) as BackendClient, {
+            orgCatalog: () => Promise.resolve(catalog),
+          }),
+        },
+      );
+      expect(result.ok).toBe(true);
+      expect(prompts[0]?.current_target).toMatchObject(aligned);
+      expect(userTexts[0]).toContain('{"turn":1,"names":["授权O1","授权O2"]}');
+      const text =
+        modelMessages[0]
+          ?.flatMap((item) => {
+            if (item.role !== "user") return [];
+            if (typeof item.content === "string") return [item.content];
+            return item.content.flatMap((part) => (part.type === "text" ? [part.text] : []));
+          })
+          .join("\n") ?? "";
+      const first = text.indexOf(original);
+      expect(first).toBeGreaterThanOrEqual(0);
+      expect(first).toBeLessThan(text.indexOf("第二家改成丙行"));
+      expect(first).toBeLessThan(text.indexOf("【本轮用户输入】"));
+      expect(text).not.toContain('"ref":"first"');
+      expect(text).toContain('"prior_turns":4');
+      expect(text).not.toContain("另一分支的原问");
+      expect(userTexts[0]?.includes("第二家改成丙行")).toBe(compressed);
+      expect(modelMessages[0]?.filter((item) => item.role === "user")).toHaveLength(
+        compressed ? 1 : 4,
+      );
+    },
+  );
+
+  it("旧目标少一项机构权限时不提供部分名单，也不采用历史显示名", async () => {
+    const first = target("original", ["O1", "O2"]);
+    await appendTurn(first, { content: first.sourceQuestion });
+    for (let i = 0; i < 3; i++) await appendTurn(target("later-" + i, ["O1"]));
+    const result = await host.runPrompt(session, input(), {
+      ...deps,
+      backend: Object.assign(Object.create(backend) as BackendClient, {
+        orgCatalog: () => Promise.resolve({ items: [{ code: "O1", name: "授权O1", aliases: [] }] }),
+      }),
+    });
+    expect(result.ok).toBe(true);
+    expect(userTexts[0]).not.toContain('{"turn":1,"names"');
+    expect(userTexts[0]).not.toContain("机构O2");
   });
 
   it("独立来源与读取工具不能覆盖已声明目标，较早声明不受三轮窗口截断", async () => {

@@ -5,12 +5,6 @@ export type ToolCallSummary = {
   /** 部分历史回执未同步传输失败标记，按已知回执状态恢复展示。 */
   failed?: boolean
   permissionDenied?: boolean
-  /** 用于同一条消息内关联后续取数进展；读取历史结果不计入新取数。 */
-  queryOutcome?: "returned_data" | "unspecified_error"
-  recovery?: "schema" | "conditions" | "answer"
-  targetRef?: string
-  answerComplete?: boolean
-  answerDelivered?: boolean
   /** 目录状态用于合并进度，不从展示文案或累计候选快照反推结果。 */
   catalogSearch?: CatalogSearchSummary
 }
@@ -208,8 +202,8 @@ export function groupCatalogSteps(steps: readonly ToolCallStep[]): ToolCallStep[
       const matched = summaries.some(summary => summary?.outcome === "matched")
       const empty = summaries.every(summary => summary?.outcome === "empty")
       // 多次检索可能返回同一候选，合并时只保留是否命中，不累加候选数。
-      const notes = [matched ? "找到可能相关的指标" : empty ? "暂未找到符合问题的指标" : "已完成指标查找"]
-      grouped.push({ ...first, count: searches.length, summary: { note: notes.join("；") },
+      const note = matched ? "找到可能相关的指标" : empty ? "暂未找到符合问题的指标" : "已完成指标查找"
+      grouped.push({ ...first, count: searches.length, summary: { note },
         elapsedMs: searches.every(call => call.elapsedMs !== undefined)
           ? searches.reduce((total, call) => total + (call.elapsedMs ?? 0), 0) : undefined })
     }
@@ -227,11 +221,11 @@ export function groupCatalogSteps(steps: readonly ToolCallStep[]): ToolCallStep[
 }
 
 /** 普通界面只投影有效进展和权限拒绝；原始步骤仍保留供诊断使用。 */
-export function groupBusinessSteps(steps: readonly ToolCallStep[], pending = false): ToolCallStep[] {
-  void pending
-  return groupCatalogSteps(steps.filter(step => step.summary?.permissionDenied ||
+export function groupBusinessSteps(steps: readonly ToolCallStep[]): ToolCallStep[] {
+  // 先按真实调用顺序分组，不能跨越被隐藏的重试和失败合并目录耗时。
+  return groupCatalogSteps(steps).filter(step => step.summary?.permissionDenied ||
     step.tool === "model_timeout" && step.status === "info" ||
-    step.status === "done" && !step.summary?.failed && !step.summary?.recovery))
+    step.status === "done" && !step.summary?.failed)
 }
 
 const permissionCodes = new Set(["INQUIRY_FORBIDDEN", "ANALYSIS_FORBIDDEN", "ORG_SCOPE_FORBIDDEN",
@@ -339,11 +333,10 @@ function analysisResultNote(details: Details, count: number | undefined) {
     return details.partial_analysis === true ? "已生成部分结果说明" : "回答与数据明细已生成"
   }
   if (details.status !== "succeeded") return "查询未完成"
-  const reused = details.result_reused === true
-  let note = reused ? "已读取已有查询结果" : queryExecuted(details) ? "查询完成" : "已整理查询回执"
-  if (count === 0) note = queryExecuted(details) ? "查询完成" : "已整理查询回执"
-  else if (count !== undefined) note = reused ? `已读取 ${count} 条已有数据` : `已取得 ${count} 条数据`
-  return note
+  const reused = details.result_reused === true || details.reused === true
+  if (count !== undefined && count > 0) return reused ? `已读取 ${count} 条已有数据` : `已取得 ${count} 条数据`
+  if (reused) return "已读取已有查询结果"
+  return queryExecuted(details) ? "查询完成" : "已整理查询回执"
 }
 
 /** 旧 complete 记录数据缺口；只有真实执行回执才能证明本批已经执行。 */
@@ -393,19 +386,12 @@ export function toolCallSummary(details: unknown, isError = false): ToolCallSumm
   const kind = typeof value.kind === "string" ? value.kind : ""
   let conditions: ToolCallSummary["conditions"] = conditionsOf(value)
   let note: string | undefined
-  let queryOutcome: ToolCallSummary["queryOutcome"]
   let catalogSearch: CatalogSearchSummary | undefined
-  let recovery: ToolCallSummary["recovery"]
-  const snapshot = (value as Details & {inquiry_target_snapshot?: {ref?: unknown}}).inquiry_target_snapshot
-  const targetRef = typeof snapshot?.ref === "string" ? snapshot.ref : undefined
   if (metricResultKinds.has(kind)) note = resultNote(value)
   else if (["business_overview", "business_report", "analysis_evidence"].includes(kind)) {
     conditions = queryConditions(value)
     const count = analysisRowCount(value)
     note = analysisResultNote(value, count)
-    if (kind === "analysis_evidence" && value.status === "succeeded" && !isError
-      && value.result_reused !== true && value.reused !== true && count !== undefined && count > 0)
-      queryOutcome = "returned_data"
     if (kind === "business_report" && value.status === "succeeded" && value.partial_analysis === true) {
       // 报告 gaps 已经由服务端转换为可见业务说明，与正式正文使用相同来源。
       const gaps = stringsOf(value.gaps)
@@ -413,19 +399,10 @@ export function toolCallSummary(details: unknown, isError = false): ToolCallSumm
     }
   }
   else if (kind === "semantic_results") note = batchResultNote(value)
-  else if (kind === "tool_schema_error") {
-    note = "查询条件正在调整"
-    recovery = "schema"
-  }
+  else if (kind === "tool_schema_error") note = "查询条件正在调整"
   else if (kind === "inquiry_query_error") {
-    note = typeof value.code === "string" ? queryFailureNotes.get(value.code) : undefined
-    if (["INQUIRY_TARGET_INVALID", "INQUIRY_TARGET_STALE", "INQUIRY_TARGET_REQUIRED", "ANALYSIS_BINDING_INVALID"].includes(String(value.code))) {
-      recovery = "conditions"
-    }
-    if (!note) {
-      note = "这一步没有返回结果"
-      queryOutcome = "unspecified_error"
-    }
+    note = (typeof value.code === "string" ? queryFailureNotes.get(value.code) : undefined)
+      ?? "这一步没有返回结果"
   }
   else if (kind === "inquiry_query_reuse") note = value.status === "succeeded" ? "已读取已有查询结果" : "结果读取未完成"
   else if (kind === "analysis_catalog") {
@@ -442,7 +419,7 @@ export function toolCallSummary(details: unknown, isError = false): ToolCallSumm
   else if (kind === "inquiry_chart") note = value.status === "succeeded" ? "已准备图表展示" : "图表准备未完成"
   else if (kind === "analysis_answer") {
     note = "正在整理回答所需的数据和依据"
-    if (value.status === "ARGUMENT_ERROR") recovery = "answer"
+    if (value.status === "ARGUMENT_ERROR") note = "回答尚未生成"
   }
   else if (kind === "conversation_reply") note = value.status === "answered" ? "已生成说明或澄清问题" : "说明或澄清未完成"
   else if (kind === "business_context") note = businessContextNote(value)
@@ -458,15 +435,16 @@ export function toolCallSummary(details: unknown, isError = false): ToolCallSumm
   else if (kind === "answer_present" && value.status === "delivered") note = "回答已生成"
   else if (kind === "runtime_delivery" && value.status === "delivered") note = "已整理正式回执"
   if (isError && !note) note = "执行失败"
+  const execution = asDetails(value.query_execution)
   const emptyFailedQueries = ["analysis_evidence", "business_report", "business_overview"].includes(kind)
-    && analysisRowCount(value) === 0 && Array.isArray(value.tasks)
-    && value.tasks.some(task => ["failed", "unsupported"].includes(String(asDetails(task).status)))
+    && (["failed", "not_executed"].includes(String(execution.status)) ||
+      analysisRowCount(value) === 0 && Array.isArray(value.tasks)
+      && value.tasks.some(task => ["failed", "unsupported"].includes(String(asDetails(task).status))))
+  if (emptyFailedQueries) note = "查询未完成"
   const failed = isError || ["tool_schema_error", "inquiry_query_error"].includes(kind) || emptyFailedQueries
     || (typeof value.status === "string" && ["error", "failed", "ARGUMENT_ERROR", "unsupported", "TEMPORARY_ERROR"].includes(value.status))
   return conditions || note ? { ...(conditions ? { conditions } : {}), ...(note ? { note } : {}),
     ...(catalogSearch ? { catalogSearch } : {}),
-    ...(queryOutcome ? { queryOutcome } : {}),
-    ...(failed ? { failed: true } : {}), ...(recovery ? {recovery} : {}), ...(targetRef ? {targetRef} : {}),
-    ...(kind === "business_report" && value.status === "succeeded" && !isError ? {answerDelivered: true,
-      ...(value.partial_analysis !== true ? {answerComplete: true} : {})} : {}) } : undefined
+    ...(failed ? { failed: true } : {}),
+  } : undefined
 }

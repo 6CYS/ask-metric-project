@@ -28,7 +28,7 @@ from ask_metric.application.text_correction import (
 from ask_metric.application.text_correction import (
     phonetic as _phonetic,
 )
-from ask_metric.domain.metric_matching import _normalize_with_index, normalize_semantic_text
+from ask_metric.domain.metric_matching import normalize_metric_name, normalize_metric_question
 from ask_metric.domain.semantics import MetricCatalogItem
 
 # 并列连接词；标点已在归一化时剔除，顿号、逗号分隔等价于空连接。
@@ -38,7 +38,7 @@ _LEADING_JOINER = re.compile(r"(?:和|及|与|以及|还有|跟)$")
 _QUESTION_PREDICATE = re.compile(r"(?:分别|各)?(?:有|是|为)多少")
 _CANDIDATE_LIMIT = 5
 # 完整基础名称精确且唯一命中、仅省略口径时的默认口径；目录无唯一当日数成员时不默认、不拼造。
-_DEFAULT_VALUE_BASIS = normalize_semantic_text("当日数")
+_DEFAULT_VALUE_BASIS = normalize_metric_name("当日数")
 # 别名命中两侧、共用后半段向前回看的最大字数。
 _CONTEXT_WINDOW = 8
 _CORRECTION_MIN_LENGTH = 5
@@ -60,7 +60,7 @@ _Key = tuple[str, str]  # ("base", 源指标编码) 或 ("metric", 无结构指�
 
 
 def _item_terms(item: MetricCatalogItem) -> list[str]:
-    terms = (normalize_semantic_text(term) for term in [item.name, *item.aliases])
+    terms = (normalize_metric_name(term) for term in [item.name, *item.aliases])
     return [term for term in dict.fromkeys(terms) if term]
 
 
@@ -105,11 +105,11 @@ class MetricCandidateIndex:
         self.full_terms: dict[str, set[str]] = defaultdict(set)
         structured: list[StructuredMetric] = []
         for item in items:
-            name = normalize_semantic_text(item.name)
+            name = normalize_metric_name(item.name)
             for text in _item_terms(item):
                 self.full_terms[text].add(item.code)
-            base = normalize_semantic_text(item.base_name or "")
-            basis = normalize_semantic_text(item.value_basis or "")
+            base = normalize_metric_name(item.base_name or "")
+            basis = normalize_metric_name(item.value_basis or "")
             if not (item.source_metric_code and base and basis and base + basis == name):
                 continue
             source = item.source_metric_code
@@ -149,7 +149,7 @@ class MetricCandidateIndex:
         for item in items:
             source = self.source_by_code.get(item.code)
             key = ("base", source) if source else ("metric", item.code)
-            descriptions[key] += normalize_semantic_text(item.description + item.explanation)
+            descriptions[key] += normalize_metric_name(item.description + item.explanation)
             if source:
                 continue
             for text in _item_terms(item):
@@ -261,14 +261,14 @@ class MetricCandidateIndex:
                     sources: frozenset[str], *, homophone: bool,
                     unfinished_names: set[tuple[int, int]]) -> list[_Span]:
         alias = not homophone and not any(
-            normalize_semantic_text(self.base_names[source]) == text[start:end]
+            normalize_metric_name(self.base_names[source]) == text[start:end]
             for source in sources
         )
         # 唯一余额来源的精确基础别名可带已有的“余额”尾词；目录原名和别名优先。
         # 只扩展本次精确片段，不注册新词条，避免扩大同音识别和模糊纠错范围。
         if (alias and len(sources) == 1 and text.startswith("余额", end)
                 and not text[start:end].endswith("余额")
-                and normalize_semantic_text(self.base_names[next(iter(sources))]).endswith("余额")
+                and normalize_metric_name(self.base_names[next(iter(sources))]).endswith("余额")
                 and text[start:end] not in self.full_terms
                 and text[start:end + 2] not in self.full_terms
                 and text[start:end + 2] not in self.base_terms):
@@ -330,12 +330,12 @@ class MetricCandidateIndex:
             for start, end, codes in self.full_trie.parse(text):
                 if (start, end) in unfinished_names:
                     continue
-                alias = not any(normalize_semantic_text(self.items[code].name) == text[start:end]
+                alias = not any(normalize_metric_name(self.items[code].name) == text[start:end]
                                 for code in codes)
                 base_end = start
                 if len(codes) == 1 and not alias and codes[0] in self.source_by_code:
                     base_name = self.base_names[self.source_by_code[codes[0]]]
-                    base_end = start + len(normalize_semantic_text(base_name))
+                    base_end = start + len(normalize_metric_name(base_name))
                 spans.append(_Span(start, end, 0, frozenset(codes), base_end=base_end,
                                    alias=alias))
         selected: list[_Span] = []
@@ -400,7 +400,7 @@ class MetricCandidateIndex:
         )
 
     def mentions(self, question: str) -> list[dict]:
-        text, positions = _normalize_with_index(question)
+        text, positions = normalize_metric_question(question)
         return _Parse(self, question, text, positions).run()
 
     # ---- 模糊召回（只决定是否提示候选） ----
@@ -647,7 +647,7 @@ class _Parse:
             return
         members = self._chain(None, span.end, boundary, frozenset({source}), group, **match)
         if span.base_end > span.start:
-            canons = {normalize_semantic_text(self.index.items[codes[0]].value_basis or "")}
+            canons = {normalize_metric_name(self.index.items[codes[0]].value_basis or "")}
             canons.update(canon for _, _, member, partial in members if not partial
                           for canon in member)
             self._shared_tail(span.start, span.base_end, canons)
@@ -866,9 +866,9 @@ class _Parse:
             code = next(iter(codes))
             item = self.index.items[code]
             # 正式名称撞码或源结构不一致时，不能借模糊纠错绕过精确识别的歧义门禁。
-            if (self.index.full_terms[normalize_semantic_text(item.name)] != {code}
-                    or normalize_semantic_text(item.base_name or "")
-                    != normalize_semantic_text(correction["formal_base_name"])):
+            if (self.index.full_terms[normalize_metric_name(item.name)] != {code}
+                    or normalize_metric_name(item.base_name or "")
+                    != normalize_metric_name(correction["formal_base_name"])):
                 return False
             selected.append(item)
         group = self._group(source)
@@ -946,11 +946,11 @@ def conflicting_metric_references(
         # 用户明确提供编码时保持编码查询语义；自然语言的不完整指代仍由 pi 判断。
         if re.search(rf"(?<![\w]){re.escape(item.code)}(?![\w])", question, re.ASCII):
             continue
-        terms = [normalize_semantic_text(term) for term in [item.name, *item.aliases]]
+        terms = [normalize_metric_name(term) for term in [item.name, *item.aliases]]
         for mention in mentions:
             matched = index.items[mention["resolution"]["value"]["codes"][0]]
-            full = normalize_semantic_text(mention["text"])
-            if full == normalize_semantic_text(matched.name) and any(
+            full = normalize_metric_name(mention["text"])
+            if full == normalize_metric_name(matched.name) and any(
                 term and len(term) < len(full) and term in full for term in terms
             ):
                 conflicts.append((item, matched))

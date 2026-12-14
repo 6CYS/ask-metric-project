@@ -201,6 +201,19 @@ const failureEvidence = computed(() => {
     facts.push("Agent 进度计时器触发")
   return facts.join("，")
 })
+const methodUsage = computed(() => {
+  const events = detail.value?.events ?? []
+  const contexts = events.filter(event => event.event_type === "skill.context")
+  if (!contexts.length) return null
+  const names = (values: unknown[]) => [...new Set(values.flatMap(value =>
+    typeof value === "string" && value ? value.split(",") : [],
+  ))].join("、") || "未记录"
+  return {
+    catalog: names(contexts.map(event => event.fields.catalog)),
+    attached: names(contexts.map(event => event.fields.attached)),
+    read: names(events.filter(event => event.event_type === "skill.read").map(event => event.fields.name)),
+  }
+})
 const eventTime = (value: number) =>
   logDate(value, true) + "." + String(value % 1000).padStart(3, "0")
 const fieldTitle: Record<string, string> = {
@@ -287,6 +300,8 @@ const eventTitle: Record<string, string> = {
   "query.task.failed": "内部查询失败",
   "delivery.result": "生成业务结果",
   "context.ready": "上下文已就绪",
+  "skill.context": "分析方法目录和自动提供的正文",
+  "skill.read": "通过工具读取分析方法",
   "harness.turn.start": "开始执行本轮步骤",
   "harness.turn.end": "本轮步骤结束",
   "backend.response": "后端响应",
@@ -831,6 +846,13 @@ async function download(requests?: string[]) {
                   <TabsContent value="explanation" class="diagnostic-explanation">
                     <section><h4>业务目标</h4><p>{{ detail.explanation?.business_goal ?? original(selectedRequest)?.question ?? '原问题未记录或当前不可访问' }}</p>
                       <p class="am-description">对话第 {{ (detail.context?.round_number ?? selectedNumber) || '未记录' }} 轮 · 本轮模型请求 {{ detail.summary.model_calls }} 次 · 自动重试 {{ detail.summary.retries }} 次</p>
+                    </section>
+                    <section v-if="detail.prompt_version || detail.skill_version || methodUsage">
+                      <h4>提示词与分析方法</h4>
+                      <p class="break-all">问数提示词 {{ detail.prompt_version_number ? 'v' + detail.prompt_version_number : '' }} · {{ detail.prompt_version ?? "未记录" }}</p>
+                      <p class="break-all">Skill 版本 · {{ detail.skill_version ?? "未记录" }}</p>
+                      <p v-if="methodUsage">可用目录 · {{ methodUsage.catalog }} · 自动提供正文 · {{ methodUsage.attached }} · 工具读取正文 · {{ methodUsage.read }}</p>
+                      <p class="am-description">记录反映方法是否进入上下文，结论仍需核对实际证据。</p>
                     </section>
                     <template v-if="detail.explanation">
                       <section v-for="issue in detail.explanation.issues" :key="issue.event_id">

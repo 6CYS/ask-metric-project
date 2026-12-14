@@ -125,6 +125,7 @@ def bind_catalog_metrics(
     payload: CatalogBindingRequest,
     actor: Annotated[ActorContext, Depends(require_actor)],
     service: Annotated[GeneralAnalysisService, Depends(get_analysis_service)],
+    include_growth_rates: bool = False,
 ):
     """主题配置只提供编码；正式描述和用户绑定仍由当前目录签发，不调用模型检索。"""
     semantics = service.semantics(actor)
@@ -155,6 +156,8 @@ def bind_catalog_metrics(
             if parent := parents.get(item["code"]):
                 item.update(base_metric_code=parent["base_metric_code"],
                             comparison_period=parent["comparison_period"])
+    if include_growth_rates:
+        result["growth_rate_items"] = semantics.bind_growth_rates(codes)
     return result
 
 

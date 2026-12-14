@@ -113,6 +113,21 @@ describe("累计正文按浏览器帧展示", () => {
     expect(message().provisionalContent).toBe("新调用")
   })
 
+  it("同次重连重放较短的旧前缀不回退已展示的正文，正式撤回后可重写", () => {
+    const { scheduler, message, reset } = answerHarness()
+    scheduler.enqueue("conversation", "answer", delta("正文第一段。正文第二段。"))
+    scheduler.enqueue("conversation", "answer", delta("正文第一段。"))
+    advanceFrame()
+    expect(message().provisionalContent).toBe("正文第一段。正文第二段。")
+    scheduler.enqueue("conversation", "answer", delta("正文第一段。"))
+    advanceFrame()
+    expect(message().provisionalContent).toBe("正文第一段。正文第二段。")
+    reset(1)
+    scheduler.enqueue("conversation", "answer", delta("正文第一段。"))
+    advanceFrame()
+    expect(message().provisionalContent).toBe("正文第一段。")
+  })
+
   it("撤回与终态先处理尚未刷新的正文，后续帧不能复活旧预览", () => {
     const harness = answerHarness()
     harness.scheduler.enqueue("conversation", "answer", delta("待撤回"))
@@ -252,6 +267,33 @@ describe("回答自动滚动", () => {
     advanceFrame()
     expect(top).toBe(800)
     expect(writes).toBe(1)
+  })
+
+  it("程序滚底产生的延迟事件不能因正文继续增长而中断跟随", () => {
+    let top = 400
+    const container = {
+      clientHeight: 200, scrollHeight: 600,
+      get scrollTop() { return top },
+      set scrollTop(value: number) { top = Math.min(value, this.scrollHeight - this.clientHeight) },
+    }
+    const follow = createChatScrollFollow(() => container)
+    container.scrollHeight = 800
+    follow.request()
+    advanceFrame()
+    expect(top).toBe(600)
+    container.scrollHeight = 1000
+    follow.onScroll()
+    follow.request()
+    advanceFrame()
+    expect(top).toBe(800)
+    container.scrollTop = 700
+    follow.onScroll()
+    container.scrollTop = 760
+    follow.onScroll()
+    container.scrollHeight = 1200
+    follow.request()
+    advanceFrame()
+    expect(top).toBe(760)
   })
 
   it("用户上翻后取消待滚动，回到底部才继续跟随", () => {

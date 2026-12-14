@@ -5,12 +5,19 @@ import { safeWorkingHistory } from "../semantic-task/contextMemory.js";
 import { preparePreviousAnswerReferences } from "./comparisonConclusions.js";
 import { sourceConditions } from "./sourceConditions.js";
 import { inquiryCatalogView } from "./view.js";
+import { readInquiryTargetSnapshot } from "./target.js";
+import { inquiryPermissionDenied } from "./authorization.js";
+import { authenticationFailure } from "../runtime/authentication.js";
+import type { OrgCatalog } from "../business-context/orgCatalog.js";
 
 type Row = Record<string, unknown>;
 const record = (value: unknown): value is Row =>
   !!value && typeof value === "object" && !Array.isArray(value);
 const text = (value: unknown): string => (typeof value === "string" ? value : "");
 const MAX_HISTORY_TURNS = 3;
+const MAX_EARLIER_QUESTIONS = 8;
+const MAX_QUESTION_LENGTH = 240;
+const MAX_ORGANIZATIONS_PER_QUESTION = 8;
 const MAX_SOURCES_PER_TURN = 16;
 const MAX_ANSWER_LENGTH = 6000;
 const MAX_RELATED_RELATIONS = 8;
@@ -23,6 +30,89 @@ function turns(messages: readonly AgentMessage[]): AgentMessage[][] {
     output.at(-1)?.push(message);
   }
   return output;
+}
+
+type UserMessage = Extract<AgentMessage, { role: "user" }>;
+
+function userQuestionText(user: UserMessage) {
+  return typeof user.content === "string"
+    ? user.content
+    : user.content
+        .filter((block) => block.type === "text")
+        .map((block) => block.text)
+        .join("\n");
+}
+
+export function userQuestionPreview(user: UserMessage, prefix = "") {
+  const chars = [...(prefix + userQuestionText(user))];
+  return {
+    preview: chars.slice(0, MAX_QUESTION_LENGTH).join(""),
+    truncated: chars.length > MAX_QUESTION_LENGTH,
+  };
+}
+
+/** 只定位移出窗口的原问。保留首问和最近移出的几问，轮次按原分支编号。 */
+export function earlierInquiryQuestions(
+  messages: readonly AgentMessage[],
+  visiblePriorTurns = MAX_HISTORY_TURNS,
+  catalog?: OrgCatalog,
+) {
+  const users = messages.filter((message) => message.role === "user");
+  const prior = users.length - 1;
+  if (prior <= MAX_HISTORY_TURNS) return undefined;
+  const count = prior - visiblePriorTurns;
+  const questions = users.slice(0, count).flatMap((user, index) =>
+    index === 0 || index >= count - MAX_EARLIER_QUESTIONS + 1
+      ? [{ turn: index + 1, ...userQuestionPreview(user) }]
+      : [],
+  );
+  const scopes: { turn: number; names: string[] }[] = [];
+  if (catalog?.items.length) {
+    const authorized = new Map(catalog.items.map((item) => [item.code, item.name]));
+    const grouped = turns(messages);
+    for (const { turn } of questions) {
+      const records = grouped[turn - 1] ?? [];
+      const user = users[turn - 1];
+      if (!user) continue;
+      const receipts = records.filter((message) => message.role === "toolResult");
+      if (
+        receipts.some(
+          (item) => authenticationFailure(item.details) || inquiryPermissionDenied(item.details),
+        )
+      )
+        continue;
+      // 仅提示对应原问已声明的机构。历史快照中的名称、别名及部分名单均不能代替当前授权目录。
+      const receipt = receipts
+        .reverse()
+        .find(
+          (item) =>
+            !item.isError &&
+            record(item.details) &&
+            item.details.inquiry_target_snapshot &&
+            ["metric_query", "topic_query"].includes(item.toolName),
+        );
+      const snapshot = readInquiryTargetSnapshot(
+        record(receipt?.details) ? receipt.details.inquiry_target_snapshot : undefined,
+      );
+      if (!snapshot || snapshot.sourceQuestion !== userQuestionText(user)) continue;
+      const { codes, scope, unresolved_names } = snapshot.organizations;
+      if (
+        scope?.kind === "authorized_cohort" ||
+        unresolved_names?.length ||
+        !codes.length ||
+        codes.length > MAX_ORGANIZATIONS_PER_QUESTION
+      )
+        continue;
+      const names = codes.map((code) => authorized.get(code));
+      if (names.every((name): name is string => !!name)) scopes.push({ turn, names });
+    }
+  }
+  return {
+    prior_turns: prior,
+    omitted: count - questions.length,
+    questions,
+    ...(scopes.length ? { scopes } : {}),
+  };
 }
 
 function historicalAnswer(messages: AgentMessage[]): string {
@@ -177,15 +267,7 @@ function compactTurn(messages: AgentMessage[]): { messages: AgentMessage[]; refe
     body.length > MAX_ANSWER_LENGTH
       ? `${body.slice(0, MAX_ANSWER_LENGTH)}\n（历史正文后续部分省略。）`
       : body;
-  const question =
-    user.role === "user"
-      ? typeof user.content === "string"
-        ? user.content
-        : user.content
-            .filter((block) => block.type === "text")
-            .map((block) => block.text)
-            .join("\n")
-      : "";
+  const question = user.role === "user" ? userQuestionText(user) : "";
   const visibleSources = sources.slice(0, MAX_SOURCES_PER_TURN);
   const catalog = relatedCatalog(messages, visibleSources);
   // 来源条件与目录导航独立交给参考资料入口，不能伪装成已查询事实或助手正文。
@@ -225,6 +307,7 @@ export async function prepareInquiryHistory(
   if (reference) Object.assign(reference, answerReferences);
   return {
     authorizedMessages,
+    hasEarlierTurns: grouped.length > MAX_HISTORY_TURNS,
     messages: [...history.flatMap((turn) => turn.messages), ...active],
     referenceContext: history.flatMap((turn) => (turn.reference ? [turn.reference] : [])),
   };

@@ -331,11 +331,17 @@ def test_runtime_search_uses_question_and_context_without_requiring_admin(enviro
 
 @pytest.mark.parametrize("query,context_terms,expected_id", [
     ("各家农商行近期哪个机构的收益不好?为什么？", [], "profit-performance-analysis"),
-    ("紫金最近的经营状况", [], "profit-performance-analysis"),
+    ("紫金最近的经营状况", [], "48c750ca-823e-4024-803f-61bf2df97c64"),
     ("对比江南的呢？", ["净利润"], "profit-performance-analysis"),
     ("各家农商行收益不好，为什么？", ["各项存款余额当日数"], "profit-performance-analysis"),
     ("对比江南的呢？", ["各项存款余额当日数", "个人存款余额当日数"],
-     "1d47e496-d2d5-4a12-a9e5-18810bc98022"),
+     "c2dcf358-1acf-4ebb-ad65-332b19794f22"),
+    # 取数后 Agent 将正式编码与名称一起提供，优先匹配指标关联的口径。
+    (
+        "对比江南的呢？",
+        ["ORG_VRS_DEPT_BAL 各项存款余额当日数", "ORG_PSON_DEPT_BAL 个人存款余额当日数"],
+        "1d47e496-d2d5-4a12-a9e5-18810bc98022",
+    ),
 ])
 def test_configured_methods_are_retrievable(query, context_terms, expected_id):
     from ask_metric.application.business_knowledge import BusinessKnowledgeStore

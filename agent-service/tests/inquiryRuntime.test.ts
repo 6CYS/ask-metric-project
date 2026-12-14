@@ -14,7 +14,7 @@ import {
   inquirySystemPrompt,
   inquiryToolAdmission,
 } from "../src/inquiry/runtime.js";
-import { CONVERSATION_REPLY, CONVERSATION_ROUTE_CORRECTION, conversationRouteCorrectionId } from "../src/tools/turnContract.js";
+import { CONVERSATION_REPLY, CONVERSATION_ROUTE_CORRECTION, conversationRouteCorrectionId, createConversationReplyTool } from "../src/tools/turnContract.js";
 import { createPartialAnalysisTool, PARTIAL_ANALYSIS } from "../src/tools/partialAnalysis.js";
 import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
 
@@ -88,6 +88,22 @@ describe("流式正文的模型输出协议", () => {
   });
 });
 
+describe("分析方法读取入口", () => {
+  it("本轮明确没有可用方法时隐藏入口，未提供目录的旧调用仍保留入口", () => {
+    const tools = [{name: "business_skill_read"}, {name: "metric_query"}];
+    const visible = (request?: Parameters<typeof inquiryPayload>[4]) =>
+      inquiryPayload({tools}, [], false, "native", request).tools;
+    const base = {operationId: "op"};
+    const method = {name: "inquiry-analysis", description: "分析", content: "方法", filePath: "test", disableModelInvocation: false};
+    expect(visible()).toEqual(tools);
+    expect(visible(base)).toEqual(tools);
+    expect(visible({...base, businessSkills: []})).toEqual([tools[1]]);
+    expect(visible({...base, businessSkillUnavailable: true})).toEqual([tools[1]]);
+    expect(visible({...base, businessSkills: [method]})).toEqual(tools);
+    expect(visible({...base, businessSkills: [method], businessSkillsInContext: new Set([method.name])})).toEqual([tools[1]]);
+  });
+});
+
 describe("计算工具按已有事实提供", () => {
   const tools = ["metric_query", "analysis_read", "analysis_calculate", "analysis_answer"].map(name => ({name}));
   const fact = (ref: string, overrides: Record<string, unknown> = {}) => ({
@@ -105,14 +121,27 @@ describe("计算工具按已有事实提供", () => {
   });
   const visible = (messages: AgentMessage[]) => inquiryPayload({tools}, messages).tools;
 
-  it("没有事实或只有不同正式指标的单点时隐藏计算，查询与读取仍开放", () => {
+  it("缺少可计算事实时隐藏计算，查询与读取仍开放", () => {
     expect(visible([])).toEqual(tools.slice(0, 2));
-    const one = source([fact("a")]);
-    const other = source([fact("b", {metric_code: "M2"})], {
-      run_ref: "run-2", metric_descriptors: [{code: "M2", binding_ref: "signed:M2:v1", unit: "元"}],
-    });
-    expect(visible([receipt(one), receipt(other)])).toEqual([tools[0], tools[1], tools[3]]);
+    expect(visible([receipt(source([fact("a")]))])).toEqual([tools[0], tools[1], tools[3]]);
     expect(visible([receipt(source([], {row_count: 0}))])).toEqual([tools[0], tools[1], tools[3]]);
+  });
+
+  it.each([
+    {label: "同机构同日同口径金额", change: {}, metric: {}, available: true},
+    {label: "不同机构", change: {org_code: "B"}, metric: {}, available: false},
+    {label: "不同日期", change: {date: "2026-06-30"}, metric: {}, available: false},
+    {label: "不同量纲", change: {unit: "万元"}, metric: {unit: "万元"}, available: false},
+    {label: "不同口径", change: {}, metric: {value_basis: "日均"}, available: false},
+    {label: "原值未核实", change: {}, metric: {value_policy: "source_raw_v1"}, available: false},
+    {label: "没有有效值", change: {value: null}, metric: {}, available: false},
+    {label: "相同事实", change: {fact_id: "fact:a"}, metric: {}, available: false},
+  ])("跨指标计算候选仅使用已授权且可比的金额：$label", ({change, metric, available}) => {
+    const one = source([fact("a")]);
+    const other = source([fact("b", {metric_code: "M2", ...change})], {
+      run_ref: "run-2", metric_descriptors: [{code: "M2", binding_ref: "signed:M2:v1", unit: "元", ...metric}],
+    });
+    expect(visible([receipt(one), receipt(other)])).toEqual(available ? tools : [tools[0], tools[1], tools[3]]);
   });
 
   it.each([
@@ -348,7 +377,13 @@ describe("调查交付边界", () => {
       inquiryToolAdmission(messages, CONVERSATION_REPLY, {
         answer: "本次未能完成回答，请稍后重试。",
       }),
-    ).toBeUndefined();
+    ).toMatchObject({ block: { terminate: true } });
+    const args = { reply_type: "runtime_recovery" };
+    const toolCallId = "inquiry-recovery-op-1";
+    const recovery = { operationId: "op-1", toolCallId, conversation: { toolCallId, reason: "incomplete" as const } };
+    expect(inquiryToolAdmission(messages, CONVERSATION_REPLY, args, recovery)).toBeUndefined();
+    expect(inquiryToolAdmission(messages, CONVERSATION_REPLY, args, { ...recovery, toolCallId: "other" }))
+      .toMatchObject({ block: { terminate: true } });
   });
 
   it("回答修正期间保留预算内的补查和图表工具", () => {
@@ -750,13 +785,35 @@ describe("连续无进展的原生工具批次", () => {
     }
     const first = empty("first", "民营企业数");
     const stalled = [...first, ...empty("alternative", "民企户数")];
-    it("给替代表达调查机会，下一批全部是已核实的空页时直接交付目录缺口", () => {
+    it("已有正式候选且连续三批完整空页时先换动作，有新线索仍可检索", () => {
+      const catalog = batch("catalog", [{name: "metric_search", failed: false,
+        details: {kind: "analysis_catalog", status: "succeeded", execution_turn_id: request.operationId,
+          candidate_map: [{code: "M1", name: "余额", binding_ref: "k1"}]}}]);
+      const tools = [{name: "metric_search"}, {name: "metric_query"}, {name: "business_knowledge_search"}];
+      const visible = (history: AgentMessage[]) => inquiryPayload({tools}, history, false, "auto", request).tools;
+      const attempts = [...catalog, ...stalled];
+      expect(visible(attempts)).toEqual(tools);
+      for (const extra of [{has_more: true}, {semantic_retrieval: {status: "unavailable"}},
+        {semantic_suggestions: [{name: "相关资料"}]}]) {
+        expect(visible([...attempts, ...empty("third", "其他口径", extra)])).toEqual(tools);
+      }
+      const exhausted = [...attempts, ...empty("third", "其他口径")];
+      expect(visible(exhausted)).toEqual(tools.slice(1));
+      expect(visible([...exhausted, ...batch("knowledge", [{name: "business_knowledge_search", failed: false}])])).toEqual(tools);
+      expect(visible([...stalled, ...empty("third", "其他口径")])).toEqual(tools);
+    });
+    it("给替代表达调查机会，下一批全部是已核实的空页时直接交付目录缺口", async () => {
       expect(next(first, search(["民企户数"]))[0]).toMatchObject({name: "metric_search"});
       for (const keyword of ["民营企业数", "民企户数"]) {
         const content = next(stalled, search([keyword]));
-        expect(content).toMatchObject([{name: CONVERSATION_REPLY}]);
+        expect(content).toMatchObject([{name: CONVERSATION_REPLY, arguments: {reply_type: "runtime_recovery"}}]);
         const call = content[0];
-        expect(call?.type === "toolCall" && call.arguments.answer).toContain("本轮检索");
+        if (call?.type !== "toolCall") throw new Error("缺少目录缺口交付调用");
+        expect(request.conversationReplyRecovery).toEqual({toolCallId: call.id, reason: "catalog_gap"});
+        const result: unknown = await runTool(createConversationReplyTool(), call.arguments, request, undefined, call.id);
+        expect(result).toHaveProperty("terminate", true);
+        expect(result).toHaveProperty("details.answer", expect.stringContaining("本轮检索"));
+        expect(request.conversationReplyRecovery).toBeUndefined();
       }
     });
     it("原问的另一指标、混合批次、知识提供的新术语继续调查", () => {
@@ -992,15 +1049,19 @@ describe("连续无进展的原生工具批次", () => {
     }
   });
 
-  it("SDK参数失败计入总预算，失败耗尽后不能用操作承诺标记回答成功", () => {
+  it("SDK参数失败计入总预算，失败耗尽后不能用操作承诺标记回答成功", async () => {
     const messages = Array.from({ length: 16 }, (_, index) => batch(`schema-${index}`, [{}])).flat();
     const next = batch("reply", [{ name: CONVERSATION_REPLY, args: { answer: "请稍等，我将为您执行查询。" } }])[0];
     if (next?.role !== "assistant") throw new Error("缺少下一次调用");
     const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
     expect(inquiryResponse({ ...next, stopReason: "toolUse" }, request, messages).content).toEqual([{
       type: "toolCall", id: `inquiry-recovery-${request.operationId}`,
-      name: CONVERSATION_REPLY, arguments: { answer: "本次未能完成回答，请稍后重试。" },
+      name: CONVERSATION_REPLY, arguments: { reply_type: "runtime_recovery" },
     }]);
+    const id = `inquiry-recovery-${request.operationId}`;
+    expect(request.conversationReplyRecovery).toEqual({toolCallId: id, reason: "incomplete"});
+    const result: unknown = await runTool(createConversationReplyTool(), {reply_type: "runtime_recovery"}, request, undefined, id);
+    expect(result).toMatchObject({terminate: true, details: {answer: "本次未能完成回答，请稍后重试。"}});
   });
 
   it.each(["ambiguous", "missing", "not_found", "needs_confirmation"])("预算结束时%s仍允许依据真实候选澄清", (resolution_status) => {
@@ -1740,7 +1801,7 @@ describe("调查预算关闭后的目标缺口恢复", () => {
         request,
       )) as AgentToolResult<Record<string, unknown>>;
       expect(report).toHaveBeenCalledWith(
-        { run_refs: ["run-current"], summary: "", sections: [], fallback: true },
+        { run_refs: ["run-current"], summary: "", sections: [], fallback: true, concise_incomplete: true },
         { signal: undefined },
       );
       expect(result).toMatchObject({

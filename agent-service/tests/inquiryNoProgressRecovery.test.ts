@@ -276,6 +276,7 @@ describe("已确认重复调查的部分交付", () => {
         summary: "",
         sections: [],
         fallback: true,
+        concise_incomplete: true,
       },
       { signal: undefined },
     );

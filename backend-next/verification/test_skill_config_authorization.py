@@ -15,8 +15,8 @@ from ask_metric.core.errors import install_exception_handlers
     [
         ("USER", True, False, "", 403),
         ("SYSTEM_ADMIN", False, False, "", 403),
-        ("SYSTEM_ADMIN", True, True, "", 401),
-        ("SYSTEM_ADMIN", True, True, "wrong", 401),
+        ("SYSTEM_ADMIN", True, True, "", 403),
+        ("SYSTEM_ADMIN", True, True, "wrong", 403),
         ("SYSTEM_ADMIN", True, True, "isolated-token", 200),
         ("SYSTEM_ADMIN", True, False, "", 200),
     ],
@@ -41,5 +41,8 @@ def test_skill_write_uses_existing_config_authorization(role, enabled, required,
         "/api/v1/model-config/authorize-write", headers={"X-Model-Admin-Token": token}
     )
     assert response.status_code == status
+    if role == "SYSTEM_ADMIN" and enabled and required and status == 403:
+        # 管理令牌不匹配并不使已登录用户的身份失效。
+        assert response.json()["code"] == "MODEL_CONFIG_UNAUTHORIZED"
     if status == 200:
         assert response.json() == {"authorized": True}

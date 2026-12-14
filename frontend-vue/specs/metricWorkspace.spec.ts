@@ -39,6 +39,7 @@ type Workspace = {
   openEditDialog(metric: MetricItem): void
   form: { metricCode: string; metricName: string; description: string; unit: string }
   submitForm(): Promise<void>
+  exportCatalog(): void
 }
 
 async function renderWorkspace(query: LocationQueryRaw, items = [base, growth]) {
@@ -225,4 +226,21 @@ it("编辑衍生记录只提交本条编号和口径", async () => {
     }),
   )
   expect(router.currentRoute.value.query.metric).toBe("DEP_YOY")
+})
+
+it("指标目录只向管理员提供完整导出，保留衍生归属和停用记录", async () => {
+  const download = vi.spyOn(api, "downloadBlob").mockImplementation(() => {})
+  const visitor = await renderWorkspace({})
+  expect(visitor.html).not.toContain("导出全部定义与衍生指标")
+  visitor.workspace.exportCatalog()
+  expect(download).not.toHaveBeenCalled()
+  await loginAdmin()
+  const items = [base, { ...growth, enabled: false }]
+  const admin = await renderWorkspace({ metric: base.metric_code }, items)
+  expect(admin.html).toContain("导出全部定义与衍生指标")
+  admin.workspace.exportCatalog()
+  expect(download).toHaveBeenCalledOnce()
+  const blob = download.mock.calls[0]?.[0]
+  if (!blob) throw new Error("未生成指标目录")
+  expect(JSON.parse(await blob.text())).toEqual({ format: "ask-metric.metric-catalog.v1", items })
 })

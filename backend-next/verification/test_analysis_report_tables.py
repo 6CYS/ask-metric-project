@@ -4,6 +4,7 @@ import pytest
 from test_analysis_filter import ranked_source
 from test_analysis_report_claims import institution_evidence, report
 
+from ask_metric.application.analysis_execution import _with_ranking_counts
 from ask_metric.core.errors import ApplicationError
 
 
@@ -131,6 +132,165 @@ def test_natural_ordinal_does_not_create_implicit_ranking_evidence():
     assert refs == {"total_mom"}
 
 
+@pytest.mark.parametrize("ordinal", ["第1位", "**第1名**"])
+def test_attached_rank_uses_the_verified_position(ordinal):
+    body = "测试甲行本次后序" + ordinal + "（{{rank-1}}）。"
+    result = report(body, source=ranking_source())["report"]
+    assert result["summary"] == "测试甲行本次后序" + ordinal + "。"
+    assert {"rank-1", "total_mom", "other_mom"} <= set(result["body_evidence"][0]["evidence_refs"])
+    with pytest.raises(ApplicationError, match="不一致"):
+        report(body.replace("rank-1", "rank-2"), source=ranking_source())
+
+
+@pytest.mark.parametrize("preview", [False, True])
+@pytest.mark.parametrize(("template", "expected"), [
+    ("第{{rank-1}}位（参与排名）", "第1位（参与排名）"),
+    ("第{{rank-1}}名", "第1名"),
+    ("第**{{rank-1}}**位", "第**1**位"),
+    ("{{rank-1}}位", "第1位"),
+    ("第{{rank-1}}", "第1名"),
+    ("第1位{{rank-1}}", "第1位"),
+    ("**第1名** {{rank-1}}", "**第1名**"),
+])
+def test_verified_ordinal_keeps_one_wrapper_and_its_evidence(template, expected, preview):
+    result = report(
+        "排名" + template + "。", source=ranking_source(), preview=preview,
+        value_formats=[{"ref": "rank-1", "kind": "ranking"}],
+    )
+    data = result if preview else result["report"]
+    assert data["preview_text" if preview else "summary"] == "排名" + expected + "。"
+    refs = data["body_evidence"][0]["evidence_refs"]
+    assert {"rank-1", "total_mom", "other_mom"} <= set(refs)
+
+
+@pytest.mark.parametrize("preview", [False, True])
+@pytest.mark.parametrize(("template", "code"), [
+    ("第2位{{rank-1}}", "ANALYSIS_REPORT_NUMBER"),
+    ("第{{rank-1}}万元", "ANALYSIS_REPORT_FORMAT"),
+    ("{{rank-1}}家", "ANALYSIS_REPORT_FORMAT"),
+])
+def test_ordinal_wrapper_never_accepts_a_wrong_number_or_unit(template, code, preview):
+    with pytest.raises(ApplicationError) as caught:
+        report(
+            "排名" + template + "。", source=ranking_source(), preview=preview,
+            value_formats=[{"ref": "rank-1", "kind": "ranking"}],
+        )
+    assert caught.value.code == code
+
+
+def test_duplicate_ordinal_requires_its_original_ranking_observation():
+    source = ranking_source()
+    source["observations"] = []
+    with pytest.raises(ApplicationError, match="排名依据"):
+        report(
+            "排名第1名{{rank-1}}。", source=source,
+            value_formats=[{"ref": "rank-1", "kind": "ranking"}],
+        )
+
+
+def amount_ranking():
+    source = ranking_source()
+    step = source["plan"]["steps"][0]
+    step["top_n"] = 1
+    metric = next(m for m in source["metric_descriptors"] if m["code"] == "total_mom")
+    metric["unit"] = "元"
+    for row in source["evidence_items"]:
+        if row.get("fact_id"):
+            row.update(unit="元", step_ids=["s1"])
+            row["value"] = "10050.01" if row["org_code"] == "O1" else "10149.99"
+    day = source["analysis_date"]
+    source["tasks"] = [{
+        "task_id": "q1", "status": "succeeded", "truncated": False,
+        "request": {"metric_codes": ["total_mom"], "org_codes": source["org_codes"],
+                    "time": {"start": day, "end": day}},
+    }]
+    for key in ("observations", "evidence_items"):
+        source[key] = [row for row in source[key] if row["ref"] != "rank-2"]
+    return source
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_ranking_mean_includes_all_participants_before_rounding_and_top_n(preview):
+    source = _with_ranking_counts(amount_ranking())
+    body = "本次均值{{rank-1|mean}}万元，较均值差额{{rank-1|difference_from_mean}}。"
+    result = report(body, source=source, preview=preview)
+    text = result["preview_text"] if preview else result["report"]["summary"]
+    assert text == "本次均值1.01万元，较均值差额负值，绝对值小于0.01万元。"
+    evidence = result if preview else result["report"]
+    refs = evidence["body_evidence"][0]["evidence_refs"]
+    assert {"rank-1", "total_mom", "other_mom"} <= set(refs)
+
+
+@pytest.mark.parametrize("problem", [
+    "truncated", "missing", "omitted", "no_group", "mixed_day", "raw", "unknown", "percent",
+    "wrong_rank", "wrong_direction",
+])
+def test_history_revalidates_rank_mean_even_when_old_receipt_has_a_display(problem):
+    source = _with_ranking_counts(amount_ranking())
+    fact = next(a for a in source["evidence_items"] if a["ref"] == "other_mom")
+    rank = next(a for a in source["evidence_items"] if a["ref"] == "rank-1")
+    assert rank["mean"] == "1.01万元"
+    if problem == "truncated":
+        source["tasks"][0]["truncated"] = True
+    elif problem == "missing":
+        source["evidence_items"].remove(fact)
+    elif problem == "omitted":
+        rank["input_refs"] = ["total_mom"]
+        source["observations"][0]["comparison_fact_refs"] = ["fact-total_mom"]
+    elif problem == "no_group":
+        source["observations"][0]["comparison_fact_refs"] = []
+    elif problem == "mixed_day":
+        fact["date"] = "2026-08-26"
+    elif problem == "raw":
+        fact["value_policy"] = "source_raw_v1"
+    elif problem == "unknown":
+        fact["unit"] = None
+    elif problem == "percent":
+        for item in source["metric_descriptors"] + source["evidence_items"]:
+            if item.get("unit") == "元":
+                item["unit"] = "%"
+    elif problem == "wrong_direction":
+        source["observations"][0]["position"] = rank["position"] = "top"
+    else:
+        source["plan"]["steps"][0]["top_n"] = 2
+        source["observations"][0]["rank"] = rank["rank"] = 2
+    reread = _with_ranking_counts(source)
+    for row in reread["observations"] + reread["evidence_items"]:
+        assert "mean" not in row and "difference_from_mean" not in row
+
+
+def test_rank_table_uses_full_precision_for_positive_difference_and_excludes_missing_peer():
+    source = amount_ranking()
+    source["org_codes"].append("O3")
+    source["org_names"].append("缺数行")
+    source["plan"]["steps"][0]["position"] = "top"
+    source["observations"][0]["position"] = "top"
+    for item in source["evidence_items"]:
+        if item["ref"] == "rank-1":
+            item.update(position="top", higher_count=0, lower_count=1, equal_count=1)
+        elif item.get("fact_id"):
+            item["value"] = "338271265.42" if item["org_code"] == "O1" else "128728138.73"
+    source = _with_ranking_counts(source)
+    body = (
+        "| 排名 | 均值 | 较均值差额 |\n|---|---|---|\n"
+        "| {{rank-1}} | {{rank-1|mean}} | {{rank-1|difference_from_mean}} |"
+    )
+    result = report(body, source=source, value_formats=[{"ref": "rank-1", "kind": "ranking"}])
+    assert "| 第1名 | 23,349.97万元 | 10,477.16万元 |" in result["report"]["summary"]
+    with pytest.raises(ApplicationError, match="不一致"):
+        report("均值为2.36亿元（{{rank-1|mean}}）。", source=source)
+
+
+def test_mean_requires_an_authorized_ranking_judgment():
+    source = _with_ranking_counts(amount_ranking())
+    for ref in ("total_mom", "other_mom"):
+        with pytest.raises(ApplicationError):
+            report("较均值差额{{" + ref + "|difference_from_mean}}。", source=source)
+    source["observations"] = []
+    with pytest.raises(ApplicationError):
+        report("均值{{rank-1|mean}}。", source=source)
+
+
 def ranked_detail_source():
     source = ranking_source()
     facts = [atom for atom in source["evidence_items"] if atom.get("fact_id")]
@@ -243,3 +403,57 @@ def test_one_ranking_shared_by_two_filter_requirements_is_not_a_separate_require
     source["plan"]["requirements"].append({"id": "q2", "question": "另一个榜内筛选"})
     source["plan"]["steps"].append({**filter_step, "id": "other_filter", "answers": ["q2"]})
     assert companion_refs(source) == (set(), set(), [])
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_adjacent_rank_reference_belongs_to_its_own_fact(preview):
+    kwargs = {
+        "source": ranking_source(), "preview": preview,
+        "value_formats": [{"ref": "rank-1", "kind": "ranking"},
+                          {"ref": "rank-2", "kind": "ranking"}],
+    }
+    body = "甲行{{total_mom}}（{{rank-1}}），乙行**{{other_mom}}** ({{rank-2}})。"
+    result = report(body, **kwargs)
+    text = result["preview_text"] if preview else result["report"]["summary"]
+    assert "第1名" in text and "第2名" in text
+    with pytest.raises(ApplicationError, match="名次"):
+        report(body.replace("rank-2", "rank-1"), **kwargs)
+    kwargs["source"]["observations"] = []
+    with pytest.raises(ApplicationError, match="名次"):
+        report(body, **kwargs)
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_attached_formal_rank_is_a_fact_for_the_same_organization_and_day(preview):
+    source = institution_evidence()
+    source["execution_mode"] = "inquiry"
+    balance = next(row for row in source["evidence_items"] if row["ref"] == "total")
+    balance.update(unit="元", value="120000", display="12万元")
+    source["metric_descriptors"][0]["unit"] = "元"
+    metric = {
+        "code": "formal_rank", "binding_ref": "formal_rank", "name": "各项存款余额排名",
+        "value_basis": "排名", "unit": "名",
+    }
+    source["metric_descriptors"].append(metric)
+    source["plan"]["steps"][0]["metric_refs"].append(metric["binding_ref"])
+    rank = dict(
+        balance, ref="ordinal", metric_code=metric["code"], metric_name=metric["name"],
+        value="3", unit="名", display="第3名",
+    )
+    source["evidence_items"].append(rank)
+    body = "余额{{total}}（{{ordinal}}）。"
+    options = dict(
+        source=source, preview=preview, explicit_comparison_values=True,
+        value_formats=[{"ref": "ordinal", "kind": "ranking"}],
+    )
+    result = report(body, **options)
+    data = result if preview else result["report"]
+    assert data["preview_text" if preview else "summary"] == "余额12万元（第3名）。"
+    assert {"total", "ordinal"} <= set(data["body_evidence"][0]["evidence_refs"])
+    rank.update(org_code="O2", org_name=source["org_names"][1])
+    with pytest.raises(ApplicationError, match="名次"):
+        report(body, **options)
+    source["actual_dates"].append("2026-08-26")
+    rank.update(org_code=balance["org_code"], org_name=balance["org_name"], date="2026-08-26")
+    with pytest.raises(ApplicationError, match="名次"):
+        report(body, **options)

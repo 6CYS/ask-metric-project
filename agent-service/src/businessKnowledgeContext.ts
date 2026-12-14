@@ -1,3 +1,4 @@
+import {isDeepStrictEqual} from "node:util";
 import type {AgentMessage} from "@earendil-works/pi-agent-core";
 import {businessEvidences} from "./answerEvidence.js";
 import {BackendApiError} from "./backendClient.js";
@@ -32,10 +33,24 @@ export type TurnBusinessKnowledge = {
 const snapshots = new WeakMap<AskMetricRequestContext, {key: string; value: Promise<TurnBusinessKnowledge>}>();
 const REFERENCE_NOTICE = "业务参考资料提供分析方法和背景；linked_catalog为正式目录候选，按需选择binding_ref。适用且batch_query_enabled=true时可用id调用可用的topic_query。知识及目录候选均不能证明实际数值或原因。";
 
-/** 只压缩发送给模型的目录副本；知识快照和正式绑定保持原样。 */
-export function businessKnowledgeModelView(knowledge: TurnBusinessKnowledge): TurnBusinessKnowledge {
+/** 仅提取所有候选完全相同的元数据。绑定、别名及各自口径始终随项展示。 */
+export function businessKnowledgeModelView(knowledge: TurnBusinessKnowledge): TurnBusinessKnowledge & {
+  linked_catalog?: LinkedMetricCatalog & {applies_to_all_items?: Record<string, unknown>};
+} {
   if (knowledge.status !== "ok" || !knowledge.linked_catalog) return knowledge;
-  return {...knowledge, linked_catalog: {...knowledge.linked_catalog, items: knowledge.linked_catalog.items.map(compactInquiryMetric)}};
+  const catalog = knowledge.linked_catalog;
+  const items = catalog.items.map(compactInquiryMetric);
+  const shared: Record<string, unknown> = {};
+  const first = items[0];
+  if (first && items.length > 1) {
+    for (const key of ["methods", "semantic_source", "semantic_status", "match_type", "limitations"]) {
+      if (first[key] === undefined || !items.every(item => isDeepStrictEqual(first[key], item[key]))) continue;
+      shared[key] = first[key];
+      for (const item of items) delete item[key];
+    }
+  }
+  return {...knowledge, linked_catalog: {...catalog,
+    ...(Object.keys(shared).length ? {applies_to_all_items: shared} : {}), items}};
 }
 
 function record(value: unknown): value is Record<string, unknown> {

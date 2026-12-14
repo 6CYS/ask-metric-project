@@ -10,12 +10,15 @@ import BaseBadge from "@/components/ui/BaseBadge.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseModal from "@/components/ui/BaseModal.vue"
 import { useKnowledgeManagement } from "@/composables/useKnowledgeManagement"
+import type { KnowledgeDraft } from "@/lib/businessKnowledge"
 import type { BusinessKnowledgeItem, MetricItem } from "@/types/api"
 
 const props = defineProps<{ metric: MetricItem; metrics: MetricItem[] }>()
 const emit = defineEmits<{ busy: [value: boolean] }>()
 const {
   items,
+  revision,
+  draftVersion,
   hasLoaded,
   isLoading,
   isRefreshing,
@@ -104,10 +107,10 @@ function create() {
   openCreate([props.metric.metric_code])
 }
 
-function edit(item: BusinessKnowledgeItem) {
-  detailsItem.value = null
+function edit(item: BusinessKnowledgeItem, draft?: KnowledgeDraft) {
   editingMetric.value = props.metric
-  openEdit(item)
+  openEdit(item, draft)
+  if (editorOpen.value) detailsItem.value = null
 }
 
 function openLinks() {
@@ -144,6 +147,7 @@ defineExpose({ refresh })
 
 onMounted(load)
 onDeactivated(() => {
+  detailsItem.value = null
   needsRefresh = true
 })
 onActivated(async () => {
@@ -321,6 +325,7 @@ onBeforeUnmount(() => emit("busy", false))
       >
     </BaseModal>
     <BusinessKnowledgeDetails
+      :revision="revision"
       :item="detailsItem"
       :metrics="metrics"
       :busy="editorBusy"
@@ -328,6 +333,7 @@ onBeforeUnmount(() => emit("busy", false))
       @edit="edit"
     />
     <BusinessKnowledgeEditor
+      :draft-version="draftVersion"
       :reset-key="editorVersion"
       v-model:open="editorOpen"
       v-model="form"

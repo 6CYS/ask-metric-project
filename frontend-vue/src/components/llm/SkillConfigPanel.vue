@@ -75,7 +75,12 @@ async function requestRefresh() {
 }
 
 function acceptSaved(saved: BusinessSkillItem) {
-  items.value = items.value.map((item) => (item.name === saved.name ? saved : item))
+  items.value = items.value.map((item) => {
+    if (item.name === saved.name) return saved
+    return saved.version_id
+      ? { ...item, version_id: saved.version_id, version_number: saved.version_number }
+      : item
+  })
   contentDraft.value = saved.content
 }
 
@@ -131,7 +136,7 @@ onBeforeUnmount(() => controller?.abort())
 </script>
 
 <template>
-  <section aria-label="skill管理" class="min-w-0 space-y-5">
+  <section aria-label="Skill 管理" class="min-w-0 space-y-5">
     <div class="flex items-center justify-between gap-4">
       <div>
         <h2 class="font-semibold">分析方法与使用说明</h2>
@@ -195,6 +200,11 @@ onBeforeUnmount(() => controller?.abort())
             ><span v-if="dirty" class="text-xs text-muted-foreground">有未保存的修改</span>
           </div>
           <p class="mt-2 text-sm leading-6 text-muted-foreground">{{ selected.description }}</p>
+          <p v-if="selected.editable" class="mt-2 text-sm leading-6 text-muted-foreground">
+            <span v-if="selected.version_id" class="block break-all">当前方法库 v{{ selected.version_number }} · {{ selected.version_id }}</span>
+            问数先提供方法名称和适用说明。归因目标已确认或分析方案已返回有效数据时，系统自动提供正文。
+            超过 8,000 字符时仅按需查阅。普通取值无需读取。实际提供和查阅情况见问数日志的运行诊断。
+          </p>
           <p v-if="!selected.editable" class="mt-2 text-sm text-muted-foreground">
             此 Skill 尚未接入当前问数，仅供查看。
           </p>
@@ -262,7 +272,7 @@ onBeforeUnmount(() => controller?.abort())
     >
       {{
         pendingAction?.kind === "restore"
-          ? "将使用随当前版本部署的默认正文，下一轮问数起生效。"
+          ? "将恢复该方法的默认正文，下一轮问数起生效。"
           : "当前正文尚未保存，继续后将放弃这些修改。"
       }}
     </ConfirmDialog>

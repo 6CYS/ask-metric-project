@@ -13,13 +13,15 @@ import {
   type ConversationRecovery,
 } from "../tools/turnContract.js";
 import { hasUnresolvedReportEvidenceError, PARTIAL_ANALYSIS } from "../tools/partialAnalysis.js";
+import { repeatedContextRead } from "../toolRecovery.js";
+import { RUNTIME_LIMITS } from "../runtime/recovery.js";
 import { modelFailure } from "../modelFailure.js";
 
 import { createInquiryReportTool, executeInquiryReport } from "./reportTool.js";
 import { MAX_INVESTIGATION_CALLS } from "./limits.js";
 import { businessKey } from "../business-context/service.js";
 import { inquiryMetadataBlockers } from "./view.js";
-import { catalogSearchStalled, inquiryRepeatedInvestigation } from "./queryTools.js";
+import { catalogSearchStalled, inquiryRepeatedInvestigation, preferExistingCandidates } from "./queryTools.js";
 import { currentInquiryTarget } from "./target.js";
 import { visibleBusinessSkills } from "../businessSkills.js";
 
@@ -28,14 +30,25 @@ export function normalizeInquiryArguments(tool: string, args: Record<string, unk
   if (!request.inquiryTargetContext || request.inquiryAdmission || !["metric_query", "metric_availability"].includes(tool)) return {args, fields: [] as string[]};
   let normalized = args;
   const fields: string[] = [];
-  const change = inputRecord(args.target_change), time = inputRecord(change.time);
+  const current = currentInquiryTarget(messages, request.operationId);
+  let change = inputRecord(args.target_change);
+  // 首次声明只有一个期间入口时可以归位。局部取数、独立补查和冲突字段仍交给原契约拒绝。
+  if (!current && !args.independent && args.target_ref === undefined &&
+      (change.mode === "new" || change.mode === "update") &&
+      args.time !== undefined && args.date === undefined && args.date_calendar === undefined &&
+      change.time === undefined && change.date === undefined && change.date_calendar === undefined) {
+    const {time, ...rest} = args;
+    change = {...change, time};
+    normalized = {...rest, target_change: change};
+    fields.push("time");
+  }
+  const time = inputRecord(change.time);
   if (["exact", "latest", "latest_common", "latest_in_range", "all_in_range", "available_in_range"].includes(String(time.selection)) &&
       (change.selection === undefined || change.selection === time.selection)) {
     const {selection, ...rest} = time;
     normalized = {...normalized, target_change: {...change, time: rest, selection}};
     fields.push("target_change.time.selection");
   }
-  const current = currentInquiryTarget(messages, request.operationId);
   if (current && normalized.target_ref === current.ref && normalized.target_change === undefined && !normalized.independent) {
     const {target_ref: _ref, ...rest} = normalized;
     normalized = rest;
@@ -102,13 +115,17 @@ export function inquiryDelivered(value: unknown): boolean {
   );
 }
 
+/** 部分交付是本轮最后一次尝试，旧版异常回执缺少 details 时也不能再次执行。 */
+function inquiryClosed(messages: AgentMessage[]): boolean {
+  return receipts(messages).some(
+    (message) => inquiryDelivered(message.details) || message.toolName === PARTIAL_ANALYSIS,
+  );
+}
+
 /** 部分交付只恢复本轮新查询，不能因读过旧报告而重新铺开旧主题。 */
 export function inquiryRecoveryAvailable(messages: AgentMessage[], operationId: string): boolean {
-  const saved = receipts(messages);
   return (
-    !saved.some(
-      (message) => inquiryDelivered(message.details) || message.toolName === PARTIAL_ANALYSIS,
-    ) &&
+    !inquiryClosed(messages) &&
     !hasUnresolvedReportEvidenceError(messages) &&
     currentTurnEvidence(messages).some(
       (item) =>
@@ -161,6 +178,7 @@ const inputRecord = (value: unknown): Record<string, unknown> =>
 /** 只判断现有事实能否组成计算候选；旧回执信息不足时保留入口，正式校验仍由后端负责。 */
 function inquiryCalculationAvailable(messages: AgentMessage[]): boolean {
   const groups = new Map<string, Array<{ref: string; id: string; org: string; date: string}>>();
+  const amounts = new Map<string, Array<{ref: string; id: string; code: string}>>();
   for (const {evidence} of currentTurnEvidence(messages)) {
     if (evidence.kind !== "analysis_evidence" || evidence.status !== "succeeded") continue;
     const source = inputRecord(evidence);
@@ -179,6 +197,16 @@ function inquiryCalculationAvailable(messages: AgentMessage[]): boolean {
         || typeof date !== "string" || !date || typeof binding !== "string" || !binding
         || atom.value === undefined) return true;
       if (blocked.has(code)) continue;
+      // 跨指标仅提供同机构同日、同口径的金额候选，运算选择和正式来源仍由计算接口审核。
+      const unit = metric?.unit;
+      if (typeof unit === "string" && ["元", "万元", "亿元"].includes(unit) &&
+          atom.unit === unit && metric?.value_policy !== "source_raw_v1" && atom.value_policy !== "source_raw_v1") {
+        const group = JSON.stringify([org, date, unit, metric?.value_basis ?? ""]);
+        const peers = amounts.get(group) ?? [];
+        if (peers.some(peer => peer.code !== code && peer.ref !== ref && peer.id !== id)) return true;
+        peers.push({ref, id, code});
+        amounts.set(group, peers);
+      }
       const key = JSON.stringify([code, binding]);
       const facts = groups.get(key) ?? [];
       if (facts.some(fact => fact.ref !== ref && fact.id !== id && (fact.org === org || fact.date === date))) return true;
@@ -300,7 +328,7 @@ export function inquiryPayload(
   messages: AgentMessage[],
   answerStreaming = false,
   toolChoicePolicy: "native" | "auto" = "native",
-  request?: Pick<AskMetricRequestContext, "operationId" | "inquiryTargetContext" | "inquiryAdmission" | "businessSkills" | "businessSkillUnavailable">,
+  request?: Pick<AskMetricRequestContext, "operationId" | "inquiryTargetContext" | "inquiryAdmission" | "businessSkills" | "businessSkillUnavailable" | "businessSkillsInContext">,
 ): Record<string, unknown> {
   const closing =
     receipts(messages).length >= MAX_INVESTIGATION_CALLS ||
@@ -308,11 +336,13 @@ export function inquiryPayload(
   const hasEvidence = hasInquiryEvidence(messages);
   const deliveryTool = hasEvidence ? "analysis_answer" : CONVERSATION_REPLY;
   const calculationAvailable = inquiryCalculationAvailable(messages);
+  const useCandidates = request && !request.inquiryAdmission &&
+    preferExistingCandidates(messages, request.operationId);
   // 本轮完整工具回执仍在发送上下文中时，不再提供已全部读取的方法入口。
   // 不用历史全文判断可见性，避免压缩后方法正文已不在上下文却无法重读。
   const skills = request?.businessSkills ?? [];
   const turn = currentTurnMessages(messages);
-  const readSkills = visibleBusinessSkills(turn, skills);
+  const readSkills = request?.businessSkillsInContext ?? visibleBusinessSkills(turn, skills);
   const last = turn.at(-1);
   const correctingRoute = last !== undefined && isRouteCorrectionReceipt(last);
   const tools: unknown[] = Array.isArray(payload.tools)
@@ -323,7 +353,8 @@ export function inquiryPayload(
           ? name === deliveryTool
           : INQUIRY_TOOLS.has(name) &&
               (name !== "business_skill_read" || (!request?.businessSkillUnavailable &&
-                (!skills.length || skills.some(skill => !readSkills.has(skill.name))))) &&
+                (request?.businessSkills === undefined || skills.some(skill => !readSkills.has(skill.name))))) &&
+              (name !== "metric_search" || !useCandidates) &&
               (name !== "analysis_calculate" || calculationAvailable) &&
               (!["analysis_answer", CONVERSATION_REPLY].includes(name) || name === deliveryTool);
       })
@@ -375,7 +406,7 @@ export function inquiryToolAdmission(
     inquiryRecoveryAvailable(messages, recovery.operationId)
   )
     return undefined;
-  if (receipts(messages).some((message) => inquiryDelivered(message.details)))
+  if (inquiryClosed(messages))
     return { block: { reason: "本次回答已经结束，不再追加操作。", terminate: true } };
   const replyType = inputRecord(args).reply_type;
   const internalRoute = isConversationRouteCorrection(tool, recovery?.toolCallId);
@@ -433,6 +464,12 @@ export function inquiryToolAdmission(
         terminate: false,
       },
     };
+  if (tool === "session_history_read" &&
+      repeatedContextRead(currentTurnMessages(messages), args, tool) >= RUNTIME_LIMITS.repeatedContextReads)
+    return {block: {
+      reason: "这段历史已读取。按 questions 中用户原问定位，内容不全再翻页或分段。需要原数值时用 analysis_read，条件已变则重新查询。",
+      terminate: false,
+    }};
   const key = inquiryCallKey(tool, args, attempts.bindings);
   if (key !== undefined && (attempts.requests.get(key)?.count ?? 0) >= MAX_ANSWER_ATTEMPTS)
     return {

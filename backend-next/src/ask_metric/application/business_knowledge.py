@@ -219,6 +219,11 @@ class BusinessKnowledgeStore:
                               and (metric_code is None or metric_code in entry.metric_codes)],
                     "revision": revision}
 
+    def versions(self, entry_id: str) -> dict:
+        document, revision = self._load()
+        self._index(document.entries, entry_id)
+        return {"available": False, "items": [], "revision": revision, "skipped": 0}
+
     def search(self, query: str, context_terms: list[str]) -> dict:
         snapshot = self.read(enabled_only=True)
         question = _search_terms(query)

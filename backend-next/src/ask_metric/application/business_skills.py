@@ -125,7 +125,9 @@ class DatabaseBusinessSkills:
                     "description": skill.description,
                     "content": content,
                     "revision": revision,
-                    "editable": skill.name in CONNECTED_SKILLS,
+                    "editable": (
+                        skill.name in CONNECTED_SKILLS and not skill.disable_model_invocation
+                    ),
                     "modified": override is not None,
                     "updated_at": override.updated_at if override else None,
                     "updated_by": override.updated_by if override else None,
@@ -134,13 +136,20 @@ class DatabaseBusinessSkills:
         return sorted(items, key=lambda item: not item["editable"])
 
     def list(self) -> list[dict[str, Any]]:
-        return self._items(self._load()[1])
+        snapshot, document = self._load()
+        return [
+            {**item, "version_id": snapshot.id, "version_number": snapshot.version_number}
+            for item in self._items(document)
+        ]
 
     def runtime(self, version_id: str | None = None) -> dict[str, Any]:
         snapshot, document = self._load(version_id)
         definitions = {skill.name: skill for skill in document.skills}
         return {
             "version_id": snapshot.id,
+            "disabled_names": sorted(
+                name for name in CONNECTED_SKILLS if definitions[name].disable_model_invocation
+            ),
             "skills": [
                 {
                     "name": item["name"],
@@ -220,7 +229,7 @@ class DatabaseBusinessSkills:
                 ) from error
             raise
         return next(
-            item
+            {**item, "version_id": saved.id, "version_number": saved.version_number}
             for item in self._items(SkillDocument.model_validate(saved.document()))
             if item["name"] == name
         )

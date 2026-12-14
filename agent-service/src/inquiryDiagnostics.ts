@@ -41,6 +41,8 @@ export interface DiagnosticIdentity {
   max_retries: number;
   config_version: string | null;
   skill_version: string | null;
+  prompt_version?: string;
+  prompt_version_number?: number;
   topic_version: string | null;
   app_version: string | null;
 }
@@ -427,7 +429,7 @@ export class RoundDiagnostics {
         usage_unknown_calls: Math.max(0, this.modelCalls - this.usageCalls),
       },
       // 正常请求仅保留流程骨架，仍遵守原有 4 KiB 摘要上限。
-      events: detailed ? [...this.events] : this.events.filter(event => ["model.call.start","tool.finished","query.conditions","delivery.result","run.end"].includes(event.event_type)),
+      events: detailed ? [...this.events] : this.events.filter(event => ["model.call.start","tool.finished","skill.context","skill.read","query.conditions","delivery.result","run.end"].includes(event.event_type)),
     };
     const limit = detailed ? this.limit : DIAGNOSTIC_LIMITS.summaryBytes;
     while (Buffer.byteLength(JSON.stringify(result)) > limit && result.events.length) {

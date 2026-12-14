@@ -10,7 +10,10 @@ const record = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
 /** 每轮只读一次；恢复/重试按已持久化版本回读，不把新正文插入旧操作。 */
-export async function databaseBusinessSkillSnapshot(backend: BackendClient, versionId?: string): Promise<BusinessSkillSnapshot> {
+export async function databaseBusinessSkillSnapshot(
+  backend: Pick<BackendClient, "businessSkillSnapshot">,
+  versionId?: string,
+): Promise<BusinessSkillSnapshot> {
   const response = await backend.businessSkillSnapshot(versionId);
   if (!record(response) || typeof response.version_id !== "string" || !response.version_id ||
     (versionId && response.version_id !== versionId) || !Array.isArray(response.skills))
@@ -26,7 +29,9 @@ export async function databaseBusinessSkillSnapshot(backend: BackendClient, vers
       // Pi Skill 类型需要位置标识；数据库资源不是可供文件工具读取的路径。
       filePath: `database:business-skills/${response.version_id}/${encodeURIComponent(item.name)}` });
   }
-  if (!skills.some(skill => skill.name === "inquiry-analysis"))
+  // 停用时后端不传正文。未明确停用的空快照仍按配置损坏处理。
+  const disabled = Array.isArray(response.disabled_names) && response.disabled_names.includes("inquiry-analysis");
+  if (disabled === skills.some(skill => skill.name === "inquiry-analysis"))
     throw new BackendApiError(503, "缺少已接入的 Skill", "SKILL_CONFIG_INVALID");
   return { version_id: response.version_id, skills };
 }

@@ -315,7 +315,7 @@ class DatabaseConfigRepository:
         except SQLAlchemyError as error:
             raise _unavailable() from error
 
-    def versions(self, key: str) -> list[ConfigSnapshot]:
+    def versions(self, key: str, *, limit: int | None = None) -> list[ConfigSnapshot]:
         try:
             with self.engine.connect() as connection:
                 return [
@@ -323,7 +323,8 @@ class DatabaseConfigRepository:
                     for row in connection.execute(
                         select(config_versions)
                         .where(config_versions.c.resource_key == key)
-                        .order_by(config_versions.c.version_number.desc()),
+                        .order_by(config_versions.c.version_number.desc())
+                        .limit(limit),
                     ).mappings()
                 ]
         except SQLAlchemyError as error:

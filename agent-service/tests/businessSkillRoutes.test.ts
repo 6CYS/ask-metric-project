@@ -8,6 +8,7 @@ import type { BackendUser } from "../src/backendClient.js";
 import { loadBusinessSkills } from "../src/businessSkills.js";
 import { BusinessSkillStore } from "../src/businessSkillStore.js";
 import { createBusinessSkillRoutes } from "../src/businessSkillRoutes.js";
+import { databaseBusinessSkillSnapshot } from "../src/databaseBusinessSkills.js";
 
 describe("Skill 管理接口", () => {
   let root: string;
@@ -39,6 +40,7 @@ describe("Skill 管理接口", () => {
           AGENT_MODEL_NAME: "unused",
           BACKEND_BASE_URL: "http://backend.invalid",
         }),
+        () => Promise.resolve([{ name: "metric_query", label: "查询指标数据" }]),
       ),
     );
   });
@@ -61,6 +63,15 @@ describe("Skill 管理接口", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("Cache-Control")).toBe("no-store");
     expect(await response.text()).not.toContain("filePath");
+  });
+
+  it("工具说明只对管理员开放，不提供工具调用接口", async () => {
+    const path = "/skills/tools";
+    expect((await app.request(path, { headers: { "X-Test-Role": "USER" } })).status).toBe(403);
+    const result = await app.request(path);
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual({ items: [{ name: "metric_query", label: "查询指标数据" }] });
+    expect((await app.request(path, { method: "POST" })).status).toBe(404);
   });
 
   it("配置写入授权失败时保留原正文，后端异常也不能绕过权限", async () => {
@@ -148,5 +159,19 @@ describe("Skill 管理接口", () => {
     expect(
       (await app.request(`/skills/${current.name}`, { method: "PUT", body: "{" })).status,
     ).toBe(400);
+  });
+});
+
+it("已停用的方法保持版本且不注入，缺失配置仍报错", async () => {
+  const snapshot = { version_id: "v2", skills: [] };
+  const backend = {
+    businessSkillSnapshot: vi.fn().mockResolvedValueOnce({
+      ...snapshot,
+      disabled_names: ["inquiry-analysis"],
+    }).mockResolvedValueOnce(snapshot),
+  };
+  await expect(databaseBusinessSkillSnapshot(backend, "v2")).resolves.toEqual(snapshot);
+  await expect(databaseBusinessSkillSnapshot(backend, "v2")).rejects.toMatchObject({
+    code: "SKILL_CONFIG_INVALID",
   });
 });

@@ -1185,6 +1185,19 @@ describe("普通调查的事实回答出口", () => {
     });
   });
 
+  it("排名组均值和相对均值差额按同一个判断引用提交，不捏造参照机构", async () => {
+    const test = harness();
+    const evidence = source();
+    test.request.answerEvidence = () => Promise.resolve([{ref: "e1", evidence: {
+      ...evidence, evidence_items: [...evidence.evidence_items, {ref: "run-1.j1", type: "observation",
+        judgment_kind: "ranking", mean: "20万元", difference_from_mean: "-1万元",
+        input_refs: evidence.evidence_items.map(atom => atom.ref)}],
+    }}]);
+    const body = "样本均值为{{e1.j1|mean}}，本机构减均值为{{e1.j1|difference_from_mean}}。";
+    await runTool(createInquiryReportTool(), {body}, test.request);
+    expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({summary: body.replaceAll("e1.", "run-1.")});
+  });
+
   it("允许同一指标和机构不限定日期查覆盖，不把实际可用日期作为模型提交的事实", async () => {
     const test = harness();
     const spec = { dimension: "dates", metric_codes: ["P"], org_codes: ["A"] };
@@ -1625,15 +1638,25 @@ describe("普通调查的事实回答出口", () => {
     test.analysisReport.mockRejectedValueOnce(
       new BackendApiError(422, "正文数值未通过校验", "ANALYSIS_REPORT_NUMBER"),
     );
+    const noRecords = "所选期间未查到匹配记录。";
+    test.analysisReport.mockResolvedValueOnce({
+      kind: "business_report", status: "succeeded", public_answer: noRecords, partial_analysis: false,
+      report: {summary: noRecords, body_evidence: []},
+    });
     const result: unknown = await runTool(
       createInquiryAnswerTool(),
       { body: "未通过校验的草稿。" },
       test.request,
     );
-    expect(result).toHaveProperty("terminate", true);
+    expect(result).toMatchObject({
+      terminate: true, details: {public_answer: noRecords, partial_analysis: false, report: {summary: noRecords}},
+    });
+    expect(result).not.toHaveProperty("details.fallback_reason");
     expect(test.analysisReport).toHaveBeenCalledTimes(2);
     expect(test.analysisReport.mock.calls[1]![0]).toMatchObject({
-      summary: "",
+      summary: "未通过校验的草稿。",
+      preserve_valid_conclusions: true,
+      focus_refs: [],
       sections: [],
       fallback: true,
       run_refs: ["run-1"],
@@ -1643,7 +1666,7 @@ describe("普通调查的事实回答出口", () => {
   });
 
   it.each(["current", "mixed", "reuse"])(
-    "%s有数据的正文修正仍失败时交付后端事实兜底，保留原来源和追问范围",
+    "%s选择性恢复仅交付后端核验的段落及缺口，保留原来源和追问范围",
     async (mode) => {
       const sources = [
         { ref: "e1", evidence: source("run-1", mode === "reuse" ? "old-op" : "op-1") },
@@ -1672,9 +1695,20 @@ describe("普通调查的事实回答出口", () => {
       test.analysisReport.mockRejectedValueOnce(
         new BackendApiError(422, "草稿数字无依据", "ANALYSIS_REPORT_NUMBER"),
       );
+      const verified = answer + "乙行净利润较同期减少3.25元。";
+      const notice = "部分分析结论未通过事实核验，已省略。";
+      const summary = verified + "\n\n" + notice;
+      test.analysisReport.mockResolvedValueOnce({
+        kind: "business_report", status: "succeeded", public_answer: summary,
+        partial_analysis: true, gaps: [notice],
+        report: {summary, sections: [], body_evidence: [
+          {paragraph: 1, evidence_refs: ["run-1.f1", "run-1.f2"]},
+          {paragraph: 2, evidence_refs: []},
+        ]},
+      });
       const result: unknown = await runTool(
         createInquiryAnswerTool(),
-        { body: "甲行{{e1.v1}}，乙行{{e1.v2}}。未核验阈值999元。" },
+        { body: "甲行{{e1.v1}}，乙行{{e1.v2}}。\n\n未核验阈值999元。" },
         test.request,
       );
       expect(result).toMatchObject({
@@ -1692,20 +1726,15 @@ describe("普通调查的事实回答出口", () => {
         run_refs: ["run-1"],
         context_run_refs: mode === "reuse" ? ["run-1"] : [],
         focus_refs: ["run-1.f1", "run-1.f2"],
-        summary: "",
+        summary: "甲行{{run-1.f1}}，乙行{{run-1.f2}}。\n\n未核验阈值999元。",
+        preserve_valid_conclusions: true,
         sections: [],
         fact_bindings: [],
         fallback: true,
       });
-      expect(result).toHaveProperty("details.public_answer", expect.stringContaining(answer));
-      expect(result).toHaveProperty(
-        "details.public_answer",
-        expect.stringContaining("未能完成分析回答"),
-      );
-      expect(result).toHaveProperty(
-        "details.report.summary",
-        expect.stringContaining("未能完成分析回答"),
-      );
+      expect(result).toHaveProperty("details.public_answer", summary);
+      expect(result).toHaveProperty("details.report.summary", summary);
+      expect(JSON.stringify(result)).not.toContain("999元");
       expect(result).toHaveProperty("details.report.charts[0].source_refs", [
         "run-1.f1",
         "run-1.f2",
@@ -2354,6 +2383,29 @@ describe("普通取值按逐项格式交付", () => {
     const test = harness([{ref: "e1", evidence: receipt}]);
     await executeInquiryReport({body: `本期为{{e1.v1|format=${draft}}}。`}, test.request);
     expect(test.analysisReport.mock.calls[0]![0]).not.toHaveProperty("value_formats");
+  });
+
+  it.each(["元", "万元", "亿元"])("指定%s时只传递目标展示单位，原值和舍入由金额服务核验", async unit => {
+    const test = harness([{ref: "e1", evidence: source()}]);
+    const body = `本期{{e1.v1|format=money|unit=${unit}}}。`;
+    await executeInquiryReport({body}, test.request);
+    test.analysisReport.mockResolvedValue({kind: "analysis_report_preview", status: "succeeded", preview_text: "已核验。"});
+    await createInquiryReportPreview()(body, test.request, undefined, false);
+    expect(test.analysisReport).toHaveBeenCalledTimes(2);
+    for (const [payload] of test.analysisReport.mock.calls) {
+      expect(payload).toMatchObject({summary: "本期{{run-1.f1}}。", value_formats: [{ref: "run-1.f1", kind: "money", unit}]});
+    }
+  });
+
+  it("同一来源不能同时指定两个展示单位或与原值混用", async () => {
+    const test = harness([{ref: "e1", evidence: source()}]);
+    for (const other of ["format=money|unit=元", "format=raw"]) {
+      const body = `本期{{e1.v1|format=money|unit=亿元}}，再列{{e1.v1|${other}}}。`;
+      const result = await executeInquiryReport({body}, test.request);
+      expect(result).toMatchObject({details: {status: "ARGUMENT_ERROR", error_code: "ANALYSIS_REPORT_FORMAT"}});
+      expect(result).toHaveProperty("content.0.text", expect.stringContaining("同一数值"));
+    }
+    expect(test.analysisReport).not.toHaveBeenCalled();
   });
 
   it("旧证据的模型金额提示不能换算金额或传播到同项差额", async () => {

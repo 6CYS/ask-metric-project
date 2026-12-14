@@ -1,5 +1,6 @@
 import type {
   MetricRelation,
+  MetricRelationFields,
   MetricRelationKind,
   MetricRelationWrite,
 } from "@/types/metricRelationships"
@@ -18,6 +19,18 @@ export interface RelationForm {
   denominator: string[]
   source: string
   enabled: boolean
+}
+
+export function relationForm(relation: MetricRelationFields): RelationForm {
+  return {
+    kind: relation.kind,
+    parent: [relation.parent],
+    children: [...relation.children],
+    numerator: relation.kind === "ratio" ? relation.children.slice(0, 1) : [],
+    denominator: relation.kind === "ratio" ? relation.children.slice(1, 2) : [],
+    source: relation.source,
+    enabled: relation.status === "approved",
+  }
 }
 
 export function relationPayload(

@@ -305,7 +305,11 @@ def calculation_paragraph(atom: dict, atoms: dict, metric: dict, org_name: str) 
     label = atom.get("metric_name") or atom.get("label") or "已核验计算"
     inputs = [atoms.get(ref, {}) for ref in atom.get("input_refs", [])]
     operation = {"current-base": "取值差额", "(current-base)/base": "相对差异率"}.get(atom.get("formula"))
-    if operation and len(inputs) == 2 and all(item.get("type") == "fact" for item in inputs):
+    if atom.get("name") in {"amount_difference", "amount_ratio", "reconcile"}:
+        operator = " ÷ " if atom["name"] == "amount_ratio" else " − "
+        formula = operator.join(item["metric_name"] for item in inputs)
+        text = f"{atom['date']}，{org_name}按原值测算，{formula} 的结果为{reference}。"
+    elif operation and len(inputs) == 2 and all(item.get("type") == "fact" for item in inputs):
         current, base = inputs
         text = (
             f"{current['org_name']}（{current['date']}）相对"

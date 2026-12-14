@@ -638,3 +638,72 @@ describe("查询方案分类与编辑", () => {
     expect(html).not.toContain('role="checkbox"')
   })
 })
+
+describe("历史版本草稿", () => {
+  const plan = {
+    ...item,
+    batch_query_enabled: true,
+    enabled: false,
+    metric_codes: ["A", "B"],
+    query_policy: { ...copyQueryPolicy(), rank_metric_codes: ["B"] },
+  }
+  const draft = {
+    revision: "r1",
+    version_number: 7,
+    item: { ...plan, title: "旧方案", enabled: true, metric_codes: ["A"], query_policy: undefined },
+  }
+
+  it("仅载入旧版可编辑内容，保留现有停用状态，手动保存才显式清除后来的取数规则", async () => {
+    const gateway = api()
+    gateway.list.mockResolvedValue({ items: [plan], revision: "r1" })
+    const state = useKnowledgeManagement(gateway)
+    await state.load()
+    state.openEdit(plan, draft)
+    expect(state.form.value).toMatchObject({ title: "旧方案", enabled: false, query_policy: null })
+    expect(state.draftVersion.value).toBe(7)
+    expect(gateway.update).not.toHaveBeenCalled()
+    expect(state.items.value[0]).toEqual(plan)
+    await state.save()
+    expect(gateway.update).toHaveBeenCalledWith(
+      plan.id,
+      expect.objectContaining({
+        title: "旧方案",
+        metric_codes: ["A"],
+        enabled: false,
+        revision: "r1",
+        query_policy: null,
+      }),
+    )
+    state.openEdit(plan)
+    expect(state.draftVersion.value).toBeNull()
+    expect(state.form.value.query_policy).toEqual(plan.query_policy)
+  })
+
+  it("拒绝错行、不同类型及过期历史，冲突后保留输入并按当前版本重读", async () => {
+    const gateway = api()
+    gateway.list.mockResolvedValue({ items: [plan], revision: "r1" })
+    const state = useKnowledgeManagement(gateway)
+    await state.load()
+    for (const invalid of [
+      { ...draft, revision: "r0" },
+      { ...draft, item },
+      { ...draft, item: { ...plan, id: "other" } },
+    ]) {
+      state.openEdit(plan, invalid)
+      expect(state.editorOpen.value).toBe(false)
+    }
+    state.openEdit(plan, draft)
+    gateway.list.mockResolvedValue({ items: [plan], revision: "r2" })
+    await state.load()
+    gateway.update.mockRejectedValueOnce(new ApiError("版本冲突", 409))
+    expect(await state.save()).toBe(false)
+    expect(gateway.update).toHaveBeenCalledWith(
+      plan.id,
+      expect.objectContaining({ revision: "r1" }),
+    )
+    expect(state.form.value.title).toBe("旧方案")
+    expect(await state.reloadEditor()).toBe(true)
+    expect(state.draftVersion.value).toBeNull()
+    expect(state.form.value.title).toBe(plan.title)
+  })
+})

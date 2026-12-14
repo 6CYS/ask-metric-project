@@ -3,6 +3,7 @@
 import json
 from contextlib import nullcontext
 
+from pydantic import ValidationError
 from sqlalchemy import Connection, delete, insert, select
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -112,6 +113,41 @@ class DatabaseBusinessKnowledgeStore(BusinessKnowledgeStore):
                 "业务知识存储暂不可用，请稍后重试。",
                 status_code=503,
             ) from error
+
+    def versions(self, entry_id: str) -> dict:
+        document, revision = self._load()
+        current = document.entries[self._index(document.entries, entry_id)]
+        snapshots = self.repository.versions(KNOWLEDGE_RESOURCE, limit=20)
+        if not snapshots or snapshots[0].revision != revision:
+            self._conflict()
+
+        # 整库一版，按详情可见的条目内容去重，忽略更新时间和旧版报告布局。
+        fields = {"title", "text", "enabled", "batch_query_enabled", "metric_codes", "query_policy"}
+        seen = {current.model_dump_json(include=fields)}
+        items = []
+        skipped = 0
+        for snapshot in snapshots[1:]:
+            if snapshot.format_version != 1:
+                skipped += 1
+                continue
+            try:
+                old = KnowledgeDocument.model_validate_json(snapshot.content)
+            except ValidationError:
+                skipped += 1
+                continue
+            entry = next((entry for entry in old.entries if entry.id == entry_id), None)
+            if entry is None:
+                continue
+            signature = entry.model_dump_json(include=fields)
+            if signature in seen:
+                continue
+            seen.add(signature)
+            items.append({
+                "version_number": snapshot.version_number,
+                "created_ms": snapshot.created_ms,
+                "item": entry.public_data(),
+            })
+        return {"available": True, "items": items, "revision": revision, "skipped": skipped}
 
     def _persist(self, document: KnowledgeDocument, expected_revision: str) -> str:
         try:

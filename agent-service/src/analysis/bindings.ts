@@ -63,13 +63,26 @@ export const registerAnalysisDiscovery = (request: AskMetricRequestContext) => {
 };
 export const catalogBindingState = (request: AskMetricRequestContext) => Object.fromEntries(registries.get(request) ?? []);
 export function restoreAnalysisDiscovery(request: AskMetricRequestContext, receipts: unknown[]) {
+  // 回放仅补齐尚未登记的引用。历史签名不能回写本轮已由目录重新绑定的编码或短引用。
+  const existingBindings = registries.get(request);
+  const reserved = new Set(existingBindings?.keys());
+  const registered = new Set(candidates.get(request)?.keys());
   for (const raw of receipts) {
-    const receipt = raw as {kind?: string; status?: string; plan?: AnalysisPlan; candidate_map?: AnalysisCandidate[]};
+    const receipt = raw as {kind?: string; status?: string; plan?: AnalysisPlan; candidate_map?: AnalysisCandidate[]; binding_map?: Record<string, string>};
     if (receipt?.status !== "succeeded" && !(["business_topic_read", "business_knowledge_search"].includes(receipt?.kind ?? "") && receipt?.status === "ok")) continue;
     if (receipt.kind === "analysis_evidence" && receipt.plan) registerAnalysisPlan(request, receipt.plan);
     if (["analysis_catalog", "analysis_evidence", "business_topic_read", "business_knowledge_search"].includes(receipt.kind ?? "") && receipt.candidate_map) {
       const registry = candidates.get(request) ?? new Map<string, AnalysisCandidate>();
-      for (const item of receipt.candidate_map) if (item.match_type !== "semantic" && item.binding_ref?.trim()) registry.set(item.code, item);
+      for (const item of receipt.candidate_map) {
+        if (item.match_type === "semantic" || !item.binding_ref?.trim() || registered.has(item.code)) continue;
+        const alias = item.binding_ref;
+        if (reserved.has(alias) && existingBindings?.get(alias) !== receipt.binding_map?.[alias]) {
+          // 别名已由本轮其他指标占用时，只能按同一回执中的正式编码身份恢复。
+          const code = `code:${item.code}`;
+          if (receipt.binding_map?.[code] && receipt.binding_map[code] === receipt.binding_map[alias])
+            registry.set(item.code, {...item, binding_ref: code});
+        } else registry.set(item.code, item);
+      }
       candidates.set(request, registry);
     }
   }
@@ -83,7 +96,7 @@ export function restoreAnalysisDiscovery(request: AskMetricRequestContext, recei
     const suggestions = new Set((catalog.candidate_map ?? []).filter(item => item.match_type === "semantic")
       .flatMap(item => [`code:${item.code}`, item.binding_ref]));
     for (const [alias, signed] of Object.entries(catalog.binding_map ?? {})) {
-      if (!suggestions.has(alias) && /^(?:k\d+|code:.+)$/.test(alias) && typeof signed === "string" && signed.trim()) registry.set(alias, signed);
+      if (!reserved.has(alias) && !suggestions.has(alias) && /^(?:k\d+|code:.+)$/.test(alias) && typeof signed === "string" && signed.trim()) registry.set(alias, signed);
     }
   }
   registries.set(request, registry);

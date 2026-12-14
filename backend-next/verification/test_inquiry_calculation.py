@@ -231,4 +231,204 @@ def test_report_can_render_a_temporal_change_from_an_authorized_difference():
         run_refs=request.run_refs, summary=body, explicit_comparison_values=True,
         calculation_refs=[CalculationReference(**result["calculation_ref"])],
     ))
-    assert report["report"]["summary"] == "较前期减少3.00元。"
+    assert atom["display"] == "-3.00元"
+    assert Decimal(atom["value"]) == -3
+    assert report["report"]["summary"] == "较前期减少小于0.01万元。"
+    assert atom["ref"] in report["report"]["body_evidence"][0]["evidence_refs"]
+
+
+def amount_inputs():
+    service, actor, request, source, saved = setup_comparison(
+        unit="元",
+        encoding=None,
+        current="120.001",
+        base="100",
+    )
+    with service.execution.uow_factory() as uow:
+        task = uow.tasks.get_owned_for_update("test-task", actor.user_id)
+        facts = task.state_json["result_artifact"]["result"]["facts"]
+    atoms = source["evidence_items"]
+    atoms.append(
+        {
+            **atoms[1],
+            "ref": "check.f3",
+            "value": "20",
+            "display": "20.00元",
+            "fact_id": "fact:test-task:2:metric_value",
+        }
+    )
+    facts.append({**facts[1], "value": "20", "fact_id": atoms[-1]["fact_id"]})
+    for i in (1, 2):
+        metric = {
+            **source["metric_descriptors"][0],
+            "code": f"M{i + 1}",
+            "name": f"金额{i + 1}",
+            "binding_ref": f"b{i + 1}",
+        }
+        source["metric_descriptors"].append(metric)
+        source["plan"]["steps"][0]["metric_refs"].append(metric["binding_ref"])
+        for fact in (atoms[i], facts[i]):
+            fact.update(
+                metric_code=metric["code"], metric_name=metric["name"], date=atoms[0]["date"]
+            )
+    catalog = {m["binding_ref"]: m for m in source["metric_descriptors"]}
+    service.semantics = lambda actor, **_: SimpleNamespace(
+        resolve=catalog.__getitem__,
+        items={m["code"]: SimpleNamespace(name=m["name"]) for m in catalog.values()},
+    )
+    service.execution._authorize_query = lambda **_: (
+        SimpleNamespace(orgs=["A"]),
+        [SimpleNamespace(code=m["code"], unit="元") for m in catalog.values()],
+        [],
+    )
+    return service, actor, request, source, saved
+
+
+@pytest.mark.parametrize(
+    "operation,expected",
+    [
+        ("amount_difference", "20.001"),
+        ("amount_ratio", "1.20001"),
+        ("reconcile", "0.001"),
+    ],
+)
+def test_cross_metric_amount_uses_authorized_inputs_and_unrounded_decimal(operation, expected):
+    service, actor, request, source, saved = amount_inputs()
+    request.operation = operation
+    if operation == "reconcile":
+        request.check_ref = "check.f3"
+    receipt = calculate_analysis_results(service, actor, request, "first")
+    (atom,) = receipt["evidence_items"]
+    assert Decimal(atom["value"]) == Decimal(expected)
+    assert atom["name"] == operation and atom["value_policy"] == "derived_v1"
+    assert len(atom["input_refs"]) == (3 if request.check_ref else 2)
+    assert not atom.get("metric_code")
+    reference = CalculationReference(**receipt["calculation_ref"])
+    report = compose_analysis_report(
+        service,
+        actor,
+        AnalysisReportRequest(
+            run_refs=request.run_refs,
+            calculation_refs=[reference],
+            explicit_comparison_values=True,
+            summary="测算结果为{{" + atom["ref"] + "}}。",
+        ),
+    )
+    assert set(atom["input_refs"]) <= set(report["report"]["body_evidence"][0]["evidence_refs"])
+    assert len(saved) == 1
+    source["evidence_items"][len(atom["input_refs"]) - 1]["value"] = "99"
+    with pytest.raises(ApplicationError, match="不一致"):
+        attach_calculation_sources(service, actor, [source], [reference])
+
+
+@pytest.mark.parametrize("problem", ["day", "unit", "basis", "zero", "missing", "duplicate", "raw"])
+def test_incompatible_amounts_rejected_before_persistence(problem):
+    service, actor, request, source, saved = amount_inputs()
+    request.operation = "amount_ratio"
+    other = source["evidence_items"][1]
+    metric = source["metric_descriptors"][1]
+    if problem == "day":
+        other["date"] = "2026-07-31"
+    elif problem == "unit":
+        other["unit"] = metric["unit"] = "万元"
+    elif problem == "basis":
+        metric["value_basis"] = "较同期"
+    elif problem == "raw":
+        other["value_policy"] = metric["value_policy"] = "source_raw_v1"
+    elif problem == "zero":
+        other["value"] = "0"
+    elif problem == "duplicate":
+        request.current_ref = request.base_ref
+    else:
+        request.operation = "reconcile"
+    with pytest.raises(ApplicationError):
+        calculate_analysis_results(service, actor, request, "bad")
+    assert not saved
+
+
+def test_reconciled_amount_is_not_returned_when_authorized_snapshot_disagrees():
+    service, actor, request, source, _ = amount_inputs()
+    request.operation = "reconcile"
+    request.check_ref = "check.f3"
+    source["evidence_items"][2]["value"] = "21"
+    with pytest.raises(ApplicationError, match="不一致"):
+        calculate_analysis_results(service, actor, request, "changed")
+
+
+def test_reporting_keeps_latest_for_each_scope_beyond_preview_limit():
+    from ask_metric.application.analysis_report import _latest_observations
+
+    _, _, _, source, _ = setup_comparison()
+    current, older = source["evidence_items"]
+    source["evidence_items"] = [
+        {**fact, "org_code": org, "org_name": org, "ref": f"{org}.{fact['ref']}"}
+        for org in ("A", "B", "C", "D")
+        for fact in (current, older)
+    ]
+    metrics = {metric["code"]: metric for metric in source["metric_descriptors"]}
+    selected = _latest_observations([source], metrics, set(), {})
+    assert {item["org_code"] for item in selected} == {"A", "B", "C", "D"}
+    assert [item["date"] for item in selected] == [current["date"]] * 4
+
+
+@pytest.mark.parametrize("operation,expected", [
+    ("compare", "20.00元"), ("amount_difference", "20.00元"), ("reconcile", "小于0.01元"),
+])
+def test_confirmed_amount_calculations_accept_explicit_units_without_changing_receipts(
+    operation, expected,
+):
+    if operation == "compare":
+        service, actor, request, source, _ = setup_comparison(
+            unit="元", encoding=None, current="120.001", base="100",
+        )
+    else:
+        service, actor, request, source, _ = amount_inputs()
+        request.operation = operation
+        if operation == "reconcile":
+            request.check_ref = "check.f3"
+    source["execution_mode"] = "inquiry"
+    receipt = calculate_analysis_results(service, actor, request, "explicit")
+    atom = receipt["evidence_items"][0]
+    for preview in (True, False):
+        result = compose_analysis_report(service, actor, AnalysisReportRequest(
+            run_refs=request.run_refs,
+            calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
+            preview=preview, explicit_comparison_values=True,
+            value_formats=[{"ref": atom["ref"], "kind": "money", "unit": "元"}],
+            summary="差额为{{" + atom["ref"] + "}}。",
+        ))
+        text = result["preview_text"] if preview else result["report"]["summary"]
+        assert text == "差额为" + expected + "。"
+        amount = result["value_presentations"][atom["ref"]]["value"]
+        assert Decimal(amount) == Decimal(atom["value"])
+        if not preview:
+            assert atom in result["evidence_items"]
+            refs = result["report"]["body_evidence"][0]["evidence_refs"]
+            assert set(atom["input_refs"]) <= set(refs)
+
+
+def test_amount_report_uses_exact_difference_before_display_scaling():
+    service, actor, request, source, _ = amount_inputs()
+    source["execution_mode"] = "inquiry"
+    request.operation = "amount_difference"
+    with service.execution.uow_factory() as uow:
+        task = uow.tasks.get_owned_for_update("test-task", actor.user_id)
+        facts = task.state_json["result_artifact"]["result"]["facts"]
+        facts[0]["value"] = source["evidence_items"][0]["value"] = "123456889.50"
+    receipt = calculate_analysis_results(service, actor, request, "large")
+    (atom,) = receipt["evidence_items"]
+    assert atom["display"] == "12,345.68万元"
+    for preview in (True, False):
+        report = compose_analysis_report(
+            service,
+            actor,
+            AnalysisReportRequest(
+                run_refs=request.run_refs,
+                calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
+                explicit_comparison_values=True,
+                preview=preview,
+                summary="两项金额相差{{" + atom["ref"] + "}}。",
+            ),
+        )
+        text = report["preview_text"] if preview else report["report"]["summary"]
+        assert "12,345.68万元" in text

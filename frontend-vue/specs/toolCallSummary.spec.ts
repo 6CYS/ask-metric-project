@@ -42,7 +42,7 @@ describe("工具回执进度摘要", () => {
         message: "内部 SQL 与连接信息" }, true))
         .toMatchObject({ note: "这一步没有返回结果", failed: true })
     }
-    expect(toolCallSummary(undefined, true)).toEqual({ note: "执行失败" })
+    expect(toolCallSummary(undefined, true)).toEqual({ note: "执行失败", failed: true })
   })
 
   it("目录摘要区分本次候选、空匹配、分页、复用和耗尽", () => {
@@ -95,11 +95,11 @@ describe("工具回执进度摘要", () => {
     }
   })
 
-  it("合并复用和耗尽时保留各自次数，未知旧回执不被其后空结果覆盖", () => {
+  it("合并展示不累加重复候选，未知旧回执不被其后空结果覆盖", () => {
     const grouped = groupCatalogSteps([
       searchStep("one", 1), searchStep("two", 1, { reused: true }), searchStep("three", 0, { exhausted: true }),
     ])
-    expect(grouped[0]?.summary?.note).toBe("找到可能相关的指标；沿用已有指标查找结果 1 次；已无更多结果 1 次")
+    expect(grouped[0]).toMatchObject({ count: 3, summary: { note: "找到可能相关的指标" } })
     expect(groupCatalogSteps([
       { tool: "metric_search", status: "done", summary: { note: "已完成指标查找" } }, searchStep("two", 0),
     ])[0]?.summary?.note).toBe("已完成指标查找")
@@ -115,10 +115,14 @@ describe("工具回执进度摘要", () => {
       .toBe("已取得 3 条数据")
   })
 
-  it("空结果和未知数量分开，空日期但有数据也不宣称缺数", () => {
+  it("确认执行且零行显示完成，缺失执行回执和日期不猜测无数据", () => {
     expect(toolCallSummary({ kind: "analysis_evidence", status: "succeeded", row_count: 0, rows: [],
-      analysis_date: null })?.note).toBe("未查到符合条件的数据")
-    expect(toolCallSummary({ kind: "analysis_evidence", status: "succeeded" })?.note).toBe("查询完成")
+      analysis_date: null, query_execution: { status: "completed" } })?.note).toBe("查询完成")
+    for (const status of ["failed", "not_executed"]) {
+      expect(toolCallSummary({ kind: "analysis_evidence", status: "succeeded", row_count: 0,
+        query_execution: { status } })).toMatchObject({ failed: true, note: "查询未完成" })
+    }
+    expect(toolCallSummary({ kind: "analysis_evidence", status: "succeeded" })?.note).toBe("已整理查询回执")
     expect(toolCallSummary({ kind: "analysis_evidence", status: "succeeded", row_count: 2,
       analysis_date: null })?.note).toBe("已取得 2 条数据")
   })
@@ -160,7 +164,7 @@ describe("工具回执进度摘要", () => {
       org_names: ["江苏农商联合银行（全省汇总）"], actual_dates: ["2026-07-31"],
       requested_date: "2026-10-30", analysis_date: "2026-07-31",
       plan: { objective: "我行机构保证金存款利息支出金额较上月是多少", steps: [{ method: "observe" }] } }
-    expect(toolCallSummary(details)).toEqual({ note: "已取得 1 条数据", queryOutcome: "returned_data", conditions: [
+    expect(toolCallSummary(details)).toEqual({ note: "已取得 1 条数据", conditions: [
       { label: "指标", value: "保证金存款利息支出金额较上月" },
       { label: "机构", value: "江苏农商联合银行（全省汇总）" },
       { label: "数据日期", value: "2026-07-31" },
@@ -193,14 +197,14 @@ describe("工具回执进度摘要", () => {
   })
 
   it("部分结果、读取复用和失败分别说明，不虚构正在核验或已完成", () => {
-    expect(toolCallSummary({ kind: "semantic_results", status: "partial" })?.note).toBe("部分查询已完成，其余查询未完成")
+    expect(toolCallSummary({ kind: "semantic_results", status: "partial" })?.note).toBe("已保留可用查询结果")
     expect(toolCallSummary({ kind: "analysis_evidence", status: "succeeded", complete: false, row_count: 2 })?.note)
-      .toBe("已取得 2 条数据，部分查询尚未完成")
+      .toBe("已取得 2 条数据")
     expect(toolCallSummary({ kind: "analysis_evidence", status: "succeeded", complete: false, row_count: 0 }))
-      .toEqual({ note: "本次未取得可用数据，部分查询尚未完成" })
+      .toEqual({ note: "已整理查询回执" })
     expect(toolCallSummary({ kind: "semantic_results", status: "succeeded",
       results: [{ kind: "analysis_evidence", complete: false, row_count: 2 }] })?.note)
-      .toBe("已取得查询结果，部分查询尚未完成")
+      .toBe("查询完成")
     expect(toolCallSummary({ kind: "analysis_evidence", status: "succeeded", complete: true,
       row_count: 1, limitations: ["指标口径有说明"] })?.note).toBe("已取得 1 条数据")
     expect(toolCallSummary({ kind: "analysis_evidence", status: "succeeded", result_reused: true, row_count: 2 })?.note)
@@ -254,7 +258,7 @@ describe("工具回执进度摘要", () => {
     const gap = "营业收入金额较同期增幅的数值口径尚待确认，暂不用于分析。"
     expect(toolCallSummary({ kind: "business_report", status: "succeeded", partial_analysis: true,
       gaps: [gap, "", gap, "业务及管理费金额较同期增幅的数值口径尚待确认，暂不用于分析。"] }))
-      .toEqual({ note: "已生成部分结果说明", conditions: [{ label: "未完成项", wrap: true,
+      .toEqual({ note: "已生成部分结果说明", conditions: [{ label: "数据范围与说明", wrap: true,
         value: `${gap}\n业务及管理费金额较同期增幅的数值口径尚待确认，暂不用于分析。` }] })
     expect(toolCallSummary({ kind: "business_report", status: "failed", partial_analysis: true, gaps: [gap] })?.conditions)
       .toBeUndefined()

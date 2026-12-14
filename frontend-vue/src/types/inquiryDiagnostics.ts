@@ -89,6 +89,8 @@ export interface DiagnosticDetail extends DiagnosticRound {
   harness_version: string
   boot_id: string
   config_version: string | null
+  prompt_version?: string
+  prompt_version_number?: number
   skill_version: string | null
   topic_version: string | null
   expires_at: number

@@ -17,7 +17,7 @@ import {
   type AnalysisCandidate,
 } from "../analysis/bindings.js";
 import type { AnalysisEvidence } from "../analysis/tools.js";
-import { canonicalFilterUnit, planFilterCriteria } from "./filterCriteria.js";
+import { canonicalFilterUnit, filterDirectionIssue, planFilterCriteria } from "./filterCriteria.js";
 import type { AnalysisPlan } from "../analysis/contracts.js";
 import type {
   FieldResolution,
@@ -132,7 +132,7 @@ const queryParameters = Type.Object(
       ],
       {
         description:
-          "observe直接读取正式指标（含正式差额、增幅）；compare从同一指标的不同期间值计算变化，不能把变化额当作原指标的上期值；trend查询多个统计期的变化，structure按正式指标关系计算结构；ranking对所选指标在机构间排序，无需另找排名指标；filter按同一统计日逐机构核验阈值。",
+          "observe直接读取正式指标（含正式差额、增幅）；compare从同一指标的不同期间值计算变化，不能把变化额当作原指标的上期值；trend查询多个统计期的变化，structure按正式指标关系计算结构；ranking对所选指标在机构间排序，无需另找排名指标。同日金额榜单提供有数机构均值（含本机构）和本机构减均值的差额；filter按同一统计日逐机构核验阈值。",
       },
     ),
     criteria: Type.Optional(Type.Array(Type.Object({
@@ -143,7 +143,7 @@ const queryParameters = Type.Object(
       source: Type.Optional(Type.Object({
         kind: Type.Union([Type.Literal("quantity"), Type.Literal("positive_change"), Type.Literal("negative_change"), Type.Literal("inherit")]),
         excerpt: Type.String({minLength: 1, maxLength: 500}),
-      }, {additionalProperties: false, description: "本轮新增或调整条件，摘录该指标新阈值的原文（共用单位摘录整个区间）；继承条件用inherit并摘录授权沿用或本轮仅改变其他条件的原文；原操作、指标、数值与单位必须和父目标一致。正式比较指标仅表述增减方向时，用positive_change或negative_change并引用对应原文，边界为0。"})),
+      }, {additionalProperties: false, description: "新增或调整条件摘录本轮新阈值原文（共用单位摘录整个区间）。沿用条件用inherit，摘录本轮沿用原文或父问题中该指标的原门槛，指标、比较方向和阈值须与父目标已执行条件一致。正式比较指标仅表述增减方向时，用positive_change或negative_change，边界为0。excerpt逐字摘录对应的连续变化短语，保留限定词，无需拼接指标名。"})),
     }, {additionalProperties: false}), {
       minItems: 1, maxItems: 12,
       description: "filter的全部条件；同一组同时满足，每个正式指标均需条件。阈值使用十进制字符串和用户原单位，不自行缩放。例如低于1.8%为lt、1.8、%。",
@@ -159,7 +159,7 @@ const queryParameters = Type.Object(
         minItems: 1,
         maxItems: 3,
         uniqueItems: true,
-        description: "compare按两期观测值计算：mom取上月同日、yoy取上年同日、ytd取上年末。用observe读取已发布的正式比较指标时，此字段选择本轮用户要求的期间，其基期按指标定义。",
+        description: "compare按两期观测值计算：mom取上月同日、yoy取上年同日、ytd取上年末。上季末或其他指定基期用observe分别查询两个实际日期，不能用mom代替。用observe读取已发布的正式比较指标时，此字段选择本轮用户要求的期间，其基期按指标定义。",
       }),
     ),
     comparison_basis: Type.Optional(Type.Literal("period_values", {
@@ -529,6 +529,29 @@ function completedEmptyPages(receipt: CatalogReceipt | undefined, operationId: s
   return pages;
 }
 
+/** 连续空搜时先利用现有候选或查询知识，其他动作带来新线索后恢复目录检索。 */
+export function preferExistingCandidates(messages: AgentMessage[], operationId: string): boolean {
+  const current = currentTurnMessages(messages);
+  const batches = current.filter(message => message.role === "assistant").slice(-3);
+  if (batches.length < 3) return false;
+  const results = current.filter(message => message.role === "toolResult");
+  if (!results.some(message => {
+    const details = record(message.details);
+    return !message.isError && details.execution_turn_id === operationId &&
+      details.kind === "analysis_catalog" && details.status === "succeeded" &&
+      records(details.candidate_map).some(item => item.binding_ref && item.code);
+  })) return false;
+  const receipts = new Map(results.map(receipt => [receipt.toolCallId, receipt]));
+  return batches.every(batch => {
+    const actions = batch.content.filter(block => block.type === "toolCall");
+    return actions.length > 0 && actions.every(action => {
+      if (action.name !== "metric_search") return false;
+      const pages = completedEmptyPages(receipts.get(action.id), operationId);
+      return pages.length > 0 && pages.every(page => page.total === 0);
+    });
+  });
+}
+
 /** 完整空页已提醒复用，或两批补查均为空，再核对下一批动作是否已查尽。 */
 export function catalogSearchStalled(
   calls: readonly {name: string; arguments: unknown}[],
@@ -698,33 +721,38 @@ function reusableMetadataBlockers(
   return {sources: reusedSources, refs: [...reusedRefs], blockers};
 }
 
-function reusableObserveSubset(
-  sources: EvidenceReference[],
-  request: AskMetricRequestContext,
-  refs: string[],
-  orgs: ResolvedOrganizations,
-  date: QueryDate,
-  input: QueryInput,
-): EvidenceReference | undefined {
-  if (input.method !== "observe") return undefined;
-  return sources.find(({ evidence: source }) => {
-    const evidence = source as InquiryEvidence;
-    const steps = evidence.plan?.steps;
-    if (
-      evidence.execution_turn_id !== request.operationId ||
-      (record(evidence).complete !== true && queryResultStatus(evidence).status !== "completed") ||
-      !Array.isArray(steps) ||
-      !steps.length ||
-      steps.some((step) => record(step).method !== "observe")
-    )
-      return false;
-    const sourceRefs = [...new Set(steps.flatMap((step) => strings(record(step).metric_refs)))];
-    if (sourceRefs.length <= refs.length || refs.some((ref) => !sourceRefs.includes(ref)))
-      return false;
-    // 仅放宽指标集合，仍用原身份核对当前用户、轮次、目标、机构范围与期间。
-    const sourceKey = queryIdentity(request, sourceRefs, orgs, date, input);
-    return sourceKey === evidence.query_key || sourceKey === evidence.resolved_query_key;
-  });
+/** 执行完成包含正常缺数。旧回执若连完整性标记也没有，仅允许按原批次复用。 */
+function observationCompleted(evidence: InquiryEvidence, exactBatch: boolean) {
+  const {status} = queryResultStatus(evidence);
+  if (status !== "unknown") return status === "completed";
+  return evidence.complete === true || (exactBatch && evidence.complete === undefined);
+}
+
+function reusableObservations(
+  sources: EvidenceReference[], request: AskMetricRequestContext, refs: string[],
+  orgs: ResolvedOrganizations, date: QueryDate, input: QueryInput,
+) {
+  const covered = new Set<string>();
+  const reusedSources: EvidenceReference[] = [];
+  if (input.method === "observe") {
+    for (const source of sources) {
+      const evidence = source.evidence as InquiryEvidence;
+      const steps = evidence.plan?.steps;
+      if (evidence.execution_turn_id !== request.operationId || !Array.isArray(steps) || !steps.length ||
+          steps.some(step => record(step).method !== "observe")) continue;
+      if (!observationCompleted(evidence, false)) continue;
+      const sourceRefs = [...new Set(steps.flatMap(step => strings(record(step).metric_refs)))];
+      const matching = refs.filter(ref => sourceRefs.includes(ref) && !covered.has(ref));
+      if (!matching.length) continue;
+      // 只放宽独立观测的指标集合，仍核对原始绑定、用户、权限范围、目标、期间与查询方法。
+      const key = queryIdentity(request, sourceRefs, orgs, date, input);
+      if (key !== evidence.query_key && key !== evidence.resolved_query_key) continue;
+      reusedSources.push(source);
+      matching.forEach(ref => covered.add(ref));
+      if (covered.size === refs.length) break;
+    }
+  }
+  return {sources: reusedSources, refs: covered};
 }
 
 /** 主题已执行的普通观测（包括正常缺数）可覆盖后续局部补查；只收敛新主题路径。 */
@@ -2104,9 +2132,16 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               .map(metric => bindings[metric.binding_ref]).filter((ref): ref is string => !!ref));
             const source = target?.sourceQuestion.trim();
             const question = source && request.originalMessage.includes(source) ? source : request.originalMessage;
-            const filterGroups = planFilterCriteria(input.criteria, question, previous, preserve, names, input.filter_groups, comparisonMetrics);
-            if (!filterGroups)
+            const parentQuestion = prior ? inquirySourceContext(prior).inquiry_target_snapshot?.sourceQuestion : undefined;
+            const filterGroups = planFilterCriteria(input.criteria, question, previous, preserve, names, input.filter_groups, comparisonMetrics, parentQuestion);
+            if (!filterGroups) {
+              for (const [index, criterion] of input.criteria.entries()) {
+                const issue = filterDirectionIssue(criterion, question, comparisonMetrics);
+                if (issue) return error("ANALYSIS_FILTER_SOURCE_REQUIRED", `请核对第${index + 1}项筛选条件。${issue.message}`,
+                  {criterion: index + 1, field: issue.field}, ["criteria"]);
+              }
               return error("ANALYSIS_FILTER_SOURCE_REQUIRED", "请在同一次筛选中覆盖该目标的全部条件，逐项核对正式指标、阈值、单位及比较方向。缺少正式指标时先检索，沿用条件请核对上次已查询的范围。", undefined, ["criteria"]);
+            }
             // 分组序号按原参数顺序解释。执行请求与复用键只保存核验后的正式条件。
             input = {...input, criteria: filterGroups.flat().sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))};
             if (filterGroups.length > 1 || input.rank_by) {
@@ -2133,19 +2168,23 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           }
           const matchingScope = current.filter(item => (item.evidence as InquiryEvidence).unresolved_org_notice === scopeGap);
           const allowSubsetReuse = !commonDate && !missingTargetCodes.length && !scopeGap;
+          const independentObservations = allowSubsetReuse && input.method === "observe";
           const topicReuse = !allowSubsetReuse
             ? undefined : reusableTopicObservations(current, request, refs, orgs, date, input);
           const metadataReuse = reusableMetadataBlockers(
             allowSubsetReuse ? current : [],
             request, refs.filter(ref => !topicReuse?.refs.includes(ref)), orgs, date, input,
           );
-          const initialSources = [...new Set([...(topicReuse?.sources ?? []), ...metadataReuse.sources])];
-          const batches = chunks(refs.filter(ref => !topicReuse?.refs.includes(ref) && !metadataReuse.refs.includes(ref)), PLAN_METRIC_LIMIT);
+          const pending = refs.filter(ref => !topicReuse?.refs.includes(ref) && !metadataReuse.refs.includes(ref));
+          const observations = reusableObservations(
+            allowSubsetReuse ? matchingScope : [], request, pending, orgs, date, input,
+          );
+          const initialSources = [...new Set([...(topicReuse?.sources ?? []), ...metadataReuse.sources, ...observations.sources])];
+          const batches = chunks(pending.filter(ref => !observations.refs.has(ref)), PLAN_METRIC_LIMIT);
           if (!batches.length && initialSources.length === 1)
             return reused(initialSources[0]!, !input.independent, [...metricCodes], metadataReuse.blockers.get(initialSources[0]!.ref));
           const received: EvidenceReference[] = [...initialSources];
           const results: InquiryEvidence[] = [];
-          let reusedSubset = false;
           const failures: Record<string, unknown>[] = [];
           const evidenceOffset = ((await request.answerEvidence?.()) ?? []).length;
           const ordinaryQuestion = target
@@ -2175,19 +2214,11 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               : baseKey;
             const existing = matchingScope.find((item) => {
               const evidence = item.evidence as InquiryEvidence;
-              return evidence.query_key === queryKey || evidence.resolved_query_key === queryKey;
+              if (evidence.query_key !== queryKey && evidence.resolved_query_key !== queryKey) return false;
+              return !independentObservations || observationCompleted(evidence, true);
             });
             if (existing) {
               received.push(existing);
-              continue;
-            }
-            const subset =
-              batches.length === 1 && allowSubsetReuse
-                ? reusableObserveSubset(current, request, batch, orgs, date, input)
-                : undefined;
-            if (subset) {
-              received.push(subset);
-              reusedSubset = true;
               continue;
             }
             const plan: AnalysisPlan = {
@@ -2340,11 +2371,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           }
           if (batches.length === 1 && !initialSources.length) {
             if (!results.length)
-              return reused(
-                received[0]!,
-                !input.independent,
-                reusedSubset ? [...metricCodes] : undefined,
-              );
+              return reused(received[0]!, !input.independent);
             return {
               content: [
                 {
@@ -2356,11 +2383,13 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
             };
           }
           const completedCodes = new Set(
-            received.flatMap((item) =>
-              ((item.evidence as InquiryEvidence).metric_descriptors ?? [])
+            received.flatMap((item) => {
+              const evidence = item.evidence as InquiryEvidence;
+              if (independentObservations && !initialSources.includes(item) && !observationCompleted(evidence, true)) return [];
+              return (evidence.metric_descriptors ?? [])
                 .map((metric) => metric.code)
-                .filter((code) => metricCodes.has(code)),
-            ),
+                .filter((code) => metricCodes.has(code));
+            }),
           );
           const progress = {
             target_ref: target?.targetRef,
@@ -2369,7 +2398,8 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
             pending_metric_codes: [...metricCodes, ...missingTargetCodes]
               .filter((code) => !completedCodes.has(code)),
           };
-          const status = failures.length || missingTargetCodes.length || scopeGap
+          const status = failures.length || missingTargetCodes.length || scopeGap ||
+            (independentObservations && progress.pending_metric_codes.length)
             ? (received.length ? "partial" : "failed") : "succeeded";
           const reuse =
             !results.length && !failures.length

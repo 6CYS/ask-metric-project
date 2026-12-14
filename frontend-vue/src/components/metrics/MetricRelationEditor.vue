@@ -8,13 +8,18 @@ import BaseModal from "@/components/ui/BaseModal.vue"
 import BaseSelect from "@/components/ui/BaseSelect.vue"
 import BaseSwitch from "@/components/ui/BaseSwitch.vue"
 import { ApiError, createMetricRelationship, updateMetricRelationship } from "@/lib/api"
-import { relationPayload, type RelationForm } from "@/lib/metricRelationships"
+import { relationForm, relationPayload, type RelationForm } from "@/lib/metricRelationships"
 import type { MetricItem } from "@/types/api"
-import type { MetricRelation, MetricRelationWriteResult } from "@/types/metricRelationships"
+import type {
+  MetricRelation,
+  MetricRelationFields,
+  MetricRelationWriteResult,
+} from "@/types/metricRelationships"
 
 const props = defineProps<{
   open: boolean
   relation: MetricRelation | null
+  initial?: MetricRelationFields | null
   parent: string
   revision: string
   metrics: MetricItem[]
@@ -54,17 +59,9 @@ watch(
   () => props.open,
   (open) => {
     if (!open) return
-    const relation = props.relation
+    const relation = props.initial ?? props.relation
     form.value = relation
-      ? {
-          kind: relation.kind,
-          parent: [relation.parent],
-          children: [...relation.children],
-          numerator: relation.kind === "ratio" ? relation.children.slice(0, 1) : [],
-          denominator: relation.kind === "ratio" ? relation.children.slice(1, 2) : [],
-          source: relation.source,
-          enabled: relation.status === "approved",
-        }
+      ? relationForm(relation)
       : { ...blank(), parent: props.parent ? [props.parent] : [] }
     editRevision = props.revision
     error.value = ""

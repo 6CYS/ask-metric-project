@@ -162,10 +162,8 @@ function valueAxis(unit: string) {
     name: unit,
     nameTextStyle: { fontSize: 12, color: businessChartTextColor },
     nameGap: 16,
-    axisLabel: { fontSize: 12, color: businessChartTextColor, margin: 12,
-      formatter: (value: number) => new Intl.NumberFormat("zh-CN", {
-        maximumFractionDigits: unit === "比值" || unit === "原值" ? 4 : 2,
-      }).format(value) },
+    // 沿用 ECharts 的刻度精度与千分位，避免极小正负值被固定小数位抹成零。
+    axisLabel: { fontSize: 12, color: businessChartTextColor, margin: 12, hideOverlap: true },
     ...(["名", "个", "户", "人", "笔", "家", "张", "台", "次", "天"].includes(unit) ? { minInterval: 1 } : {}),
     axisLine: { show: false },
     axisTick: { show: false },

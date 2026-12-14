@@ -9,7 +9,7 @@ import {BackendApiError, type BackendClient} from "../src/backendClient.js";
 import {loadConfig} from "../src/config.js";
 import {HarnessHost} from "../src/harnessHost.js";
 import {NativeSessionStore} from "../src/nativeSessions.js";
-import type {AskMetricRequestContext} from "../src/requestContext.js";
+import type {AskMetricRequestContext, HistoryBridge} from "../src/requestContext.js";
 import {createInquiryQueryTools} from "../src/inquiry/queryTools.js";
 import {createSessionHistoryReadTool} from "../src/tools/readTools.js";
 import {CONVERSATION_REPLY, createConversationReplyTool} from "../src/tools/turnContract.js";
@@ -57,8 +57,10 @@ describe("较早历史的受控恢复", () => {
         recoveryContexts.push(JSON.stringify(context.messages));
         if (!last) {name = "session_history_read"; args = {kind: "list", limit: 20};}
         else if (last.toolName === "session_history_read") {
-          const payload = JSON.parse(last.content.filter(block => block.type === "text").map(block => block.text).join(""));
+          const payload: Partial<Awaited<ReturnType<HistoryBridge["list"]>>> & {text?: string} = JSON.parse(last.content.filter(block => block.type === "text").map(block => block.text).join(""));
           if (Array.isArray(payload.entries)) {
+            expect(payload.questions?.[0]?.preview).toContain("看看最早那家机构");
+            expect(JSON.stringify(payload.questions)).not.toContain("12元");
             const found = payload.entries.find((entry: {preview: string}) => entry.preview.includes('"run_ref":"analysis:old-run"'));
             if (found) {name = "session_history_read"; args = {kind: "entry", entry_id: found.entry_id};}
             else if (payload.has_more) {name = "session_history_read"; args = {kind: "list", limit: 20, before_seq: payload.next_before_seq};}
@@ -101,6 +103,7 @@ describe("较早历史的受控恢复", () => {
         {actor: TEST_ACTOR, backend: backend as unknown as BackendClient})).toMatchObject({ok: true, outcome: {kind: "settled"}});
       }
       expect(queryCalls).toBe(1);
+      expect(recoveryContexts[1]).toContain("看看最早那家机构");
       expect(recoveryContexts[0]).not.toContain("analysis:old-run");
       expect(backend.analysisEvidence).toHaveBeenCalledTimes(revoked ? 0 : 1);
       const entries = await session.lane.findEntries({type: "message", order: "oldestFirst"}, BACKGROUND_CONTEXT);

@@ -1,143 +1,224 @@
-import { afterEach, describe, expect, it, vi } from "vitest"
-import { createSSRApp, type Component, type ComponentPublicInstance } from "vue"
+import { describe, expect, it } from "vitest"
+import { createSSRApp, type Component } from "vue"
 import { renderToString } from "vue/server-renderer"
 import AgentMessageDiagnostics from "../src/components/chat/AgentMessageDiagnostics.vue"
-import { toolCallSummary } from "../src/lib/toolCallSummary"
+import { toolCallSummary, type ToolCallStep } from "../src/lib/toolCallSummary"
+import type { RoundExecutionSnapshot } from "../src/types/roundExecution"
 
-// ESLint 的 TypeScript 解析器不生成 SFC 类型；组件实现另由 vue-tsc 检查。
-const diagnostics = AgentMessageDiagnostics as Component
+function render(tools: ToolCallStep[], props: Record<string, unknown> = {}) {
+  return renderToString(
+    createSSRApp(AgentMessageDiagnostics as Component, {
+      question: "查询指标",
+      taskIds: [],
+      pending: false,
+      tools,
+      ...props,
+    }),
+  )
+}
 
-afterEach(() => {
-  vi.clearAllTimers()
-  vi.useRealTimers()
-})
+const execution: RoundExecutionSnapshot = {
+  schema_version: 1,
+  request_id: "request",
+  operation_id: "operation",
+  started_at: 1000,
+  ended_at: 23000,
+  observed_at: 23000,
+  total_ms: 22000,
+  model_ms: 19000,
+  model_calls: 2,
+  capture_complete: true,
+  model_phase: null,
+  slow_phase: null,
+  timeouts: [],
+}
 
 describe("执行过程展示", () => {
-  it("执行中默认展开已结束的步骤，摘要使用真实工具动作", async () => {
-    vi.useFakeTimers()
-    const html = await renderToString(createSSRApp(diagnostics, {
-      question: "查询存款余额", taskIds: [], pending: true,
-      tools: [
+  it("执行中默认展开已结束的步骤，标题使用真实工具动作", async () => {
+    const html = await render(
+      [
         { tool: "metric_search", status: "done" },
         { tool: "metric_query", status: "running" },
       ],
-    }))
+      { pending: true },
+    )
     expect(html).toContain('aria-label="执行过程" aria-expanded="true"')
     expect(html).toContain("正在查询指标数据")
+    expect(html).toContain("1 个步骤")
     expect(html).toContain("<ol")
   })
 
-  it("历史记录默认展开并保留真实步骤数量和耗时", async () => {
-    const html = await renderToString(createSSRApp(diagnostics, {
-      question: "查询存款余额", taskIds: [], pending: false, elapsedMs: 22000,
-      tools: [{ tool: "metric_search", status: "done" }, { tool: "metric_query", status: "done" }],
-    }))
+  it("历史记录默认展开，展示同轮服务端终态耗时，旧观测与未结束请求不补算", async () => {
+    const tools = [
+      { tool: "metric_search", status: "done" },
+      { tool: "metric_query", status: "done" },
+    ]
+    const html = await render(tools, { execution })
     expect(html).toContain('aria-label="执行过程" aria-expanded="true"')
     expect(html).toContain("2 个步骤")
-    expect(html).toContain("用时 22 秒")
-    expect(html).toContain("<ol")
+    expect(html).toContain("本轮总耗时 22 秒 · 其中模型耗时 19 秒")
+    for (const props of [
+      { runTimings: { total_ms: 22000 } },
+      { execution, pending: true },
+      { execution: { ...execution, ended_at: null } },
+      { execution: { ...execution, ended_at: 500 } },
+    ]) {
+      expect(await render(tools, props)).not.toContain('aria-label="本轮耗时"')
+    }
+    const noModel = await render(tools, {
+      execution: { ...execution, total_ms: null, model_ms: 0, model_calls: 0 },
+    })
+    expect(noModel).toContain("其中模型耗时 0 秒")
+    expect(noModel).not.toContain("本轮总耗时")
   })
 
-  it("展开态只归并相邻目录步骤，仍展示真实调用总数与独立失败", async () => {
+  it("只归并相邻目录步骤，内部重试隔开归并，可见步骤数与列表一致", async () => {
     const search = (id: string, candidateCount: number) => ({
-      id, tool: "metric_search", status: "done", elapsedMs: 10,
-      summary: toolCallSummary({ kind: "analysis_catalog", status: "succeeded",
-        search_summary: { candidate_count: candidateCount, has_more: false, reused: false, exhausted: false } }),
+      id,
+      tool: "metric_search",
+      status: "done",
+      elapsedMs: 10,
+      summary: toolCallSummary({
+        kind: "analysis_catalog",
+        status: "succeeded",
+        search_summary: {
+          candidate_count: candidateCount,
+          has_more: false,
+          reused: false,
+          exhausted: false,
+        },
+      }),
     })
-    const tools = [search("first", 2), search("second", 0),
-      { id: "error", tool: "metric_search", status: "error", summary: { note: "指标查找未完成", failed: true } },
-      search("last", 0)]
-    const app = createSSRApp(diagnostics, { question: "查询指标", taskIds: [], pending: false, tools })
-    // SSR 直接设为用户已展开的状态；桌面点击与更新后的选择保留由实际浏览器验收。
-    app.mixin({
-      created(this: ComponentPublicInstance) {
-        if (this.$.type !== diagnostics
-          && this.$.type.__file !== (diagnostics as { __file?: string }).__file) return
-        const state: unknown = Reflect.get(this.$, "setupState")
-        if (state && typeof state === "object") Reflect.set(state, "expanded", true)
+    const tools = [
+      search("first", 2),
+      search("second", 0),
+      {
+        id: "error",
+        tool: "metric_search",
+        status: "error",
+        summary: { note: "指标查找未完成", failed: true },
       },
-    })
-    const html = await renderToString(app)
-    expect(html).toContain('aria-label="执行过程" aria-expanded="true"')
-    expect(html).toContain("4 个步骤")
-    expect(html).toContain("累计 2 次")
+      search("last", 0),
+    ]
+    const html = await render(tools)
+    expect(html).toContain("2 个步骤")
     expect(html).toContain("找到可能相关的指标")
+    expect(html).toContain("暂未找到符合问题的指标")
     expect(html).toContain("累计耗时 20 毫秒")
-    expect(html).toContain("指标查找未完成")
-    expect(html).not.toContain("执行失败")
-    expect(html.match(/<li class="relative py-1">/g)).toHaveLength(3)
+    expect(html).not.toContain("指标查找未完成")
+    expect(html.match(/<li class="relative py-1">/g)).toHaveLength(2)
     expect(tools).toHaveLength(4)
   })
 
-  it("展开查询异常时读出具体原因，没有摘要的异常仍明确提示失败", async () => {
+  it("不展开内部失败和参数修正，按正式状态保留权限拒绝", async () => {
     const tools = [
-      { id: "binding", tool: "metric_query", status: "error", summary: toolCallSummary({
-        kind: "inquiry_query_error", status: "error", code: "ANALYSIS_BINDING_INVALID",
-      }, true) },
-      { id: "unknown", tool: "metric_query", status: "error" },
-    ]
-    const app = createSSRApp(diagnostics, { question: "查询存款", taskIds: [], pending: false, tools })
-    app.mixin({
-      created(this: ComponentPublicInstance) {
-        if (this.$.type !== diagnostics
-          && this.$.type.__file !== (diagnostics as { __file?: string }).__file) return
-        const state: unknown = Reflect.get(this.$, "setupState")
-        if (state && typeof state === "object") Reflect.set(state, "expanded", true)
+      {
+        id: "binding",
+        tool: "metric_query",
+        status: "error",
+        summary: toolCallSummary(
+          {
+            kind: "inquiry_query_error",
+            status: "error",
+            code: "ANALYSIS_BINDING_INVALID",
+          },
+          true,
+        ),
       },
-    })
-    const html = await renderToString(app)
-    expect(html).toContain("指标选择需调整，本次未执行")
-    expect(html.match(/执行失败/g)).toHaveLength(1)
-    expect(html.match(/<li class="relative py-1">/g)).toHaveLength(2)
-    expect(tools[0]?.status).toBe("error")
+      { id: "unknown", tool: "metric_query", status: "error" },
+      {
+        id: "denied",
+        tool: "metric_query",
+        status: "error",
+        summary: toolCallSummary({
+          kind: "analysis_evidence",
+          tasks: [{ error_code: "ORG_SCOPE_FORBIDDEN", message: "内部异常" }],
+        }),
+      },
+    ]
+    const html = await render(tools)
+    expect(html).toContain("当前账号无权查询这项数据")
+    expect(html).not.toContain("指标选择需调整")
+    expect(html).not.toContain("内部异常")
+    expect(html).not.toContain("执行失败")
+    expect(html).toContain("1 个步骤")
+    expect(tools[0]?.summary?.failed).toBe(true)
   })
 
-  it.each([true, false])("后续查询确实取到数据时在异常步骤交代进展（执行中 %s）", async (pending) => {
-    const evidence = { kind: "analysis_evidence", status: "succeeded", row_count: 60 }
-    const query = (details: object, tool = "metric_query", status = "done") =>
-      ({ tool, status, summary: toolCallSummary(details, status === "error") })
-    const before = [query({ ...evidence, result_reused: true }),
-      query({ kind: "inquiry_query_error", status: "error" }, "metric_query", "error")]
-    const render = (after: typeof before) => renderToString(createSSRApp(diagnostics, {
-      question: "净利润排名前五的机构", taskIds: [], pending, tools: [...before, ...after],
-    }))
-    const html = await render([query(evidence),
-      query({ kind: "business_report", status: "succeeded" }, "analysis_answer")])
-    expect(html).toContain("这一步没有返回结果，后续查询已取得数据")
-    expect(html).toContain("已取得 60 条数据")
-    for (const after of [[], [query({ ...evidence, row_count: 0 })], [query(evidence, "analysis_read")],
-      [query({ ...evidence, result_reused: true })], [query(evidence, "metric_query", "running")],
-      [query(evidence, "metric_query", "error")]]) {
-      const unconfirmed = await render(after)
-      expect(unconfirmed).toContain("这一步没有返回结果")
-      expect(unconfirmed).not.toContain("后续查询已取得数据")
-    }
-  })
+  it.each([true, false])(
+    "仅用真实取数说明后续进展，不用复用或失败冒充取数（执行中 %s）",
+    async (pending) => {
+      const evidence = { kind: "analysis_evidence", status: "succeeded", row_count: 60 }
+      const query = (details: object, status = "done") => ({
+        tool: "metric_query",
+        status,
+        summary: toolCallSummary(details, status === "error"),
+      })
+      const before = [
+        query({ ...evidence, result_reused: true }),
+        query({ kind: "inquiry_query_error", status: "error" }, "error"),
+      ]
+      const html = await render([...before, query(evidence)], { pending })
+      expect(html).toContain("已读取 60 条已有数据")
+      expect(html).toContain("已取得 60 条数据")
+      expect(html).not.toContain("这一步没有返回结果")
+      for (const after of [
+        [],
+        [query({ ...evidence, row_count: 0 })],
+        [query({ ...evidence, result_reused: true })],
+        [query(evidence, "running")],
+        [query(evidence, "error")],
+      ]) {
+        expect(await render([...before, ...after], { pending })).not.toContain("已取得 60 条数据")
+      }
+    },
+  )
 })
 
-
 describe("共享模型等待提示", () => {
-  it("长等待保留实际计时，说明可停止，不假称正在排队或一定会成功", async () => {
-    vi.useFakeTimers()
-    vi.setSystemTime(new Date("2026-11-17T00:00:30Z"))
-    const html = await renderToString(createSSRApp(diagnostics, {
-      question: "查询存款", taskIds: [], pending: true, startedAt: "2026-11-17T00:00:00Z", tools: [],
-    }))
-    expect(html).toContain("30 秒")
-    expect(html).toContain("本轮用时较长")
-    expect(html).toContain("停止")
+  it("首次渲染先显示普通模型等待，工具执行保留真实动作", async () => {
+    const props = { pending: true, modelWait: "first_response" }
+    const html = await render([], props)
+    expect(html).toContain("正在处理问题…")
+    expect(html).not.toContain("仍在处理，耗时较长")
     expect(html).not.toContain("正在排队")
+    expect(html).not.toContain("本轮总耗时")
+    const querying = await render([{ tool: "metric_query", status: "running" }], props)
+    expect(querying).toContain("正在查询指标数据")
+    expect(querying).not.toContain("仍在处理，耗时较长")
   })
 
-  it("已执行工具后仍显示实际模型恢复活动，普通快请求不显示长等待提示", async () => {
-    vi.useFakeTimers()
-    const html = await renderToString(createSSRApp(diagnostics, {
-      question: "查询存款", taskIds: [], pending: true, startedAt: new Date().toISOString(),
-      tools: [{ tool: "metric_query", status: "done" }],
-      activities: [{ id: "model-retry:1", label: "模型服务繁忙，稍后重试", status: "running", summary: { note: "等待 2 秒后重试" } }],
-    }))
-    expect(html).toContain("模型服务繁忙，稍后重试")
-    expect(html).toContain("等待 2 秒后重试")
-    expect(html).not.toContain("本轮用时较长")
+  it("模型重试展示实际阶段及已有超时事实，恢复和终态使用服务端快照", async () => {
+    const timeout = {
+      id: "timeout",
+      code: "MODEL_FIRST_RESPONSE_TIMEOUT",
+      occurred_at: 4000,
+      recovery: "retrying",
+    }
+    const tools = [{ tool: "metric_query", status: "done" }]
+    const html = await render(tools, {
+      pending: true,
+      execution: { ...execution, ended_at: null, model_phase: "retry_wait", timeouts: [timeout] },
+    })
+    expect(html).toContain("本次响应超时，即将重试…")
+    expect(html).toContain("模型响应超时，即将重试")
+    expect(html).not.toContain("重试后已恢复")
+    const retrying = await render(tools, {
+      pending: true,
+      execution: { ...execution, ended_at: null, model_phase: "waiting", timeouts: [timeout] },
+    })
+    expect(retrying).toContain("本次响应超时，正在重试…")
+    expect(retrying).toContain("模型响应超时，正在重试")
+    const recovered = await render(tools, {
+      execution: { ...execution, timeouts: [{ ...timeout, recovery: "recovered" }] },
+    })
+    expect(recovered).toContain("模型响应超时，重试后已恢复")
+    expect(recovered).not.toContain("本次响应超时，正在重试…")
+    const activity = await render(tools, {
+      pending: true,
+      activities: [{ id: "model-retry:step", label: "重试模型服务", status: "running" }],
+    })
+    expect(activity).toContain("正在重试…")
+    expect(activity).not.toContain("仍在处理，耗时较长")
   })
 })

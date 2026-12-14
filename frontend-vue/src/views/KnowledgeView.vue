@@ -29,6 +29,7 @@ import BaseModal from "@/components/ui/BaseModal.vue"
 import BaseTextPreview from "@/components/ui/BaseTextPreview.vue"
 import { useKnowledgeManagement } from "@/composables/useKnowledgeManagement"
 import { listMetrics } from "@/lib/api"
+import type { KnowledgeDraft } from "@/lib/businessKnowledge"
 import type { BusinessKnowledgeItem, KnowledgeWorkbookPreview, MetricItem } from "@/types/api"
 
 const PAGE_SIZE = 15
@@ -36,6 +37,8 @@ const route = useRoute()
 const router = useRouter()
 const {
   items,
+  revision,
+  draftVersion,
   hasLoaded,
   isLoading,
   isRefreshing,
@@ -254,8 +257,8 @@ function showNoticeDetails() {
   if (notice.value) showDetails(notice.value.item)
 }
 
-function editDetails(item: BusinessKnowledgeItem) {
-  openEdit(item)
+function editDetails(item: BusinessKnowledgeItem, draft?: KnowledgeDraft) {
+  openEdit(item, draft)
   if (editorOpen.value) viewingItem.value = null
 }
 
@@ -283,6 +286,7 @@ onActivated(async () => {
   if (!metricsLoaded.value) await loadMetrics()
 })
 onDeactivated(() => {
+  viewingItem.value = null
   metricsLoaded.value = false
 })
 </script>
@@ -514,6 +518,7 @@ onDeactivated(() => {
     </TabsRoot>
 
     <BusinessKnowledgeEditor
+      :draft-version="draftVersion"
       v-model:open="editorOpen"
       v-model="form"
       :metrics="metrics"
@@ -529,6 +534,7 @@ onDeactivated(() => {
       @load-metrics="ensureMetrics"
     />
     <BusinessKnowledgeDetails
+      :revision="revision"
       :item="viewingItem"
       :metrics="metrics"
       :busy="editorBusy"

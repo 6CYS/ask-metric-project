@@ -243,7 +243,7 @@ describe("同一旧目标的分轮卡片确认", () => {
                       type: "toolCall",
                       id: "clarification",
                       name: CONVERSATION_REPLY,
-                      arguments: { answer: "请继续确认机构。" },
+                      arguments: { reply_type: "clarification", missing: ["organization"] },
                     },
                   ]
                 : [
@@ -359,6 +359,9 @@ describe("同一旧目标的分轮卡片确认", () => {
           pending: [{ field: "organizations" }],
         });
         expect(await host.drivePrompt(session, first)).toMatchObject({ ok: true });
+        expect(modelCalls).toBe(1);
+        expect(projectEntries(await session.lane.findEntries({ order: "oldestFirst" }, BACKGROUND_CONTEXT)))
+          .toContainEqual(expect.objectContaining({ role: "assistant", text: "请确认本次查询的机构或范围。" }));
         expect(backend.analysisExecute).not.toHaveBeenCalled();
         expect(
           await host.admitPrompt(

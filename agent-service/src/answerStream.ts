@@ -280,7 +280,7 @@ export class AnswerStreamProjector {
         if (temporary) {
           // 只在下一个完整片段到达时再试一次，不增加定时重试或阻塞正式交付。
           this.transientFailures += 1;
-          this.processed = this.pending;
+          // 在途核验期间已经收到的下一段也有资格重试，不等第三段才恢复。
           if (this.transientFailures >= 2) this.blocked = true;
         } else {
           this.reset("error");

@@ -11,6 +11,7 @@ import {
 } from "vue"
 import { ChevronRight, LoaderCircle, Pencil, Plus, RefreshCw, Trash2 } from "@lucide/vue"
 import ListPagination from "@/components/ListPagination.vue"
+import MetricRelationTransfer from "@/components/metrics/MetricRelationTransfer.vue"
 import MetricRelationEditor from "@/components/metrics/MetricRelationEditor.vue"
 import MetricRelationshipGraph from "@/components/metrics/MetricRelationshipGraph.vue"
 import BaseAlert from "@/components/ui/BaseAlert.vue"
@@ -25,6 +26,7 @@ import { baseLabel, catalogKind } from "@/lib/metricCatalog"
 import type { MetricItem } from "@/types/api"
 import type {
   MetricRelation,
+  MetricRelationFields,
   MetricRelationList,
   MetricRelationWriteResult,
 } from "@/types/metricRelationships"
@@ -42,6 +44,8 @@ const error = ref("")
 const showRetired = ref(false)
 const maintenanceOpen = ref(false)
 const editing = ref<MetricRelation | null>(null)
+const transferBusy = ref(false)
+const initial = ref<MetricRelationFields | null>(null)
 const editorOpen = ref(false)
 const editorBusy = ref(false)
 const deleting = ref<MetricRelation | null>(null)
@@ -70,7 +74,12 @@ const visibleRelations = computed(() =>
   neighborhood.value.relations.slice((page.value - 1) * pageSize, page.value * pageSize),
 )
 const busy = computed(
-  () => editorOpen.value || editorBusy.value || Boolean(deleting.value) || deletingBusy.value,
+  () =>
+    transferBusy.value ||
+    editorOpen.value ||
+    editorBusy.value ||
+    Boolean(deleting.value) ||
+    deletingBusy.value,
 )
 function name(code: string) {
   const metric = byCode.value.get(code)
@@ -100,8 +109,9 @@ async function refresh() {
   }
 }
 
-function openEditor(item: MetricRelation | null) {
+function openEditor(item: MetricRelation | null, fields: MetricRelationFields | null = null) {
   if (busy.value || loading.value || !revision.value || (item && !item.editable)) return
+  initial.value = fields
   editing.value = item
   editorOpen.value = true
 }
@@ -238,13 +248,23 @@ defineExpose({ refresh })
             />维护指标关系
           </button>
         </h3>
-        <BaseButton
-          size="sm"
-          variant="outline"
-          :disabled="!selected.enabled || loading || busy"
-          @click="openEditor(null)"
-          ><Plus />添加指标关系</BaseButton
-        >
+        <div class="flex flex-wrap gap-2">
+          <MetricRelationTransfer
+            :items="items"
+            :metrics="metrics"
+            :revision="revision"
+            :disabled="loading || busy || Boolean(error)"
+            @busy="transferBusy = $event"
+            @review="openEditor($event.current ?? null, $event.fields)"
+          />
+          <BaseButton
+            size="sm"
+            variant="outline"
+            :disabled="!selected.enabled || loading || busy"
+            @click="openEditor(null)"
+            ><Plus />添加指标关系</BaseButton
+          >
+        </div>
       </div>
       <div v-if="maintenanceOpen" class="space-y-3">
         <div v-if="hasRetired" class="flex justify-end">
@@ -350,6 +370,7 @@ defineExpose({ refresh })
     <MetricRelationEditor
       v-model:open="editorOpen"
       :relation="editing"
+      :initial="initial"
       :parent="selectedCode"
       :revision="revision"
       :metrics="metrics"

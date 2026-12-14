@@ -11,6 +11,8 @@ import BaseNumberField from "@/components/ui/BaseNumberField.vue"
 import BaseSelect from "@/components/ui/BaseSelect.vue"
 import BaseSwitch from "@/components/ui/BaseSwitch.vue"
 import LoadingSkeleton from "@/components/ui/LoadingSkeleton.vue"
+import InquiryPromptPanel from "@/components/llm/InquiryPromptPanel.vue"
+import InquiryToolsPanel from "@/components/llm/InquiryToolsPanel.vue"
 import SkillConfigPanel from "@/components/llm/SkillConfigPanel.vue"
 import AgentRuntimePanel from "@/components/llm/AgentRuntimePanel.vue"
 import ModelDiagnosticsPanel from "@/components/llm/ModelDiagnosticsPanel.vue"
@@ -26,11 +28,12 @@ import {
 } from "@/lib/api"
 import type { ConfigurationSetupStatus, ConfigVersion, ModelRole, ModelRuntimeConfig, PromptTemplateConfig, SmartConfigResponse } from "@/types/api"
 
-type Tab = "agent" | "model" | "prompts" | "skills" | "diagnostics"
+type Tab = "agent" | "model" | "prompts" | "skills" | "tools" | "diagnostics"
 type PromptField = "system" | "user_template" | "query_prefix" | "query_template"
 
 const activeTab = ref<Tab>("model")
 const skillRefreshKey = ref(0)
+const inquiryPrompts = ref(true)
 const configResponse = ref<SmartConfigResponse | null>(null)
 const modelDraft = ref<ModelRuntimeConfig | null>(null)
 const selectedPromptName = ref("")
@@ -66,7 +69,7 @@ const promptFields: Array<{ key: PromptField; label: string }> = [
 const modelRoles: Array<{ key: ModelRole; label: string; description: string }> = [
   { key: "chat", label: "Chat / 语义模型", description: "意图识别、语义结构化与结果总结" },
 ]
-const visiblePromptFields = computed(() => promptFields.filter((field) => promptDraft.value?.[field.key] != null))
+const visiblePromptFields = computed(() => promptFields.filter((field) => typeof promptDraft.value?.[field.key] === "string"))
 const currentPromptVariables = computed(() => {
   const values = visiblePromptFields.value.flatMap(({ key }) => templateVariables(promptDraft.value?.[key] ?? ""))
   return [...new Set(values)].sort()
@@ -105,7 +108,7 @@ function applyExtraBodyDrafts() {
     } catch {
       throw new Error(`${label}的附加请求参数不是有效 JSON。`)
     }
-    if (parsed == null || Array.isArray(parsed) || typeof parsed !== "object") {
+    if (parsed === null || Array.isArray(parsed) || typeof parsed !== "object") {
       throw new Error(`${label}的附加请求参数必须是 JSON 对象。`)
     }
     modelDraft.value.models[key].extra_body = parsed as Record<string, unknown>
@@ -140,7 +143,11 @@ function selectPrompt(name: string) {
   promptDraft.value = clone(value)
   versions.value = []
   clearStatus()
-  void loadPromptHistory()
+  loadPromptHistory().catch((reason: unknown) => {
+    if (name === selectedPromptName.value) {
+      errorMessage.value = reason instanceof Error ? reason.message : "提示词历史读取失败。"
+    }
+  })
 }
 
 async function initializeMissing() {
@@ -197,12 +204,12 @@ async function testModel(role: ModelRole) {
 }
 
 async function savePrompt() {
-  if (!promptDraft.value || !selectedPromptName.value || !canWrite.value || isSaving.value) return
+  if (!configResponse.value || !promptDraft.value || !selectedPromptName.value || !canWrite.value || isSaving.value) return
   isSaving.value = true
   clearStatus()
   try {
     const saved = await updatePromptConfig(selectedPromptName.value, promptDraft.value, adminToken.value, configResponse.value?.prompt_revisions?.[selectedPromptName.value])
-    configResponse.value!.prompts.prompts[selectedPromptName.value] = saved
+    configResponse.value.prompts.prompts[selectedPromptName.value] = saved
     promptDraft.value = clone(saved)
     message.value = "提示词已校验并发布，新版本已记录。"
     await loadPromptHistory()
@@ -215,8 +222,10 @@ async function savePrompt() {
 }
 
 async function loadPromptHistory() {
-  if (!selectedPromptName.value) return
-  versions.value = await listPromptVersions(selectedPromptName.value)
+  const name = selectedPromptName.value
+  if (!name) return
+  const result = await listPromptVersions(name)
+  if (selectedPromptName.value === name) versions.value = result
 }
 
 async function refreshPromptRevisions() {
@@ -232,12 +241,12 @@ async function refreshPromptRevisions() {
 }
 
 async function rollbackPrompt(version: ConfigVersion) {
-  if (!canWrite.value || isSaving.value) return
+  if (!configResponse.value || !canWrite.value || isSaving.value) return
   isSaving.value = true
   clearStatus()
   try {
     const restored = await rollbackPromptConfig(selectedPromptName.value, version.id, adminToken.value, configResponse.value?.prompt_revisions?.[selectedPromptName.value])
-    configResponse.value!.prompts.prompts[selectedPromptName.value] = restored
+    configResponse.value.prompts.prompts[selectedPromptName.value] = restored
     promptDraft.value = clone(restored)
     message.value = `已回滚到版本 v${version.version_number}，并生成新的回滚记录。`
     await loadPromptHistory()
@@ -266,7 +275,7 @@ onActivated(() => loadAll())
 
     <div class="mb-5 flex flex-wrap items-center justify-between gap-3 border-b">
       <div class="flex gap-1" role="tablist">
-        <button v-for="tab in [{ key: 'agent', label: '问数模型', icon: BrainCircuit }, { key: 'model', label: '辅助模型', icon: BrainCircuit }, { key: 'prompts', label: '提示词配置', icon: Braces }, { key: 'skills', label: 'skill管理', icon: BookOpenText }, { key: 'diagnostics', label: '模型诊断', icon: Activity }]" :key="tab.key" type="button" class="flex h-10 items-center gap-2 border-b-2 px-3 text-sm font-medium" :class="activeTab === tab.key ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'" @click="activeTab = tab.key as Tab"><component :is="tab.icon" class="size-4" />{{ tab.label }}</button>
+        <button v-for="tab in [{ key: 'agent', label: '问数模型', icon: BrainCircuit }, { key: 'model', label: '辅助模型', icon: BrainCircuit }, { key: 'prompts', label: '提示词配置', icon: Braces }, { key: 'skills', label: 'Skill 管理', icon: BookOpenText }, { key: 'tools', label: '工具说明', icon: Braces }, { key: 'diagnostics', label: '模型诊断', icon: Activity }]" :key="tab.key" type="button" class="flex h-10 items-center gap-2 border-b-2 px-3 text-sm font-medium" :class="activeTab === tab.key ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'" @click="activeTab = tab.key as Tab"><component :is="tab.icon" class="size-4" />{{ tab.label }}</button>
       </div>
       <label v-if="(configResponse ?? setupStatus)?.write_enabled && (configResponse ?? setupStatus)?.write_token_required" class="mb-2 flex items-center gap-2 text-xs text-muted-foreground"><KeyRound class="size-4" />管理令牌<input v-model="adminToken" type="password" class="h-8 w-52 rounded-md border bg-background px-2 text-sm" placeholder="保存或回滚时必填" /></label>
       <BaseBadge v-else-if="(configResponse ?? setupStatus)?.write_enabled" variant="success" class="mb-2">管理员可写入</BaseBadge>
@@ -335,9 +344,18 @@ onActivated(() => loadAll())
       <div class="flex items-center justify-between gap-3"><div class="flex gap-2 text-xs text-muted-foreground"><ShieldCheck class="size-4 shrink-0" />模型只参与语义解析和候选匹配，数据查询由服务端按权限和查询规则执行。</div><BaseButton :disabled="!canWrite || isSaving" @click="saveModel"><LoaderCircle v-if="isSaving" class="animate-spin" /><Save v-else />保存全部模型配置</BaseButton></div>
     </section>
 
-    <section v-else-if="activeTab === 'prompts'" class="grid min-h-[560px] gap-5 lg:grid-cols-[260px_minmax(0,1fr)_300px]">
+    <div v-if="activeTab === 'prompts'" class="mb-4 flex gap-2">
+      <BaseButton :variant="inquiryPrompts ? 'default' : 'outline'" :aria-pressed="inquiryPrompts" @click="inquiryPrompts = true">问数通用提示词</BaseButton>
+      <BaseButton :variant="inquiryPrompts ? 'outline' : 'default'" :aria-pressed="!inquiryPrompts" @click="inquiryPrompts = false">辅助节点提示词</BaseButton>
+    </div>
+    <KeepAlive>
+      <InquiryPromptPanel v-if="!isLoading && activeTab === 'prompts' && inquiryPrompts" :can-write="canWrite" :admin-token="adminToken" :refresh-key="skillRefreshKey" />
+    </KeepAlive>
+    <InquiryToolsPanel v-if="!isLoading && activeTab === 'tools'" :key="skillRefreshKey" />
+
+    <section v-if="activeTab === 'prompts' && !inquiryPrompts" class="grid min-h-[560px] gap-5 lg:grid-cols-[260px_minmax(0,1fr)_300px]">
       <nav class="border-r pr-4">
-        <button v-for="[name, prompt] in promptEntries" :key="name" type="button" class="mb-1 w-full border-l-2 px-3 py-2 text-left" :class="selectedPromptName === name ? 'border-primary bg-muted' : 'border-transparent hover:bg-muted/60'" @click="selectPrompt(name)"><span class="block text-sm font-medium">{{ prompt.display_name || name }}</span><span class="mt-1 block text-xs text-muted-foreground">{{ name }}</span></button>
+        <button v-for="[name, prompt] in promptEntries" :key="name" type="button" :disabled="isSaving" class="mb-1 w-full border-l-2 px-3 py-2 text-left" :class="selectedPromptName === name ? 'border-primary bg-muted' : 'border-transparent hover:bg-muted/60'" @click="selectPrompt(name)"><span class="block text-sm font-medium">{{ prompt.display_name || name }}</span><span class="mt-1 block text-xs text-muted-foreground">{{ name }}</span></button>
       </nav>
       <div v-if="promptDraft" class="grid content-start gap-4">
         <div><div class="flex flex-wrap items-center gap-2"><h2 class="font-semibold">{{ promptDraft.display_name }}</h2><BaseBadge variant="outline">{{ promptDraft.version }}</BaseBadge></div><p class="mt-1 text-sm text-muted-foreground">{{ promptDraft.description }}</p></div>
@@ -352,7 +370,7 @@ onActivated(() => loadAll())
     </section>
 
     <KeepAlive>
-      <SkillConfigPanel v-if="!isLoading && configResponse && activeTab === 'skills'" :can-write="canWrite" :admin-token="adminToken" :refresh-key="skillRefreshKey" />
+      <SkillConfigPanel v-if="!isLoading && activeTab === 'skills'" :can-write="canWrite" :admin-token="adminToken" :refresh-key="skillRefreshKey" />
     </KeepAlive>
   </AppShell>
 </template>

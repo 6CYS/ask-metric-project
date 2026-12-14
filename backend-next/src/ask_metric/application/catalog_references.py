@@ -1,7 +1,7 @@
 """原文明示且无歧义的目录实体识别；供历史结果回读等场景核对原文引用。"""
 
 from ask_metric.application.metric_candidates import metric_candidate_index
-from ask_metric.domain.metric_matching import normalize_semantic_text
+from ask_metric.domain.metric_matching import normalize_metric_name
 from ask_metric.domain.semantics import (
     MetricCatalogItem,
     MetricMatch,
@@ -26,7 +26,7 @@ def explicit_catalog_references(
                 or resolution.get("metadata", {}).get("match") == "homophone"):
             continue
         item = index.items[codes[0]]
-        exact = normalize_semantic_text(mention["text"]) == normalize_semantic_text(item.name)
+        exact = normalize_metric_name(mention["text"]) == normalize_metric_name(item.name)
         matches.append(MetricMatch(
             code=item.code, name=item.name, matched_text=mention["text"],
             start=mention["start"], end=mention["end"],

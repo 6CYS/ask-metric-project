@@ -63,3 +63,12 @@ def test_inquiry_keeps_table_only_and_invalid_references_on_the_validation_path(
     with pytest.raises(ApplicationError) as caught:
         report(body, source={**evidence(), "execution_mode": "inquiry"})
     assert caught.value.code == code
+
+
+def test_yuan_example_keeps_precision_while_large_amounts_use_report_unit():
+    from ask_metric.application.report_quantities import normalize_amount_literals
+
+    text = "每100元对应15.17元，差额-0.94元，全年合计12345678元。"
+    assert normalize_amount_literals(text) == (
+        "每100元对应15.17元，差额-0.94元，全年合计1,234.57万元。"
+    )

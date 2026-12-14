@@ -20,7 +20,11 @@ async function readBody(request: Request): Promise<Record<string, unknown>> {
   return body as Record<string, unknown>;
 }
 
-export function createBusinessSkillRoutes(store: BusinessSkillStore | undefined, config: AgentServiceConfig) {
+export function createBusinessSkillRoutes(
+  store: BusinessSkillStore | undefined,
+  config: AgentServiceConfig,
+  tools?: (backend: BackendClient) => Promise<{ name: string; label: string }[]>,
+) {
   const database = config.businessConfigurationStorage === "database";
   const router = new Hono<{ Variables: SkillVariables }>();
   router.onError((error, c) => {
@@ -43,6 +47,10 @@ export function createBusinessSkillRoutes(store: BusinessSkillStore | undefined,
     if (c.get("user")?.role_code !== "SYSTEM_ADMIN")
       return c.json({ code: "CONFIG_ADMIN_REQUIRED", detail: "需要系统管理员权限" }, 403);
     await next();
+  });
+  if (tools) router.get("/tools", async (c) => {
+    const backend = new BackendClient(config.backendBaseUrl, c.get("token"), config.backendTimeoutMs);
+    return c.json({ items: await tools(backend) });
   });
   router.get("/", async (c) => {
     if (database) {

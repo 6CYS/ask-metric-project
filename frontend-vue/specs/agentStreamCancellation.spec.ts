@@ -1,14 +1,18 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { createSSRApp, type Component, type ComponentPublicInstance } from "vue"
 import { renderToString } from "vue/server-renderer"
+import { groupBusinessSteps } from "../src/lib/toolCallSummary"
 import BackendNextChatPanel from "../src/components/chat/BackendNextChatPanel.vue"
 import {
   cancelAgentOperation,
   cancelAgentRequest,
   getAgentSession,
   observeAgentSession,
+  promptAgentSession,
+  type AgentSnapshot,
   type AgentStreamEvent,
 } from "../src/lib/agentApi"
+import type { RoundExecutionSnapshot } from "../src/types/roundExecution"
 
 // 只隔离HTTP响应，真实SSE解析与取消边界均通过公开观察入口执行。
 afterEach(() => vi.unstubAllGlobals())
@@ -91,7 +95,7 @@ type ChatState = {
       content: string
       status: string
       nativeAnswer: boolean
-      toolCalls?: Array<{ tool: string; status: string; summary?: { note?: string; conditions?: Array<{ label: string; value: string }> } }>
+      toolCalls?: Array<{ id?: string; elapsedMs?: number; tool: string; status: string; summary?: { note?: string; conditions?: Array<{ label: string; value: string }> } }>
       activities?: Array<{ id: string; label: string; status: string; startedAt: number; summary?: { note?: string; conditions?: Array<{ label: string; value: string }> } }>
       retryable?: boolean
     }>
@@ -302,6 +306,18 @@ describe("SSE观察取消", () => {
     expect(events).toEqual([terminal])
   })
 
+  it("正式提问声明流式能力并接收服务端累计正文", async () => {
+    const events: AgentStreamEvent[] = []
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(block(lateDelta) + block(terminal)))
+    vi.stubGlobal("fetch", fetcher)
+    await promptAgentSession("session", { request_id: "req", message: "查询" }, { onEvent: event => events.push(event) })
+    const [url, init] = fetcher.mock.calls[0] ?? []
+    expect(url).toBe("/agent-api/sessions/session/prompt")
+    expect(init?.method).toBe("POST")
+    expect(new Headers(init?.headers).get("X-Agent-Answer-Streaming")).toBe("v1")
+    expect(events).toEqual([lateDelta, terminal])
+  })
+
   it("刷新恢复只GET观察原会话，不重新提交问题", async () => {
     const events: AgentStreamEvent[] = []
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(block(terminal)))
@@ -311,6 +327,7 @@ describe("SSE观察取消", () => {
     const [url, init] = fetcher.mock.calls[0] ?? []
     expect(url).toBe("/agent-api/sessions/original-session/stream")
     expect(init?.method).toBe("GET")
+    expect(new Headers(init?.headers).get("X-Agent-Answer-Streaming")).toBe("v1")
     expect(init?.body).toBeUndefined()
   })
 })
@@ -394,4 +411,117 @@ describe("停止后的进展文案", () => {
     expect(result.toolCalls?.[0]?.summary?.note).toBeUndefined()
     expect(result.activities?.[1]?.summary?.note).toBe("已确认查询条件")
   })
+})
+
+it.each(["accepted", "snapshot"] as const)("%s 按本轮请求恢复待答消息的执行统计", async (type) => {
+  const { state } = await chat()
+  const execution: RoundExecutionSnapshot = {
+    schema_version: 1,
+    request_id: "current-request",
+    operation_id: "operation-one",
+    started_at: 1000,
+    observed_at: 31000,
+    ended_at: null,
+    total_ms: 30000,
+    model_ms: 30000,
+    model_calls: 1,
+    model_phase: "retry_wait",
+    slow_phase: null,
+    timeouts: [{ id: "call", code: "MODEL_FIRST_RESPONSE_TIMEOUT", occurred_at: 31000, recovery: "retrying" }],
+    capture_complete: true,
+  }
+  const snapshot: AgentSnapshot = {
+    running: true,
+    operation_id: execution.operation_id,
+    messages: [{ role: "user", text: "查询指标", request_id: execution.request_id, timestamp: 1000 }],
+    executions: [{ ...execution, request_id: "previous-request", ended_at: 1000 }, execution],
+  }
+  state.handleStreamEvent("one", "answer", type === "accepted" ? { type, snapshot } : { type, ...snapshot })
+  expect(state.conversations[0]?.messages.slice(-1)[0]).toMatchObject({
+    id: "answer",
+    role: "assistant",
+    status: "pending",
+    requestId: execution.request_id,
+    execution,
+  })
+})
+
+describe("批量工具进度在实时流和会话快照中的一致性", () => {
+  const call = { tool: "metric_query", tool_call_id: "call" }
+  const success = {
+    kind: "analysis_evidence", status: "succeeded", row_count: 1,
+    actual_dates: ["2026-06-30"], org_names: ["甲行"], metric_names: ["指标甲"],
+  }
+  const failure = { kind: "analysis_evidence", status: "failed", error_code: "ANALYSIS_BATCH_FAILED" }
+  const denied = { ...failure, http_status: 403 }
+  const details = { kind: "semantic_results", status: "partial", results: [success, failure, denied] }
+  const end = { type: "tool_end", ...call, isError: false, details, occurred_at: 800 } as const
+  const snapshot = {
+    type: "snapshot", running: true, operation_id: "operation-one",
+    messages: [
+      { role: "user", text: "查询多个指标", request_id: "request", timestamp: 0 },
+      { role: "assistant", text: "", tool_calls: [{ tool: call.tool, id: call.tool_call_id }], timestamp: 100 },
+      { role: "tool", ...call, details, is_error: false, elapsed_ms: 700, timestamp: 800 },
+    ],
+  } satisfies AgentStreamEvent
+
+  it("同一次查询保留各批结果，失败不覆盖已有数据，重连重放不追加步骤", async () => {
+    const { state } = await chat()
+    const send = (event: AgentStreamEvent) => state.handleStreamEvent("one", "answer", event)
+    const calls = () => state.conversations[0]?.messages.slice(-1)[0]?.toolCalls ?? []
+    const visible = () => groupBusinessSteps(calls()).map(({ id, summary }) => ({ id, summary }))
+    send({ type: "tool_start", ...call })
+    send(end)
+    const live = visible()
+    expect(live).toMatchObject([
+      { summary: { note: "已取得 1 条数据", conditions: [
+        { label: "指标", value: "指标甲" }, { label: "机构", value: "甲行" }, { label: "数据日期", value: "2026-06-30" },
+      ] } },
+      { summary: { note: "当前账号无权查询这项数据" } },
+    ])
+    expect(calls().map(step => step.status)).toEqual(["done", "error", "error"])
+    expect(new Set(calls().map(step => step.id)).size).toBe(3)
+    send(snapshot)
+    expect(visible()).toEqual(live)
+    expect(calls().filter(step => step.elapsedMs !== undefined).map(step => step.elapsedMs)).toEqual([700])
+    send({ type: "tool_start", ...call })
+    send(end)
+    expect(calls()).toHaveLength(3)
+    expect(visible()).toEqual(live)
+    send({ ...snapshot, running: false })
+    expect(visible()).toEqual(live)
+  })
+
+  it("无新增证据的复用结束真实步骤，空失败批次不冒充成功", async () => {
+    const { state } = await chat()
+    const send = (event: AgentStreamEvent) => state.handleStreamEvent("one", "answer", event)
+    send({ type: "tool_start", ...call })
+    send({ ...end, details: { kind: "semantic_results", status: "succeeded", reused: true, results: [] } })
+    send({ type: "tool_start", ...call, tool_call_id: "failed" })
+    send({ ...end, tool_call_id: "failed", details: { kind: "semantic_results", status: "failed", results: [] } })
+    const calls = state.conversations[0]?.messages[0]?.toolCalls ?? []
+    expect(calls).toMatchObject([{ status: "done", summary: { note: "已读取已有查询结果" } }, { status: "error" }])
+    expect(groupBusinessSteps(calls)).toHaveLength(1)
+  })
+
+  it("整轮终态不能补造没有收到结束回执的查询成功", async () => {
+    const { state } = await chat()
+    state.handleStreamEvent("one", "answer", { type: "tool_start", ...call })
+    state.handleStreamEvent("one", "answer", terminal)
+    expect(groupBusinessSteps(state.conversations[0]?.messages[0]?.toolCalls ?? [])).toEqual([])
+  })
+})
+
+it("SSE 逐字节跨块接收 UTF-8 多字节正文与 CRLF 时仍按原顺序投影", async () => {
+  const bytes = new TextEncoder().encode((block(lateDelta) + block(terminal)).replace(/\n/g, "\r\n"))
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const byte of bytes) controller.enqueue(Uint8Array.of(byte))
+      controller.close()
+    },
+  })
+  vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(new Response(body)))
+  const events: AgentStreamEvent[] = []
+  await observeAgentSession("session", { onEvent: event => events.push(event) })
+  expect(events).toEqual([lateDelta, terminal])
 })

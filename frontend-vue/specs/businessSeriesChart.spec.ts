@@ -48,8 +48,42 @@ describe("报告柱图与折线图", () => {
       const ticks = [...svg.matchAll(/>(-?[\d,.]+)<\/text>/g)].map((match) => match[1]!)
       expect(ticks).toContain("0")
       expect(ticks.length).toBeGreaterThan(2)
+      expect(ticks.some((tick) => /^-?\d{1,3},\d{3}/.test(tick))).toBe(true)
       expect(ticks.some((tick) => /\.\d{4,}/.test(tick))).toBe(false)
       for (const label of labels) expect(svg).toContain(label)
+    } finally {
+      instance.dispose()
+    }
+  })
+
+  it.each([
+    { unit: "个百分点", view: "line", values: ["0.0001895304", "0.0035979381"] },
+    { unit: "%", view: "bar", values: ["-0.0035979381", "0.001895304"] },
+    { unit: "比值", view: "horizontal_bar", values: ["-0.00000000359", "0.00000000189"] },
+    { unit: "原值", view: "line", values: ["-0.000009231", "0.000018974"] },
+    { unit: "%", view: "line", values: ["1.34", "2.12"] },
+  ] as const)("$unit 的 $view 刻度可区分，保留正负方向和原始标签", ({ unit, view, values }) => {
+    const input: BusinessSeriesChart = {
+      ...chart,
+      unit,
+      points: values.map((value, index) => ({
+        name: index ? "乙" : "甲",
+        value,
+        display: value + unit,
+      })),
+    }
+    const instance = init(null, undefined, { renderer: "svg", ssr: true, width: 860, height: 340 })
+    try {
+      instance.setOption({ ...businessChartOption(input, view), animation: false })
+      const svg = instance.renderToSVGString()
+      const ticks = [...svg.matchAll(/>(-?\d+(?:\.\d+)?)<\/text>/g)].map((match) =>
+        Number(match[1]),
+      )
+      expect(ticks.length).toBeGreaterThan(2)
+      expect(new Set(ticks).size).toBe(ticks.length)
+      expect(ticks.some((tick) => tick > 0)).toBe(true)
+      if (Number(values[0]) < 0) expect(ticks.some((tick) => tick < 0)).toBe(true)
+      for (const point of input.points) expect(svg).toContain(point.display)
     } finally {
       instance.dispose()
     }

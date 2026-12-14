@@ -240,6 +240,18 @@ const valueKey = (c: AnalysisCriterion) => quantityKey(c.value, c.unit);
 const criterionKey = (c: AnalysisCriterion) => JSON.stringify([c.metric_ref, c.operator, valueKey(c)]);
 const upper = (op: Operator) => op === "lt" || op === "lte";
 
+/** 定性条件的方向由模型按原问提交。只核验正式比较口径、零边界和连续出处，不猜测省略的字。 */
+export function filterDirectionIssue(c: SourcedCriterion, question: string, comparisonMetrics: ReadonlySet<string>) {
+  const source = c.source;
+  if (source?.kind !== "positive_change" && source?.kind !== "negative_change") return;
+  if (!comparisonMetrics.has(c.metric_ref))
+    return {field: "metric_ref", message: "请使用正式比较指标，增幅还须有已确认的比例编码。"};
+  if (c.value !== "0" || c.operator !== (source.kind === "positive_change" ? "gt" : "lt"))
+    return {field: c.value !== "0" ? "value" : "operator", message: "定性方向使用零边界，positive_change 对应 gt，negative_change 对应 lt。"};
+  if (!source.excerpt.trim() || !question.includes(source.excerpt))
+    return {field: "source.excerpt", message: "source.excerpt 与本轮原文不一致。请逐字摘录对应的连续变化短语，保留限定词，不拼接指标名。只修正摘录，沿用已声明的机构、期间和其余条件。"};
+}
+
 export function planFilterCriteria(
   criteria: SourcedCriterion[],
   question: string,
@@ -248,6 +260,7 @@ export function planFilterCriteria(
   names: MetricNames,
   groups?: readonly number[][],
   comparisonMetrics: ReadonlySet<string> = new Set(),
+  parentQuestion?: string,
 ): AnalysisCriterion[][] | undefined {
   const previous = previousGroups.flat();
   criteria = criteria.map(c => {
@@ -287,19 +300,21 @@ export function planFilterCriteria(
   }
   for (const c of criteria) {
     const inherited = previousKeys.has(criterionKey(c));
-    if (c.source) {
+    if (c.source?.kind === "inherit") {
+      const {excerpt} = c.source;
+      if (!inherited || !excerpt.trim()) return undefined;
+      if (question.includes(excerpt)) continue;
+      // 父问题的摘录只能证明原条件；仍须在下方核对本轮是否给出了替换值。
+      if (!parentQuestion?.includes(excerpt) || !statedThresholds(excerpt, previous, names).some(t =>
+        matches(t, c) && (t.metric || previous.every(old => old.metric_ref === c.metric_ref ||
+          dimension(canonicalFilterUnit(old.unit)) !== t.family)))) return undefined;
+    } else if (c.source) {
       const {kind, excerpt} = c.source;
-      const verbatim = question.includes(excerpt);
-      if (!excerpt.trim() || (!verbatim && kind !== "quantity")) return undefined;
-      if (kind === "inherit") {
-        if (!inherited) return undefined;
-        continue;
-      }
       if (kind !== "quantity") {
-        if (!comparisonMetrics.has(c.metric_ref) || c.value !== "0" ||
-            c.operator !== (kind === "positive_change" ? "gt" : "lt")) return undefined;
+        if (filterDirectionIssue(c, question, comparisonMetrics)) return undefined;
         continue;
       }
+      const verbatim = question.includes(excerpt);
       const quoted = statedThresholds(excerpt, criteria, names).filter(t =>
         t.key === valueKey(c) && (!t.metric || t.metric === c.metric_ref) &&
         (!t.operator && !t.bound || matches(t, c)));
@@ -323,7 +338,7 @@ export function planFilterCriteria(
             ![...criteria, ...previous].some(item => valueKey(item) === t.key))) return undefined;
     }
     if (stated.some(t => supports(t, c))) continue;
-    if (!inherited || c.source || stated.some(t =>
+    if (!inherited || c.source?.kind === "quantity" || stated.some(t =>
       t.family === dimension(canonicalFilterUnit(c.unit)) && (!t.metric || t.metric === c.metric_ref) &&
       (!t.bound || (t.bound === "upper") === upper(c.operator)) &&
       // 其余指标可由各自的已核实条件或此次显式摘录承接。

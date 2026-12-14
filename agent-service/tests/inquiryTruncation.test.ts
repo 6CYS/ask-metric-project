@@ -17,6 +17,12 @@ import { HarnessHost } from "../src/harnessHost.js";
 import { inquiryResponse } from "../src/inquiry/runtime.js";
 import { NativeSessionStore } from "../src/nativeSessions.js";
 import { projectEntries } from "../src/sessionProjection.js";
+import {
+  CONVERSATION_REPLY,
+  CONVERSATION_ROUTE_CORRECTION,
+  conversationRouteCorrectionId,
+  createConversationReplyTool,
+} from "../src/tools/turnContract.js";
 import { PARTIAL_ANALYSIS } from "../src/tools/partialAnalysis.js";
 import { MemoryCommandBridge, TEST_ACTOR, testRequestContext } from "../src/tools/testUtils.js";
 
@@ -74,9 +80,35 @@ function evidence(operationId = request.operationId): AgentMessage {
 
 describe("模型输出截断的交付边界", () => {
   it.each(["未完整生成的分析987654元", ""])(
-    "无本轮证据时显式失败，不把截断正文封成报告或静默完成：%s",
+    "无本轮证据只允许一次工具重选，再次截断显式失败且不交付草稿：%s",
     (text) => {
-      const result = inquiryResponse(truncated(text), request, []);
+      const current = testRequestContext({} as BackendClient, new MemoryCommandBridge());
+      const first = inquiryResponse(truncated(text), current, []);
+      const id = conversationRouteCorrectionId(current.operationId);
+      expect(first.stopReason).toBe("toolUse");
+      expect(first.content).toEqual([
+        {
+          type: "toolCall",
+          id,
+          name: CONVERSATION_REPLY,
+          arguments: { reply_type: "runtime_recovery" },
+        },
+      ]);
+      expect(current.conversationReplyRecovery).toEqual({
+        toolCallId: id,
+        reason: "route_correction",
+      });
+      const result = inquiryResponse(truncated(text), current, [
+        {
+          role: "toolResult",
+          toolName: CONVERSATION_REPLY,
+          toolCallId: id,
+          timestamp: 0,
+          isError: false,
+          content: [],
+          details: { kind: CONVERSATION_ROUTE_CORRECTION, status: "retry", no_new_evidence: true },
+        },
+      ]);
       expect(result).toMatchObject({ stopReason: "error", content: [] });
       expect(result.errorMessage).toContain("MODEL_OUTPUT_TRUNCATED");
       expect(isRetryableAssistantError(result)).toBe(false);
@@ -171,13 +203,13 @@ describe("模型输出截断的交付边界", () => {
     else expect(result).toMatchObject({ stopReason: "error", content: [] });
   });
 
-  it("原生宿主将无来源的截断正文结束为失败，历史也不展示草稿", async () => {
+  it("原生宿主重选工具后仍截断则明确失败，历史也不展示草稿", async () => {
     const directory = await mkdtemp(join(tmpdir(), "inquiry-truncation-"));
     const store = new NativeSessionStore(directory);
     const log = vi.spyOn(console, "info").mockImplementation(() => {});
     let calls = 0;
     const stream: ProviderStreams["streamSimple"] = (_model, context, options) => {
-      if (++calls > 1) throw new Error("不应重试截断回答");
+      if (++calls > 2) throw new Error("截断后只允许一次工具重选");
       const events = createAssistantMessageEventStream();
       const message = truncated();
       void (async () => {
@@ -212,7 +244,9 @@ describe("模型输出截断的交付边界", () => {
       AGENT_DATA_DIR: directory,
       AGENT_COMPACTION_ENABLED: "false",
     });
-    const host = new HarnessHost(config, () => ({ models, model }), store, []);
+    const host = new HarnessHost(config, () => ({ models, model }), store, [
+      createConversationReplyTool(),
+    ]);
     try {
       const session = await host.createSession(TEST_ACTOR);
       const result = await host.runPrompt(
@@ -228,29 +262,41 @@ describe("模型输出截断的交付边界", () => {
         ok: true,
         outcome: { kind: "settled", outcome: { status: "failed" } },
       });
-      expect(calls).toBe(1);
+      expect(calls).toBe(2);
       const entries = await session.lane.findEntries(
         { type: "message", order: "oldestFirst" },
         BACKGROUND_CONTEXT,
       );
+      const receipts = entries.flatMap((entry) =>
+        entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : [],
+      );
+      expect(receipts).toMatchObject([
+        {
+          toolName: CONVERSATION_REPLY,
+          isError: false,
+          details: { kind: CONVERSATION_ROUTE_CORRECTION, status: "retry", no_new_evidence: true },
+        },
+      ]);
       const answers = projectEntries(entries).filter((item) => item.role === "assistant");
       expect(answers).toHaveLength(1);
       expect(answers[0]?.text).not.toBe("");
+      expect(answers[0]).toMatchObject({ error_code: "MODEL_OUTPUT_TRUNCATED", retryable: false });
       expect(JSON.stringify(answers)).not.toContain("987654");
       const responseLogs = log.mock.calls.flatMap(([line]) =>
         typeof line === "string" && line.includes('"event":"model_response"')
           ? [JSON.parse(line) as Record<string, unknown>]
           : [],
       );
-      expect(responseLogs).toHaveLength(1);
-      expect(responseLogs[0]).toMatchObject({
-        request_id: "truncated",
-        session_id: session.sessionId,
-        call_seq: 1,
-        stop_reason: "length",
-        content_block_count: 1,
-        content_blocks: [{ type: "text", bytes: Buffer.byteLength("未完整生成的分析987654元") }],
-      });
+      expect(responseLogs).toHaveLength(2);
+      for (const [index, response] of responseLogs.entries())
+        expect(response).toMatchObject({
+          request_id: "truncated",
+          session_id: session.sessionId,
+          call_seq: index + 1,
+          stop_reason: "length",
+          content_block_count: 1,
+          content_blocks: [{ type: "text", bytes: Buffer.byteLength("未完整生成的分析987654元") }],
+        });
       expect(JSON.stringify(responseLogs)).not.toContain("987654");
     } finally {
       await host.close();

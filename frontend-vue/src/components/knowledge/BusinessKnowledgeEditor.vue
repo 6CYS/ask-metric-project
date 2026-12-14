@@ -27,6 +27,7 @@ const props = withDefaults(
     metricsError?: string
     currentMetric?: MetricItem
     resetKey?: number
+    draftVersion?: number | null
   }>(),
   {
     editing: false,
@@ -120,6 +121,10 @@ function updateField<K extends keyof BusinessKnowledgeForm>(
     @update:open="requestClose"
   >
     <form id="business-knowledge-form" class="grid gap-4" novalidate @submit.prevent="emit('save')">
+      <p v-if="draftVersion" class="rounded-md bg-muted/40 px-3 py-2 text-sm" role="status">
+        已载入第
+        {{ draftVersion }} 版草稿，保留当前启停状态。核对内容和关联指标后，点击保存才会生效。
+      </p>
       <div v-if="currentMetric" class="rounded-md bg-muted/40 px-3 py-2 text-sm">
         <span class="text-muted-foreground">当前指标</span>
         <p class="mt-1 break-words font-medium">{{ currentMetric.metric_name }}</p>

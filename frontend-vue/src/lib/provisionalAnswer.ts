@@ -8,6 +8,11 @@ export interface ProvisionalAnswer {
   provisionalCharts?: BusinessReportChart[]
 }
 
+/** 重连会重放同一次生成的早期累计快照，合法撤回由 answer_reset 单独投影。 */
+export function isEarlierPrefix(current: string | undefined, next: string) {
+  return current !== undefined && current.length > next.length && current.startsWith(next)
+}
+
 /** 临时正文仅供 pending 气泡显示；累计覆盖，旧调用的撤回不能清掉新调用。 */
 export function applyProvisionalAnswer<T extends { status?: string }>(
   message: T & ProvisionalAnswer,
@@ -23,6 +28,7 @@ export function applyProvisionalAnswer<T extends { status?: string }>(
   if (event.type === "answer_delta") {
     if (typeof event.text !== "string") return message
     const sameCall = message.provisionalCallSeq === event.call_seq
+    if (sameCall && isEarlierPrefix(message.provisionalContent, event.text)) return message
     let charts = sameCall ? message.provisionalCharts : undefined
     if (event.charts !== undefined) {
       const previous = new Map(charts?.map((chart) => [JSON.stringify(chart), chart]))

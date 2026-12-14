@@ -9,7 +9,8 @@ export function orgCatalogModelView(catalog: OrgCatalog) {
   return {
     ...(catalog.status ? {status: catalog.status} : {}),
     columns: ["code", "name", "aliases"],
-    rows: catalog.items.map(item => [item.code, item.name, item.aliases]),
+    rows: catalog.items.map(({code, name, aliases}) =>
+      [code, name, [...new Set(aliases)].filter(alias => alias !== code && alias !== name)]),
   };
 }
 

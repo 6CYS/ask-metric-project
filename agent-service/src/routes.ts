@@ -96,7 +96,7 @@ export function createApp(
 
   app.route("/model-diagnostics", createModelDiagnosticRoutes(config));
   if (skills || config.businessConfigurationStorage === "database")
-    app.route("/skills", createBusinessSkillRoutes(skills, config));
+    app.route("/skills", createBusinessSkillRoutes(skills, config, backend => host.inquiryToolCatalog(backend)));
   app.use("/sessions/*", async (c, next) => {
     const id = c.req.path.split("/")[2];
     if (!id) return next();
@@ -205,7 +205,7 @@ export function createApp(
       created_at: hosted.createdAt,
       running: !hosted.readOnlyReason && Boolean(info.current),
       operation_id: hosted.readOnlyReason ? null : info.current?.id ?? null,
-      answer_stream: answerStreamIdentity(hosted, info.current?.id, config.answerStreaming),
+      answer_stream: answerStreamIdentity(hosted, info.current?.id, true),
       model_wait: activeModelWait(hosted, info.current?.id),
       ...(hosted.readOnlyReason ? {legacy: true, read_only_reason: hosted.readOnlyReason} : {}),
       messages,
@@ -282,7 +282,9 @@ export function createApp(
       question: (id, version) => new NativeSemanticTaskStore(historyView.session).question(id, version),
     };
     const authorize = createHistoryAuthorizer(backend, questionReader);
-    const answerStreaming = config.answerStreaming && c.req.header("X-Agent-Answer-Streaming") === "v1";
+    // 数据库模式的启动配置是占位值。是否生成正文由本轮冻结的 answerStream.mode 决定。
+    const answerStreaming = c.req.header("X-Agent-Answer-Streaming") === "v1";
+    c.header("X-Accel-Buffering", "no");
     return streamSSE(c, async (stream) => {
       const release = host.retain(sessionId);
       try {
@@ -531,7 +533,9 @@ export function createApp(
     const sessionId = hosted.sessionId;
     const operationId = admitted.operationId;
     // 旧 V3 页面把未知事件误当成 tool_end；支持声明避免灰度期间改变旧页面行为。
-    const answerStreaming = config.answerStreaming && c.req.header("X-Agent-Answer-Streaming") === "v1";
+    // 数据库模式的启动配置是占位值。是否生成正文由本轮冻结的 answerStream.mode 决定。
+    const answerStreaming = c.req.header("X-Agent-Answer-Streaming") === "v1";
+    c.header("X-Accel-Buffering", "no");
     // 标题派生自首个问题：原生 setName，列表/详情同源读取
     const currentName = await hosted.session.getName(BACKGROUND_CONTEXT);
     if (input.message && (!currentName || currentName === "问数会话")) {

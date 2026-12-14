@@ -6,7 +6,10 @@ import pytest
 
 from ask_metric.application.field_resolution import resolve_catalog_field
 from ask_metric.application.goal_facts import inspect_goal
-from ask_metric.application.metric_candidates import MetricCandidateIndex
+from ask_metric.application.metric_candidates import (
+    MetricCandidateIndex,
+    conflicting_metric_references,
+)
 from ask_metric.domain.semantics import MetricCatalogItem, OrganizationCatalogItem
 
 QUESTION = "省联社2026年8月27日个人存款和个人定期存款分别有多少？请分开列。"
@@ -353,3 +356,39 @@ def test_shared_alias_homophone_still_requires_confirmation(ratio_catalog):
     assert mentions
     assert all(item["resolution"]["status"] == "needs_confirmation" for item in mentions)
     assert all("value" not in item["resolution"] for item in mentions)
+
+
+@pytest.mark.parametrize("qualified", [
+    "客户余额（境内）", "客户余额(境内)", "客户余额_境内", "客户余额＿境内", "客户余额境内",
+])
+def test_catalog_qualifier_keeps_the_longer_name_and_rejects_a_shorter_code(qualified):
+    short = MetricCatalogItem(code="AMT", name="客户余额")
+    full = MetricCatalogItem(code="AMT_LOCAL", name="客户余额_境内")
+    items = [short, full]
+    question = f"请查{qualified}的走势"
+    index = MetricCandidateIndex(items)
+    mention, = index.mentions(question)
+    assert mention["resolution"]["value"]["codes"] == [full.code]
+    assert question[mention["start"]:mention["end"]] == mention["text"]
+    assert mention["text"].startswith("客户余额") and "境内" in mention["text"]
+    assert conflicting_metric_references(question, [short.code], items) == [(short, full)]
+    assert not conflicting_metric_references(question, [full.code], items)
+    both = f"{qualified}与客户余额"
+    assert not conflicting_metric_references(both, [short.code, full.code], items)
+
+
+def test_catalog_qualifier_does_not_merge_codes_or_resolve_ambiguous_names():
+    items = [
+        MetricCatalogItem(code="C_A", name="存量余额_境外"),
+        MetricCatalogItem(code="CA", name="存量余额（境外）"),
+        MetricCatalogItem(code="B", name="存量余额"),
+        MetricCatalogItem(code="R", name="A_B规模"),
+        MetricCatalogItem(code="S", name="AB规模"),
+    ]
+    index = MetricCandidateIndex(items)
+    mention, = index.mentions("存量余额（境外）")
+    assert mention["resolution"]["status"] == "ambiguous"
+    assert {item["code"] for item in mention["resolution"]["candidates"]} == {"C_A", "CA"}
+    for name, code in [("存量余额", "B"), ("A_B规模", "R"), ("AB规模", "S")]:
+        exact, = index.mentions(name)
+        assert exact["resolution"]["value"]["codes"] == [code]
