@@ -17,7 +17,7 @@ from ask_metric.application.commands import SubmitQuestionCommand
 from ask_metric.application.metric_candidates import conflicting_metric_references
 from ask_metric.application.ports import PermissionService
 from ask_metric.application.requests import ActorContext
-from ask_metric.application.result_repository import authorize_saved_result
+from ask_metric.application.result_repository import authorize_task_snapshot
 from ask_metric.application.task_results import (
     BasicQueryStatus,
     TaskCommandResult,
@@ -449,37 +449,22 @@ class QueryTaskApplicationService:
             return
         state = task.state_json or {}
         artifact = state.get("result_artifact") or {}
-        saved = artifact.get("result") or result_payload or {}
-        if not saved and task.status == QueryTaskStatus.SUCCEEDED.value and uow is not None:
-            saved = _message_query_result(
+        if (not artifact.get("result") and not result_payload
+                and task.status == QueryTaskStatus.SUCCEEDED.value and uow is not None):
+            result_payload = _message_query_result(
                 uow.messages.list_for_conversation(task.conversation_id), task.id,
             ) or {}
         has_result = (
-            task.status == QueryTaskStatus.SUCCEEDED.value or bool(saved)
+            task.status == QueryTaskStatus.SUCCEEDED.value
+            or bool(artifact.get("result") or result_payload)
             or (state.get("execution") or {}).get("status") == "succeeded"
         )
         if not has_result:
             return
-        sources = (
-            artifact.get("logical_dsl"), (saved.get("evidence") or {}).get("logical_dsl"),
-            state.get("logical_dsl"),
+        authorize_task_snapshot(
+            actor, self.permission_service, state, result_payload=result_payload,
+            required=True,
         )
-        dsl = next((
-            value for value in sources if isinstance(value, dict) and value.get("orgs")
-        ), None)
-        if dsl is None:
-            raise ApplicationError(
-                "RESULT_SCOPE_UNAVAILABLE", "历史结果缺少可信机构范围，无法安全读取，请重新查询。",
-                status_code=409,
-            )
-        self._authorize_saved_result(actor, dsl)
-        # 旧排名记录可能保存上级条件，结果里的实际机构仍须逐一复核。
-        result_orgs = {row.get("org_code") for row in saved.get("rows", []) if row.get("org_code")}
-        if result_orgs:
-            self._authorize_saved_result(actor, {**dsl, "orgs": sorted(result_orgs)})
-
-    def _authorize_saved_result(self, actor: ActorContext, dsl: dict | None) -> None:
-        authorize_saved_result(actor, dsl, self.permission_service)
 
     def export_task_result(self, task_id: str, actor: ActorContext) -> tuple[str, bytes]:
         with self.uow_factory() as uow:

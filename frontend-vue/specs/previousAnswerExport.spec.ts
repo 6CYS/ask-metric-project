@@ -1,8 +1,17 @@
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { createSSRApp, type Component, type ComponentPublicInstance } from "vue"
 import { renderToString } from "vue/server-renderer"
 import BackendNextChatPanel from "../src/components/chat/BackendNextChatPanel.vue"
+import * as agentApi from "../src/lib/agentApi"
 import type { AgentSessionDetail } from "../src/lib/agentApi"
+
+const profile = vi.hoisted(() => ({
+  id: "test", role_code: "USER", org_name: "甲行", can_query_all_organizations: false,
+}))
+vi.mock("../src/composables/useAuth", () => ({
+  useAuth: () => ({ user: { value: profile } }),
+}))
+afterEach(() => { vi.restoreAllMocks() })
 
 const source = "对比结果：甲行增加，乙行减少。"
 const reply = "可以下载刚才的回答。"
@@ -27,22 +36,28 @@ async function replay(reference: string | null, originalFailed = false) {
   }
   const app = createSSRApp(BackendNextChatPanel as Component)
   let sourceId = ""
+  let verify = () => Promise.resolve(false)
+  let examples: string[] = []
   app.mixin({
     created(this: ComponentPublicInstance) {
       if (this.$parent !== null) return
       const state = Reflect.get(this.$, "setupState") as {
         conversations: unknown[]
+        exampleQuestions: string[]
+        verifyExport(message: unknown): Promise<boolean>
         conversationFromDetail(detail: AgentSessionDetail): { messages: { id: string; role: string; content: string }[] }
       }
       const detail = state.conversationFromDetail(session)
       const original = detail.messages.find(item => item.role === "assistant" && item.content.startsWith(source))
       if (!original) throw new Error("缺少原回答")
       sourceId = original.id
-      state.conversations = [{ id: session.session_id, loaded: true, title: "对比", ...detail }]
+      state.conversations = [{ id: session.session_id, serverId: session.session_id, loaded: true, title: "对比", ...detail }]
+      verify = () => state.verifyExport(original)
+      examples = state.exampleQuestions
     },
   })
   const html = await renderToString(app)
-  return { html, sourceId }
+  return { html, sourceId, session, verify, examples }
 }
 
 describe("追问下载上一条回答", () => {
@@ -65,6 +80,34 @@ describe("追问下载上一条回答", () => {
       const { html } = await replay(reference, failed)
       expect(html).toContain("原回答当前无法导出")
       expect(html).not.toContain("下载 PDF")
+    },
+  )
+})
+
+describe("按当前权限展示和导出", () => {
+  it("下载前只读复核原轮次，其他轮次可见不能代替原轮次", async () => {
+    const { session, verify } = await replay("read")
+    const load = vi.spyOn(agentApi, "getAgentSession").mockResolvedValueOnce(session)
+    expect(await verify()).toBe(true)
+    expect(load).toHaveBeenCalledWith("comparison", { resume: false })
+    const denied: AgentSessionDetail = { ...session, messages: [
+      { role: "user", text: "比较两家银行", timestamp: 1 },
+      { role: "assistant", text: "此轮历史结果当前不可访问。", timestamp: 2 },
+      ...session.messages.slice(2),
+    ] }
+    load.mockResolvedValueOnce(denied)
+    expect(await verify()).toBe(false)
+    load.mockResolvedValueOnce({ ...session, session_id: "other" })
+    await expect(verify()).rejects.toThrow("会话详情不完整")
+  })
+
+  it.each([["USER", true], ["USER", false], ["SYSTEM_ADMIN", false]] as const)(
+    "推荐问题使用后端范围 %s %s", async (role, full) => {
+      profile.role_code = role
+      profile.can_query_all_organizations = full
+      const { examples } = await replay("read")
+      expect(examples.some(text => text.includes("各家农商行"))).toBe(full)
+      expect(examples.every(text => text.includes(profile.org_name))).toBe(!full)
     },
   )
 })

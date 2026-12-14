@@ -27,6 +27,7 @@ class ConversationRepository(Protocol):
 class AppUserRepository(Protocol):
     def get(self, user_id: str) -> AppUser | None: ...
     def get_by_username(self, username: str) -> AppUser | None: ...
+    def get_with_org(self, user_id: str, *, login: bool = False) -> tuple[AppUser, str] | None: ...
     def get_by_username_with_org(self, username: str) -> tuple[AppUser, str] | None: ...
 
 
@@ -140,12 +141,20 @@ class SqlAlchemyAppUserRepository:
         statement = select(AppUser).where(AppUser.username == username)
         return self.session.execute(statement).scalar_one_or_none()
 
+    def get_with_org(self, user_id: str, *, login: bool = False) -> tuple[AppUser, str] | None:
+        return self._with_enabled_org(AppUser.id == user_id, login=login)
+
     def get_by_username_with_org(self, username: str) -> tuple[AppUser, str] | None:
+        return self._with_enabled_org(AppUser.username == username, login=True)
+
+    def _with_enabled_org(self, predicate, *, login: bool) -> tuple[AppUser, str] | None:
         statement = (
             select(AppUser, OrgTerm.org_name)
             .join(OrgTerm, OrgTerm.org_code == AppUser.org_code)
-            .where(AppUser.username == username)
+            .where(predicate, OrgTerm.enabled.is_(True))
         )
+        if login:
+            statement = statement.with_for_update()
         row = self.session.execute(statement).one_or_none()
         return (row[0], row[1]) if row else None
 

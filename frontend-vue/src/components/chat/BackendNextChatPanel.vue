@@ -155,14 +155,14 @@ const activeConversationStorageKey = computed(() => `ask-metric.agent.active-con
 const titleStorageKey = computed(() => `ask-metric.agent.session-titles:${auth.user.value?.id ?? "anonymous"}`)
 const exampleQuestions = computed(() => {
   const currentUser = auth.user.value
-  if (!currentUser || currentUser.role_code === "SYSTEM_ADMIN") {
+  if (currentUser?.can_query_all_organizations === true) {
     return [
       "紫金农商行2026年3月末个人活期存款余额当日数是多少？",
       "查询2026年4月末各家农商行信贷客户数量当日数前3名。",
       "2026年4月末各家农商行个人活期存款余额当日数分别是多少？",
     ]
   }
-  const organization = currentUser.org_name
+  const organization = currentUser?.org_name?.trim() || "我行"
   return [
     `${organization}2026年3月末个人活期存款余额当日数是多少？`,
     `查询${organization}2026年4月末信贷客户数量当日数是多少？`,
@@ -986,6 +986,29 @@ function questionForMessage(chatMessage: DisplayMessage) {
   return [...messages.slice(0, index)].reverse().find((item) => item.role === "user")?.content ?? ""
 }
 
+async function verifyExport(message: DisplayMessage) {
+  const conversation = activeConversation.value
+  const sessionId = conversation?.serverId
+  const userId = auth.user.value?.id
+  if (!conversation || !sessionId || !userId) return false
+  // 只读回查会话。失权的历史轮次已被服务端脱敏，不再带原 request_id。
+  const detail = await getAgentSession(sessionId, { resume: false })
+  verifySessionDetail(detail, sessionId)
+  if (activeConversation.value?.serverId !== sessionId || userId !== auth.user.value?.id) return false
+  const current = conversationFromDetail(detail).messages
+  if (message.requestId) {
+    return current.some(item => item.role === "assistant" && item.status === "done"
+      && item.requestId === message.requestId && !item.exportSourceRequestId)
+  }
+  // 旧版只读会话没有请求编号，必须核对同一位置的提问和完整回答。
+  const index = conversation.messages.findIndex(item => item.id === message.id)
+  const answer = current[index]
+  return index > 0 && answer?.role === "assistant" && answer.status === "done"
+    && current[index - 1]?.role === "user" && current[index - 1]?.content === conversation.messages[index - 1]?.content
+    && Boolean(message.content.trim()) && answer.content === message.content
+    && JSON.stringify(answer.response?.result) === JSON.stringify(message.response?.result)
+}
+
 function exportSourceProps(message: DisplayMessage) {
   const history = activeConversation.value?.messages ?? []
   const index = history.findIndex(item => item.id === message.id)
@@ -996,7 +1019,7 @@ function exportSourceProps(message: DisplayMessage) {
     && Boolean(item.content.trim() || item.response?.analysis_report || item.response?.result))
   if (!source) return { sourceId: null }
   const report = source.response?.analysis_report
-  return { sourceId: `chat-answer-${source.id}`, title: report?.document_title || questionForMessage(source), scope: report?.scope }
+  return { sourceId: `chat-answer-${source.id}`, verifyExport: () => verifyExport(source), title: report?.document_title || questionForMessage(source), scope: report?.scope }
 }
 
 function updateAssistantMessage(conversationId: string, messageId: string, updater: (message: DisplayMessage) => DisplayMessage) {
@@ -1646,7 +1669,7 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
                   <ChatResultContent :response="{ ...chatMessage.response, answer: '', answer_blocks: undefined }" :question="questionForMessage(chatMessage)" />
                 </div>
                 <CalculationResult v-for="(calculation, index) in chatMessage.calculations" :key="calculation.calculation_id ?? index" :calculation="calculation" />
-                <ChatResultContent :response="chatMessage.response" :report-export-enabled="chatMessage.status === 'done' && !chatMessage.clarification && chatMessage.exportSourceRequestId === undefined" :pending="isBodyPending(chatMessage)" :provisional-text="pendingAnswer(chatMessage)" :provisional-charts="chatMessage.provisionalCharts" :fallback-text="chatMessage.content" :show-data-details="showAnswerDetails(chatMessage)" :clarification-resolved="!chatMessage.clarification" :question="questionForMessage(chatMessage)">
+                <ChatResultContent :response="chatMessage.response" :verify-export="() => verifyExport(chatMessage)" :report-export-enabled="chatMessage.status === 'done' && !chatMessage.clarification && chatMessage.exportSourceRequestId === undefined" :pending="isBodyPending(chatMessage)" :provisional-text="pendingAnswer(chatMessage)" :provisional-charts="chatMessage.provisionalCharts" :fallback-text="chatMessage.content" :show-data-details="showAnswerDetails(chatMessage)" :clarification-resolved="!chatMessage.clarification" :question="questionForMessage(chatMessage)">
                   <template v-if="chatMessage.status !== 'pending' && chatMessage.querySqlReferences?.length" #actions>
                     <QuerySqlButton :references="chatMessage.querySqlReferences" />
                   </template>

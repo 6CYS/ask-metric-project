@@ -37,7 +37,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-local.ps1 
 创建独立本地账户时，在 `backend-next` 目录执行（替换尖括号内容，密码通过隐藏输入设置）：
 
 ```powershell
-.\.venv\Scripts\python.exe scripts/create_local_user.py --username <登录名> --display-name <姓名> --org-code <已启用的真实机构编码> --role-code SYSTEM_ADMIN --config .env
+.\.venv\Scripts\python.exe scripts/create_local_user.py --username <登录名> --display-name <姓名> --org-code 320000000 --role-code SYSTEM_ADMIN --config .env
 ```
 
 没有默认账号密码。同名账户存在时此命令会重置其密码和会话，请先核对用户名。

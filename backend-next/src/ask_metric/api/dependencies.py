@@ -16,7 +16,7 @@ from ask_metric.api.configuration import (
     semantic_repository,
 )
 from ask_metric.application.actor_provider import ActorProvider, ContextActorProvider
-from ask_metric.application.auth_service import AuthenticationService
+from ask_metric.application.auth_service import AuthenticationService, require_valid_account
 from ask_metric.application.metric_candidates import metric_candidate_index
 from ask_metric.application.metric_semantics import MetricSemantics
 from ask_metric.application.ports import ScopedOrganizationPermissionService
@@ -83,11 +83,11 @@ def authenticate_access_token(request: Request, token: str) -> ActorContext:
     claims = decode_access_token(token, settings)
     user_id = str(claims.get("sub") or "")
     with SqlAlchemyUnitOfWork() as uow:
-        user = uow.users.get(user_id)
-        if user is None:
-            raise AuthenticationError("AUTH_TOKEN_INVALID", "登录凭证无效，请重新登录")
-        if not user.enabled:
-            raise AuthenticationError("AUTH_USER_DISABLED", "账号已被禁用，请联系管理员")
+        row = uow.users.get_with_org(user_id)
+        if row is None:
+            raise AuthenticationError("AUTH_TOKEN_INVALID", "账号或所属机构已失效，请联系管理员")
+        user, _ = row
+        require_valid_account(user)
         if user.session_version != claims.get("session_version"):
             raise AuthenticationError(
                 "AUTH_SESSION_REPLACED", "账号已在其他位置重新登录，请重新认证"

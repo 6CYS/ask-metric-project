@@ -17,6 +17,7 @@ from ask_metric.application.requests import ActorContext
 from ask_metric.domain.organization_scope import OrganizationScopeError
 from ask_metric.infrastructure.db.models import OrgTerm
 from ask_metric.infrastructure.db.org_hierarchy import SqlAlchemyOrgHierarchyProvider
+from ask_metric.infrastructure.db.organization_scope import SqlAlchemyOrganizationScopeProvider
 from ask_metric.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 
 BASE = "/api/v1/catalog/organizations"
@@ -45,10 +46,10 @@ def organization_catalog():
     sessions = sessionmaker(engine)
     with sessions.begin() as session:
         session.add_all([
-            OrgTerm(org_code="root", org_name="测试省级汇总", hierarchy_level="1"),
-            OrgTerm(org_code="legal-a", org_name="测试甲法人", parent_org_code="root",
+            OrgTerm(org_code="320000000", org_name="测试省级汇总", hierarchy_level="1"),
+            OrgTerm(org_code="legal-a", org_name="测试甲法人", parent_org_code="320000000",
                     hierarchy_level="3"),
-            OrgTerm(org_code="legal-b", org_name="测试乙法人", parent_org_code="root",
+            OrgTerm(org_code="legal-b", org_name="测试乙法人", parent_org_code="320000000",
                     hierarchy_level="3"),
             OrgTerm(org_code="branch", org_name="测试分支机构", aliases=["原别名"],
                     parent_org_code="legal-a", hierarchy_level="2"),
@@ -61,12 +62,12 @@ def organization_catalog():
     app = FastAPI()
     app.state.settings = SimpleNamespace(
         sit_org_head_office_hier_code="1", sit_org_legal_entity_hier_code="3",
-        sit_org_branch_hier_code="2",
+        sit_org_branch_hier_code="2", all_organization_org_codes=["320000000"],
     )
     app.include_router(catalogs.router)
     app.dependency_overrides[catalogs.get_uow] = lambda: SqlAlchemyUnitOfWork(sessions)
     app.dependency_overrides[require_actor] = lambda: ActorContext(
-        subject="catalog-test-admin", role_code="SYSTEM_ADMIN",
+        subject="catalog-test-admin", org_id="320000000", role_code="SYSTEM_ADMIN",
         authentication_method="test", trust_level="authenticated",
     )
     try:
@@ -90,14 +91,14 @@ def test_resolve_cohort_subtracts_only_authorized_legal_members(organization_cat
     client, sessions = organization_catalog
     client.app.include_router(business_context.router)
     client.app.dependency_overrides[require_actor] = lambda: ActorContext(
-        subject="scope-test-user", org_id="root", role_code="USER",
+        subject="scope-test-user", org_id="320000000", role_code="USER",
         authentication_method="test", trust_level="authenticated",
     )
     client.app.dependency_overrides[business_context.get_scope_hierarchy] = lambda: (
         SqlAlchemyOrgHierarchyProvider(sessions, root_level="1", cohort_level="3")
     )
     client.app.dependency_overrides[business_context.get_overview_permissions] = lambda: (
-        ScopedOrganizationPermissionService()
+        ScopedOrganizationPermissionService(all_organization_org_codes={"320000000"})
     )
     route = "/api/v1/business-context/resolve-scope"
     original = {"kind": "authorized_cohort", "cohort": "rural_commercial_banks"}
@@ -143,7 +144,7 @@ def test_list_returns_stored_relations_and_configured_level_codes(organization_c
     assert response.status_code == 200
     assert response.json()["hierarchy_levels"] == {"root": "1", "legal_entity": "3", "branch": "2"}
     items = {item["org_code"]: item for item in response.json()["items"]}
-    assert items["root"]["parent_org_code"] is None
+    assert items["320000000"]["parent_org_code"] is None
     assert items["branch"]["parent_org_code"] == "legal-a"
     assert items["disabled"]["enabled"] is False
     assert items["unassigned"]["hierarchy_level"] is None
@@ -193,7 +194,7 @@ def test_reparent_moves_subtree_without_breaking_query_scope(organization_catalo
 @pytest.mark.parametrize("changes", [
     {"parent_org_code": "branch"}, {"parent_org_code": "leaf"},
     {"parent_org_code": "missing"}, {"parent_org_code": "disabled"},
-    {"parent_org_code": None}, {"parent_org_code": "root"},
+    {"parent_org_code": None}, {"parent_org_code": "320000000"},
     {"hierarchy_level": "3"}, {"hierarchy_level": "unknown"}, {"hierarchy_level": None},
 ])
 def test_invalid_hierarchy_update_is_rejected_and_rolled_back(organization_catalog, changes):
@@ -287,7 +288,7 @@ def test_configured_codes_are_not_assumed_to_be_tree_depth(organization_catalog)
     client, sessions = organization_catalog
     client.app.state.settings = SimpleNamespace(
         sit_org_head_office_hier_code="R", sit_org_legal_entity_hier_code="L",
-        sit_org_branch_hier_code="B",
+        sit_org_branch_hier_code="B", all_organization_org_codes=["320000000"],
     )
     with sessions.begin() as session:
         for term in session.scalars(select(OrgTerm)):
@@ -323,3 +324,32 @@ def test_concurrent_unique_conflict_is_reported_without_masking_other_errors(
     duplicate = IntegrityError("INSERT", {}, Exception(1048, "Column cannot be null"))
     with pytest.raises(IntegrityError):
         client.post(BASE, json=payload)
+
+
+def test_branch_directory_search_and_explicit_target(organization_catalog):
+    client, sessions = organization_catalog
+    client.app.dependency_overrides[require_actor] = lambda: ActorContext(
+        subject="branch", org_id="legal-a", role_code="USER",
+        authentication_method="test", trust_level="authenticated",
+    )
+    client.app.dependency_overrides[catalogs.get_overview_permissions] = lambda: (
+        ScopedOrganizationPermissionService(all_organization_org_codes={"320000000"},
+            organization_scope_provider=SqlAlchemyOrganizationScopeProvider(sessions))
+    )
+    assert [item["org_code"] for item in client.get(BASE).json()["items"]] == ["legal-a"]
+    result = client.get(f"{BASE}/search", params={"keyword": "测试"}).json()
+    assert result["total"] == 1
+    assert "测试乙法人" not in str(result)
+    with SqlAlchemyUnitOfWork(sessions) as uow:
+        items = uow.organization_catalog.list_enabled()
+    own = [item for item in items if item.code == "legal-a"]
+    for names in (["测试乙法人"], ["测试甲法人", "测试乙法人"], ["测试省级汇总"]):
+        with pytest.raises(OrganizationScopeError) as denied:
+            business_context._resolve_organization_field(
+                names, suggested=None, source_question=None, all_items=items, items=own,
+            )
+        assert denied.value.status_code == 403
+    resolved = business_context._resolve_organization_field(
+        ["测试甲法人"], suggested=None, source_question=None, all_items=items, items=own,
+    )
+    assert resolved["value"]["codes"] == ["legal-a"]

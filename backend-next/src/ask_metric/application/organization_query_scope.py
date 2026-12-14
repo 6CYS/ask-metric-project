@@ -38,9 +38,13 @@ def resolve_query_scope(
     try:
         allowed = permissions.authorized_org_codes(
             actor=actor, available_org_codes=set(by_code), hierarchy_snapshot=snapshot,
+            require_full_scope=True,
         )
     except PermissionDeniedError as error:
         raise OrganizationScopeError("PERMISSION_DENIED", "无法确认当前账号的机构权限") from error
+    # 全行比较不能裁剪成单个分行后仍按完整排名交付。
+    if set(by_code) - allowed:
+        raise OrganizationScopeError("PERMISSION_DENIED", "当前账号无权查询完整全行范围")
     codes, path_codes, excluded = snapshot.query_members(
         parent_code=scope.parent_code if scope.kind == "children_of" else None, allowed=allowed,
     )

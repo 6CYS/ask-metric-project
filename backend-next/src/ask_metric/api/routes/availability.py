@@ -11,6 +11,7 @@ from ask_metric.application.data_availability import AvailabilityRequest, execut
 from ask_metric.application.ports import PermissionDeniedError
 from ask_metric.application.query_execution_service import QueryExecutionApplicationService
 from ask_metric.application.requests import ActorContext
+from ask_metric.core.errors import ApplicationError
 from ask_metric.infrastructure.db.models import MetricTerm, OrgTerm
 from ask_metric.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 
@@ -40,11 +41,18 @@ def data_availability(
             ).all()
         )
     try:
-        return execute_availability(
+        result = execute_availability(
             spec, actor, execution, request.app.state.settings.query_database_dialect, metrics, orgs
         )
+        if execution.actor_validator is not None:
+            execution.actor_validator(actor)
+        return result
     except PermissionDeniedError as error:
-        raise HTTPException(403, "无权查看所选机构的数据覆盖情况") from error
+        raise ApplicationError(
+            "ORG_SCOPE_FORBIDDEN", "无权查看所选机构的数据覆盖情况", status_code=403,
+        ) from error
+    except ApplicationError:
+        raise
     except (KeyError, FileNotFoundError) as error:
         raise HTTPException(503, "数据覆盖模板尚未部署，请联系管理员") from error
     except ValueError as error:

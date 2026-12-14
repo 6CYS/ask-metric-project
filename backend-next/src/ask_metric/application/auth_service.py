@@ -23,6 +23,11 @@ from ask_metric.core.security import (
     needs_password_rehash,
     verify_password,
 )
+from ask_metric.domain.organization_access import (
+    ADMIN_ORG_MESSAGE,
+    can_query_all,
+    valid_account_scope,
+)
 from ask_metric.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 
 logger = logging.getLogger(__name__)
@@ -31,6 +36,13 @@ logger = logging.getLogger(__name__)
 class LoginFailedError(ApplicationError):
     def __init__(self) -> None:
         super().__init__("AUTH_LOGIN_FAILED", "用户名或密码错误", status_code=401)
+
+
+def require_valid_account(user) -> None:
+    if not user.enabled:
+        raise UserDisabledError()
+    if not valid_account_scope(user.org_code, user.role_code):
+        raise ApplicationError("AUTH_INVALID_ORGANIZATION_ROLE", ADMIN_ORG_MESSAGE, status_code=403)
 
 
 class SsoDisabledError(ApplicationError):
@@ -98,8 +110,7 @@ class AuthenticationService:
             user, org_name = user_with_org if user_with_org else (None, username)
             if user is None or not verify_password(password, user.password_hash):
                 raise LoginFailedError()
-            if not user.enabled:
-                raise UserDisabledError()
+            require_valid_account(user)
             # 管理员入口及启用统一认证后的密码入口仅接受既有系统管理员。
             # 必须在签发令牌、更新会话版本之前判断，拒绝不会挤掉用户原登录。
             if (administrator or self.settings.sso_enabled) and user.role_code != "SYSTEM_ADMIN":
@@ -115,21 +126,9 @@ class AuthenticationService:
                 # 注意：session 关闭 autoflush，必须在 increment 的 populate_existing
                 # 刷新之后再赋值，才能随 commit 落库。
                 user.password_hash = legacy_rehash
+            authenticated = _authenticated_user(user, org_name, self.settings)
             uow.commit()
-        authenticated = _authenticated_user(
-            user, org_name, user.org_code in self.settings.all_organization_org_codes
-        )
-        token, expires_in = create_access_token(
-            settings=self.settings,
-            claims={
-                "sub": user.id,
-                "username": user.username,
-                "org_code": user.org_code,
-                "role_code": user.role_code,
-                "session_version": user.session_version,
-            },
-        )
-        return token, expires_in, authenticated
+        return self._issue_token(authenticated)
 
     def login_sso(self, token: str) -> tuple[str, int, AuthenticatedUser]:
         """Validate a Digital Rural Commercial Bank token and create a local session."""
@@ -200,7 +199,7 @@ class AuthenticationService:
         actor = IntegrationIdentityService(self.uow_factory).resolve(profile)
         if not actor.user_id:
             raise SsoUpstreamError("统一认证服务未返回有效用户")
-        session = self._create_session(actor.user_id)
+        session = self._create_session(actor.user_id, effective_org_code)
         if effective_org_code != upstream_org_code:
             logger.info(
                 "sso_org_code_mapped upstream_org_code=%s effective_org_code=%s",
@@ -209,42 +208,42 @@ class AuthenticationService:
             )
         return session
 
-    def _create_session(self, user_id: str) -> tuple[str, int, AuthenticatedUser]:
+    def _create_session(
+        self, user_id: str, expected_org: str,
+    ) -> tuple[str, int, AuthenticatedUser]:
         with self.uow_factory() as uow:
-            user = uow.users.get(user_id)
-            if user is None:
+            row = uow.users.get_with_org(user_id, login=True)
+            if row is None or row[0].org_code != expected_org:
                 raise LoginFailedError()
-            if not user.enabled:
-                raise UserDisabledError()
+            user, org_name = row
+            require_valid_account(user)
             user = uow.users.increment_session_version(user.id, login=True)
             if user is None:
                 raise LoginFailedError()
-            org_name = _org_name(uow, user.org_code)
+            authenticated = _authenticated_user(user, org_name, self.settings)
             uow.commit()
-        authenticated = _authenticated_user(
-            user, org_name, user.org_code in self.settings.all_organization_org_codes
-        )
+        return self._issue_token(authenticated)
+
+    def _issue_token(self, authenticated: AuthenticatedUser) -> tuple[str, int, AuthenticatedUser]:
         token, expires_in = create_access_token(
             settings=self.settings,
             claims={
-                "sub": user.id,
-                "username": user.username,
-                "org_code": user.org_code,
-                "role_code": user.role_code,
-                "session_version": user.session_version,
+                "sub": authenticated.id,
+                "username": authenticated.username,
+                "org_code": authenticated.org_code,
+                "role_code": authenticated.role_code,
+                "session_version": authenticated.session_version,
             },
         )
         return token, expires_in, authenticated
 
     def get_user(self, user_id: str) -> AuthenticatedUser | None:
         with self.uow_factory() as uow:
-            user = uow.users.get(user_id)
-            if user is None:
+            row = uow.users.get_with_org(user_id)
+            if row is None:
                 return None
-            return _authenticated_user(
-                user, _org_name(uow, user.org_code),
-                user.org_code in self.settings.all_organization_org_codes,
-            )
+            user, org_name = row
+            return _authenticated_user(user, org_name, self.settings)
 
     def logout(self, user_id: str) -> None:
         with self.uow_factory() as uow:
@@ -259,14 +258,8 @@ def _mark_alert_logged(exc: Exception) -> None:
         pass
 
 
-def _org_name(uow: SqlAlchemyUnitOfWork, org_code: str) -> str:
-    for org in uow.organization_catalog.list_enabled():
-        if org.code == org_code:
-            return org.name
-    return org_code
-
-
-def _authenticated_user(user, org_name: str, all_organizations: bool = False) -> AuthenticatedUser:
+def _authenticated_user(user, org_name: str, settings: Settings) -> AuthenticatedUser:
+    require_valid_account(user)
     return AuthenticatedUser(
         id=user.id,
         username=user.username,
@@ -276,7 +269,9 @@ def _authenticated_user(user, org_name: str, all_organizations: bool = False) ->
         role_code=user.role_code,
         session_version=user.session_version,
         # 仅供界面区分所属机构与授权范围，业务接口仍独立复核权限。
-        can_query_all_organizations=user.role_code == "SYSTEM_ADMIN" or all_organizations,
+        can_query_all_organizations=can_query_all(
+            user.org_code, settings.all_organization_org_codes,
+        ),
     )
 
 

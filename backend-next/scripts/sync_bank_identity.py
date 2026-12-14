@@ -282,7 +282,11 @@ def synchronize(
 ) -> int:
     from sqlalchemy import select
 
-    from ask_metric.application.integration_identity import external_user_id
+    from ask_metric.application.integration_identity import (
+        external_user_id,
+        suspend_invalid_transfer,
+    )
+    from ask_metric.domain.organization_access import valid_account_scope
     from ask_metric.infrastructure.db.models import AppUser, OrgTerm
     from ask_metric.infrastructure.db.session import get_app_session_factory
 
@@ -291,14 +295,20 @@ def synchronize(
     session = get_app_session_factory()()
     try:
         existing_orgs = {row.org_code: row for row in session.scalars(select(OrgTerm))}
-        existing_users = {row.id: row for row in session.scalars(select(AppUser))}
-        usernames = {row.username.casefold(): row for row in existing_users.values()}
-        user_ids: dict[str, str] = {}
+        user_ids = {
+            user.user_code: external_user_id(source_system, user.user_code) for user in users
+        }
+        accounts = select(AppUser).where(AppUser.id.in_(user_ids.values())).order_by(AppUser.id)
+        if args.apply:
+            accounts = accounts.with_for_update()
+        existing_users = {row.id: row for row in session.scalars(accounts)}
+        usernames = {
+            name.casefold(): uid
+            for uid, name in session.execute(select(AppUser.id, AppUser.username))
+        }
         for user in users:
-            user_id = external_user_id(source_system, user.user_code)
-            user_ids[user.user_code] = user_id
             owner = usernames.get(user.login_code.casefold())
-            if owner is not None and owner.id != user_id:
+            if owner is not None and owner != user_ids[user.user_code]:
                 errors.append(
                     f"用户 Excel 第 {user.row} 行 LOGIN_CODE 已被其他本地用户占用"
                 )
@@ -321,6 +331,13 @@ def synchronize(
                 user_ids[user.user_code] not in existing_users for user in users
             ),
             "users_to_update": sum(user_ids[user.user_code] in existing_users for user in users),
+            "admin_transfers_requiring_review": sum(
+                (current := existing_users.get(user_ids[source.user_code])) is not None
+                and current.role_code == "SYSTEM_ADMIN"
+                and (not valid_account_scope(current.org_code, current.role_code)
+                     or not valid_account_scope(source.org_code, current.role_code))
+                for source in users
+            ),
             "validation_errors": len(errors),
         }
         print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -372,15 +389,19 @@ def synchronize(
                 )
                 session.add(target)
             else:
+                if suspend_invalid_transfer(target, source.org_code):
+                    continue
+                # 同步不能自动恢复因调岗或人工操作而停用的管理员。
+                enabled = source.enabled and (target.role_code == "USER" or target.enabled)
                 security_changed = (
                     target.username != source.login_code
                     or target.org_code != source.org_code
-                    or target.enabled != source.enabled
+                    or target.enabled != enabled
                 )
                 target.username = source.login_code
                 target.display_name = source.user_name
                 target.org_code = source.org_code
-                target.enabled = source.enabled
+                target.enabled = enabled
                 if security_changed:
                     target.session_version += 1
                 # Preserve password_hash and role_code, especially break-glass admins.

@@ -296,7 +296,7 @@ replacement, not the recurring catalog synchronization job.
 sudo /opt/ask-metric/current/venv/bin/python \
   /opt/ask-metric/current/backend/scripts/create_local_user.py \
   --config /etc/ask-metric/backend.env \
-  --username <登录名> --display-name <显示名> --org-code <有效机构编码> --role-code SYSTEM_ADMIN
+  --username <登录名> --display-name <显示名> --org-code 320000000 --role-code SYSTEM_ADMIN
 ```
 
 同名账户会被更新并使原会话失效；不要在升级时重复创建已有管理员。无内置默认密码。

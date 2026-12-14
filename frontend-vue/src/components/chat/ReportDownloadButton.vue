@@ -6,7 +6,7 @@ import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import { downloadBlob } from "@/lib/api"
 import { readAnswerPdfParts } from "@/lib/answerPdfContent"
 
-const props = defineProps<{ title?: string; scope?: string; sourceId?: string | null }>()
+const props = defineProps<{ title?: string; scope?: string; sourceId?: string | null; verifyExport?: () => Promise<boolean> }>()
 const busy = ref(false)
 const error = ref("")
 
@@ -16,6 +16,10 @@ async function download(event: MouseEvent) {
   busy.value = true
   error.value = ""
   try {
+    if (!await props.verifyExport?.() || !button.isConnected) {
+      error.value = "无法确认原回答的访问权限，请刷新会话后重试。"
+      return
+    }
     const root = props.sourceId === undefined
       ? button.closest<HTMLElement>("[data-chat-answer]") ?? button.closest<HTMLElement>("[data-answer-content]")
       : props.sourceId && button.ownerDocument.getElementById(props.sourceId)
@@ -23,7 +27,7 @@ async function download(event: MouseEvent) {
     const parts = readAnswerPdfParts(root)
     const { createAnswerPdf } = await import("@/lib/businessReportPdf")
     const file = await createAnswerPdf(parts, props.title?.trim() || "问数回答", props.scope)
-    downloadBlob(file, file.name)
+    if (button.isConnected) downloadBlob(file, file.name)
   } catch {
     error.value = "导出 PDF 失败，请重试。"
   } finally {

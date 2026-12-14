@@ -24,6 +24,7 @@ from ask_metric.application.ports import (
 )
 from ask_metric.application.query_run_details import QueryRunSqlDetail, read_query_run_sql
 from ask_metric.application.requests import ActorContext
+from ask_metric.application.result_repository import authorize_task_snapshot
 from ask_metric.core.config import Settings
 from ask_metric.domain.organization_scope import (
     OrganizationHierarchyNode,
@@ -140,14 +141,13 @@ def catalog_overview(
                 select(OrgTerm.org_code).where(OrgTerm.enabled.is_(True))
             ))
             try:
-                authorized = permissions.authorize_logical_dsl(actor=actor, logical_dsl={
-                    "orgs": codes, "options": {"organization_scope": "synchronized_catalog"},
-                })
+                allowed = permissions.authorized_org_codes(
+                    actor=actor, available_org_codes=set(codes),
+                )
             except PermissionDeniedError as error:
                 raise HTTPException(
                     status_code=403, detail="无法确认当前账号的机构查询范围"
                 ) from error
-            allowed = set(authorized.get("orgs", [])) & set(codes)
             total = len(allowed)
             terms = uow.session.scalars(select(OrgTerm).where(
                 OrgTerm.enabled.is_(True), OrgTerm.org_code.in_(allowed)
@@ -385,15 +385,30 @@ def delete_metric(
         uow.commit()
 
 
+def _visible_org_codes(
+    actor: ActorContext, permissions: ScopedOrganizationPermissionService,
+) -> set[str]:
+    try:
+        return permissions.authorized_org_codes(actor=actor)
+    except PermissionDeniedError as error:
+        raise HTTPException(status_code=403, detail="无法确认当前账号的机构查询范围") from error
+
+
 @router.get("/organizations", response_model=OrganizationCatalogResponse)
 def list_organizations(
+    actor: Annotated[ActorContext, Depends(require_actor)],
     uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)],
     settings: Annotated[Settings, Depends(get_overview_settings)],
+    permissions: Annotated[ScopedOrganizationPermissionService, Depends(get_overview_permissions)],
 ) -> OrganizationCatalogResponse:
+    query = select(OrgTerm).order_by(OrgTerm.org_code)
+    # 管理员需要维护停用条目，普通账号的选择列表只展示可查询机构。
+    if actor.role_code != "SYSTEM_ADMIN":
+        allowed = _visible_org_codes(actor, permissions)
+        query = query.where(OrgTerm.org_code.in_(allowed), OrgTerm.enabled.is_(True))
     with uow:
-        organizations = list(
-            uow.session.execute(select(OrgTerm).order_by(OrgTerm.org_code)).scalars()
-        )
+        assert uow.session is not None
+        organizations = list(uow.session.scalars(query))
     return OrganizationCatalogResponse(
         items=[_organization_response(item) for item in organizations],
         hierarchy_levels=_organization_levels(settings),
@@ -402,6 +417,8 @@ def list_organizations(
 
 @router.get("/organizations/search")
 def search_organization_catalog(
+    actor: Annotated[ActorContext, Depends(require_actor)],
+    permissions: Annotated[ScopedOrganizationPermissionService, Depends(get_overview_permissions)],
     keyword: Annotated[str, Query(min_length=1, max_length=200)],
     uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)],
     limit: Annotated[int, Query(ge=1, le=50)] = 10,
@@ -410,9 +427,12 @@ def search_organization_catalog(
 
     编码确认要求精确性，无确定性命中时返回空，由调用方走语义链路兜底。
     """
+    allowed = _visible_org_codes(actor, permissions)
     with uow:
         items = uow.organization_catalog.list_enabled()
-    result = rank_organizations(keyword, items, limit=limit)
+    result = rank_organizations(
+        keyword, [item for item in items if item.code in allowed], limit=limit,
+    )
     return {
         "total": result.total,
         "items": [_org_hit_payload(hit) for hit in result.items],
@@ -778,6 +798,7 @@ def get_query_run_organizations(
     task_id: str,
     uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)],
     actor: Annotated[ActorContext, Depends(require_actor)],
+    permissions: Annotated[ScopedOrganizationPermissionService, Depends(get_overview_permissions)],
 ) -> dict[str, object]:
     with uow:
         visible_id = uow.session.execute(
@@ -798,6 +819,7 @@ def get_query_run_organizations(
                 ))
             ).scalar_one()
         plan = (run.query_plan or {}) if run is not None else {}
+        authorize_task_snapshot(actor, permissions, state, plan=plan)
         audit = plan.get("organization_audit") or {}
         orgs = (plan.get("dsl") or state.get("logical_dsl") or {}).get("orgs")
         raw = ",".join(orgs) if isinstance(orgs, list) else (
@@ -843,6 +865,7 @@ def get_query_run_detail(
     task_id: str,
     uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)],
     actor: Annotated[ActorContext, Depends(require_actor)],
+    permissions: Annotated[ScopedOrganizationPermissionService, Depends(get_overview_permissions)],
 ) -> dict[str, object]:
     with uow:
         visible_id = uow.session.execute(
@@ -859,9 +882,12 @@ def get_query_run_detail(
         if run_id is not None:
             run = uow.session.execute(
                 select(QueryRun).where(QueryRun.id == run_id).options(
-                    load_only(QueryRun.id, QueryRun.status, raiseload=True)
+                    load_only(QueryRun.id, QueryRun.status, QueryRun.query_plan, raiseload=True)
                 )
             ).scalar_one()
+    authorize_task_snapshot(
+        actor, permissions, task.state_json or {}, plan=run.query_plan if run else None,
+    )
     return {
         "task_id": task.id,
         "user_message": task.original_question,

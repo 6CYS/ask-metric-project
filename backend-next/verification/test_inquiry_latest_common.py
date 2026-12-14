@@ -20,9 +20,10 @@ from ask_metric.domain.query_execution import QueryExecutionResult
 def run_query(monkeypatch, records, *, selection="latest_common", codes=("m1", "m2"),
               cutoff="2026-08-31", failure=None, orgs=("A",), conflict=None, authorized_count=None,
               expire_after=None, extensions_unavailable=False, method="observe", rank_first=False,
-              window=None, single_authorized=False):
+              window=None, single_authorized=False, actor_validator=None):
     service, semantics, actor = setup_service()
     service.extensions_unavailable = extensions_unavailable
+    service.execution.actor_validator = actor_validator
     permissions = service.execution.permission_service
     permissions.authorize_logical_dsl.side_effect = lambda **args: args["logical_dsl"]
     service.execution.planner = SimpleNamespace(dialect="mysql", max_limit=100)
@@ -100,7 +101,8 @@ def run_query(monkeypatch, records, *, selection="latest_common", codes=("m1", "
             OrganizationHierarchyNode("A", "甲行", "B", "3"),
         ))
         service.execution.org_hierarchy_provider = SimpleNamespace(snapshot=lambda: hierarchy)
-        permissions.authorized_org_codes.return_value = {"A"}
+        # 总行有完整权限，目录中只有一家参与排名的法人行。
+        permissions.authorized_org_codes.return_value = {"A", "B"}
         cohort = {"kind": "authorized_cohort", "cohort": "rural_commercial_banks"}
         with service.tasks.uow_factory() as uow:
             resolved = service._resolve_collection(
@@ -337,3 +339,12 @@ def test_latest_search_limit_does_not_prove_missing_or_hide_zero(monkeypatch, me
     records["2026-08-15"] = {("A", "m1"): "0"}
     result, _ = run_query(monkeypatch, records, **args)
     assert "2026-08-15" in result["actual_dates"]
+
+
+def test_changed_account_prevents_publication_after_last_query(monkeypatch):
+    error = ApplicationError("AUTH_SESSION_REPLACED", "身份已变", status_code=401)
+    validate = Mock(side_effect=error)
+    with pytest.raises(ApplicationError) as caught:
+        run_query(monkeypatch, RECORDS, codes=("m1",), actor_validator=validate)
+    assert caught.value.code == "AUTH_SESSION_REPLACED"
+    validate.assert_called_once()

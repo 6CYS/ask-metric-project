@@ -39,6 +39,8 @@ def create_app(
             max_line_bytes=resolved_settings.log_max_line_bytes,
         )
     )
+    if not resolved_settings.all_organization_org_codes:
+        logger.warning("ALL_ORGANIZATION_ORG_CODES 未配置或无效，已禁用跨机构查询")
     logger.info(
         "runtime_config app_env=%s app_database_dialect=%s query_database_dialect=%s",
         resolved_settings.app_env,

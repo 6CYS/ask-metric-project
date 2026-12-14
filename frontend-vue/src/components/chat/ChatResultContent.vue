@@ -48,6 +48,7 @@ const props = withDefaults(defineProps<{
   showDebugButton?: boolean
   showDataDetails?: boolean
   reportExportEnabled?: boolean
+  verifyExport?: () => Promise<boolean>
 }>(), { pending: false, fallbackText: "", question: "", clarificationResolved: false, showDebugButton: false, showDataDetails: true })
 // 预览和终态共用正文实例；附件只在正式交付后进入此处，不构造缺失的业务结果。
 const response = computed<Partial<ChatResponse>>(() => props.pending ? {} : props.response ?? {})
@@ -310,7 +311,7 @@ async function copyAnswer() {
           <Table2 aria-hidden="true" /><span v-if="isDataDetailsOpen">收起<span data-answer-pdf="heading">数据明细</span></span><template v-else>查看 {{ resultRowCount }} 条数据明细</template>
         </AnswerAction>
         <slot name="actions" />
-        <ReportDownloadButton v-if="canDownloadAnswer" :title="analysisReport?.document_title || question" :scope="analysisReport?.scope" />
+        <ReportDownloadButton v-if="canDownloadAnswer" :verify-export="verifyExport" :title="analysisReport?.document_title || question" :scope="analysisReport?.scope" />
         <BaseTooltip v-if="copyInDataToolbar && answerMarkdown" :content="isAnswerCopied ? '已复制' : '复制回答'"><button type="button" class="ml-auto flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-40 transition-all hover:bg-muted hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30" :aria-label="isAnswerCopied ? '回答已复制' : '复制回答'" @click="copyAnswer"><Check v-if="isAnswerCopied" class="size-3.5 text-emerald-600" /><Copy v-else class="size-3.5" /></button></BaseTooltip>
       </div>
       <div v-else class="flex items-start gap-2 border-y border-[#DCE3EF] py-2.5 text-xs text-[#66759B]" role="status">
@@ -366,7 +367,7 @@ async function copyAnswer() {
     <p v-if="answerCopyError" class="text-xs text-[#78663E]">{{ answerCopyError }}</p>
     <div v-if="!pending && !hasDataToolbar && ($slots.actions || canDownloadAnswer)" class="order-last flex flex-wrap items-center gap-3 text-xs">
       <slot name="actions" />
-      <ReportDownloadButton v-if="canDownloadAnswer" :title="analysisReport?.document_title || question" :scope="analysisReport?.scope" />
+      <ReportDownloadButton v-if="canDownloadAnswer" :verify-export="verifyExport" :title="analysisReport?.document_title || question" :scope="analysisReport?.scope" />
     </div>
 
     <div v-if="showDebugButton && response.debug"><BaseButton variant="outline" size="sm" @click="emit('debug')"><Bug />详细调试信息</BaseButton></div>

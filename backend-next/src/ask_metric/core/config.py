@@ -9,6 +9,7 @@ from sqlalchemy.engine import make_url
 
 from ask_metric.core.config_crypto import decrypt_config_value, load_config_sm4_key
 from ask_metric.core.runtime_resources import default_business_knowledge_path, runtime_config_dir
+from ask_metric.domain.organization_access import HEAD_OFFICE
 
 try:  # NoDecode was added after the minimum supported settings release.
     from pydantic_settings import NoDecode
@@ -130,8 +131,7 @@ class Settings(BaseSettings):
     cors_origins: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: [_local_web_origin(5173)]
     )
-    # 仅扩展列出的省级机构查询范围，不授予任何管理权限。
-    all_organization_org_codes: list[str] = Field(default_factory=list)
+    all_organization_org_codes: Annotated[list[str], NoDecode] = Field(default_factory=list)
     catalog_overview_metric_codes: list[str] = Field(default_factory=lambda: [
         "ORG_PSON_DEPT_BAL", "ORG_PSON_DEDMDPT_BAL", "ORG_BAD_LOAN_BAL",
         "ITRBNK_FINC_ORG_QTY",
@@ -271,6 +271,17 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value
+
+    @field_validator("all_organization_org_codes", mode="before")
+    @classmethod
+    def parse_all_organization_codes(cls, raw: object) -> list[str]:
+        # 配置中心和环境变量都只接受单一总行编码。格式错误时关闭跨机构查询。
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                return []
+        return [HEAD_OFFICE] if raw == [HEAD_OFFICE] else []
 
     @field_validator("sso_org_code_mapping", mode="before")
     @classmethod

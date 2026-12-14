@@ -33,9 +33,9 @@ def sso(monkeypatch):
     sessions = sessionmaker(engine, expire_on_commit=False)
     uid = external_user_id("jsrcb", "staff")
     with sessions.begin() as session:
-        session.add_all([OrgTerm(org_code="OLD", org_name="原机构"),
+        session.add_all([OrgTerm(org_code="320000000", org_name="原机构"),
                          OrgTerm(org_code="NEW", org_name="正式机构")])
-        session.add(AppUser(id=uid, username="staff", display_name="原姓名", org_code="OLD",
+        session.add(AppUser(id=uid, username="staff", display_name="原姓名", org_code="320000000",
                             password_hash="unused", role_code="SYSTEM_ADMIN"))
     profile = {"code": 0, "data": {"userCode": "staff", "userName": "新姓名",
                                     "org": {"code": "EXT", "name": "上游名称"}}}
@@ -43,7 +43,7 @@ def sso(monkeypatch):
     monkeypatch.setattr(httpx, "Client", partial(httpx.Client, transport=transport))
     settings = Settings(_env_file=None, app_env="test", jwt_secret="test-signing-key" * 3,
                         sso_enabled=True, sso_user_info_url="https://sso.example.invalid/user",
-                        sso_org_code_mapping={"EXT": "NEW"})
+                        sso_org_code_mapping={"EXT": "320000000"})
     service = AuthenticationService(settings, partial(SqlAlchemyUnitOfWork, sessions))
     yield service, sessions, uid
     engine.dispose()
@@ -53,8 +53,35 @@ def test_sso_uses_enabled_registered_target_and_preserves_role(sso):
     service, _, uid = sso
     _, _, user = service.login_sso("test-token")
     assert (user.id, user.org_code, user.org_name, user.role_code) == (
-        uid, "NEW", "正式机构", "SYSTEM_ADMIN",
+        uid, "320000000", "原机构", "SYSTEM_ADMIN",
     )
+
+
+def test_sso_admin_transfer_suspends_once_and_never_moves_account(sso):
+    service, sessions, uid = sso
+    service.settings.sso_org_code_mapping = {"EXT": "NEW"}
+    for expected in ("AUTH_INVALID_ORGANIZATION_ROLE", "AUTH_USER_DISABLED"):
+        with pytest.raises(ApplicationError) as caught:
+            service.login_sso("test-token")
+        assert caught.value.code == expected
+        with sessions() as session:
+            user = session.get(AppUser, uid)
+            assert not user.enabled
+            assert (user.org_code, user.role_code, user.session_version) == (
+                "320000000", "SYSTEM_ADMIN", 1,
+            )
+        service.settings.sso_org_code_mapping = {"EXT": "320000000"}
+
+
+def test_sso_user_transfer_revokes_previous_scope(sso):
+    service, sessions, uid = sso
+    with sessions.begin() as session:
+        session.get(AppUser, uid).role_code = "USER"
+    service.settings.sso_org_code_mapping = {"EXT": "NEW"}
+    _, _, user = service.login_sso("test-token")
+    assert (user.org_code, user.org_name, user.role_code) == ("NEW", "正式机构", "USER")
+    assert not user.can_query_all_organizations
+    assert user.session_version > 0
 
 
 @pytest.mark.parametrize("disabled_account", [True, False], ids=["account", "target"])
@@ -64,7 +91,7 @@ def test_sso_denial_leaves_account_and_session_unchanged(sso, disabled_account):
         if disabled_account:
             session.get(AppUser, uid).enabled = False
         else:
-            session.query(OrgTerm).filter_by(org_code="NEW").one().enabled = False
+            session.query(OrgTerm).filter_by(org_code="320000000").one().enabled = False
     with pytest.raises(ApplicationError) as caught:
         service.login_sso("test-token")
     expected_code = "AUTH_USER_DISABLED" if disabled_account else "ORGANIZATION_NOT_FOUND"
@@ -72,7 +99,9 @@ def test_sso_denial_leaves_account_and_session_unchanged(sso, disabled_account):
     with sessions() as session:
         user = session.get(AppUser, uid)
         assert user.enabled == (not disabled_account)
-        assert (user.org_code, user.display_name, user.session_version) == ("OLD", "原姓名", 0)
+        assert (user.org_code, user.display_name, user.session_version) == (
+            "320000000", "原姓名", 0,
+        )
 
 
 @pytest.mark.parametrize("other", [None, RUNTIME_DATA_ID, DATASOURCE_DATA_ID])

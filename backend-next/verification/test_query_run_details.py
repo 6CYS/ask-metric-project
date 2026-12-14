@@ -13,9 +13,10 @@ from ask_metric.api.dependencies import require_actor
 from ask_metric.api.routes import catalogs
 from ask_metric.application.ports import ScopedOrganizationPermissionService
 from ask_metric.application.requests import ActorContext
+from ask_metric.application.result_repository import authorize_saved_result
 from ask_metric.application.task_service import QueryTaskApplicationService
 from ask_metric.core.errors import ApplicationError, install_exception_handlers
-from ask_metric.infrastructure.db.models import ChatConversation, QueryRun, QueryTask
+from ask_metric.infrastructure.db.models import ChatConversation, ChatMessage, QueryRun, QueryTask
 from ask_metric.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 
 BASE = "/api/v1/catalog/query-runs/task-a/sql"
@@ -78,7 +79,7 @@ def sql_api():
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    for model in (ChatConversation, QueryTask, QueryRun):
+    for model in (ChatConversation, QueryTask, QueryRun, ChatMessage):
         model.__table__.create(engine)
     sessions = sessionmaker(engine)
     with sessions.begin() as session:
@@ -352,11 +353,11 @@ def test_invalid_read_parameters_are_rejected(sql_api, params):
     ],
 )
 def test_existing_saved_result_permission_contract_is_preserved(orgs, options, code):
-    service = QueryTaskApplicationService(permission_service=ScopedOrganizationPermissionService())
+    permissions = ScopedOrganizationPermissionService()
     with pytest.raises(ApplicationError) as error:
-        service._authorize_saved_result(ACTOR, {"orgs": orgs, "options": options})
+        authorize_saved_result(ACTOR, {"orgs": orgs, "options": options}, permissions)
     assert error.value.code == code
-    service._authorize_saved_result(ACTOR, {"orgs": ["org-a"]})
+    authorize_saved_result(ACTOR, {"orgs": ["org-a"]}, permissions)
 
 
 def test_old_plan_without_orgs_uses_trusted_same_run_snapshot_scope(sql_api):
@@ -402,3 +403,38 @@ def test_old_task_read_still_checks_all_rows_under_current_permissions(sql_api):
     with pytest.raises(ApplicationError) as error:
         service.get_task("task-a", ACTOR)
     assert error.value.code == "ORG_SCOPE_FORBIDDEN"
+
+
+@pytest.mark.parametrize("suffix", ["", "/organizations", "/sql"])
+def test_log_detail_rechecks_entire_result_scope(sql_api, suffix):
+    client, sessions, _ = sql_api
+    path = BASE.removesuffix("/sql") + suffix
+    assert client.get(path).status_code == 200
+    edit_state(
+        sessions,
+        lambda state: state["result_artifact"]["result"]["rows"][1].update(org_code="org-b"),
+    )
+    assert client.get(path).status_code == 403
+
+
+@pytest.mark.parametrize("code", ["org-a", "org-b"])
+def test_export_rechecks_actual_message_even_if_snapshot_is_authorized(sql_api, code):
+    _, sessions, _ = sql_api
+    service = QueryTaskApplicationService(
+        uow_factory=lambda: SqlAlchemyUnitOfWork(sessions),
+        permission_service=ScopedOrganizationPermissionService(),
+    )
+    with sessions.begin() as db:
+        db.add(ChatMessage(
+            id="reply", conversation_id="conversation-a", task_id="task-a", role="assistant",
+            content="隔离回归", payload={"kind": "query_result", "result": {
+                "rows": [{"org_code": code, "metric_value": "1"}],
+            }},
+        ))
+    if code == "org-a":
+        _, payload = service.export_task_result("task-a", ACTOR)
+        assert payload
+    else:
+        with pytest.raises(ApplicationError) as caught:
+            service.export_task_result("task-a", ACTOR)
+        assert caught.value.code == "ORG_SCOPE_FORBIDDEN"

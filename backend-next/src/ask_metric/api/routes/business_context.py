@@ -28,7 +28,6 @@ from ask_metric.application.organization_query_scope import resolve_query_scope
 from ask_metric.application.ports import PermissionDeniedError, ScopedOrganizationPermissionService
 from ask_metric.application.requests import ActorContext
 from ask_metric.core.config import Settings
-from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.basic_query import BasicQuerySpec
 from ask_metric.domain.metric_matching import normalize_semantic_text
 from ask_metric.domain.organization_scope import (
@@ -122,15 +121,14 @@ def inspect_business_goal(
     with uow:
         metrics = uow.metric_catalog.list_enabled()
         organizations = uow.organization_catalog.list_enabled()
-        allowed = permissions.authorized_org_codes(actor=actor, available_org_codes={item.code for item in organizations})
         if payload.history:
             if uow.conversations.get_owned(payload.history.conversation_id, actor.user_id) is None:
                 raise HTTPException(status_code=404, detail="历史任务会话不可读取")
-            # 历史 spec 的机构只作定位消歧，不构成任何执行许可，也不触发重跑；
-            # 数据访问由执行路径单独鉴权。
-            for source in payload.history.sources:
-                allowed.update(source.spec.org_codes)
-    return inspect_goal(payload.question, payload.business_date, metrics, [item for item in organizations if item.code in allowed], reference_year=payload.reference_year)
+    visible = _authorized_organization_items(organizations, actor=actor, permissions=permissions)
+    return inspect_goal(
+        payload.question, payload.business_date, metrics, visible,
+        reference_year=payload.reference_year,
+    )
 
 
 class ResolveCohortRequest(AuthorizedCohortScope):
@@ -191,7 +189,7 @@ def resolve_scope(
         else:
             allowed = permissions.authorized_org_codes(
                 actor=actor, available_org_codes={node.code for node in snapshot.nodes},
-                hierarchy_snapshot=snapshot,
+                hierarchy_snapshot=snapshot, require_full_scope=True,
             )
             parent = resolve_catalog_field(
                 "organization", [payload.parent_name],
@@ -233,13 +231,11 @@ def _authorized_organization_items(
     if not items:
         return items
     try:
-        authorized = permissions.authorize_logical_dsl(actor=actor, logical_dsl={
-            "orgs": [item.code for item in items],
-            "options": {"organization_scope": "synchronized_catalog"},
-        })
+        allowed = permissions.authorized_org_codes(
+            actor=actor, available_org_codes={item.code for item in items},
+        )
     except PermissionDeniedError as error:
         raise HTTPException(status_code=403, detail="无权解析机构范围") from error
-    allowed = set(authorized.get("orgs", []))
     return [item for item in items if item.code in allowed]
 
 
@@ -303,6 +299,8 @@ def _resolve_organization_field(
     allowed = {item.code for item in items}
     value = result.get("value") or result.get("metadata", {}).get("partialMembers") or {}
     pairs = list(zip(value.get("codes", []), value.get("names", []), strict=True))
+    if result["status"] == "resolved" and any(code not in allowed for code, _ in pairs):
+        raise OrganizationScopeError("PERMISSION_DENIED", "当前账号无权查询所选机构")
     visible = [(code, name) for code, name in pairs if code in allowed]
     metadata = result.setdefault("metadata", {})
     if "corrections" in metadata:
@@ -331,14 +329,6 @@ def _resolve_organization_field(
             metadata["partialMembers"] = {"codes": [code for code, _ in visible], "names": [name for _, name in visible]}
         else:
             metadata.pop("partialMembers", None)
-        if result["status"] == "resolved":
-            result.pop("value", None)
-            result["status"] = "not_found"
-            result["candidates"] = []
-            metadata["pendingRawValues"] = submitted_raw_values
-            metadata["issues"] = [{"rawValue": raw, "rawValueIndex": index, "reason": "not_found"}
-                                  for index, raw in enumerate(submitted_raw_values)
-                                  if not set(source_organization_codes(raw, all_items)) <= allowed]
     if source_question:
         # 完整原问只做精确机构覆盖，不对整句错字滑窗；错字纠错限定在机构槽位
         # 提交的连续原文（raw_values 阶梯与下方 suggestion.excerpt 对账）内。

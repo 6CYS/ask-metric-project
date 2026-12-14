@@ -10,6 +10,7 @@ from sqlalchemy import Engine, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
+from ask_metric.domain.organization_access import HEAD_OFFICE
 from ask_metric.domain.organization_scope import (
     OrganizationHierarchyNode,
     OrganizationHierarchySnapshot,
@@ -358,7 +359,10 @@ class SitCatalogSyncService:
             )
             for user in session.scalars(select(AppUser)):
                 if user.org_code not in retained_org_codes:
+                    if user.role_code == "SYSTEM_ADMIN" or fallback_org_code == HEAD_OFFICE:
+                        raise ValueError("禁止通过清理目录迁移管理员或自动将账号划归总行")
                     user.org_code = fallback_org_code
+                    user.session_version += 1
                     summary.users_reassigned += 1
             for value in session.scalars(select(MetricValue)):
                 session.delete(value)

@@ -7,6 +7,7 @@ api/dependencies.py 装配。这样固定响应测试可以替换模型和数据
 from typing import Any, Protocol
 
 from ask_metric.application.requests import ActorContext
+from ask_metric.domain.organization_access import can_query_all, valid_account_scope
 from ask_metric.domain.organization_scope import OrganizationHierarchySnapshot
 
 
@@ -45,6 +46,7 @@ class PermissionService(Protocol):
     def authorized_org_codes(
         self, *, actor: ActorContext, available_org_codes: set[str] | None = None,
         hierarchy_snapshot: OrganizationHierarchySnapshot | None = None,
+        require_full_scope: bool = False,
     ) -> set[str]: ...
 
     def authorize_logical_dsl(
@@ -53,8 +55,6 @@ class PermissionService(Protocol):
 
 
 class OrganizationScopeProvider(Protocol):
-    def allowed_org_codes(self, org_code: str) -> set[str]: ...
-
     def all_org_codes(self) -> set[str]: ...
 
 
@@ -96,6 +96,7 @@ class NoopPermissionService:
     def authorized_org_codes(
         self, *, actor: ActorContext, available_org_codes: set[str] | None = None,
         hierarchy_snapshot: OrganizationHierarchySnapshot | None = None,
+        require_full_scope: bool = False,
     ) -> set[str]:
         return set(available_org_codes or ())
 
@@ -121,37 +122,30 @@ class ScopedOrganizationPermissionService:
     def authorized_org_codes(
         self, *, actor: ActorContext, available_org_codes: set[str] | None = None,
         hierarchy_snapshot: OrganizationHierarchySnapshot | None = None,
+        require_full_scope: bool = False,
     ) -> set[str]:
         """显式机构与集合共用授权规则；集合使用同一目录快照，避免同步期间混读。"""
         available = available_org_codes
-        if available is None and hierarchy_snapshot is not None:
-            available = {node.code for node in hierarchy_snapshot.nodes}
         if actor.trust_level == "development" and self.allow_unscoped_development:
+            if available is None and hierarchy_snapshot is not None:
+                return {node.code for node in hierarchy_snapshot.nodes}
             return set(available or ())
-        if actor.trust_level != "authenticated" or not actor.org_id:
-            raise PermissionDeniedError("缺少可信的机构权限范围")
-        if actor.role_code == "SYSTEM_ADMIN":
-            if available is not None:
-                return set(available)
-            return (
-                self.organization_scope_provider.all_org_codes()
-                if self.organization_scope_provider is not None else {actor.org_id}
-            )
-        allowed = (
-            hierarchy_snapshot.descendants_including(actor.org_id)
-            if hierarchy_snapshot is not None else
-            self.organization_scope_provider.allowed_org_codes(actor.org_id)
-            if self.organization_scope_provider is not None
-            else {actor.org_id}
-        )
-        if not allowed or actor.org_id not in allowed:
+        if actor.trust_level != "authenticated" or not actor.org_id or not valid_account_scope(
+            actor.org_id, actor.role_code
+        ):
+            raise PermissionDeniedError("账号角色或所属机构无效")
+        if hierarchy_snapshot is not None:
+            enabled = {node.code for node in hierarchy_snapshot.nodes}
+        elif self.organization_scope_provider is not None:
+            enabled = self.organization_scope_provider.all_org_codes()
+        else:
+            enabled = available if available is not None else {actor.org_id}
+        if actor.org_id not in enabled:
             raise PermissionDeniedError("用户所属机构不存在或已停用")
-        # 全行权限属于配置中的省级机构，不再为某个用户 ID 绕过机构边界。
-        if actor.org_id in self.all_organization_org_codes:
-            if hierarchy_snapshot is not None:
-                allowed = {node.code for node in hierarchy_snapshot.nodes}
-            elif self.organization_scope_provider:
-                allowed = self.organization_scope_provider.all_org_codes()
+        full = can_query_all(actor.org_id, self.all_organization_org_codes)
+        if require_full_scope and not full:
+            raise PermissionDeniedError("当前账号无权查询完整机构集合")
+        allowed = enabled if full else {actor.org_id}
         return allowed if available is None else allowed & available
 
     def authorize_logical_dsl(
@@ -159,22 +153,13 @@ class ScopedOrganizationPermissionService:
     ) -> dict[str, Any]:
         if actor.trust_level == "development" and self.allow_unscoped_development:
             return logical_dsl
-        if actor.trust_level != "authenticated" or not actor.org_id:
-            raise PermissionDeniedError("缺少可信的机构权限范围")
-        if actor.role_code == "SYSTEM_ADMIN":
-            return logical_dsl
-        allowed = self.authorized_org_codes(actor=actor)
+        options = logical_dsl.get("options") or {}
+        allowed = self.authorized_org_codes(
+            actor=actor,
+            require_full_scope=options.get("organization_scope") == "synchronized_catalog",
+        )
         requested = list(logical_dsl.get("orgs") or [])
-        authorized = dict(logical_dsl)
-        # 明确指定越权机构时拒绝；仅正式目录展开的全机构范围允许取权限交集。
-        # 因此模型提出的机构集合不是最终授权结果，执行前仍须经过这里复核。
-        if requested and any(value not in allowed for value in requested):
-            options = logical_dsl.get("options") or {}
-            if options.get("organization_scope") != "synchronized_catalog":
-                raise PermissionDeniedError("无权查询所属机构之外的数据")
-            requested = [value for value in requested if value in allowed]
-            if not requested:
-                raise PermissionDeniedError("请求的机构范围与用户权限没有交集")
-        # 未指定机构时只默认到本人机构，不能把空条件解释成查询所有机构。
-        authorized["orgs"] = requested or [actor.org_id]
-        return authorized
+        # 业务查询和历史结果必须完整授权。只有目录浏览在展开前按授权集筛选。
+        if not set(requested).issubset(allowed):
+            raise PermissionDeniedError("当前账号无权查询所选机构")
+        return {**logical_dsl, "orgs": requested or [actor.org_id]}

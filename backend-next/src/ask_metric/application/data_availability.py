@@ -138,12 +138,15 @@ def execute_availability(
 ) -> dict[str, Any]:
     if set(spec.metric_codes) - metrics.keys() or set(spec.org_codes) - orgs.keys():
         raise ValueError("指标或机构未登记或已停用，请重新检索目录")
-    requested_orgs = spec.org_codes or list(orgs)
-    dsl = {"orgs": requested_orgs}
-    if not spec.org_codes:
-        dsl["options"] = {"organization_scope": "synchronized_catalog"}
-    authorized = execution.permission_service.authorize_logical_dsl(actor=actor, logical_dsl=dsl)
-    allowed = set(authorized.get("orgs", [])) & orgs.keys()
+    if spec.org_codes:
+        authorized = execution.permission_service.authorize_logical_dsl(
+            actor=actor, logical_dsl={"orgs": spec.org_codes},
+        )
+        allowed = set(authorized.get("orgs", [])) & orgs.keys()
+    else:
+        allowed = execution.permission_service.authorized_org_codes(
+            actor=actor, available_org_codes=set(orgs),
+        )
     selected_orgs = {code: name for code, name in orgs.items() if code in allowed}
     selected_metrics = {
         code: name
@@ -159,7 +162,8 @@ def execute_availability(
         else QueryTemplateId.DATA_AVAILABILITY
     )
     plan = QueryExecutionPlan(
-        shape="metric_availability", template=template, dialect=dialect, dsl=dsl,
+        shape="metric_availability", template=template, dialect=dialect,
+        dsl={"orgs": list(selected_orgs)},
         parameters={
             "metric_codes": list(selected_metrics)
             if spec.dimension == "metrics"

@@ -12,6 +12,10 @@ PROJECT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIR / "src"))
 
 from ask_metric.core.security import hash_password  # noqa: E402
+from ask_metric.domain.organization_access import (  # noqa: E402
+    ADMIN_ORG_MESSAGE,
+    valid_account_scope,
+)
 from ask_metric.infrastructure.db.models import AppUser, OrgTerm  # noqa: E402
 from ask_metric.infrastructure.db.session import get_app_session_factory  # noqa: E402
 
@@ -27,6 +31,8 @@ def main() -> None:
         "--password", help="Prefer interactive input; this may remain in shell history"
     )
     args = parser.parse_args()
+    if not valid_account_scope(args.org_code, args.role_code):
+        raise SystemExit(ADMIN_ORG_MESSAGE)
     if args.config is not None:
         for name, value in dotenv_values(args.config.expanduser().resolve()).items():
             if value is not None:
@@ -46,8 +52,11 @@ def main() -> None:
         if org is None:
             raise SystemExit(f"Enabled org_code does not exist: {args.org_code}")
         user = session.execute(
-            select(AppUser).where(AppUser.username == args.username)
+            select(AppUser).where(AppUser.username == args.username).with_for_update()
         ).scalar_one_or_none()
+        if (user is not None and user.role_code == "SYSTEM_ADMIN"
+                and user.org_code != args.org_code):
+            raise SystemExit("请先核实并调整管理员角色，再变更所属机构")
         action = "updated"
         if user is None:
             action = "created"

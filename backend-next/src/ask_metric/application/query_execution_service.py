@@ -422,7 +422,9 @@ class QueryExecutionApplicationService:
         result.timings_ms["execution_total_ms"] = _elapsed_ms(execution_total_started)
         result.timings_ms["total_ms"] = _total_timing(result.timings_ms)
         # 查询跨库执行期间授权/目录可能变化；发布结果前复核，不能泄露刚失权的行。
-        if plan.dsl.get("options", {}).get("query_contract_version") == 2:
+        if self.actor_validator is not None or (
+            plan.dsl.get("options", {}).get("query_contract_version") == 2
+        ):
             try:
                 if self.actor_validator is not None:
                     self.actor_validator(command.actor)

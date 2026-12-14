@@ -543,6 +543,11 @@ class GeneralAnalysisService:
             from ask_metric.application.verified_findings import attach_analysis_findings
 
             attach_analysis_findings(evidence)
+            # 最后一次取数后还可能经历计算或等待。交付前复查身份及整轮涉及的机构。
+            validate_actor = getattr(self.execution, "actor_validator", None)
+            if validate_actor is not None:
+                validate_actor(actor)
+                self._authorize(actor, [*org_codes, *resolved.get("scope_gap_org_codes", [])])
             state.update(status="completed", result=evidence)
             self._save(run_id, lease, state)
             return evidence

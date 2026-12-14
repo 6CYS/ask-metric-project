@@ -45,7 +45,7 @@ def lease_run(tmp_path, request):
     Base.metadata.create_all(engine)
     sessions = sessionmaker(engine)
     conversation_id = "lease-test-" + uuid4().hex
-    actor = ActorContext(subject=conversation_id, org_id="A", role_code="SYSTEM_ADMIN",
+    actor = ActorContext(subject=conversation_id, org_id="A", role_code="USER",
                          authentication_method="test", trust_level="authenticated")
     with sessions.begin() as session:
         session.add(
@@ -126,7 +126,15 @@ def test_reading_authorized_static_history_keeps_original_org_after_account_move
     state.update(status="completed", result=evidence)
     service._save(run_id, lease, state)
     moved = actor.model_copy(update={"org_id": "B"})
+    with pytest.raises(ApplicationError) as denied:
+        service.authorized_evidence(moved, run_id)
+    assert denied.value.code == "ANALYSIS_FORBIDDEN"
 
+    moved = actor.model_copy(update={"org_id": "320000000"})
+    service.execution.permission_service = ScopedOrganizationPermissionService(
+        organization_scope_provider=SimpleNamespace(all_org_codes=lambda: {"320000000", "A"}),
+        all_organization_org_codes={"320000000"},
+    )
     assert service.authorized_evidence(moved, run_id) == evidence
     assert service.run_status(moved, "same-key", payload.conversation_id)["evidence"] == evidence
 
@@ -134,17 +142,19 @@ def test_reading_authorized_static_history_keeps_original_org_after_account_move
 @pytest.mark.parametrize("history", ["partial", "legacy_partial", "complete", "user_excludes_b"])
 def test_scoped_history_only_requires_access_to_organizations_in_the_receipt(lease_run, history):
     service, payload, actor, _, _, _, sessions, _ = lease_run
-    actor = actor.model_copy(update={"org_id": "R", "role_code": "USER"})
+    actor = actor.model_copy(update={"org_id": "320000000", "role_code": "USER"})
     with sessions.begin() as session:
         session.add_all([
-            OrgTerm(org_code="R", org_name="省级", hierarchy_level="1"),
-            OrgTerm(org_code="A", org_name="甲行", parent_org_code="R", hierarchy_level="3"),
-            OrgTerm(org_code="B", org_name="乙行", parent_org_code="R",
+            OrgTerm(org_code="320000000", org_name="省级", hierarchy_level="1"),
+            OrgTerm(org_code="A", org_name="甲行", parent_org_code="320000000",
+                    hierarchy_level="3"),
+            OrgTerm(org_code="B", org_name="乙行", parent_org_code="320000000",
                     hierarchy_level="3" if history in {"complete", "user_excludes_b"} else "2"),
         ])
     hierarchy = SqlAlchemyOrgHierarchyProvider()
     permissions = ScopedOrganizationPermissionService(
         organization_scope_provider=SqlAlchemyOrganizationScopeProvider(sessions),
+        all_organization_org_codes={"320000000"},
     )
     service.execution = SimpleNamespace(permission_service=permissions,
                                         org_hierarchy_provider=hierarchy)
@@ -181,7 +191,7 @@ def test_scoped_history_only_requires_access_to_organizations_in_the_receipt(lea
     # 新增可见成员不改变已保存排名；回读不扩充原来的目标范围。
     with sessions.begin() as session:
         session.add(OrgTerm(
-            org_code="C", org_name="丙行", parent_org_code="R", hierarchy_level="3",
+            org_code="C", org_name="丙行", parent_org_code="320000000", hierarchy_level="3",
         ))
     assert service.authorized_evidence(actor, run_id) == evidence
 
@@ -191,10 +201,10 @@ def test_scoped_history_only_requires_access_to_organizations_in_the_receipt(lea
             child.hierarchy_level = "3"
         assert service.authorized_evidence(actor, run_id) == evidence
 
-    # 乙行仍在旧明细或缺口说明中；移出授权子树后不可回读。
+    # 乙行仍在旧明细或缺口说明中；机构停用后不可回读。
     with sessions.begin() as session:
         child = session.scalar(select(OrgTerm).where(OrgTerm.org_code == "B"))
-        child.parent_org_code = "OTHER"
+        child.enabled = False
     with pytest.raises(ApplicationError) as caught:
         service.authorized_evidence(actor, run_id)
     expected = "ANALYSIS_SCOPE_CHANGED" if history == "legacy_partial" else "ANALYSIS_FORBIDDEN"

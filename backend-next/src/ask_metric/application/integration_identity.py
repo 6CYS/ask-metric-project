@@ -8,6 +8,7 @@ from sqlalchemy import select
 from ask_metric.application.requests import ActorContext
 from ask_metric.core.errors import ApplicationError
 from ask_metric.core.security import hash_password
+from ask_metric.domain.organization_access import ADMIN_ORG_MESSAGE, valid_account_scope
 from ask_metric.infrastructure.db.models import AppUser, OrgTerm
 from ask_metric.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 
@@ -49,6 +50,18 @@ def external_shadow_username(source_system: str, user_code: str) -> str:
     return f"external_{username_digest}"
 
 
+def suspend_invalid_transfer(user: AppUser, target_org: str) -> bool:
+    """调岗不能产生分行管理员。保留原机构和角色，锁定账号直到人工复核。"""
+    if valid_account_scope(user.org_code, user.role_code) and valid_account_scope(
+        target_org, user.role_code
+    ):
+        return False
+    if user.enabled:
+        user.enabled = False
+        user.session_version += 1
+    return True
+
+
 class IntegrationIdentityService:
     """Map a trusted external profile to an auditable local shadow user."""
 
@@ -69,6 +82,15 @@ class IntegrationIdentityService:
                 status_code=400,
             )
         with self.uow_factory() as uow:
+            user = uow.session.get(AppUser, user_id, with_for_update=True)
+            if user is not None and not user.enabled:
+                raise UserDisabledError()
+            if user is not None and suspend_invalid_transfer(user, org_code):
+                # 拒绝本次登录前提交停用和会话失效，不能随登录异常一并回滚。
+                uow.commit()
+                raise ApplicationError(
+                    "AUTH_INVALID_ORGANIZATION_ROLE", ADMIN_ORG_MESSAGE, status_code=403,
+                )
             organization = uow.session.execute(
                 select(OrgTerm).where(
                     OrgTerm.org_code == org_code,
@@ -81,10 +103,6 @@ class IntegrationIdentityService:
                     f"机构 {org_code} 未在问数机构目录中登记或已停用",
                     status_code=400,
                 )
-            user = uow.users.get(user_id)
-            # 上游确认身份及机构，本地账号的启停仍由问数系统管理。
-            if user is not None and not user.enabled:
-                raise UserDisabledError()
             if user is not None and login_code is None:
                 desired_username = user.username
             username_owner = uow.users.get_by_username(desired_username)
@@ -110,6 +128,8 @@ class IntegrationIdentityService:
             else:
                 # Do not replace a pre-synchronized LOGIN_CODE with a generated
                 # shadow name when the upstream profile omits loginCode.
+                if user.org_code != org_code or user.username != desired_username:
+                    user.session_version += 1
                 if login_code:
                     user.username = login_code
                 user.display_name = profile.user_name

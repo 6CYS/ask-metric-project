@@ -40,6 +40,35 @@ def authorize_saved_result(
         ) from exc
 
 
+def authorize_task_snapshot(
+    actor: ActorContext, permissions: PermissionService, state: dict, *,
+    plan: dict | None = None, result_payload: dict | None = None, required: bool = False,
+) -> None:
+    """同时核对历史计划、结果快照和实际交付的消息，不能只检查其中一个来源。"""
+    artifact = state.get("result_artifact") or {}
+    results = [value for value in (artifact.get("result"), result_payload) if value]
+    sources = [
+        (plan or {}).get("dsl"), state.get("logical_dsl"), artifact.get("logical_dsl"),
+        *((result.get("evidence") or {}).get("logical_dsl") for result in results),
+    ]
+    scopes = [value for value in sources if isinstance(value, dict) and value.get("orgs")]
+    if not scopes:
+        if required or artifact or results or plan:
+            authorize_saved_result(actor, None, permissions)
+        return
+    codes = {code for scope in scopes for code in scope["orgs"]}
+    codes.update(
+        row["org_code"] for result in results for row in result.get("rows") or []
+        if row.get("org_code")
+    )
+    # 旧目录排名仍须保留完整集合的限制，不因历史结果只有一行而改成单行授权。
+    reference = next((
+        scope for scope in scopes
+        if (scope.get("options") or {}).get("organization_scope") == "synchronized_catalog"
+    ), scopes[0])
+    authorize_saved_result(actor, {**reference, "orgs": sorted(codes)}, permissions)
+
+
 def artifact_from_query(*, task, state, result, actor: ActorContext) -> ResultArtifact:
     return ResultArtifact(
         result_id=f"result:{task.id}",

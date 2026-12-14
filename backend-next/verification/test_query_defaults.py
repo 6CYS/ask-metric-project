@@ -324,9 +324,10 @@ def test_only_complete_single_day_result_can_supply_inherited_date(rows, limit, 
         assert result.evidence["missing_metric_notice"] is None
 
 
-def test_execution_plan_passes_business_date_and_preserves_authorization():
+@pytest.mark.parametrize("role", ["USER", "SYSTEM_ADMIN"])
+def test_execution_plan_passes_business_date_and_preserves_authorization(role):
     actor = ActorContext(subject="test", authentication_method="test", trust_level="authenticated",
-                         org_id="o1", role_code="SYSTEM_ADMIN")
+                         org_id="320000000", role_code=role)
     catalogs = SimpleNamespace(
         metric_catalog=SimpleNamespace(list_enabled=lambda: [
             MetricCatalogItem(code="m1", name="测试余额", unit="元",
@@ -346,7 +347,12 @@ def test_execution_plan_passes_business_date_and_preserves_authorization():
 
     service = QueryExecutionApplicationService(
         planner=QueryPlanner(dialect="mysql"), data_source=SimpleNamespace(),
-        permission_service=ScopedOrganizationPermissionService(), uow_factory=uow,
+        permission_service=ScopedOrganizationPermissionService(
+            organization_scope_provider=SimpleNamespace(
+                all_org_codes=lambda: {"320000000", "o1", "o2"},
+            ),
+            all_organization_org_codes={"320000000"},
+        ), uow_factory=uow,
         today_provider=lambda: BUSINESS_DATE,
     )
     _, plan, _ = service._build_governed_plan(
@@ -368,7 +374,7 @@ def test_execution_plan_passes_business_date_and_preserves_authorization():
     assert "value_encoding" not in metric_facts[1]
     with pytest.raises(PermissionDeniedError):
         service._build_governed_plan(
-            uow=catalogs, actor=actor.model_copy(update={"role_code": "USER"}),
+            uow=catalogs, actor=actor.model_copy(update={"role_code": "USER", "org_id": "o1"}),
             logical_dsl=latest_dsl().model_dump(mode="json"),
             query_shape="metric_value", strict_codes=True,
         )
