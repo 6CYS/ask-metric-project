@@ -5,7 +5,7 @@ import { createChatScrollFollow, createProvisionalAnswerScheduler, reconcileAnsw
 import { availabilityReply, type AvailabilityDetails } from "@/lib/dataAvailability"
 import { governedReply, catalogOverviewReply, type CatalogOverviewDetails } from "@/lib/replyPresentation"
 import { businessReportPresentation } from "@/lib/businessReportPresentation"
-import { applyChatToolResult, resultTableFromReceipt } from "@/lib/chatToolResults"
+import { applyChatToolResult, matchesResultPage, resultTableFromReceipt } from "@/lib/chatToolResults"
 import { AlertTriangle, Bot, Check, Copy, Ellipsis, LoaderCircle, MessageCircleQuestion, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Trash2 } from "@lucide/vue"
 import { computed, nextTick, onActivated, onMounted, onBeforeUnmount, ref, watch } from "vue"
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from "reka-ui"
@@ -472,13 +472,13 @@ function responseFromMetricAsk(details: MetricAskDetails, answer: string): ChatR
   return {
     message_id: details.task_id ?? createId(),
     intent: "metric_query",
-    answer: answer.trim() || governedReply(details) || (rowCount ? `查询完成，找到 ${rowCount} 条记录。` : "查询完成，暂无匹配数据。"),
+    answer: answer.trim() || governedReply(details) || (rowCount ? `查询完成，找到 ${rowCount} 条记录。` : "暂无可展示的明细。"),
     ...(answerBlocks && (!answer.trim() || answer.trim() === details.public_answer) ? { answer_blocks: answerBlocks } : {}),
     ...(timeVariants ? { time_variants: timeVariants } : {}),
     result: table ? { type: "metric_query", table } : null,
     metric_definition: null,
     clarification: null,
-    debug: { task_id: details.task_id, row_count: rowCount },
+    debug: { task_id: details.task_id, result_id: details.result_id, row_count: rowCount },
     ...(details.report ? { analysis_plan: details.report.plans.flatMap(plan => plan?.questions ?? []) } : {}),
     ...(analysisReport ? { analysis_report: analysisReport } : {}),
     download: rowCount > 100 && details.task_id
@@ -1495,11 +1495,15 @@ async function hydrateResultTables(conversationId: string) {
     const response = chatMessage.response
     const taskId = typeof response?.debug?.task_id === "string" ? response.debug.task_id : null
     const rowCount = typeof response?.debug?.row_count === "number" ? response.debug.row_count : 0
-    if (!taskId || !response || response.result || rowCount <= 0 || rowCount > 100) continue
+    if (!taskId || !response || response.result || rowCount <= 0 || rowCount > 100 || showIndividualResults(chatMessage)) continue
+    const resultId = typeof response.debug?.result_id === "string" ? response.debug.result_id : undefined
     try {
       const page = await loadResultPage(taskId)
+      if (presentationDisposed || userId !== auth.user.value?.id) return
+      if (!matchesResultPage({ task_id: taskId, result_id: resultId, row_count: rowCount }, page))
+        throw new Error("结果引用与当前任务不一致")
       updateAssistantMessage(conversationId, chatMessage.id, (item) => {
-        if (item.response?.debug?.task_id !== taskId || item.response.result) return item
+        if (item.response?.debug?.task_id !== taskId || item.response.debug.result_id !== resultId || item.response.result) return item
         return {
           ...item,
           response: {
@@ -1515,11 +1519,13 @@ async function hydrateResultTables(conversationId: string) {
   // 复合任务逐项回填正式快照，不能只恢复最后一个目标的表格。
   for (const chatMessage of conversation.messages) for (const result of chatMessage.queryResults ?? []) {
     if (presentationDisposed || userId !== auth.user.value?.id) return
-    if (!result.task_id || result.rows || !result.row_count || result.row_count > 100) continue
+    if (!showIndividualResults(chatMessage) || !result.task_id || result.rows || !result.row_count || result.row_count > 100) continue
     try {
       const page = await loadResultPage(result.task_id)
+      if (presentationDisposed || userId !== auth.user.value?.id) return
+      if (!matchesResultPage(result, page)) throw new Error("结果引用与当前任务不一致")
       updateAssistantMessage(conversationId, chatMessage.id, item => ({...item, queryResults: item.queryResults?.map(previous =>
-        previous.task_id === result.task_id ? {...previous, rows: page.rows, columns: page.columns} : previous)}))
+        matchesResultPage(previous, page) ? {...previous, rows: page.rows, columns: page.columns} : previous)}))
     } catch {
       if (userId === auth.user.value?.id && conversationId === activeConversationId.value) historyError.value = "部分数据明细暂时无法读取。"
     }

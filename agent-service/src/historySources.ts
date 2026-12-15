@@ -1,3 +1,4 @@
+import {readInquiryTargetSnapshot} from "./inquiry/target.js";
 import type {PendingQuestion, QuestionBinding} from "./semantic-task/questions.js";
 
 export interface HistoryQuestionSource {question_id: string; version: number; option_ids: string[]; selected: boolean}
@@ -15,8 +16,23 @@ const object = (value: unknown): Record<string, unknown> | undefined =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 const absent = (value: unknown): boolean => value === null || value === undefined;
 const queryKinds = new Set(["metric_query_structured", "metric_ask", "metric_read"]);
+const targetKeys = ["inquiry_target_snapshot", "inquiry_target_candidate"];
 const factKeys = ["rows", "sample_rows", "facts", "comparisons"];
 const hasFacts = (value: Record<string, unknown>) => factKeys.some(key => Array.isArray(value[key]));
+
+/** Python 失败任务只带 unknown，不允许用失败标记掩盖结果或事实。 */
+function failedTaskId(value: unknown): string | undefined {
+  const source = object(value);
+  if (source?.status !== "failed" || typeof source.task_id !== "string" || !source.task_id.trim()
+    || !absent(source.result_id) || source.truncated
+    || !Object.keys(source).every(key => ["task_id", "status", "request", "error_code", "truncated",
+      "result_id", "diagnostic", "data_availability"].includes(key))) return;
+  if (source.data_availability !== undefined) {
+    const availability = object(source.data_availability);
+    if (availability?.status !== "unknown" || Object.keys(availability).length !== 1) return;
+  }
+  return source.task_id;
+}
 
 /** 只有无结果、无事实的正式分析尝试可单独展示执行状态，回执原文仍须屏蔽。 */
 export function emptyAnalysisFailure(value: unknown): boolean {
@@ -24,21 +40,27 @@ export function emptyAnalysisFailure(value: unknown): boolean {
   if (!node || !["analysis_evidence", "business_report"].includes(String(node.kind)) || node.status !== "succeeded"
     || !Array.isArray(node.tasks) || !node.tasks.length || !Array.isArray(node.rows) || node.rows.length
     || node.row_count !== 0 || !absent(node.result_id) || !absent(node.result) || node.truncated || node.facts_truncated) return false;
-  return node.tasks.every(value => {
-    const source = object(value);
-    return source?.status === "failed" && typeof source.task_id === "string" && !!source.task_id
-      && absent(source.result_id) && !source.truncated
-      && Object.keys(source).every(key => ["task_id", "status", "request", "error_code", "truncated", "result_id", "diagnostic"].includes(key));
-  }) && Array.isArray(node.evidence_items) && node.evidence_items.every(value => {
+  const failed = new Set<string>();
+  for (const value of node.tasks) {
+    const id = failedTaskId(value);
+    if (!id) return false;
+    failed.add(id);
+  }
+  return Array.isArray(node.evidence_items) && node.evidence_items.every(value => {
     const item = object(value);
-    return item?.type === "gap" && Object.keys(item).every(key => ["ref", "type", "display"].includes(key));
+    return item?.type === "gap" && Object.keys(item).every(key => ["ref", "type", "display", "missing_task_id"].includes(key))
+      && (item.missing_task_id === undefined || typeof item.missing_task_id === "string" && failed.has(item.missing_task_id));
   }) && ["facts", "sample_rows", "table_rows", "observations", "comparisons", "results", "payloads"].every(key =>
     node[key] === undefined || Array.isArray(node[key]) && !node[key].length)
     && (node.fact_count === undefined || node.fact_count === 0);
 }
 
+/** 只在投影受限回合时使用。被排除的项、参照项也要鉴权，但不生成明细入口。 */
+interface ReceiptSelection {tasks: Set<string>; failed: boolean}
+export type HistorySelections = WeakMap<object, ReceiptSelection>;
+
 /** 不认识的事实容器、缺引用和同一来源的冲突均失败关闭；不会执行查询 SQL。 */
-export function historySources(values: unknown[], unavailable: () => never): HistorySources {
+export function historySources(values: unknown[], unavailable: () => never, selections?: HistorySelections): HistorySources {
   const tasks = new Map<string, string | undefined>(), organizationScopes: string[][] = [], questions: HistoryQuestionSource[] = [];
   const failedTasks: HistorySources["failedTasks"] = new Map(), resultTasks = new Set<string>();
   let referencesSeen = 0;
@@ -62,10 +84,10 @@ export function historySources(values: unknown[], unavailable: () => never): His
       if (!Array.isArray(rawOptions)) unavailable();
       const optionIds = (rawOptions as unknown[]).map(option => {
         const item = object(option); if (!item) unavailable();
-        return text(item!.option_id);
+        return text(item.option_id);
       });
       if (!optionIds.length || new Set(optionIds).size !== optionIds.length) unavailable();
-      questions.push({question_id: text(question!.question_id), version: Number(question!.version), option_ids: optionIds, selected});
+      questions.push({question_id: text(question.question_id), version: Number(question.version), option_ids: optionIds, selected});
     };
     if (node.pending_questions !== undefined) {
       if (!Array.isArray(node.pending_questions)) unavailable();
@@ -85,13 +107,14 @@ export function historySources(values: unknown[], unavailable: () => never): His
       }
     }
   };
-  type Context = {kind?: string | undefined; task?: string; result?: string; scope?: string[]};
-  const collect = (value: unknown, context: Context = {}): void => {
+  type Context = {kind?: string | undefined; task?: string; result?: string; scope?: string[]; reusedSource?: boolean};
+  const collect = (value: unknown, context: Context = {}, selected?: ReceiptSelection): void => {
     if (Array.isArray(value)) {for (const item of value) collect(item, context); return;}
     const node = object(value); if (!node) return;
+    if (node.answer_selected === false || node.inquiry_scope_role === "reference") selected = undefined;
     // 排除的机构不在结果行内，公开答复及目标快照仍可能展示其身份。
     const omitted = new Set<string>();
-    for (const members of [node.inquiry_scope, object(node.inquiry_target_snapshot)?.organizations]) {
+    for (const members of [node.inquiry_scope, ...targetKeys.map(key => object(node[key])?.organizations)]) {
       const scope = object(object(members)?.scope);
       if (scope?.exclude_codes === undefined) continue;
       if (scope.kind !== "authorized_cohort" || !Array.isArray(scope.exclude_codes)) unavailable();
@@ -111,11 +134,22 @@ export function historySources(values: unknown[], unavailable: () => never): His
       if (!Array.isArray(node.org_codes) || !node.org_codes.length || !node.org_codes.every(code => typeof code === "string" && code)) unavailable();
       organizationScopes.push(node.org_codes as string[]); referencesSeen++;
       if (!Array.isArray(node.tasks)) unavailable();
-      const emptyFailure = emptyAnalysisFailure(node);
+      // 同批存在独立的成功任务时，整份缓存仍受限，只能投影后端重新核实的结果引用。
+      const mixed = (kind === "analysis_evidence" || kind === "business_report")
+        && node.tasks.some(value => object(value)?.status === "succeeded")
+        && node.tasks.every(value => object(value)?.status === "succeeded" || failedTaskId(value));
+      // 批次复用仅保存来源身份，不包含完整回执的 rows、row_count、evidence_items。
+      const reusedFailure = context.reusedSource && kind === "analysis_evidence"
+        && Object.keys(node).every(key => ["kind", "status", "org_codes", "inquiry_scope", "tasks"].includes(key))
+        && node.tasks.every(failedTaskId);
+      const statusOnly = mixed || reusedFailure || emptyAnalysisFailure(node);
       for (const value of node.tasks as unknown[]) {
         const source = object(value); if (!source) unavailable();
-        const failure = source.status === "failed" ? (emptyFailure ? "status_only" : "unverifiable") : undefined;
-        add(source.task_id, source.result_id, failure);
+        const failure = source.status === "failed" ? (statusOnly ? "status_only" : "unverifiable") : undefined;
+        const ref = add(source.task_id, source.result_id, failure);
+        if (selected && failure) selected.failed = true;
+        if (source.status === "succeeded" && source.answer_selected !== false && source.inquiry_scope_role !== "reference")
+          selected?.tasks.add(ref.task);
       }
       return;
     }
@@ -124,12 +158,12 @@ export function historySources(values: unknown[], unavailable: () => never): His
       // 原生回读正文也可能含旧数值，必须携带被读取回合的来源；旧无来源回执不能成为权限旁路。
       const sources = object(node.history_sources);
       if (!sources || !Array.isArray(sources.tasks) || !Array.isArray(sources.organizationScopes)) unavailable();
-      for (const source of sources!.tasks as unknown[]) {
+      for (const source of sources.tasks as unknown[]) {
         const ref = object(source); if (!ref) unavailable();
         // 无结果 ID 的历史引用仅标出读过的任务。若同轮明确核实为空失败，只能交付状态。
         add(ref.task_id, ref.result_id, absent(ref.result_id) ? "history_reference" : undefined);
       }
-      for (const scope of sources!.organizationScopes as unknown[]) {
+      for (const scope of sources.organizationScopes as unknown[]) {
         if (!Array.isArray(scope) || !scope.length || !scope.every(code => typeof code === "string" && code)) unavailable();
         organizationScopes.push(scope as string[]); referencesSeen += 1;
       }
@@ -140,7 +174,7 @@ export function historySources(values: unknown[], unavailable: () => never): His
       for (const result of node.results as unknown[]) {
         if (!object(result)) unavailable();
         const before = referencesSeen;
-        collect(result);
+        collect(result, {}, selected);
         if (["succeeded", "SUCCEEDED"].includes(String(node.status)) && referencesSeen === before) unavailable();
       }
       // payloads 是原生正文中的冗余事实，仍需校验，不能成为隐藏的失权来源。
@@ -161,20 +195,21 @@ export function historySources(values: unknown[], unavailable: () => never): His
     } else if (queryKinds.has(kind ?? "") && (success || hasFacts(node) || context.task)) {
       const ref = add(node.task_id ?? context.task, node.result_id ?? context.result);
       if (context.task && ref.task !== context.task || context.result && ref.result !== context.result) unavailable();
+      if (success && ref.result) selected?.tasks.add(ref.task);
       childContext = {kind, ...ref};
       // 每个 fact 的来源也必须属于这份正式查询，不能将其他任务的数值塞入同一回执。
       if (Array.isArray(node.facts)) for (const value of node.facts) {
         const fact = object(value); if (!fact) unavailable();
-        if (fact!.task_id !== undefined && fact!.task_id !== ref.task) unavailable();
+        if (fact.task_id !== undefined && fact.task_id !== ref.task) unavailable();
       }
     } else if (kind === "metric_calculate" && (success || hasFacts(node) || Array.isArray(node.results))) {
       const inputs = object(node.inputs); if (!inputs || !Object.keys(inputs).length) unavailable();
       const inputTasks = new Set<string>();
-      for (const value of Object.values(inputs!)) {
+      for (const value of Object.values(inputs)) {
         const input = object(value); if (!input) unavailable();
-        if (input!.kind === "user_constant") continue;
-        const ref = add(input!.task_id, input!.result_id); inputTasks.add(ref.task);
-        if (input!.fact_id !== undefined && !text(input!.fact_id).startsWith(`fact:${ref.task}:`)) unavailable();
+        if (input.kind === "user_constant") continue;
+        const ref = add(input.task_id, input.result_id); inputTasks.add(ref.task);
+        if (input.fact_id !== undefined && !text(input.fact_id).startsWith(`fact:${ref.task}:`)) unavailable();
       }
       if (!inputTasks.size) unavailable();
       if (node.sources !== undefined) {
@@ -182,7 +217,7 @@ export function historySources(values: unknown[], unavailable: () => never): His
         const declared = new Set<string>();
         for (const value of node.sources as unknown[]) {
           const source = object(value); if (!source) unavailable();
-          declared.add(add(source!.task_id, source!.result_id).task);
+          declared.add(add(source.task_id, source.result_id).task);
         }
         if ([...inputTasks].some(task => !declared.has(task))) unavailable();
       }
@@ -207,21 +242,37 @@ export function historySources(values: unknown[], unavailable: () => never): His
     if (node.payloads !== undefined) collect(node.payloads, childContext);
     // 未知包装不能隐藏事实。已识别叶子的行、计算变量等业务字段由上述专用契约处理。
     if (!queryKinds.has(kind ?? "") && !["metric_calculate", "data_availability", "semantic_results"].includes(kind ?? "")) {
-      for (const [key, child] of Object.entries(node)) if (!["semantic_task", "result", "payloads"].includes(key)) collect(child);
+      for (const [key, child] of Object.entries(node)) {
+        if (["semantic_task", "result", "payloads"].includes(key)) continue;
+        if (targetKeys.includes(key) && object(child)?.required_metrics !== undefined) {
+          // 已绑定指标的 comparisons 是比较期声明。仅跳过按目标协议核验的声明，其他字段仍逐层复核。
+          const target = readInquiryTargetSnapshot(child);
+          if (!target) unavailable();
+          organizationScopes.push(target.organizations.codes);
+          for (const [field, member] of Object.entries(target)) if (field !== "required_metrics") collect(member);
+        } else if (kind === "inquiry_query_reuse" && success && key === "source") collect(child, {reusedSource: true}, selected);
+        else collect(child);
+      }
     }
   };
   const collectSnapshot = (value: unknown): void => {
     const snapshot = object(value);
     if (!snapshot || snapshot.version !== 1 || snapshot.delivery_path !== "direct_query"
       || !Array.isArray(snapshot.sources) || !snapshot.sources.length) unavailable();
-    for (const value of snapshot!.sources as unknown[]) {
+    for (const value of snapshot.sources as unknown[]) {
       const source = object(value); if (!source) unavailable();
-      const ref = add(source!.task_id, text(source!.result_id));
+      const ref = add(source.task_id, text(source.result_id));
       const expected = `query:${encodeURIComponent(ref.task)}:${encodeURIComponent(ref.result!)}`;
-      if (source!.result_ref !== expected) unavailable();
+      if (source.result_ref !== expected) unavailable();
     }
   };
-  for (const value of values) collect(value);
+  for (const value of values) {
+    const receipt = object(value);
+    if (!selections || !receipt) {collect(value); continue;}
+    const selected = {tasks: new Set<string>(), failed: false};
+    collect(receipt, {}, selected);
+    selections.set(receipt, selected);
+  }
   for (const task of resultTasks) if (failedTasks.has(task)) failedTasks.set(task, "unverifiable");
   return {tasks, failedTasks, organizationScopes, questions};
 }

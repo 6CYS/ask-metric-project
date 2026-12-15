@@ -54,12 +54,16 @@ export function businessReportPresentation(details: MetricAskDetails): AnalysisR
   const legacyReport = view.document_kind === undefined && !details.narrative_repaired &&
     /^# [^\r\n]+\r?\n(?:[ \t]*\r?\n)*## 经营摘要[ \t]*(?:\r?\n|$)/.test(report.summary.trimStart())
   const documentKind = legacyReport ? "operating_report" : view.document_kind
+  const singleOrganization = !details.partial_analysis && !details.truncated
+    && strings(details.org_codes) && details.org_codes.length === 1 && details.org_codes[0]?.trim()
+    && strings(details.run_refs) && details.run_refs.length === 1 && details.run_refs[0]?.trim()
   return { summary: report.summary, sections: report.sections, scope: view.scope,
+    ...(singleOrganization ? { single_organization: true } : {}),
     ...(view.profile === "diagnostic" && isInquiryLineage(report.lineage) ? { lineage: report.lineage } : {}),
     ...(Array.isArray(view.changes) ? { changes: view.changes } : {}),
     source_notices: [...new Set(view.source_notices.filter(Boolean))], limitations: [...new Set(view.limitations.filter(Boolean))],
     gaps: [...new Set(details.gaps ?? [])], partial: details.partial_analysis === true,
-    ...(charts.length ? { charts } : {}),
+    ...(report.charts !== undefined ? { charts } : {}),
     ...(documentKind ? { document_kind: documentKind } : {}),
     ...(typeof view.document_title === "string" && view.document_title.trim()
       ? { document_title: view.document_title.trim() } : {}),

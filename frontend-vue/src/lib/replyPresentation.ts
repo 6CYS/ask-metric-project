@@ -35,7 +35,12 @@ export function governedReply(details: MetricAskDetails | undefined): string | u
     return details.public_answer?.trim() || "本次查询未成功，请检查查询条件或稍后重试。"
   }
   if (status === "succeeded" && (details.row_count ?? details.rows?.length ?? 0) === 0) {
-    return details.message?.trim() || "本次查询条件下暂无数据记录。"
+    // 空明细也可能来自执行中断或已完成的零命中筛选，不能用行数替代回执。
+    const answer = details.public_answer?.trim() || details.report?.summary?.trim() || details.message?.trim()
+    if (answer) return answer
+    if (details.query_execution?.status === "completed" && details.data_availability?.status === "no_records") {
+      return "本次查询条件下暂无数据记录。"
+    }
   }
   return undefined
 }

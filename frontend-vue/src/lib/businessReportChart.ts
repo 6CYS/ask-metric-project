@@ -113,7 +113,7 @@ function wrapLabel(value: string, size: number): string {
 /** 用图里实际比较的指标命名。已有的专题标题和带比较基期的章节标题保留原意。 */
 export function withMetricChartHeading(chart: BusinessReportChart, organization?: string): BusinessReportChart {
   if (chart.type !== "bar" || chart.category_kind !== "metric" ||
-      !(chart.title === "指标比较" || (/^[一二三四五六七八九十百]+、/.test(chart.title) && !chart.title.includes(" · "))) ||
+      chart.title !== "指标比较" ||
       !chart.points.every(point => point.name.endsWith("当日数"))) return chart
 
   const labels = reportMetricLabels(chart)

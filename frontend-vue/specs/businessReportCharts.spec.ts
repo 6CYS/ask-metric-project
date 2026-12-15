@@ -36,7 +36,7 @@ function details(charts: unknown): MetricAskDetails {
 describe("报告中的已核验图表", () => {
   it("按同日指标生成标题，机构名由报告范围和明细共同确认", () => {
     const section = {
-      ...comparison, title: "一、规模与资管业务", category_kind: "metric",
+      ...comparison, title: "指标比较", category_kind: "metric",
       points: comparison.points.map((point, index) => ({
         ...point, name: ["各项存款余额当日数", "各项贷款余额当日数"][index],
       })),
@@ -45,7 +45,9 @@ describe("报告中的已核验图表", () => {
     input.rows = [{ org_name: "测试机构" }, { org_name: "测试机构" }]
     const title = () => businessReportPresentation(input)?.charts?.[0]?.title
     expect(title()).toBe("测试机构 · 各项存款与各项贷款余额")
-    expect(section.title).toBe("一、规模与资管业务")
+    expect(section.title).toBe("指标比较")
+    const scoped = { ...section, title: "一、规模与资管业务（文中机构）" }
+    expect(businessReportPresentation(details([scoped]))?.charts?.[0]?.title).toBe(scoped.title)
     input.rows[1] = { org_name: "另一家机构" }
     expect(title()).toBe("各项存款与各项贷款余额")
     input.rows = []
@@ -77,7 +79,7 @@ describe("报告中的已核验图表", () => {
   })
   it("日期或点值不完整的系列不进入图表，正文继续保留", () => {
     for (const invalid of [{ ...comparison, dates: [] }, { ...comparison, points: [{...comparison.points[0], value: "NaN"}, comparison.points[1]] }]) {
-      expect(businessReportPresentation(details([invalid]))?.charts).toBeUndefined()
+      expect(businessReportPresentation(details([invalid]))?.charts).toEqual([])
     }
   })
   it("实时回执和历史JSON重放都保留原始金额、显示精度与占比", () => {

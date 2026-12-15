@@ -3,7 +3,7 @@ import { vAnswerPdf, type AnswerPdfPart } from "@/lib/answerPdfContent"
 import AnswerAction from "./AnswerAction.vue"
 import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import { stripInternalDisplayHints } from "@/lib/replyPresentation"
-import { Bug, ChartColumn, Check, Copy, Download, LoaderCircle, Search, Table2 } from "@lucide/vue"
+import { Bug, ChartColumn, Check, Copy, Download, LoaderCircle, Table2 } from "@lucide/vue"
 import { computed, defineAsyncComponent, ref, useId, watch } from "vue"
 
 import BaseButton from "@/components/ui/BaseButton.vue"
@@ -55,7 +55,7 @@ const response = computed<Partial<ChatResponse>>(() => props.pending ? {} : prop
 const emptyVisualization: VisualizationDecision = { defaultView: "table", allowedViews: ["table"], points: [], reason: "" }
 const emit = defineEmits<{ debug: [] }>()
 const visualization = computed(() => !props.pending && props.response
-  ? resolveResultVisualization(props.response, props.question) : emptyVisualization)
+  ? resolveResultVisualization(props.response) : emptyVisualization)
 const selectedResultView = ref<ResultView | null>(null)
 const hasReportChart = computed(() => Boolean(response.value.analysis_report?.charts?.length))
 const resultMode = computed<ResultView>(() => {
@@ -106,7 +106,7 @@ const rawDisplayAnswer = computed(() => {
   if (response.value.clarification) return clarificationTranscript(response.value.clarification, response.value.answer ?? "")
   if (response.value.answer !== "已生成查询计划，等待执行。") return response.value.answer ?? props.fallbackText
   const count = response.value.result?.table?.rows.length
-  return typeof count !== "number" ? response.value.answer ?? "" : count ? `查询完成，找到 ${count} 条记录。` : "查询完成，暂无匹配数据。"
+  return typeof count !== "number" ? response.value.answer ?? "" : count ? `查询完成，找到 ${count} 条记录。` : "暂无可展示的明细。"
 })
 // answerSource 保留 markdown 结构供块级渲染；displayAnswer 是纯文本副本，供复制等场景使用
 const answerSource = computed(() => props.response ? stripInternalDisplayHints(rawDisplayAnswer.value) : rawDisplayAnswer.value)
@@ -149,8 +149,7 @@ const bodyClass = computed(() => analysisReport.value
   : props.pending ? "report-flow leading-7"
     : props.response ? "group/answer relative space-y-1.5 break-words leading-7 pr-9" : "leading-6")
 // 自然报告的复制与明细入口共享一行，避免空正文容器撑开间距、悬浮按钮压到入口上。
-const copyInDataToolbar = computed(() => narrativeReport.value && showAnswer.value
-  && props.showDataDetails && hasResultRows.value && Boolean(response.value.result?.table))
+const copyInDataToolbar = computed(() => narrativeReport.value && showAnswer.value && hasDataToolbar.value)
 const defaultReportLayout = ["summary", "data", "analysis"] as const
 type ReportBlock = typeof defaultReportLayout[number]
 function reportBlockStyle(block: ReportBlock) {
@@ -299,24 +298,20 @@ async function copyAnswer() {
       <span v-if="response.metric_definition.unit">· {{ response.metric_definition.unit }}</span>
     </div>
 
-    <div v-if="showDataDetails && response.result?.table" :style="reportBlockStyle('data')" class="flex min-w-0 flex-col gap-2">
-      <h3 data-answer-pdf v-if="analysisReport && !narrativeReport && hasResultRows" class="font-semibold">{{ reportLabel('data', '关键数据') }}</h3>
+    <div v-if="hasDataToolbar" :style="reportBlockStyle('data')" class="flex min-w-0 flex-col gap-2">
+      <h3 data-answer-pdf v-if="analysisReport && !narrativeReport" class="font-semibold">{{ reportLabel('data', '关键数据') }}</h3>
       <div v-if="hasChartView" class="flex flex-wrap justify-end gap-1" role="group" aria-label="结果展示方式">
         <BaseButton size="sm" :variant="resultMode === 'table' ? 'secondary' : 'ghost'" class="h-7" @click="selectResultView('table')"><Table2 />表格</BaseButton>
         <BaseButton v-for="view in chartViews" :key="view" size="sm" :variant="resultMode === view ? 'secondary' : 'ghost'" class="h-7" @click="selectResultView(view)"><ChartColumn />{{ resultViewLabel(view) }}</BaseButton>
       </div>
       <ChatResultChart v-if="activeChartView" :decision="visualization" :view="activeChartView" />
-      <div v-if="hasResultRows" class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground" role="group" aria-label="数据明细操作">
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground" role="group" aria-label="数据明细操作">
         <AnswerAction :aria-expanded="isDataDetailsOpen" :aria-controls="dataDetailsId" @click="isDataDetailsOpen = !isDataDetailsOpen">
           <Table2 aria-hidden="true" /><span v-if="isDataDetailsOpen">收起<span data-answer-pdf="heading">数据明细</span></span><template v-else>查看 {{ resultRowCount }} 条数据明细</template>
         </AnswerAction>
         <slot name="actions" />
         <ReportDownloadButton v-if="canDownloadAnswer" :verify-export="verifyExport" :title="analysisReport?.document_title || question" :scope="analysisReport?.scope" />
         <BaseTooltip v-if="copyInDataToolbar && answerMarkdown" :content="isAnswerCopied ? '已复制' : '复制回答'"><button type="button" class="ml-auto flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-40 transition-all hover:bg-muted hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30" :aria-label="isAnswerCopied ? '回答已复制' : '复制回答'" @click="copyAnswer"><Check v-if="isAnswerCopied" class="size-3.5 text-emerald-600" /><Copy v-else class="size-3.5" /></button></BaseTooltip>
-      </div>
-      <div v-else class="flex items-start gap-2 border-y border-[#DCE3EF] py-2.5 text-xs text-[#66759B]" role="status">
-        <Search class="mt-0.5 size-3.5 shrink-0" />
-        <span data-answer-pdf><strong class="font-medium text-[#52638F]">当前条件下暂未查询到数据。</strong>{{ response.time_variants?.length ? "可以切换下方备选口径重新查询。" : "可以确认统计日期或机构名称，也可以扩大时间范围重新查询。" }}</span>
       </div>
       <div v-if="isDataDetailsOpen" :id="dataDetailsId" class="w-full min-w-0 max-w-full overflow-hidden border-y border-border/70">
         <div class="min-w-0 max-w-full">

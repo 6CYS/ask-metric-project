@@ -25,6 +25,15 @@ export interface ChatToolResultState {
   clarificationTarget?: { task_id: string; version: number; clarification_id: string }
 }
 
+/** 旧记录可能只有任务 ID；已签发的结果版本和行数必须与后端分页回执一致。 */
+export function matchesResultPage(
+  ref: Pick<MetricAskDetails, "task_id" | "result_id" | "row_count">,
+  page: { task_id: string; result_id: string; row_count: number },
+) {
+  return ref.task_id === page.task_id && ref.row_count === page.row_count &&
+    (ref.result_id === undefined || ref.result_id === page.result_id)
+}
+
 /** 已交付全部行的合并报告可在本地分页；大查询任务仍通过原任务下载。 */
 export function resultTableFromReceipt(details: MetricAskDetails) {
   const rows = details.rows

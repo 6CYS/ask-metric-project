@@ -18,7 +18,7 @@ import { projectEntries, projectSnapshot, projectWatchEvent, projectBusinessTask
 import {AnswerStreamProjector} from "./answerStream.js";
 import { createInquiryReportPreview } from "./inquiry/reportTool.js";
 import { receiptDelivery } from "./runtime/delivery.js";
-import {emptyAnalysisFailure, historySources, resolveHistoryOrganizationScopes, type HistoryQuestionReader} from "./historySources.js";
+import {historySources, resolveHistoryOrganizationScopes, type HistoryQuestionReader, type HistorySelections} from "./historySources.js";
 import {isCalendarDate} from "./tools/shared.js";
 import { createEvaluationRoutes } from "./evaluation/routes.js";
 import type { EvaluationService } from "./evaluation/service.js";
@@ -811,27 +811,36 @@ export class HistoryAuthorizationError extends Error {
 }
 
 const executionFailedText = "本轮有查询执行失败，未取得该项结果。";
-class EmptyExecutionFailure extends HistoryAuthorizationError {
-  constructor() {super("QUERY_EXECUTION_FAILED", 409, executionFailedText);}
+interface VerifiedResult {
+  task_id: string;
+  result_id: string;
+  row_count?: number;
+  truncated?: boolean;
 }
 
-/** 混合回合只保留另一次成功查询的结果入口，避免把附带正文或明细当作任务身份。 */
-function independentQueryReference(details: unknown): Record<string, unknown> | undefined {
-  const node = object(details);
-  if (!node || node.status !== "succeeded") return;
-  if (["metric_read", "metric_ask", "metric_query_structured"].includes(String(node.kind))
-    && typeof node.task_id === "string" && node.task_id && typeof node.result_id === "string" && node.result_id) {
-    return {kind: node.kind, status: node.status, task_id: node.task_id, result_id: node.result_id};
+class EmptyExecutionFailure extends HistoryAuthorizationError {
+  constructor(readonly verified: ReadonlyMap<string, VerifiedResult | undefined>, readonly selections: HistorySelections) {
+    super("QUERY_EXECUTION_FAILED", 409, executionFailedText);
   }
-  if (node.kind === "analysis_evidence" && Array.isArray(node.tasks) && node.tasks.length && node.tasks.every(value => {
-    const source = object(value);
-    return source?.status === "succeeded" && typeof source.task_id === "string" && !!source.task_id;
-  })) return {kind: node.kind, status: node.status, org_codes: node.org_codes, tasks: node.tasks.map(value => {
-    const source = object(value)!;
-    return {task_id: source.task_id, status: source.status, ...(source.result_id ? {result_id: source.result_id} : {})};
-  })};
 }
+
 const failedExecutionDetails = () => ({status: "failed", error_code: "QUERY_EXECUTION_FAILED"});
+
+/** 只用当前权限下的不可变结果引用重建明细入口，缓存的正文、行数和实际数据一律不透传。 */
+function restrictedReceipt(details: unknown, error: EmptyExecutionFailure) {
+  const receipt = object(details);
+  const selected = receipt && error.selections.get(receipt);
+  const results: Record<string, unknown>[] = [];
+  const failed = selected?.failed === true;
+  if (failed) results.push(failedExecutionDetails());
+  for (const taskId of selected?.tasks ?? []) {
+    const result = error.verified.get(taskId);
+    if (result) results.push({kind: "metric_read", status: "succeeded", ...result});
+  }
+  if (!results.length) return {details: {status: "unavailable"}, is_error: true};
+  if (failed && results.length === 1) return {details: results[0], is_error: true};
+  return {details: {kind: "semantic_results", status: failed ? "partial" : "succeeded", results}, is_error: false};
+}
 
 /** 旧 JSON 缺少执行引用的正文无法证明权限；仅调整展示，不改写历史文件。 */
 function legacyMessagesWithVerifiableAnswers(messages: ProjectedMessage[]): ProjectedMessage[] {
@@ -853,23 +862,26 @@ const object = (value: unknown): Record<string, unknown> | undefined =>
 
 /** 单轮提问内共享的复核结果：已验证的任务与机构范围不重复请求 backend。 */
 export interface HistoryAuthorizationCache {
-  tasks: Map<string, string | undefined>;
+  tasks: Map<string, VerifiedResult | undefined>;
   scopes: Set<string>;
+  selections: HistorySelections;
 }
 
 /** 缓存的正文不是授权票据；只复核持久化结果引用/范围，绝不重新执行指标 SQL。 */
 export async function authorizeHistory(messages: ProjectedMessage[], backend: HistoryBackend,
   cache?: HistoryAuthorizationCache, questionReader?: HistoryQuestionReader): Promise<void> {
   const unknown = (): never => {throw new HistoryAuthorizationError("HISTORY_SCOPE_UNAVAILABLE", 409);};
-  const sources = historySources(messages.flatMap(message => message.role === "tool" ? [message.details] : []), unknown);
+  const selections: HistorySelections = cache?.selections ?? new WeakMap();
+  const sources = historySources(messages.flatMap(message => message.role === "tool" ? [message.details] : []), unknown, selections);
   const {tasks, failedTasks} = sources;
   if ([...failedTasks.values()].includes("unverifiable")) unknown();
   try {
     const organizationScopes = await resolveHistoryOrganizationScopes(sources, questionReader, unknown);
+    const verified = cache?.tasks ?? new Map<string, VerifiedResult | undefined>();
     // 同轮去重仍核对新出现的 result_id，不能借已经授权的 task_id 掩盖另一份结果引用。
-    for (const [taskId, resultId] of tasks) if (cache?.tasks.has(taskId) && resultId
-      && cache.tasks.get(taskId) !== resultId) unknown();
-    const pendingTasks = [...tasks].filter(([taskId]) => failedTasks.has(taskId) || !cache?.tasks.has(taskId));
+    for (const [taskId, resultId] of tasks) if (verified.has(taskId) && resultId
+      && verified.get(taskId)?.result_id !== resultId) unknown();
+    const pendingTasks = [...tasks].filter(([taskId]) => failedTasks.has(taskId) || !verified.has(taskId));
     const checked = await Promise.all(pendingTasks.map(async ([taskId, resultId]) => {
       const task = await backend.getTask(taskId);
       if (task.task_id !== taskId) unknown();
@@ -879,9 +891,15 @@ export async function authorizeHistory(messages: ProjectedMessage[], backend: Hi
       }
       if (task.status !== "SUCCEEDED" || task.result?.task_id && task.result.task_id !== taskId
         || resultId && task.result?.result_id !== resultId) unknown();
-      return [taskId, task.result?.result_id] as const;
+      const result = task.result;
+      const ref: VerifiedResult | undefined = result?.result_id ? {
+        task_id: taskId, result_id: result.result_id,
+        ...(typeof result.row_count === "number" && Number.isSafeInteger(result.row_count) && result.row_count >= 0
+          ? {row_count: result.row_count} : {}),
+        ...(typeof result.truncated === "boolean" ? {truncated: result.truncated} : {}),
+      } : undefined;
+      return [taskId, ref] as const;
     }));
-    for (const ref of checked) if (ref) cache?.tasks.set(...ref);
     const scopeKey = (codes: string[]) => JSON.stringify([...codes].sort());
     const uniqueScopes = new Map(organizationScopes.map(codes => [scopeKey(codes), codes]));
     const pendingScopes = [...uniqueScopes.values()].filter(codes => !cache?.scopes.has(scopeKey(codes)));
@@ -894,9 +912,10 @@ export async function authorizeHistory(messages: ProjectedMessage[], backend: Hi
         throw new HistoryAuthorizationError("HISTORY_PERMISSION_DENIED", 403);
       }
     }));
+    for (const ref of checked) if (ref) verified.set(...ref);
     for (const codes of pendingScopes) cache?.scopes.add(scopeKey(codes));
     // 后端确认的失败只允许显示固定执行状态，不授予原始快照、段落或结果访问权。
-    if (failedTasks.size) throw new EmptyExecutionFailure();
+    if (failedTasks.size) throw new EmptyExecutionFailure(verified, selections);
   } catch (error) {
     if (error instanceof HistoryAuthorizationError) throw error;
     if (error instanceof BackendApiError && [401, 403].includes(error.status)) {
@@ -914,23 +933,23 @@ export async function authorizeHistory(messages: ProjectedMessage[], backend: Hi
  * 不重复请求 backend；下一轮提问使用新实例重新全量复核，撤权在轮间即时生效。
  */
 export function createHistoryAuthorizer(backend: HistoryBackend, questionReader?: HistoryQuestionReader): (messages: ProjectedMessage[]) => Promise<void> {
-  const cache: HistoryAuthorizationCache = { tasks: new Map(), scopes: new Set() };
+  const cache: HistoryAuthorizationCache = { tasks: new Map(), scopes: new Set(), selections: new WeakMap() };
   return messages => authorizeHistory(messages, backend, cache, questionReader);
 }
 
 function projectRestrictedTurn(turn: ProjectedMessage[], error: HistoryAuthorizationError): ProjectedMessage[] {
   const failed = error instanceof EmptyExecutionFailure;
+  const hasResults = failed && turn.some(message => {
+    const receipt = message.role === "tool" && object(message.details);
+    const selected = receipt && error.selections.get(receipt);
+    return selected && [...selected.tasks].some(id => (error.verified.get(id)?.row_count ?? 0) > 0);
+  });
+  const status = hasResults ? "部分查询执行失败，已取得的结果可在明细中查看。" : executionFailedText;
   return turn.map(message => {
     if (message.role === "user") return {role: message.role, text: message.text, entry_id: message.entry_id, timestamp: message.timestamp};
     if (message.role === "assistant") return {role: message.role, entry_id: message.entry_id, timestamp: message.timestamp,
-      text: failed ? executionFailedText : "此轮历史结果当前不可访问。", tools: [], tool_calls: []};
-    if (failed) {
-      const source = independentQueryReference(message.details);
-      if (source) return {...message, details: source};
-      const node = object(message.details);
-      const confirmed = emptyAnalysisFailure(node) || node?.status === "failed" && node.error_code === error.code;
-      return {...message, details: confirmed ? failedExecutionDetails() : {status: "unavailable"}, is_error: true};
-    }
+      text: failed ? status : "此轮历史结果当前不可访问。", tools: [], tool_calls: []};
+    if (failed) return {...message, ...restrictedReceipt(message.details, error)};
     return {...message, details: {status: "denied", error_code: error.code, history_redacted: true}, is_error: true};
   });
 }
@@ -1039,8 +1058,9 @@ function authorizedSender(authorize: (messages: ProjectedMessage[]) => Promise<v
             safe = await redactInaccessibleHistory(all, authorize, error => {
               if (!(error instanceof EmptyExecutionFailure)) restriction = error;
             });
-            const start = currentTurnStart(safe);
-            safe = [...safe.slice(0, start), ...projectRestrictedTurn(safe.slice(start), restriction)];
+            // 复核结果按原始回执身份记录，不再从已投影的展示数据反推来源。
+            const start = currentTurnStart(all);
+            safe = [...safe.slice(0, start), ...projectRestrictedTurn(all.slice(start), restriction)];
           } catch (error) {
             restriction = error instanceof HistoryAuthorizationError ? error : new HistoryAuthorizationError("HISTORY_AUTHORIZATION_UNAVAILABLE", 503);
             safe = questionsOnly(all);
@@ -1059,7 +1079,7 @@ function authorizedSender(authorize: (messages: ProjectedMessage[]) => Promise<v
           return;
         }
         // 失败的分析回执没有授权正文；独立查询的结果引用仍可逐份复核。
-        if (!(restriction instanceof EmptyExecutionFailure && type === "tool_end" && independentQueryReference(data.details))) return;
+        if (!(restriction instanceof EmptyExecutionFailure && type === "tool_end")) return;
       }
       const snapshot = object(data.snapshot);
       const messages = data.messages ?? snapshot?.messages;
@@ -1077,12 +1097,18 @@ function authorizedSender(authorize: (messages: ProjectedMessage[]) => Promise<v
           await authorize([{role: "tool", tool: typeof data.tool === "string" ? data.tool : "",
             tool_call_id: typeof data.tool_call_id === "string" ? data.tool_call_id : "",
             details: data.details, is_error: Boolean(data.isError), timestamp: null, entry_id: "live"}]);
-          if (restriction) data = {tool: data.tool, tool_call_id: data.tool_call_id, details: independentQueryReference(data.details), isError: false};
+          if (restriction instanceof EmptyExecutionFailure) {
+            const safe = restrictedReceipt(data.details, restriction);
+            if (safe.is_error) return;
+            data = {tool: data.tool, tool_call_id: data.tool_call_id, details: safe.details, isError: false};
+          }
         }
       } catch (error) {
         restriction = error instanceof HistoryAuthorizationError ? error : new HistoryAuthorizationError("HISTORY_AUTHORIZATION_UNAVAILABLE", 503);
         if (restriction instanceof EmptyExecutionFailure && type === "tool_end") {
-          await write(type, {tool: data.tool, tool_call_id: data.tool_call_id, isError: true, details: failedExecutionDetails()});
+          const safe = restrictedReceipt(data.details, restriction);
+          await write(type, {tool: data.tool, tool_call_id: data.tool_call_id, isError: safe.is_error,
+            details: safe.is_error ? failedExecutionDetails() : safe.details});
           await write("message_done", {text: executionFailedText});
         } else {
           await write("error", {code: restriction.code, message: restriction.message});

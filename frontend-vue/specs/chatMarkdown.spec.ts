@@ -49,3 +49,10 @@ describe("聊天 Markdown 的统一链接提示", () => {
     expect(html).toContain("&lt;script&gt;")
   })
 })
+
+describe("回答正文保真", () => {
+  it.each(["\n\n仍需核对。", ""])("与历史提示同名的正文不能被删除 %s", async (tail) => {
+    const html = await render("对比范围如下。\n\n已保存条件：仅纳入已发布的指标。" + tail)
+    expect(html).toContain("已保存条件：仅纳入已发布的指标。")
+  })
+})

@@ -161,6 +161,10 @@ export interface MetricAskDetails {
   public_answer_blocks?: AssistantBlock[] | null
   /** 备选时间口径，与 clarification 同层下发；前端渲染切换 chips，点选后以 time_override 重查。 */
   time_variants?: TimeVariant[]
+  org_codes?: string[]
+  run_refs?: string[]
+  query_execution?: { status?: string }
+  data_availability?: { status?: string }
   partial_analysis?: boolean
   narrative_repaired?: boolean
   fallback_reason?: string

@@ -99,11 +99,8 @@ const chartDateLabel = computed(() => {
   const last = report.dates[report.dates.length - 1] ?? first
   return first === last ? displayDate(first) : `${displayDate(first)}—${displayDate(last)}`
 })
-const chartHeading = computed(() =>
-  reportChart.value?.title
-    .replace(/^[一二三四五六七八九十百]+、\s*/, "")
-    .replace(/（文中机构）$/, ""),
-)
+// 机构和比较范围是签发标题的一部分，页面、放大视图与导出共用原文。
+const chartHeading = computed(() => reportChart.value?.title)
 const chartTitle = computed(() => {
   const report = reportChart.value
   if (report) return `${chartHeading.value} · ${chartDateLabel.value}`

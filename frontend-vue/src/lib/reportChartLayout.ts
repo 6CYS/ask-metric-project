@@ -5,7 +5,6 @@ import { annotateReportChanges } from "./reportChanges"
 import {
   normalizeAssistantParagraphs,
   parseAssistantMarkdown,
-  stripLegacySavedConditions,
 } from "./assistantMarkdown"
 
 type ReportPart =
@@ -27,9 +26,7 @@ function paragraphEndLine(source: string, target: number): number | undefined {
     if (!paragraph) return
     index++
     if (index !== target) return
-    const prefix = stripLegacySavedConditions(
-      normalizeAssistantParagraphs(source.slice(0, start + paragraph.length)),
-    )
+    const prefix = normalizeAssistantParagraphs(source.slice(0, start + paragraph.length))
     return prefix.split("\n").length
   }
   for (const separator of source.matchAll(/\n\s*\n/g)) {

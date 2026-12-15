@@ -89,6 +89,13 @@ describe("报告图表随对应正文展示", () => {
       ? ["markdown", "lineage", "markdown"] : ["markdown", "markdown", "lineage"])
   })
 
+  it("保持签发的图表范围，不在页面或无障碍标题中删除文中机构", async () => {
+    const title = "各项存款余额（文中机构）"
+    const html = await render(details("同日余额比较。", [chart(title)]))
+    expect(html).toContain(title)
+    expect(html).toContain('aria-label="' + title)
+  })
+
   it("流式长文仅为图表实际锚定的段落处理前缀", () => {
     const summary = Array.from({ length: 100 }, (_, i) => "第" + i + "段。").join("\n\n")
     const normalize = vi.spyOn(markdown, "normalizeAssistantParagraphs")
