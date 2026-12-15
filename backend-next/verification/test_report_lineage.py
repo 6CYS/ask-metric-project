@@ -100,6 +100,26 @@ def test_no_graph_with_other_institution_or_other_date_child_changes():
     assert render(semantics, source, ref) is None
 
 
+def test_same_label_different_baseline_excludes_the_child_from_comparison_and_proof():
+    semantics, source, ref = evidence()
+    changes = [a for a in source["evidence_items"] if a["metric_code"].endswith("-mom")]
+    for item in changes:
+        item["base_date"] = "2026-06-30" if item["metric_code"] == "company-mom" else "2026-07-31"
+    graph = render(semantics, source, ref)
+    assert [c["metric_code"] for c in graph["children"]] == ["retail"]
+    assert "contribution_pct" not in graph["children"][0]
+    metrics = {m["code"]: m for m in source["metric_descriptors"]}
+    from ask_metric.application.report_claims import NumericComparison
+
+    refs = set(a["ref"] for a in changes)
+    check = NumericComparison(input_refs=(changes[1]["ref"], changes[2]["ref"]),
+                              relation="gt", measure="change")
+    assert not check.relations(
+        {a["ref"]: a for a in changes}, metrics,
+        {ref: {"verified_amount": True} for ref in refs}, set(),
+    )
+
+
 def report_source(kind="composition"):
     from contextlib import nullcontext
     from types import SimpleNamespace
@@ -267,7 +287,7 @@ def test_verified_change_shares_use_authorized_balance_facts_from_previous_query
     children = result.graph["children"]
     if kind == "composition":
         assert [node["contribution_pct"] for node in children] == ["-50.00", "150.00"]
-        assert "占本期净减少额的150.00%" in result.paragraph()
+        assert not result.reconciliation
     else:
         assert all("contribution_pct" not in node for node in children)
     assert "balance_display" not in result.graph["parent"]
@@ -332,18 +352,17 @@ def test_classification_explains_selected_changes_without_balances_or_a_chart(sh
     request.summary = "。".join("{{" + a["ref"] + "}}" for a in changes)
     result = compose_analysis_report(service, object(), request)["report"]
     assert ("lineage" in result) == show_graph
-    assert "各项存款余额较上月减少" in result["summary"]
-    assert "从已查分项看" in result["summary"]
-    note = result["summary"].split("\n\n")[0]
-    assert "对公存款余额也减少，个人存款余额则增加" in note
-    assert set(result["body_evidence"][0]["evidence_refs"]) == {a["ref"] for a in changes}
-    assert "贡献" not in note and "导致" not in note
+    text = result["summary"]
+    assert "| 各项存款余额 | 减少" in text and "| 环比变动 |" in text
+    assert "| 对公存款余额 | 减少" in text and "| 个人存款余额 | 增加" in text
+    assert any(
+        set(p["evidence_refs"]) == {a["ref"] for a in changes} for p in result["body_evidence"]
+    )
+    assert not any(word in text for word in ("贡献", "导致", "最大", "从已查分项看"))
 
 
 @pytest.mark.parametrize("case", ["other_day", "other_org", "other_period", "ratio", "ratio_metric", "unrelated"])
-def test_classification_conclusion_requires_a_shared_scope_and_direct_relation(case):
-    from ask_metric.application.analysis_lineage import classified_change_note
-
+def test_only_eligible_direct_children_from_the_same_scope_are_disclosed(case):
     semantics, source, _ = evidence("ratio" if case == "ratio" else "classification")
     facts = [a for a in source["evidence_items"] if a["metric_code"].endswith("-mom")]
     metrics = {m["code"]: m for m in source["metric_descriptors"]}
@@ -357,7 +376,13 @@ def test_classification_conclusion_requires_a_shared_scope_and_direct_relation(c
         metrics["total-mom"]["quantity_kind"] = "ratio"
     elif case == "unrelated":
         facts = facts[1:]
-    assert classified_change_note(semantics, facts, metrics) is None
+    source["evidence_items"] = facts
+    graph = render(semantics, source, "total-mom:2026-08-31")
+    if case in {"ratio", "unrelated", "ratio_metric"}:
+        assert graph is None
+    else:
+        assert graph is not None
+        assert [node["metric_code"] for node in graph["children"]] == ["company"]
 
 
 def test_legacy_difference_cannot_count_twice_for_two_indistinguishable_children():
@@ -398,7 +423,7 @@ def two_period_attribution():
         value = {"total": "132", "retail": "110", "company": "22"}[item.source_metric_code]
         source["evidence_items"].append({
             **original, "ref": original["ref"].replace("mom", "yoy"), "metric_code": item.code,
-            "metric_name": item.name, "value": value,
+            "metric_name": item.name, "value": value, "display": value + "元",
         })
     source["plan"]["steps"][0]["metric_refs"] = [
         m["binding_ref"] for m in source["metric_descriptors"]
@@ -433,36 +458,30 @@ def test_independent_diagnosis_compares_observed_children_for_each_period(
         fact.update(value=value, display=value + "元")
     source["evidence_items"] = changes
     request.summary = "。".join("{{" + fact["ref"] + "|change}}" for fact in changes)
-    report = compose_analysis_report(service, object(), request)["report"]
-
-    paragraphs = report["summary"].split("\n\n")
-    if monthly_leader == "个人存款余额" and retail_month > 0:
-        opening = paragraphs[0]
-        assert "各项存款余额" in opening and "增加" in opening
-        assert "较上月" in opening and "较同期" in opening
-        assert "个人存款余额增量最大" in opening
-        assert report["summary"].count("最大") == 1
-        assert set(report["body_evidence"][0]["evidence_refs"]) == {fact["ref"] for fact in changes}
-    else:
-        for period, leader in (("mom", monthly_leader), ("yoy", "个人存款余额")):
-            refs = {fact["ref"] for fact in changes if fact["metric_code"].endswith("-" + period)}
-            entry = next(item for item in report["body_evidence"] if set(item["evidence_refs"]) == refs)
-            assert entry["paragraph"] <= 2
-            conclusion = paragraphs[entry["paragraph"] - 1]
-            assert ("较上月" if period == "mom" else "较同期") in conclusion
-            decreasing = period == "mom" and retail_month < 0
-            assert ("减少" if decreasing else "增加") in conclusion
-            if leader:
-                assert leader + ("减少金额最大" if decreasing else "增量最大") in conclusion
-            else:
-                assert "最大" not in conclusion
-    assert report["summary"].count("原因") == 1
-    assert "贡献" not in report["summary"] and "导致" not in report["summary"]
+    # 两个期间的模型结论分别引用各自的操作数。绝不让后台按大小补写一段结论。
+    notes = []
+    for period, leader in (("mom", monthly_leader), ("yoy", "个人存款余额")):
+        refs = [f"{key}-{period}:2026-08-31" for key in ("retail", "company")]
+        relation = "eq" if leader is None else "gt" if leader == "个人存款余额" else "lt"
+        title = "环比" if period == "mom" else "同比"
+        notes.append({
+            "text": title + ("两项变动额相同。" if not leader else leader + "的变动金额更大。"),
+            "evidence_refs": refs,
+            "comparisons": [{"input_refs": refs, "measure": "magnitude", "relation": relation}],
+        })
+    request = type(request).model_validate({**request.model_dump(), "interpretations": notes})
+    result = compose_analysis_report(service, object(), request)
+    assert not result.get("invalid_interpretations")
+    text = result["report"]["summary"]
+    assert text.startswith("\n\n".join(note["text"] for note in notes))
+    assert "| 同比变动 | 环比变动 |" in text and "最大" not in text
+    assert "贡献" not in text and "导致" not in text
+    for record, note in zip(result["report"]["body_evidence"][:2], notes, strict=True):
+        assert record["evidence_refs"] == note["evidence_refs"]
 
 
-def test_classified_diagnosis_opens_with_the_same_verified_conclusion_in_preview_and_final():
+def test_classification_preview_and_final_share_facts_without_inventing_a_conclusion():
     from ask_metric.application.analysis_report import compose_analysis_report
-    from ask_metric.core.errors import ApplicationError
     from ask_metric.domain.value_formatting import ValueFormat
 
     source, service, request = two_period_attribution()
@@ -483,24 +502,22 @@ def test_classified_diagnosis_opens_with_the_same_verified_conclusion_in_preview
 
     monthly = [fact["ref"] for fact in selected if fact["metric_code"].endswith("-mom")]
     total_monthly = next(fact["ref"] for fact in selected if fact["metric_code"] == "total-mom")
-    with pytest.raises(ApplicationError) as pending:
-        compose([total_monthly], preview=True)
-    assert pending.value.details["reason"] == "missing_body_reference"
+    only = compose([total_monthly], preview=True)
+    assert "各项存款余额" in only["preview_text"] and "个人存款余额" not in only["preview_text"]
     month_preview = compose(monthly, preview=True)
-    month_opening = month_preview["preview_text"].split("\n\n")[0]
-    assert "较上月" in month_opening and "个人存款余额增量最大" in month_opening
-    assert "较同期" not in month_preview["preview_text"]
-    assert set(month_preview["body_evidence"][0]["evidence_refs"]) == set(monthly)
-
+    assert (
+        "环比变动" in month_preview["preview_text"] and "同比" not in month_preview["preview_text"]
+    )
+    assert {r for rec in month_preview["body_evidence"] for r in rec["evidence_refs"]} == set(
+        monthly
+    )
     refs = [fact["ref"] for fact in selected]
     preview = compose(refs, preview=True)
     result = compose(refs)["report"]
-    opening, details = result["summary"].split("\n\n", 1)
-    assert "各项存款余额" in opening and "个人存款余额" in opening
-    assert "较上月" in opening and "较同期" in opening and "最大" in opening
-    assert preview["preview_text"].split("\n\n")[0] == opening
-    assert set(preview["body_evidence"][0]["evidence_refs"]) == set(result["body_evidence"][0]["evidence_refs"])
-    assert result["summary"].count("最大") == 1 and "对公存款余额" in details
+    assert result["summary"].startswith(preview["preview_text"])
+    assert "同比变动" in result["summary"] and "环比变动" in result["summary"]
+    assert "最大" not in result["summary"] and "对公存款余额" in result["summary"]
+    assert {r for rec in preview["body_evidence"] for r in rec["evidence_refs"]} == set(refs)
     balance_refs = {fact["ref"] for fact in selected if fact["metric_code"] in {"total", "retail", "company"}}
     assert balance_refs <= {ref for entry in result["body_evidence"][1:] for ref in entry["evidence_refs"]}
     assert all("contribution_pct" not in child for child in result["lineage"]["children"])
@@ -539,10 +556,10 @@ def test_independent_diagnosis_compares_normalized_amounts_within_one_classifica
     request.summary = "。".join("{{" + fact["ref"] + "|change}}" for fact in changes)
     summary = compose_analysis_report(service, object(), request)["report"]["summary"]
     assert "个人存款余额" in summary and sem.items[other].base_name in summary
-    if same_classification:
-        assert "个人存款余额增量最大" in summary  # 1 万元大于 8000 元。
-    else:
-        assert "最大" not in summary
+    assert "1万元" in summary and "0.8万元" in summary
+    assert "最大" not in summary and "贡献" not in summary
+    # 同单位换算不签发业务解读，也不能把不同分类视作完整构成。
+    assert (sem.items[other].base_name == "对公存款余额") == same_classification
 
 
 @pytest.mark.parametrize("with_chart", [False, True])
@@ -579,35 +596,70 @@ def test_diagnosis_with_a_gap_explains_only_the_period_with_observed_children(wi
 
     report = compose_analysis_report(service, object(), request)["report"]
     text = report["summary"]
-    monthly_refs = {a["ref"] for a in facts if a.get("metric_code", "").endswith("-mom")}
-    paragraphs = text.split("\n\n")
-    conclusions = [paragraphs[p["paragraph"] - 1] for p in report["body_evidence"]
-                   if set(p["evidence_refs"]) == monthly_refs]
-    assert conclusions, text
-    conclusion = " ".join(conclusions)
-    assert "较上月" in conclusion and "增加" in conclusion and "减少" in conclusion
-    assert "无法解释总额为何增加" in conclusion
-    assert "个人存款余额" in conclusion and "对公存款余额" in conclusion
-    assert "较同期" not in conclusion and "票据" not in text
-    assert "较同期" in text and "上月同日余额未取得" in text
+    assert "| 同比变动 | 环比变动 |" in text
+    assert "| 个人存款余额 | — |" in text and "| 对公存款余额 | — |" in text
+    assert "增加" in text and "减少" in text and "贡献" not in text
+    assert "票据" not in text and "上月同日余额未取得" in text
+    assert {a["ref"] for a in facts if a.get("metric_code")} <= {
+        r for rec in report["body_evidence"] for r in rec["evidence_refs"]
+    }
     assert ("lineage" in report) == with_chart
 
 
-def test_one_period_without_an_explanation_keeps_another_periods_verified_leader():
+def test_opposite_changes_do_not_exclude_a_subtractive_relation():
     from ask_metric.application.analysis_report import compose_analysis_report
 
     source, service, request = two_period_attribution()
     for fact in source["evidence_items"]:
         if fact["metric_code"] == "retail-mom":
-            fact.update(value="50", display="50元")
+            fact.update(value="10000", display="10000元")
         if fact["metric_code"] == "company-mom":
-            fact.update(value="40", display="40元")
+            fact.update(value="20000", display="20000元")
+        if fact["metric_code"] == "total-mom":
+            fact.update(value="-10000", display="-10000元")
     report = compose_analysis_report(service, object(), request)["report"]
     paragraphs = report["summary"].split("\n\n")
     monthly, yearly = [paragraphs[p["paragraph"] - 1] for p in report["body_evidence"]
                        if "attribution_parent_ref" in p]
-    assert "无法解释总额为何减少" in monthly
-    assert "个人存款余额增量最大" in yearly and "无法解释" not in yearly
+    # 1 - 2 = -1，方向相反既不能否定减项，也不足以证明存在该公式。
+    assert "无法解释总额" not in monthly and "贡献" not in monthly
+    assert "较上月" in monthly and "| 各项存款余额 | 减少" in monthly
+    assert "| 个人存款余额 | 增加" in monthly and "| 对公存款余额 | 增加" in monthly
+    assert "较同期" in yearly and "最大" not in yearly and "无法解释" not in yearly
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_preserves_checked_child_comparison_without_attached_causal_claim(explicit):
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    source, service, request = report_source("classification")
+    for fact in source["evidence_items"]:
+        if fact["metric_code"] == "retail-mom":
+            fact.update(value="-50", display="-50元")
+    if explicit:
+        request.attribution_refs = [request.lineage_ref]
+    request.summary = (
+        "各项存款余额较上月{{total-mom:2026-08-31|change}}。"
+        "个人存款余额环比回落{{retail-mom:2026-08-31|change}}，"
+        "但对公存款余额环比下降{{company-mom:2026-08-31|change}}更多，证明是人为干预。"
+    )
+    claim = "个人与对公都回落，对公减少的金额更多。"
+    operands = ["company-mom:2026-08-31", "retail-mom:2026-08-31"]
+    def check(text, relation):
+        draft = type(request).model_validate({
+            **request.model_dump(),
+            "interpretations": [{"text": text, "evidence_refs": operands, "comparisons": [
+                {"input_refs": operands, "measure": "magnitude", "relation": relation},
+            ]}],
+        })
+        return compose_analysis_report(service, object(), draft)
+
+    result = check(claim, "gt")
+    assert result["report"]["summary"].startswith(claim)
+    assert "人为干预" not in result["public_answer"]
+    changed = check(claim.replace("更多", "更少"), "lt")
+    assert changed["invalid_interpretations"] == [1]
+    assert "更少" not in changed["public_answer"] and "人为干预" not in changed["public_answer"]
 
 
 @pytest.mark.parametrize("with_chart", [True, False])
@@ -622,12 +674,10 @@ def test_attribution_uses_each_selected_parent_and_its_actual_period(with_chart)
     assert [p["attribution_parent_ref"] for p in result["body_evidence"]
             if "attribution_parent_ref" in p] == ["total-mom:2026-08-31", yoy]
     text = result["summary"]
-    assert "各项存款余额较上月" in text and "各项存款余额较同期" in text
-    conclusion = text.split("\n\n")[0]
-    assert "较上月" in conclusion and "对公存款余额减少金额最大" in conclusion
-    assert "较同期" in conclusion and "个人存款余额增量最大" in conclusion
-    assert "个人存款余额增加" in text and "对公存款余额减少" in text
-    assert "同向变化可作为核查线索" not in text
+    assert "较上月变动" in text and "较同期变动" in text
+    assert text.count("| 各项存款余额 |") == 2
+    assert "| 个人存款余额 | 增加" in text and "| 对公存款余额 | 减少" in text
+    assert "最大" not in text and "同向变化可作为核查线索" not in text
     assert ("lineage" in result) == with_chart
     if with_chart:
         assert result["lineage"]["comparison"] == "较上月"
@@ -663,15 +713,15 @@ def test_compares_the_same_two_increases_across_periods_without_claiming_contrib
             atom["value"] = monthly[atom["metric_code"]]
             atom["display"] = atom["value"] + "元"
     report = compose_analysis_report(service, object(), request)["report"]
-    conclusion = report["summary"].split("\n\n")[0]
-    assert "个人存款余额" in conclusion and "对公存款余额" in conclusion
-    assert "较上月约10倍" in conclusion and "较同期约5倍" in conclusion
-    assert "未取得可比数据" not in report["summary"]
-    assert "贡献" not in conclusion and "较上月" in conclusion
-    assert set(report["body_evidence"][0]["evidence_refs"]) == {
+    text = report["summary"]
+    assert "个人存款余额" in text and "对公存款余额" in text and "定期存款余额" not in text
+    assert "倍" not in text and "贡献" not in text
+    assert "较上月" in text and "较同期" in text
+    assert {r for rec in report["body_evidence"] for r in rec["evidence_refs"]} == {
         a["ref"] for a in source["evidence_items"] if a["metric_code"].endswith(("-mom", "-yoy"))
     }
-    assert "个人存款余额" in report["summary"].split("\n\n")[-1]
+    assert "无法确认具体原因" in report["summary"].split("\n\n")[-1]
+    assert "先核对个人存款余额" not in report["summary"]
 
 
 @pytest.mark.parametrize("kind", ["classification", "composition"])
@@ -683,7 +733,7 @@ def test_explains_signed_contributions_only_after_reconciliation(kind):
     report = compose_analysis_report(service, object(), request)["report"]
     for pct in ("-50.00%", "150.00%"):
         assert (pct in report["summary"]) == (kind == "composition")
-    assert "逆向增加" in report["summary"]
+    assert "| 个人存款余额 | 增加" in report["summary"] and "逆向增加" not in report["summary"]
 
 
 @pytest.mark.parametrize("requested_company", [False, True])
@@ -731,19 +781,19 @@ def test_ambiguous_magnitude_or_units_do_not_rank_the_classified_children():
 
     semantics, source, ref = evidence("classification", raw=True)
     found = report_lineage_evidence(semantics, [source], ref)
-    assert found is not None and not found.comparison_note
+    assert found and not any("contribution_pct" in c for c in found.graph["children"])
     semantics, source, ref = evidence("classification")
     for atom in source["evidence_items"]:
         if atom["metric_code"] in {"retail-mom", "company-mom"}:
             atom["value"] = "-67"
     found = report_lineage_evidence(semantics, [source], ref)
-    assert found is not None and not found.comparison_note
+    assert found and all(c["change_raw"] == "-67" for c in found.graph["children"])
 
 @pytest.mark.parametrize("signed_amount", [True, False])
 def test_only_verified_unrounded_amounts_can_rank_children(signed_amount):
     from ask_metric.application.analysis_lineage import report_lineage_evidence
 
-    semantics, source, ref = evidence("classification", raw=True)
+    semantics, source, ref = evidence("classification")
     # 模拟报告已核验的结构化金额。两个分项的万元展示相同，实际精度不同。
     raw_and_wan = {"total-mom": ("-200.0003", "-0.02000003"),
                    "retail-mom": ("-100.0001", "-0.01000001"),
@@ -760,11 +810,24 @@ def test_only_verified_unrounded_amounts_can_rank_children(signed_amount):
         amounts["company-mom:2026-08-31"].pop("verified_amount")
     group = report_lineage_evidence(semantics, [source], ref, presentations=amounts)
     assert group is not None
-    assert ("对公存款余额减少金额最大" in group.comparison_note) == signed_amount
+    from ask_metric.application.report_claims import NumericComparison
+
+    check = NumericComparison(input_refs=(group.changes["company"], group.changes["retail"]),
+                              measure="magnitude", relation="gt")
+    relations = check.relations(
+        {a["ref"]: a for a in source["evidence_items"]},
+        {m["code"]: m for m in source["metric_descriptors"]},
+        amounts,
+        set(),
+    )
+    assert relations == (["gt"] if signed_amount else [])
     assert all("contribution_pct" not in item for item in group.graph["children"])
 
 
-@pytest.mark.parametrize("case", ["same_operation", "earlier_operation", "other_org", "other_day", "legacy"])
+@pytest.mark.parametrize(
+    "case",
+    ["same_operation", "earlier_operation", "other_turn", "other_org", "other_day", "legacy"],
+)
 def test_selected_attribution_uses_only_matching_current_supplemental_differences(case):
     from copy import deepcopy
 
@@ -779,6 +842,8 @@ def test_selected_attribution_uses_only_matching_current_supplemental_difference
     main["evidence_items"] = [atom for atom in main["evidence_items"] if atom["ref"] == request.lineage_ref]
     if case == "earlier_operation":
         supplemental["scope_id"] = "earlier-operation"
+    elif case == "other_turn":
+        supplemental["execution_turn_id"] = "previous-turn"
     elif case == "other_org":
         supplemental["org_codes"] = ["O2"]
         for atom in supplemental["evidence_items"]:
@@ -795,7 +860,7 @@ def test_selected_attribution_uses_only_matching_current_supplemental_difference
     report = compose_analysis_report(service, object(), request)["report"]
     if case == "same_operation":
         assert [node["metric_code"] for node in report["lineage"]["children"]] == ["retail", "company"]
-        assert "对公存款余额减少金额最大" in report["summary"]
+        assert "| 对公存款余额 | 减少" in report["summary"] and "最大" not in report["summary"]
     else:
         assert "lineage" not in report
 
@@ -817,4 +882,4 @@ def test_report_residual_requires_verified_two_period_composition(kind):
         facts[:] = [fact for fact in facts if fact["ref"] != "company:2026-07-31"]
     result = report_lineage_evidence(semantics, [source], ref)
     assert result and not any("contribution_pct" in node for node in result.graph["children"])
-    assert ("未解释差额为-0.03元" in result.paragraph(detail_only=True)) == (kind == "composition")
+    assert ("未解释差额为-0.03元" in result.reconciliation) == (kind == "composition")

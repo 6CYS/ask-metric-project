@@ -454,3 +454,39 @@ def test_filter_judgment_and_separate_signed_method_survive_together(method, kin
     assert "没有一家" not in result["public_answer"] and "1家满足" in result["public_answer"]
     assert text in result["public_answer"]
     assert all(r["status"] == "covered" for r in result["report"]["requirement_coverage"])
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_filter_without_facts_rechecks_requested_period_snapshot(fallback):
+    from types import SimpleNamespace
+
+    from ask_metric.application.analysis_report import (
+        AnalysisReportRequest,
+        compose_analysis_report,
+    )
+
+    source = filtered_source(with_result=False)
+    day = "2026-07-31"
+    source.update(
+        actual_dates=[], analysis_date=None, requested_start=day, requested_end=day,
+        evidence_items=[{"type": "gap", "ref": "g1", "display": "指定日无数值。"}],
+        gaps=["指定日无数值。"], rows=[], row_count=0,
+        tasks=[{"task_id": "empty", "status": "succeeded"}],
+        data_availability={"status": "no_values"},
+    )
+    snapshot = SimpleNamespace(
+        status="succeeded", truncated=False, row_count=0, rows=[], facts=[],
+        evidence={"logical_dsl": {"metrics": ["total"], "orgs": ["A", "B"],
+                                  "time": {"start": day, "end": day}}},
+    )
+    service = SimpleNamespace(
+        authorized_evidence=lambda *_: source,
+        semantics=lambda *_: SimpleNamespace(resolve=lambda *_: None, items={}),
+        tasks=SimpleNamespace(get_task_result=lambda *_args, **_kwargs: snapshot),
+    )
+    request = AnalysisReportRequest(
+        run_refs=[source["run_ref"]], summary="无可用数据。{{g1|cite}}", fallback=fallback,
+    )
+    result = compose_analysis_report(service, object(), request)
+    assert result["partial_analysis"] and result["row_count"] == 0
+    assert "2026-07-31未取得可用数值" in result["report"]["summary"]

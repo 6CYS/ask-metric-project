@@ -5,18 +5,26 @@ from calendar import monthrange
 from collections.abc import Callable
 from datetime import date
 from decimal import Decimal
+from typing import Literal
 
+from pydantic import BaseModel, ConfigDict, Field
+
+from ask_metric.application.analysis_report_view import expanded_report_refs
 from ask_metric.application.report_quantities import (
+    MONEY_LITERAL_UNIT,
     QUANTITY_PATTERN,
+    QUANTITY_UNIT_PATTERN,
     RANK_AMOUNT_FIELDS,
+    amount_in_yuan,
     parse_quantity,
 )
 from ask_metric.application.verified_findings import (
     PERIODS,
     analysis_comparison,
-    comparison_direction,
+    comparison_relation,
 )
 from ask_metric.core.errors import ApplicationError
+from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
 
 RANK_COUNT_FIELDS = ("higher_count", "lower_count", "equal_count")
 REFERENCE_MODES = "|".join(
@@ -31,6 +39,13 @@ REFERENCE_MODES = "|".join(
 )
 REFERENCE_TOKEN = re.compile(r"\{\{([^{}|]+)(?:\|(" + REFERENCE_MODES + r"))?\}\}")
 _QUANTITY = re.compile(QUANTITY_PATTERN)
+# 跨单位、百分数及中文小数都要有来源。万和亿只作数量级，不能把“100万元”截为汉字金额。
+_CN_DIGITS = "零〇一二两三四五六七八九十百千壹贰叁肆伍陆柒捌玖拾佰仟"
+_CN_NUMBER = rf"[{_CN_DIGITS}半][{_CN_DIGITS}万亿点]*"
+_CN_QUANTITY = re.compile(
+    rf"(?:百分之{_CN_NUMBER}|{_CN_NUMBER}\s*(?:{MONEY_LITERAL_UNIT}|个百分点|倍|[%％])"
+    rf"|[{_CN_DIGITS}]+[十百千佰仟拾万亿][{_CN_DIGITS}万亿点]*\s*{QUANTITY_UNIT_PATTERN})"
+)
 
 # 校验和展示共用同一套数量括注语法，避免把未经过展示校验的手写值误当成已绑定。
 _MARKUP = r"(?:\*\*|__|\*|_)?"
@@ -78,11 +93,6 @@ CHANGE_WRAPPER = re.compile(
 )
 RATE_WRAPPER = re.compile(
     r"(?P<label>[增降]幅)(?:\*\*|__)?[ \t]*(?:为|约为)?[ \t]*(?:\*\*|__)?[ \t]*\Z"
-)
-_RELATION = re.compile(
-    r"(?:^|[，,])\s*(?P<clause>(?:两(?:家(?:机构)?|者|项(?:指标)?)|双方)?的?"
-    r"(?:(?:变动|变化)?方向(?P<relation>相反|不同|一致|相同)|"
-    rf"均(?P<sign>{_VERB})))(?=[，,。；\n]|$)"
 )
 # 记录的片段只复用固定业务词汇和占位符，任何自由文本、主体、编号和数值均不进入日志。
 _PUBLIC_PART = re.compile(
@@ -152,6 +162,8 @@ def unbound_quantity(
         return " "
 
     text = LITERAL_FIRST.sub(checked_note, REFERENCE_FIRST.sub(checked_note, text))
+    if _CN_QUANTITY.search(REFERENCE_TOKEN.sub(" ", text)):
+        return True
     for quantity in _QUANTITY.finditer(text):
         literal = quantity[0]
         # 名次另按签发顺序校验；时间长度、次数和枚举不视为业务金额或实体数量。
@@ -176,15 +188,6 @@ def unbound_quantity(
     return False
 
 
-_CUMULATIVE_BASIS = re.compile(
-    r"(?:本[年月季]|[年月季]度|报表日|(?:自)?(?:\d{4}年)?[年月季]初[至到]"
-    r"(?:今|报表日|\d{1,2}月\d{1,2}日)的?)累计"
-    r"(?:口径|值|数|金额|(?=[）)])|(?P<metric>[^，。；！？、（）()\n]+))"
-)
-_DEFINITION = re.compile(r"(?:属于|反映|[为是按：:]|[（(])(?:[\u4e00-\u9fff]+表)?$")
-_SUBJECT = re.compile(r"(?:[该本此这](?:个|项)?(?:指标|数值?|值)?)?")
-
-
 def unverified_measurement_period(metric: dict) -> bool:
     """目录介绍是说明文字，不能把其中一个词当作已核定的累计起点。"""
     return (
@@ -193,87 +196,6 @@ def unverified_measurement_period(metric: dict) -> bool:
         and not metric.get("quantity_kind")
         and not metric.get("frequency")
     )
-
-
-def declares_accumulation(text: str, refs: set[str], atoms: dict, metrics: dict) -> bool:
-    """只核对有明确主语和口径标签的定义。优先正式名称，否则使用本句或相邻观测。"""
-    if text.rstrip().endswith(("?", "？")):
-        return False
-    clean = re.sub(r"[ *\t]", "", text)
-    for basis in _CUMULATIVE_BASIS.finditer(clean):
-        prefix = clean[: basis.start()].rsplit("，", 1)[-1]
-        subject = _DEFINITION.sub("", prefix)
-        if prefix.endswith(("（", "(")) or subject != prefix:
-            subject = _DEFINITION.sub("", subject.removesuffix("报表日取值"))
-        # 口径修饰后置指标时以正式名称或当日值别名定位，不借用上句的增量引用。
-        label = basis["metric"] or subject.removesuffix("指标")
-        named = {
-            code
-            for code, metric in metrics.items()
-            if label and (label in (metric["name"], metric.get("base_name"))
-                          or label + "当日值" in (metric.get("aliases") or []))
-        }
-        if basis["metric"] and (not named or not _SUBJECT.fullmatch(subject)):
-            continue
-        local = list(REFERENCE_TOKEN.finditer(subject))
-        if local:
-            subject = subject[local[-1].end() :].removesuffix("反映的")
-        if not named and not _SUBJECT.fullmatch(subject):
-            continue
-        relevant = {local[-1][1]} if local else refs
-        codes = named or {atoms[ref].get("metric_code") for ref in relevant}
-        if any(unverified_measurement_period(metrics.get(code, {})) for code in codes):
-            return True
-    return False
-
-
-_BASIS_LABEL = "(?:" + "|".join(_PERIODS) + ")"
-_CHANGE_AMOUNT = rf"(?:{_VERB}额|变动额)"
-_MOVEMENT_LABEL = rf"(?:{_CHANGE_AMOUNT}|{_VERB}幅度|增幅|降幅)"
-# 聚合排序需对齐每一个指标。无量纲的涨跌幅与带金额单位的变动额分别核验。
-PEER_ORDER = re.compile(
-    rf"(?:(?P<amount>{_CHANGE_AMOUNT}|[增降]幅金额)(?:都|均)|"
-    r"(?P<rate>[增降]幅|变动率)(?:都|均|明显)?)"
-    r"(?:[更最较][大小高低]|[大小高低]于[^，。；！？]+)$"
-)
-_PERIOD_ORDER = re.compile(
-    rf"(?P<a>{_BASIS_LABEL})的?{_MOVEMENT_LABEL}(?:大|小|高|低|等)于"
-    rf"(?P<b>{_BASIS_LABEL})的?{_MOVEMENT_LABEL}(?=[，,。；]|$)"
-)
-
-
-def period_amount_order(
-    text: str, shown: set[str], atoms: dict, metrics: dict, presentations: dict,
-) -> str:
-    """核对已展示的同一指标跨基期比较。只比较金额，不能借累计差额推断单月走势。"""
-    if len(shown) != 2 or text.rstrip().endswith(("?", "？")):
-        return ""
-    claim = _PERIOD_ORDER.match(text.strip(" *\t"))
-    if not claim or _PERIODS[claim["a"]] == _PERIODS[claim["b"]]:
-        return ""
-    amounts = {}
-    coordinates = set()
-    for ref in shown:
-        fact = atoms[ref]
-        metric = metrics.get(fact.get("metric_code"), {})
-        comparison = analysis_comparison(fact, metric)
-        if (not comparison or comparison[1] != "difference" or fact.get("value") is None
-                or not presentations.get(ref, {}).get("verified_amount")
-                or not metric.get("source_metric_code") or metric.get("unit") != fact.get("unit")):
-            return ""
-        coordinates.add((fact["org_code"], fact["date"], metric["source_metric_code"],
-                         metric["base_name"], fact["unit"], metric.get("frequency")))
-        amounts[comparison[0]] = Decimal(str(fact["value"]))
-    keys = [_PERIODS[claim[x]] for x in ("a", "b")]
-    if len(coordinates) != 1 or set(keys) != amounts.keys():
-        return ""
-    a, b = (amounts[k] for k in keys)
-    label = comparison_direction(a)
-    if not a or label != comparison_direction(b):
-        return ""
-    order = {-1: "小于", 0: "等于", 1: "大于"}[int(a.copy_abs().compare(b.copy_abs()))]
-    refs = "".join("{{" + ref + "|cite}}" for ref in sorted(shown))
-    return f"{claim['a']}{label}额{order}{claim['b']}{label}额{refs}。"
 
 
 def check_coordinates(
@@ -332,12 +254,24 @@ def check_coordinates(
         # 先取引用前最长的正式指标标签，再核对相邻机构或本句唯一的机构。
         # 名称可能相互包含；有多个并列主体且未明确归属的，不凭出现顺序选择。
         metric = max((name for name in names if label.endswith(name)), key=len, default="")
+        if not metric:
+            # 量值近似符等不会改变所指指标。只在紧邻分句内绑定唯一的正式名称。
+            field = label.rsplit("，", 1)[-1].rsplit(",", 1)[-1]
+            candidates = {name for name in names if name in field}
+            if candidates:
+                longest = max(candidates, key=len)
+                if all(name in longest for name in candidates):
+                    metric = longest
         subject = label.removesuffix(metric).removesuffix("的").rstrip()
         org = max((name for name in organizations if subject.endswith(name)), key=len, default="")
-        if metric and not org:
+        if not org:
             mentioned = {name for name in organizations if name in subject}
-            if len(mentioned) == 1:
-                org = mentioned.pop()
+            distinct = {
+                name for name in mentioned
+                if not any(name != part and name in part for part in mentioned)
+            }
+            if len(distinct) == 1:
+                org = distinct.pop()
         if metric and metric not in (
             atom["metric_name"],
             metrics[atom["metric_code"]].get("base_name"),
@@ -365,254 +299,316 @@ def check_coordinates(
 
 
 def bind_comparison_values(text: str, displays: dict, atoms: dict, metrics: dict) -> str | None:
-    """保留明确绑定到变动额的原句。跨机构并列时要求同日同指标。"""
-    pairs: dict[tuple, set[str]] = {}
-    for ref, mode in displays.items():
-        item = atoms[ref]
-        if item["type"] != "fact":
-            return None
-        if mode != "change":
-            continue
-        pairs.setdefault((item["metric_code"], item["date"]), set()).add(item["org_code"])
-    single_scope = any(len(group) == 1 for group in pairs.values())
-    if single_scope and (
-        set(displays.values()) != {"change"}
-        or len({(atoms[ref]["org_code"], atoms[ref]["date"]) for ref in displays}) != 1
-    ):
+    """旧格式的变动额逐项绑定原值。不同范围的并列项只接受同日同指标。"""
+    if any(mode != "change" or atoms[r]["type"] != "fact" for r, mode in displays.items()):
         return None
-    last = None
-    pieces = []
+    coordinates = {(atoms[r]["org_code"], atoms[r]["date"]) for r in displays}
+    peers = len(coordinates) > 1
+    if peers and len({(atoms[r]["metric_code"], atoms[r]["date"]) for r in displays}) != 1:
+        return None
+    result = []
     start = 0
     for token in REFERENCE_TOKEN.finditer(text):
-        prefix = text[start : token.start()]
+        prefix = text[start:token.start()]
         start = token.end()
-        ref = token[1]
-        if displays[ref] != "change" or token[2] == "change":
-            pieces.append(prefix + token[0])
-            last = None
+        ref, mode = token.groups()
+        if mode is not None or displays.get(ref) != "change":
+            result.append(prefix + token[0])
             continue
         atom = atoms[ref]
-        before = prefix.rstrip(" *_")
+        sign = CHANGE_WRAPPER.search(prefix)
+        if sign:
+            if not same_direction(sign["verb"], Decimal(str(atom["value"]))):
+                return None
+        elif not (peers and result):
+            return None
         comparison = analysis_comparison(atom, metrics[atom["metric_code"]])
         if not comparison or any(
-            key in before and value != comparison[0] for key, value in _PERIODS.items()
+            label in prefix and comparison[0] != period for label, period in _PERIODS.items()
         ):
             return None
-        sign = _SIGN.search(before)
-        if single_scope and (
-            not sign
-            or not before[: sign.start()].endswith(tuple(_PERIODS))
-            or not same_direction(sign[0], Decimal(str(atom["value"])))
-        ):
-            return None
-        if sign:
-            last = atom if "分别" in before else None
-        elif (
-            last
-            and before in {"、", "和", "及", "与"}
-            and last["date"] == atom["date"]
-            and last["org_code"] != atom["org_code"]
-            and last["metric_code"] == atom["metric_code"]
-        ):
-            last = None
-        elif before.endswith(("（", "(")) and text[start:].startswith(("）", ")")):
-            # 括号中的变动幅度必须和紧邻的方向一致，不能留下与数值矛盾的原判断。
-            direction = _SIGN.search(before[:-1].removesuffix("幅度"))
-            if not direction or not same_direction(direction[0], Decimal(str(atom["value"]))):
-                return None
-            last = None
-        else:
-            return None
-        pieces.append(prefix + "{{" + ref + "|change}}")
-    return "".join([*pieces, text[start:]])
+        result.append(prefix + "{{" + ref + "|change}}")
+    return "".join([*result, text[start:]])
+
+
+def comparison_column(label: str) -> tuple[str | None, str | None]:
+    """只认完整列标签，不能根据正文或指标名称中的片段推断比较关系。"""
+    roles = {"变动额": "difference", "增量": "difference", "变动率": "rate", "增幅": "rate"}
+    for name, period in _PERIODS.items():
+        field = label.removeprefix(name)
+        if field != label and (field in roles or field in {"", "变动", "变化"}):
+            return period, roles.get(field)
+    return None, roles.get(label)
 
 
 def same_direction(label: str, value: Decimal) -> bool:
     return _SIGNS.get(label.removesuffix("了")) == value.compare(0)
 
 
-# 先确定两个操作数，再解释它们之间的比较运算符。问句、条件和否定不作为断言。
-_ORDER = re.compile(r"^(?:[，,]\s*)?(?P<op>[高低大小等]于)")
-_CHANGE_TO = re.compile(r"(?P<op>[升降涨跌增减]|" + _VERB + r")(?:到|至)$")
-_PATH = re.compile(
-    rf"(?:^|[，,])(?P<path>先[升降涨跌增减]后[升降涨跌增减]|(?:持续|连续){_VERB})"
-    r"(?=[，,。；\n]|$)"
-)
+class NumericComparison(BaseModel):
+    """核对模型声明的变化符号或两个操作数的数值关系，不解析业务文字。"""
 
+    model_config = ConfigDict(extra="forbid")
+    input_refs: tuple[str] | tuple[str, str]
+    measure: Literal["value", "change", "magnitude", "rate"]
+    relation: Literal["lt", "eq", "gt", "same", "opposite"]
 
-def _observation_claim(text: str, facts: list[dict], metrics: dict) -> str:
-    """只核实同一指标的相邻原值。时序以已展示日期为界，不外推缺失月份。"""
-    if text.rstrip().endswith(("？", "?")):
-        return text
-    tokens = list(REFERENCE_TOKEN.finditer(text))
-    if tokens and [m[1] for m in tokens] != [item["ref"] for item in facts]:
-        return text
-    values = [Decimal(str(f["value"])) for f in facts]
-    moves = [int(b.compare(a)) for a, b in zip(values, values[1:], strict=False)]
-    if facts[0]["org_code"] != facts[1]["org_code"]:
-        order = {-1: "高于", 0: "等于", 1: "低于"}[moves[0]]
-        # 指代关系只认两笔原值之后紧邻的比较分句，不借用后面的数据解释前文。
-        offset = tokens[-1].end() if tokens else 0
-        text = text[:offset] + re.sub(
-            r"^(?P<sep>[，,]?)前者[高低大小等]于后者(?=[，,。；\n]|$)",
-            r"\g<sep>前者" + order + "后者",
-            text[offset:],
+    def relations(
+        self,
+        facts: dict[str, dict],
+        metrics: dict,
+        presentations: dict,
+        pairs: set[frozenset[str]],
+    ) -> list[str]:
+        refs = set(self.input_refs)
+        if len(refs) != len(self.input_refs) or not refs <= facts.keys():
+            return []
+        expected = "difference" if self.measure in ("change", "magnitude") else self.measure
+        if len(self.input_refs) == 1:
+            # 单一正式变动额或变动率只与零比较，不借用上一期余额或另一指标。
+            fact = facts[self.input_refs[0]]
+            if fact["type"] != "fact":
+                return []
+            basis = analysis_comparison(fact, metrics[fact["metric_code"]])
+            value = Decimal(str(fact["value"]))
+            if (self.measure in ("change", "rate") and basis and basis[1] == expected
+                    and fact.get("org_code") and fact.get("date") and value.is_finite()):
+                return [comparison_relation(value, Decimal(0))]
+            return []
+        left, right = (facts[r] for r in self.input_refs)
+        if not all(f.get("org_code") and f.get("date") for f in (left, right)):
+            return []
+        # 比较两笔签发差额时必须是同一对机构或日期，且运算顺序一致。
+        derived = any(item["type"] == "calculation" for item in (left, right))
+        amount_refs = list(self.input_refs)
+        if derived:
+            scopes = set()
+            amount_refs = []
+            for item in (left, right):
+                parents = item.get("input_refs", [])
+                if (item.get("name") != "difference" or len(parents) != 2
+                        or not set(parents) <= facts.keys()):
+                    return []
+                scopes.add(tuple((facts[r]["org_code"], facts[r]["date"]) for r in parents))
+                amount_refs.extend(parents)
+            if len(scopes) != 1:
+                return []
+        a, b = (metrics[f["metric_code"]] for f in (left, right))
+        basis = analysis_comparison(left, a)
+        other = analysis_comparison(right, b)
+        # 同一指标可以对照不同基期的变动额大小，不能把这种对照当成同一期间的运算。
+        across_periods = (
+            self.measure == "magnitude"
+            and basis
+            and other
+            and basis[0] != other[0]
+            and basis[1] == other[1] == "difference"
+            and left["org_code"] == right["org_code"]
+            and left["date"] == right["date"]
+            and a.get("source_metric_code")
+            and a["source_metric_code"] == b.get("source_metric_code")
+            and a.get("base_name")
+            and a["base_name"] == b.get("base_name")
         )
-        if not tokens:
-            return text
-        start, end = tokens[0].end(), tokens[1].start()
-        match = _ORDER.match(text[start:end])
-        if match:
-            # 右操作数只能有自身机构、指标名及简单连接符，不能借第二条引用比较其他对象。
-            right = facts[1]
-            metric = metrics[right["metric_code"]]
-            label = text[start + match.end() : end].removeprefix(right["org_name"])
-            label = label.removeprefix("的").removesuffix("为").strip()
-            base = metric.get("base_name") or right["metric_name"]
-            if label in ("", right["metric_name"], base) or (
-                base.endswith(label) and text[: tokens[0].start()].endswith(label)
-            ):
-                return text[: start + match.start("op")] + order + text[start + match.end() :]
-        return text
-
-    # 从后往前局部替换，引用位置不变。先升后降等结论须与整段轨迹相符。
-    for i in range(len(tokens) - 1, 0, -1):
-        start, end = tokens[i - 1].end(), tokens[i].start()
-        link = text[start:end]
-        match = _CHANGE_TO.search(link)
-        if match:
-            op = match["op"]
-            sign = _SIGNS.get(op, 1 if op in "升涨增" else -1)
-            if sign != moves[i - 1]:
-                verb = {-1: "降至", 0: "持平于", 1: "升至"}[moves[i - 1]]
-                text = text[: start + match.start()] + verb + text[end:]
-    claim = _PATH.search(text)
-    if claim:
-        path = [v for i, v in enumerate(moves) if not i or v != moves[i - 1]]
-        if path in ([1, -1], [-1, 1]):
-            shape = "先升后降" if path[0] > 0 else "先降后升"
-        elif len(path) == 1:
-            shape = "所列时点" + {-1: "依次下降", 0: "持平", 1: "依次上升"}[path[0]]
+        if a.get("frequency") != b.get("frequency"):
+            return []
+        if not across_periods and (
+            basis != other or left.get("base_date") != right.get("base_date")
+        ):
+            return []
+        x, y = (Decimal(str(item["value"])) for item in (left, right))
+        if not x.is_finite() or not y.is_finite():
+            return []
+        if (left["org_code"], left["date"]) != (right["org_code"], right["date"]):
+            # 跨机构、跨观测日只能使用同一份完整查询已确认可比的原始坐标。
+            if frozenset(self.input_refs) not in pairs:
+                return []
         else:
-            shape = "所列时点有波动"
-        text = text[: claim.start("path")] + shape + text[claim.end("path") :]
-    return text
+            # 同机构、同一日跨指标只核对口径明确的金额。分类关系本身不能授权加总。
+            if (left["metric_code"] == right["metric_code"]
+                    or not all(presentations.get(ref, {}).get("verified_amount")
+                               for ref in amount_refs)
+                    or not across_periods and a.get("value_basis") != b.get("value_basis")
+                    or not a.get("value_basis") or not b.get("value_basis")
+                    or any(m.get("unit") not in MONEY_UNIT_SCALES or m["unit"] != f.get("unit")
+                           for m, f in ((a, left), (b, right)))):
+                return []
+            x, y = amount_in_yuan(left, a["unit"]), amount_in_yuan(right, b["unit"])
+        role = "difference" if derived else basis[1] if basis else "value"
+        # 原值表示未经取绝对值的原数。两个同口径差额的原数仍可以直接比较。
+        if role != expected and not (role == "difference" and self.measure == "value"):
+            return []
+        if self.measure == "magnitude":
+            x, y = x.copy_abs(), y.copy_abs()
+        relations = [comparison_relation(x, y)]
+        if self.measure in ("change", "rate"):
+            if x.compare(0) == y.compare(0):
+                relations.append("same")
+            elif x.compare(0) * y.compare(0) == -1:
+                relations.append("opposite")
+        return relations
 
 
-def comparison_conclusion(
-    text: str, prior: set[str], atoms: dict, metrics: dict, observations: list[dict]
-) -> tuple[str, str]:
-    """核对可比原值或正式变动，第二项是重排时可保留的直接结论。"""
-    if observations:
-        return _observation_claim(text, observations, metrics), ""
-    match = _RELATION.search(text)
-    # 余额等背景值不提供变动方向，结论之后的引用也不能给它补证。
-    tokens = list(REFERENCE_TOKEN.finditer(text, 0, match.start() if match else len(text)))
-    if not match:
-        if len(tokens) != 2 or text.rstrip().endswith(("？", "?")):
-            return text, ""
-        # 直接高低比较缺少两笔可比原值，交由调用方按带日期的原值分别展示。
-        if all(t[2] in {None, "signed"} for t in tokens) and _ORDER.match(
-            text[tokens[0].end() : tokens[1].start()]
-        ):
-            return "", ""
-        if not all(t[2] == "direction" for t in tokens) or not text[tokens[-1].end() :].strip(
-            "，,。； \n"
-        ):
-            return text, ""
-    preceding = {token[1] for token in tokens}
-    if len(preceding) == len(prior) == 1:
-        preceding.update(prior)
-    candidates = []
-    for ref in preceding or prior:
-        fact = atoms[ref]
-        if fact["type"] == "fact" and fact.get("value") is not None:
-            comparison = analysis_comparison(fact, metrics[fact["metric_code"]])
-            if comparison:
-                candidates.append((fact, comparison))
-    if len(candidates) != 2:
-        return text, ""
-    (left, left_basis), (right, right_basis) = candidates
-    same_metric = left["metric_code"] == right["metric_code"]
-    same_org = left["org_code"] == right["org_code"]
-    if (
-        left_basis != right_basis
-        or left["date"] != right["date"]
-        or left.get("base_date") != right.get("base_date")
-        or not (same_metric ^ same_org)  # 只允许改变主体或指标之一。
-    ):
-        if not match:
-            return text, ""
-        head = text[: match.start()]
-        tail = text[match.end() :]
-        return (head + tail if head else tail.lstrip("，,。；")), ""
-    a, b = (Decimal(str(item["value"])).compare(0) for item in (left, right))
-    relation = "一致" if a == b else "相反" if a and b else "不同"
-    if not match:
-        # 方向占位符按事实投影时只复原这个可证关系，不把草稿中的因果猜测一并放行。
-        return text, "两项变动方向" + relation + "。"
-    if sign := match["sign"]:
-        if a == b == _SIGNS[sign]:
-            return text, match["clause"] + "。"
-        verified = "变动方向" + relation
-        return text[: match.start("clause")] + verified + text[match.end() :], verified + "。"
-    if (match["relation"] in ("一致", "相同") and a == b) or (
-        match["relation"] == "不同" and a != b
-    ):
-        relation = match["relation"]
-    return (
-        text[: match.start("relation")] + relation + text[match.end() :],
-        match["clause"].removesuffix(match["relation"]) + relation + "。",
-    )
+def numeric_text_supported(text: str, dates: set[str]) -> bool:
+    """解读中只允许所引统计日与可展开的数值引用，禁止将裸数字当成已核实的事实。"""
+    plain = REFERENCE_TOKEN.sub(" ", text)
+    if any(c in plain for c in "\n\r{}[]<>|=") or unbound_quantity(plain, lambda *_: False):
+        return False
+    for day in dates:
+        point = date.fromisoformat(day)
+        plain = plain.replace(day, "").replace(
+            f"{point.year}年{point.month}月{point.day}日", ""
+        )
+    return not re.search(r"\d", plain)
 
 
-def paired_change_clause(
-    draft: str,
-    facts: dict[str, dict],
-    metrics: dict[str, dict],
-) -> tuple[str, str, str] | None:
-    """只提取两个紧邻的完整量值短句，不能连带放行前因、后果或其他手写数字。"""
-    previous = None
-    for part in re.split(r"([，,。；\n])", draft):
-        if part in {"，", ","}:
+class ModelInterpretation(BaseModel):
+    """模型的业务解读独立于数值展示，不能为未查询的指标提供依据。"""
+
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=1000)
+    evidence_refs: list[str] = Field(min_length=1, max_length=20)
+    comparisons: list[NumericComparison] = Field(default_factory=list, max_length=20)
+
+
+def comparison_origins(
+    sources: list[dict], metrics: dict, scoped_facts: set[str], selected: set[str]
+) -> dict[str, str]:
+    """表列原值、解读给出变动时，只接受同一回执上与该原值正式关联的比较项。"""
+    origins = {}
+    for source in sources:
+        facts = [f for f in source["evidence_items"] if f["ref"] in scoped_facts]
+        anchors = {
+            (f["org_code"], f["date"], f["metric_code"]): f["ref"]
+            for f in facts if f["ref"] in selected
+        }
+        for fact in facts:
+            ref = fact["ref"]
+            if ref in selected:
+                continue
+            metric = metrics[fact["metric_code"]]
+            code = metric.get("source_metric_code")
+            parent = anchors.get((fact["org_code"], fact["date"], code))
+            if (
+                parent
+                and code
+                and code != fact["metric_code"]
+                and analysis_comparison(fact, metric)
+            ):
+                origins[ref] = parent
+    return origins
+
+
+def checked_interpretations(
+    notes: list[ModelInterpretation],
+    atoms: dict[str, dict],
+    metrics: dict,
+    presentations: dict,
+    *,
+    available_links: set[str],
+    comparison_parents: dict[str, str],
+    scoped_facts: set[str],
+    calculation_refs: set[str],
+    diagnostic: bool,
+    attribution_scope: set[tuple[str, str]],
+    pairs: set[frozenset[str]],
+    revision_notes: list[dict[str, str]],
+) -> tuple[dict[int, ModelInterpretation], dict[int, str], dict[str, dict[str, list[str]]]]:
+    """解读只消费已选事实。逐段反馈缺失依据，不根据措辞替作者推断结论。"""
+    interpretations: dict[int, ModelInterpretation] = {}
+    interpretation_issues: dict[int, str] = {}
+    comparison_feedback: dict[str, dict[str, list[str]]] = {}
+    for index, insight in enumerate(notes, 1):
+        text = insight.text.strip()
+        # 段中明写的占位符本身也是引用。只合并已由本轮事实正文独立选中的值。
+        refs = dict.fromkeys(insight.evidence_refs)
+        refs.update(dict.fromkeys(
+            m[1] for m in REFERENCE_TOKEN.finditer(text) if m[1] in available_links
+        ))
+        links = set(refs)
+        if not links.difference(comparison_parents) <= available_links or len(links) > 20:
+            interpretation_issues[index] = "reference"
+            revision(revision_notes, text, "", "解读缺少本轮正文的可用事实引用")
             continue
-        clause = part.strip().replace("**", "")
-        token = REFERENCE_TOKEN.search(clause)
-        fact = facts.get(token[1]) if token else None
-        if not token or not fact or token[2] not in (None, "change"):
-            previous = None
+        inputs = expanded_report_refs(atoms, links) - calculation_refs
+        if not inputs or not inputs <= scoped_facts:
+            interpretation_issues[index] = "reference"
+            revision(revision_notes, text, "", "解读所依据的计算输入不完整")
             continue
-        metric = metrics[fact["metric_code"]]
-        period = analysis_comparison(fact, metric)
-        prefix = clause[: token.start()].rstrip()
-        sign = _SIGN.search(prefix)
-        value = Decimal(fact["value"])
-        if (
-            not period
-            or period[1] != "difference"
-            or not value
-            or (sign and not same_direction(sign[0], value))
+        coordinates = {(atoms[r]["org_code"], atoms[r]["date"]) for r in inputs}
+        if attribution_scope and not coordinates <= attribution_scope:
+            interpretation_issues[index] = "scope"
+            revision(revision_notes, text, "", "补查事实的机构或统计日与所解释的变化不符")
+            continue
+        # 一个自然段可以分别解释不同基期。只有算式或单次比较要求操作数口径一致。
+        operands = {r: atoms[r] for r in inputs | links}
+        # 仅反馈声明中有误的操作序号和按原顺序可验证的关系，不透出内部引用。
+        mismatches: dict[str, list[str]] = {}
+        for number, check in enumerate(insight.comparisons, 1):
+            allowed = (check.relations(operands, metrics, presentations, pairs)
+                       if set(check.input_refs) <= links else [])
+            if check.relation not in allowed:
+                mismatches[str(number)] = allowed
+        if mismatches:
+            comparison_feedback[str(index)] = mismatches
+            interpretation_issues[index] = "comparison"
+            revision(revision_notes, text, "", "比较操作数、原值关系或口径不符")
+            continue
+        if len(coordinates) > 1:
+            compared = {r for check in insight.comparisons
+                        if frozenset(check.input_refs) in pairs for r in check.input_refs}
+            if not insight.comparisons:
+                # 可比坐标只允许保留说明。缺失的比较仍由报告按最终交付的关系单独判定。
+                compared.update(ref for pair in pairs if pair <= links for ref in pair)
+            # 同一笔已校验的跨行或跨期运算已绑定两个原值，无需模型重复声明关系。
+            compared.update(
+                operand for ref in links & calculation_refs
+                if atoms[ref].get("name") in {"difference", "change_rate"}
+                for operand in atoms[ref]["input_refs"]
+            )
+            # 综述可以并列不同指标各自的最新值。只有跨机构或同一指标跨日
+            # 才要求逐对绑定，不能把不同指标的发布日期当成趋势的起止点。
+            required = inputs
+            if not diagnostic and len({org for org, _ in coordinates}) == 1:
+                by_metric: dict[str, set[str]] = {}
+                for ref in inputs:
+                    code = atoms[ref]["metric_code"]
+                    family = metrics[code].get("source_metric_code") or code
+                    by_metric.setdefault(family, set()).add(ref)
+                required = {
+                    ref for group in by_metric.values()
+                    if len({atoms[r]["date"] for r in group}) > 1 for ref in group
+                }
+            # 起止点覆盖不能代替区间内逐段比较。跨机构可比集合不要求两两穷举。
+            edges = {frozenset(check.input_refs) for check in insight.comparisons}
+            edges.update(
+                frozenset(atoms[r]["input_refs"]) for r in links & calculation_refs
+                if atoms[r].get("name") in {"difference", "change_rate"}
+            )
+            temporal = {
+                (atoms[ref]["org_code"], atoms[ref]["metric_code"])
+                for edge in edges if len({atoms[r]["date"] for r in edge}) > 1
+                for ref in edge
+            }
+            missing_edge = any(
+                pair <= required and pair not in edges
+                and len({atoms[r]["date"] for r in pair}) == 2
+                and any((atoms[r]["org_code"], atoms[r]["metric_code"]) in temporal for r in pair)
+                for pair in pairs
+            )
+            if missing_edge or not required <= compared:
+                interpretation_issues[index] = "comparison"
+                revision(revision_notes, text, "", "跨机构或跨统计日的解读未绑定对应比较")
+                continue
+        dates = {day for _, day in coordinates}
+        # 独立判断以解读项为边界。不能删掉一个数字后，按标点把依赖它的推论重新接回原文。
+        if not numeric_text_supported(text, dates) or any(
+            m[1] not in links for m in REFERENCE_TOKEN.finditer(text)
         ):
-            previous = None
+            interpretation_issues[index] = "number"
+            revision(revision_notes, text, "", "解读中的日期、数值或引用缺少本段依据")
             continue
-        # 只允许本引用自己的完整名称、目录别名及对应比较期间。
-        label = (prefix[: sign.start()] if sign else prefix).lstrip("但而")
-        names = {metric["name"], metric.get("base_name"), *(metric.get("aliases") or [])}
-        basis = next((p for p in _PERIODS if label.endswith(p)), None)
-        if (basis and _PERIODS[basis] != period[0]) or not (
-            label in names or (basis and label.removesuffix(basis) in names)
-        ):
-            previous = None
-            continue
-        tail = clause[token.end() :].strip()
-        # 表内列出精确金额，紧接的分析只保留经原值核实的比较措辞。
-        subject = prefix[: sign.start()] if sign else prefix
-        bound = subject + "{{" + token[1] + "|direction}}"
-        if previous and tail in {"更多", "更少"}:
-            other, prior, text = previous
-            if prior.compare(0) == value.compare(0) and value.copy_abs().compare(
-                prior.copy_abs()
-            ) == (1 if tail == "更多" else -1):
-                return other, token[1], text + "，" + bound + "得" + tail + "。"
-        previous = None if tail else (token[1], value, bound)
-    return None
+        insight = insight.model_copy(update={"text": text, "evidence_refs": list(refs)})
+        if insight not in interpretations.values():
+            interpretations[index] = insight
+    return interpretations, interpretation_issues, comparison_feedback

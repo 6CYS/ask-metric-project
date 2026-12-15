@@ -207,6 +207,18 @@ def test_same_date_cross_organization_comparison_uses_explicit_scope():
     result = calculate_analysis_results(service, actor, request, "peer")
     assert Decimal(result["evidence_items"][0]["value"]) == Decimal("20")
     assert next(iter(saved.values())).payload["result"]["scope_policy"] == "cross_org"
+    # 正式比较回执已经包含两个操作数，正文无需重新在每一段手写这两个数值。
+    change = result["evidence_items"][0]["ref"]
+    claim = "可以围绕这笔差额进一步核对两家机构的业务构成。"
+    answer = compose_analysis_report(service, actor, AnalysisReportRequest(
+        run_refs=request.run_refs, summary="两家余额的差额为{{" + change + "}}。",
+        calculation_refs=[CalculationReference(**result["calculation_ref"])],
+        interpretations=[{"text": claim, "evidence_refs": [change]}],
+        explicit_comparison_values=True,
+    ))
+    assert answer["report"]["summary"].startswith(claim)
+    assert "invalid_interpretations" not in answer
+    assert answer["report"]["body_evidence"][0]["evidence_refs"] == [change]
 
 
 def test_revoked_source_permission_is_propagated_without_calculating():
@@ -235,6 +247,28 @@ def test_report_can_render_a_temporal_change_from_an_authorized_difference():
     assert Decimal(atom["value"]) == -3
     assert report["report"]["summary"] == "较前期减少小于0.01万元。"
     assert atom["ref"] in report["report"]["body_evidence"][0]["evidence_refs"]
+
+    note = "对比期内变动很小，建议按原单位复核。"
+    with_note = compose_analysis_report(
+        service,
+        actor,
+        AnalysisReportRequest(
+            run_refs=request.run_refs,
+            summary=body,
+            explicit_comparison_values=True,
+            calculation_refs=[CalculationReference(**result["calculation_ref"])],
+            interpretations=[
+                {"text": note, "evidence_refs": [atom["ref"]]},
+                {
+                    "text": "未选中的增幅不应进入解读。",
+                    "evidence_refs": [result["evidence_items"][1]["ref"]],
+                },
+            ],
+        ),
+    )
+    assert with_note["report"]["summary"].startswith(note)
+    assert "未选中" not in with_note["report"]["summary"]
+    assert with_note["invalid_interpretations"] == [2]
 
 
 def amount_inputs(current="120.001"):
@@ -358,7 +392,11 @@ def test_signed_reconciliation_is_delivered_even_when_draft_only_mentions_inputs
         run_refs=request.run_refs,
         calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
         explicit_comparison_values=True, summary=summary,
+        interpretations=[{
+            "text": "仍有差额，建议复核统计口径。", "evidence_refs": [atom["ref"]],
+        }],
     ))
+    assert answer["report"]["summary"].startswith("仍有差额，建议复核统计口径。")
     assert len(saved) == 1
     assert "原值差额" in answer["public_answer"] and "非零" in answer["public_answer"]
     assert ("负值" in answer["public_answer"]) == negative
@@ -451,3 +489,173 @@ def test_amount_report_uses_exact_difference_before_display_scaling():
         )
         text = report["preview_text"] if preview else report["report"]["summary"]
         assert "12,345.68万元" in text
+
+
+@pytest.mark.parametrize("operation", ["reconcile", "amount_ratio"])
+@pytest.mark.parametrize("with_input", [False, True])
+def test_calculation_citation_cannot_change_operation_or_hide_nonzero_gap(operation, with_input):
+    service, actor, request, _, _ = amount_inputs()
+    request.operation = operation
+    if operation == "reconcile":
+        request.check_ref = "check.f3"
+    receipt = calculate_analysis_results(service, actor, request, "first")
+    atom, = receipt["evidence_items"]
+    ref = "{{" + atom["ref"] + "}}"
+    draft = (
+        "对账差额为" + ref + "，原值完全对平。" if operation == "reconcile"
+        else "经营增幅为" + ref + "，明显下降。"
+    )
+    if with_input:
+        draft = "原值{{" + atom["input_refs"][0] + "}}，" + draft
+    note = "可以进一步复核来源。"
+    answer = compose_analysis_report(service, actor, AnalysisReportRequest(
+        run_refs=request.run_refs,
+        calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
+        explicit_comparison_values=True, summary=draft,
+        interpretations=[{"text": note, "evidence_refs": [atom["ref"]]}],
+    ))
+    text = answer["report"]["summary"]
+    assert note in text and "完全对平" not in text and "增幅" not in text and "明显下降" not in text
+    assert ("原值差额非零" if operation == "reconcile" else "÷") in text
+    if with_input:
+        assert "0.01万元" in text
+        assert atom["input_refs"][0] in answer["report"]["body_evidence"][-1]["evidence_refs"]
+
+
+@pytest.mark.parametrize("sep", ["。", "；", "。\n\n"])
+@pytest.mark.parametrize("op", ["amount_ratio", "reconcile"])
+def test_calculation_semantics_survive_a_sentence_boundary(sep, op):
+    service, actor, req, _, _ = amount_inputs()
+    req.operation = op
+    if op == "reconcile":
+        req.check_ref = "check.f3"
+    receipt = calculate_analysis_results(service, actor, req, "first")
+    atom, = receipt["evidence_items"]
+    ref = "{{" + atom["ref"] + "}}"
+    label, false_claim = (("差额为", "原值完全对平") if op == "reconcile"
+                          else ("比值为", "由此可见，同比增幅明显"))
+    answer = compose_analysis_report(service, actor, AnalysisReportRequest(
+        run_refs=req.run_refs,
+        calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
+        explicit_comparison_values=True,
+        summary=label + ref + sep + false_claim + "。",
+        interpretations=[{"text": "可先核查客户结构。", "evidence_refs": [atom["ref"]]}],
+    ))
+    text = answer["report"]["summary"]
+    assert false_claim not in text and "可先核查客户结构" in text
+    assert ("非零" if op == "reconcile" else "÷") in text
+    assert answer["narrative_repaired"]
+
+
+@pytest.mark.parametrize("current, status", [("120", "为零"), ("119.999", "非零")])
+def test_reconciliation_comment_stops_at_an_independent_cited_statement(current, status):
+    service, actor, request, _, _ = amount_inputs(current)
+    request.operation, request.check_ref = "reconcile", "check.f3"
+    receipt = calculate_analysis_results(service, actor, request, "first")
+    atom, = receipt["evidence_items"]
+    result = "{{" + atom["ref"] + "}}"
+    original = "{{" + atom["input_refs"][0] + "}}"
+    draft = (
+        "差额为" + result + "。\n\n由此断定存在人为操作。"
+        "\n\n另取原值" + original + "。"
+    )
+    report_request = AnalysisReportRequest(
+        run_refs=request.run_refs,
+        calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
+        explicit_comparison_values=True, summary=draft,
+        interpretations=[{"text": note, "evidence_refs": [atom["ref"]]}
+                         for note in ("核对原始报表。", "复核业务明细。")],
+    )
+    answer = compose_analysis_report(service, actor, report_request)
+    text = answer["report"]["summary"]
+    assert "原值差额" + status in text and "人为操作" not in text
+    assert "核对原始报表。" in text and "复核业务明细。" in text
+    assert "另取原值" in text
+    assert atom["input_refs"][0] in answer["report"]["body_evidence"][-1]["evidence_refs"]
+    preview = compose_analysis_report(
+        service, actor, report_request.model_copy(update={"preview": True})
+    )
+    assert preview["requires_full_summary"]
+    assert text.endswith(preview["preview_text"]) and "人为操作" not in preview["preview_text"]
+
+
+@pytest.mark.parametrize("citation", ["input", "result"])
+def test_reusing_a_calculation_citation_cannot_change_its_result(citation):
+    service, actor, request, _, _ = amount_inputs()
+    request.operation, request.check_ref = "reconcile", "check.f3"
+    receipt = calculate_analysis_results(service, actor, request, "first")
+    atom, = receipt["evidence_items"]
+    ref = atom["ref"] if citation == "result" else atom["input_refs"][0]
+    draft = "差额为{{" + atom["ref"] + "}}。两边已完全对平{{" + ref + "|cite}}。"
+    answer = compose_analysis_report(service, actor, AnalysisReportRequest(
+        run_refs=request.run_refs,
+        calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
+        explicit_comparison_values=True, summary=draft,
+        interpretations=[{"text": "核对原始报表。", "evidence_refs": [atom["ref"]]}],
+    ))
+    text = answer["report"]["summary"]
+    assert text.count("原值差额非零") == 1 and "完全对平" not in text
+    assert "核对原始报表。" in text
+
+
+def test_reconciliation_keeps_independent_detailed_review_and_question():
+    service, actor, req, _, _ = amount_inputs()
+    req.operation, req.check_ref = "reconcile", "check.f3"
+    receipt = calculate_analysis_results(service, actor, req, "calculation")
+    atom, = receipt["evidence_items"]
+    review = "建议核对到期客户明细。请核查贷款发放记录。差异集中在哪些业务条线？"
+    answer = compose_analysis_report(service, actor, AnalysisReportRequest(
+        run_refs=req.run_refs,
+        calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
+        explicit_comparison_values=True,
+        summary="差额为{{" + atom["ref"] + "}}。原值完全对平。",
+        interpretations=[{"text": review, "evidence_refs": [atom["ref"]]}],
+    ))
+    assert review in answer["report"]["summary"]
+    assert "完全对平" not in answer["report"]["summary"]
+
+
+def test_model_explanation_may_reference_a_reverified_reconciliation_but_not_add_values():
+    service, actor, req, _, _ = amount_inputs()
+    req.operation, req.check_ref = "reconcile", "check.f3"
+    receipt = calculate_analysis_results(service, actor, req, "calculation")
+    atom, = receipt["evidence_items"]
+    review = "先核查统计范围是否一致，再检查各来源的入账时点。"
+    request = AnalysisReportRequest(
+        run_refs=req.run_refs,
+        calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
+        presentation={"profile": "diagnostic"}, explicit_comparison_values=True,
+        summary="核对差额为{{" + atom["ref"] + "}}。",
+        interpretations=[
+            {"text": review, "evidence_refs": [atom["ref"]]},
+            {"text": "误差是100万。", "evidence_refs": [atom["ref"]]},
+        ],
+    )
+    text = compose_analysis_report(service, actor, request)["report"]["summary"]
+    assert review in text and "100万" not in text and "非零" in text
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_comparison_in_note_reuses_only_the_original_values_visible_in_the_table(complete):
+    service, actor, request, source, _ = setup_comparison(
+        unit="元", encoding=None, current="120", base="100",
+    )
+    receipt = calculate_analysis_results(service, actor, request, "table-difference")
+    delta = next(item for item in receipt["evidence_items"] if item["name"] == "difference")
+    refs = delta["input_refs"]
+    body = "|期末|期初|\n|---|---|\n|{{" + refs[0] + "}}|{{" + refs[1] + "}}|"
+    result = compose_analysis_report(service, actor, AnalysisReportRequest(
+        run_refs=request.run_refs,
+        calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
+        explicit_comparison_values=True,
+        summary=body if complete else "期末{{" + refs[0] + "}}。",
+        interpretations=[{
+            "text": "两期相差{{" + delta["ref"] + "}}。", "evidence_refs": [delta["ref"]],
+        }],
+    ))
+    if complete:
+        # 两个原值在问数表格中都显示为 0.01 万元，不能按已舍入的值判为相等。
+        assert result["report"]["summary"].startswith("两期相差小于0.01万元。")
+        assert result["report"]["body_evidence"][0]["evidence_refs"] == [delta["ref"]]
+    else:
+        assert "两期相差" not in result["report"]["summary"]
+        assert result["interpretation_issues"] == {"1": "reference"}

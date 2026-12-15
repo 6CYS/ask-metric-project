@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, Literal, NoReturn
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from ask_metric.application.analysis_execution import (
     comparison_day_for,
     missing_comparison_baseline,
 )
+from ask_metric.application.analysis_filter_report import ranking_filter_steps
 from ask_metric.application.analysis_lineage import formal_comparison_baseline
 from ask_metric.application.data_availability import AvailabilityRequest, execute_availability
 from ask_metric.application.ports import PermissionDeniedError
@@ -21,6 +24,141 @@ if TYPE_CHECKING:
     from ask_metric.application.metric_semantics import MetricSemantics
     from ask_metric.application.requests import ActorContext
     from ask_metric.application.task_results import TaskResultPage
+
+
+class RequiredObservation(BaseModel):
+    """仅描述本轮需交付的坐标，不能授权新查询或提供事实值。"""
+
+    model_config = ConfigDict(extra="forbid")
+    metric_code: str = Field(min_length=1, max_length=200)
+    org_codes: list[str] = Field(min_length=1, max_length=100)
+    aggregate: bool = False
+    ranking: bool = False
+    dates: list[date] = Field(default_factory=list, max_length=100)
+    comparisons: list[Literal["mom", "yoy", "ytd"]] = Field(default_factory=list, max_length=3)
+
+
+def _measure_keys(code: str, metric: dict, atom: dict):
+    # 正式增量指标可以直接点名，也可以表示基础指标的指定比较期。两类展示共用口径。
+    if atom.get("type") != "calculation":
+        yield code, None
+    if comparison := analysis_comparison(atom, metric):
+        base = metric.get("source_amount_base_code") or metric.get("base_metric_code")
+        yield base or code, comparison[0]
+
+
+def missing_observations(
+    required: list[RequiredObservation], displayed: set[str],
+    metrics: dict, org_names: dict, sources: list[dict], ranked_facts: dict,
+) -> dict[str, set[str]]:
+    """仅用已展示的取值或正式比较核对必答坐标。不可从已查到的行反推必答集合。"""
+    if not required:
+        return {}
+    # 比较与排名的依赖证明计算可复核，不能把基期或参与计算的每家机构都记成已展示。
+    active = {}
+    ranking_codes: set[str] = set()
+    # 参与排序的机构只是计算范围。榜单应交付原始回执签发的名次，不能从正文焦点倒推。
+    leaderboards: dict[tuple, set[str]] = {}
+    filtered: set[tuple] = set()
+    for source in sources:
+        steps = {step["id"]: step for step in source["plan"]["steps"]}
+        auxiliary_ranks = ranking_filter_steps(source)
+        ranking_refs = {
+            ref for step in steps.values()
+            if step["method"] == "ranking" and step["id"] not in auxiliary_ranks
+            for ref in step["metric_refs"]
+        }
+        scope = frozenset(source["org_codes"])
+        for row in source["observations"]:
+            if row["type"] != "ranking" or row["step_id"] in auxiliary_ranks:
+                continue
+            code = row["metric"]
+            for measure, period in _measure_keys(code, metrics.get(code, {}), row):
+                for day in (row["date"], None):
+                    leaderboards.setdefault((scope, measure, day, period), set()).add(row["ref"])
+        # 已展示的筛选判断对应已核实的名单。空名单也能回答筛选，不要求公开落选者取值。
+        for item in source["observations"]:
+            if item["type"] != "filter" or item["ref"] not in displayed:
+                continue
+            step = steps[item["step_id"]]
+            references = set(step["metric_refs"])
+            if step.get("ranking_scope_step") in auxiliary_ranks:
+                references.update(steps[step["ranking_scope_step"]]["metric_refs"])
+            for metric in source["metric_descriptors"]:
+                if metric["binding_ref"] in references:
+                    for org in item.get("covered_org_codes", []):
+                        filtered.add((org, metric["code"], item["date"]))
+                        filtered.add((org, metric["code"], None))
+        ranking_codes.update(
+            metric["code"] for metric in source["metric_descriptors"]
+            if metric["binding_ref"] in ranking_refs
+        )
+        # 旧快照只在行上记录了角色，须按本次来源内的机构、指标、日期精确还原。
+        baseline = {
+            (row.get("org_code"), row.get("metric_code"), row.get("stat_date"))
+            for row in source.get("rows", []) if row.get("value_role") == "比较基期"
+        }
+        for atom in source["evidence_items"]:
+            coord = atom.get("org_code"), atom.get("metric_code"), atom.get("date")
+            if atom.get("role") == "base" or atom.get("role") is None and coord in baseline:
+                continue
+            active[atom["ref"]] = atom
+    shown: set[tuple] = set()
+    shown_ranks = set()
+    for ref in displayed:
+        fact = ranked_facts.get(ref)
+        atom = active.get(fact["ref"] if fact else ref)
+        if not atom or atom.get("value") is None:
+            continue
+        code, org, day = atom.get("metric_code"), atom.get("org_code"), atom.get("date")
+        if not day or code not in metrics or org not in org_names:
+            continue
+        if atom["type"] != "fact" and not (
+            atom["type"] == "calculation" and atom.get("name") in {"difference", "change_rate"}
+        ):
+            continue
+        if fact:
+            shown_ranks.add(ref)
+        for measure, period in _measure_keys(code, metrics[code], atom):
+            shown.add((org, measure, str(day), period, bool(fact)))
+            shown.add((org, measure, None, period, bool(fact)))
+    missing: dict[str, set[str]] = {}
+    for item in required:
+        code = item.metric_code
+        name = metrics.get(code, {}).get("name") or "指定指标"
+        rank = item.ranking or code in ranking_codes and not item.aggregate
+        scope = frozenset(item.org_codes)
+        periods: tuple[str | None, ...] = tuple(item.comparisons) or (None,)
+        days: tuple[date | None, ...] = tuple(item.dates) or (None,)
+        # 点名查一家或比较集合中的几家，只核对所问名次；指定整个比较集合则按榜单核对。
+        board = rank and (item.aggregate or len(scope) > 1 and any(
+            (scope, code, None, period) in leaderboards for period in periods
+        ))
+        groups = [item.org_codes] if item.aggregate or board else [[org] for org in item.org_codes]
+        for group in groups:
+            for day in days:
+                for period in periods:
+                    date_key = str(day) if day else None
+                    if item.aggregate and not rank and not period and any(
+                        (org, code, date_key) in filtered for org in group
+                    ):
+                        continue
+                    if board:
+                        refs = leaderboards.get((scope, code, date_key, period))
+                        if refs and refs <= shown_ranks:
+                            continue
+                    elif any((org, code, date_key, period, ranked) in shown
+                             for org in group for ranked in ([True] if rank else [False, True])):
+                        continue
+                    # 不回显请求里未获授权或未在本轮查询核验的编码。
+                    label = ("目标机构集合" if item.aggregate or board
+                             else org_names.get(group[0]) or "目标机构")
+                    time = f"{day}的" if day else ""
+                    basis = (PERIODS.get(period, "") if period else "") + ("名次" if rank else "")
+                    missing.setdefault(code, set()).add(f"{label}的{time}{name}{basis}")
+                    if sum(map(len, missing.values())) >= 12:
+                        return missing
+    return missing
 
 
 def verified_report_coverages(
@@ -293,7 +431,9 @@ def comparison_gaps(sources: list[dict], displayed: set[str]) -> list[str]:
             if period and period[1] == "difference" and metric.get("source_metric_code"):
                 # 正式变动额的月末口径未必等于普通比较查询的上月同日。
                 day = date.fromisoformat(atom["date"])
-                prior = formal_comparison_baseline(day, period[0], bool(metric.get("analysis_hint")))
+                prior = formal_comparison_baseline(
+                    day, period[0], bool(metric.get("analysis_hint"))
+                )
                 if prior is not None and prior == comparison_day_for(day, period[0]):
                     changes.add((atom["org_code"], atom["date"], metric["source_metric_code"],
                                  metric.get("base_name"), period[0]))

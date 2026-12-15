@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from typing import Any
 
+from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
+
 RANK_AMOUNT_FIELDS = ("mean", "difference_from_mean", "median", "difference_from_median")
 
 # 捕获整个数值词元，避免把非法符号、科学计数或错误分组的尾部当作合法值。
@@ -14,6 +16,13 @@ QUANTITY_UNIT_PATTERN = (
     rf"(?:个百分点|{MONEY_LITERAL_UNIT}|万亿|亿|[%％]|名|户|笔|倍|家|位|个|人|张|台|次|天)"
 )
 QUANTITY_PATTERN = rf"{_NUMBER}[ \t]*{QUANTITY_UNIT_PATTERN}"
+
+
+def amount_in_yuan(atom: dict, unit: str) -> Decimal:
+    amount = Decimal(atom["value"])
+    with localcontext() as context:
+        context.prec = max(60, len(amount.as_tuple().digits) + 12)
+        return amount * MONEY_UNIT_SCALES[unit]
 
 
 def normalize_amount_literals(text: str) -> str:

@@ -301,7 +301,8 @@ class MetricSemantics:
                 ) from exc
         current = self.descriptor(previous["code"])
         historical = {key: value for key, value in previous.items()
-                      if key not in {"binding_ref", "metadata_version", "discovery_keyword"}}
+                      if key not in {"binding_ref", "metadata_version", "discovery_keyword",
+                                     "base_metric_code", "comparison_period"}}
         presentation = {"value_encoding", "source_value_encoding", "limitations"}
         definition = {key: value for key, value in current.items()
                       if key != "metadata_version" and key not in presentation}
@@ -323,6 +324,28 @@ class MetricSemantics:
         return hmac.new(
             self.secret, f"analysis-binding-v1:{self.actor_id}:{body}".encode(), hashlib.sha256
         ).hexdigest()
+
+    def comparison_links(self, descriptors: list[dict]) -> tuple[list[dict], dict]:
+        """目录提示、实际查询与历史复核通过同一双向唯一性检查认定正式比较期。"""
+        requested = {item["code"] for item in descriptors}
+        parent_by_change = {}
+        for item in descriptors:
+            if item.get("value_basis") in COMPARISON_PERIODS:
+                bases = self.source_bases.get((item["source_metric_code"], item["base_name"]), [])
+                if len(bases) == 1:
+                    parent_by_change[item["code"]] = bases[0]
+        codes = list(dict.fromkeys([
+            *(item["code"] for item in descriptors), *parent_by_change.values(),
+        ]))
+        comparisons = self.bind_comparisons(codes)
+        parents = {
+            row["code"]: {
+                "base_metric_code": row["base_metric_code"],
+                "comparison_period": row["comparison_period"],
+            }
+            for row in comparisons if row["base_metric_code"] == parent_by_change.get(row["code"])
+        }
+        return [row for row in comparisons if row["base_metric_code"] in requested], parents
 
     def bind_comparisons(
         self, codes: list[str], *, allow_raw_observations: bool = False,
@@ -624,6 +647,52 @@ class MetricSemantics:
             result.extend(item for item in self.bind_comparisons(catalog_bases)
                           if item["code"] not in selected)
         return result[:DISCOVERY_RELATED_METRIC_LIMIT]
+
+    def child_comparison_candidates(
+        self, changes: list[dict], excluded: set[str], limit: int,
+    ) -> list[dict]:
+        """已取差额的直属分项仅供继续查数，不据此声明加减关系或贡献。"""
+        parents = {}
+        for item in changes:
+            bases = self.source_bases.get((item["source_metric_code"], item["base_name"]), [])
+            if len(bases) == 1 and (period := COMPARISON_PERIODS.get(item["value_basis"])):
+                parents[bases[0], period] = item["code"]
+        if not parents or limit <= 0:
+            return []
+
+        # 同一父项可能分多条导入。先合并直属项，不能截取一部分伪装成完整分组。
+        branches: dict[str, set[str]] = {base: set() for base, _ in parents}
+        for relation in self.discovery_relations():
+            base = relation["parent"]
+            if base in branches and relation.get("kind", "classification") in {
+                "classification", "composition",
+            }:
+                branches[base].update(relation["children"])
+        groups = {base: sorted(group) for base, group in branches.items()
+                  if group and len(group) <= limit + len(excluded)}
+        if not groups:
+            return []
+        codes = {code for base, group in groups.items() for code in (base, *group)}
+        # 一次反查整批，父项与分项都必须能唯一往返对应基础指标和正式差额。
+        bound = {
+            (row["base_metric_code"], row["comparison_period"]): row
+            for row in self.bind_comparisons(sorted(codes))
+            if self.source_bases.get((row["source_metric_code"], row["base_name"]))
+            == [row["base_metric_code"]]
+        }
+        result: list[dict] = []
+        seen = excluded.copy()
+        for (base, period), code in parents.items():
+            if base not in groups or bound.get((base, period), {}).get("code") != code:
+                continue
+            if not all((child, period) in bound for child in groups[base]):
+                continue
+            hints = [bound[child, period] for child in groups[base]]
+            pending = [row for row in hints if row["code"] not in seen]
+            if len(result) + len(pending) <= limit:
+                result.extend({**row, "comparison_parent_code": code} for row in pending)
+                seen.update(row["code"] for row in pending)
+        return result
 
     def relations(self, descriptors: list[dict]) -> list[dict]:
         codes = {item["code"] for item in descriptors}

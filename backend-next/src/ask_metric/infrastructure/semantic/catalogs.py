@@ -131,12 +131,12 @@ class SqlAlchemyMetricCatalogRepository:
             ])
         source_available, unit_available = self._catalog_structure()
         if source_available:
-            # 差额回执复核同源的全部当日口径，包括编码和名称都不同的候选。
+            # 双向复核需要同源全部基础口径和同期间竞争项，避免历史子集制造唯一关系。
             sources = select(MetricTerm.source_metric_code).where(
                 MetricTerm.enabled.is_(True), or_(*matches),
                 MetricTerm.value_basis.in_(AMOUNT_DIFFERENCE_PERIODS),
             ).correlate(None)
-            matches.append(and_(MetricTerm.value_basis == "当日数",
+            matches.append(and_(MetricTerm.value_basis.in_(["当日数", *AMOUNT_DIFFERENCE_PERIODS]),
                                 MetricTerm.source_metric_code.in_(sources)))
         return self._read_enabled(source_available, unit_available, matching=or_(*matches))
 

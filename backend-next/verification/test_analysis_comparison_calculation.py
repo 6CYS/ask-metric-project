@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from test_analysis_report_claims import report
+from test_analysis_report_claims import observation, report
 
 from ask_metric.application.analysis_execution import AnalysisRequest, GeneralAnalysisService
 from ask_metric.application.calculation_service import CalculationApplicationService
@@ -211,6 +211,52 @@ def test_compare_step_and_report_atoms_use_the_same_percentage_difference():
     evidence = service._finish(context)
     atom = next(item for item in evidence["evidence_items"] if item["type"] == "calculation")
     assert atom["display"] == "2.50个百分点"
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_latest_baseline_and_calculation_operands_cannot_cover_current(historical):
+    service, context, _, facts, _ = comparison_fixture(
+        "1500000", "1000000", unit="元", encoding=None
+    )
+    context["deadline"] = float("inf")
+    context["payload"].date_selection = "latest_snapshot"
+    service.execution.planner = SimpleNamespace(max_limit=100)
+    service._coverage = Mock(return_value="2026-08-31")
+    service._query = Mock(
+        return_value={
+            "facts": facts,
+            "tasks": [{"task_id": "test-task", "status": "succeeded", "truncated": False}],
+            "gaps": [],
+        }
+    )
+    step = service._execute_step(context, context["payload"].plan.steps[0])
+    context["state"]["completed_steps"]["s1"] = step
+    evidence = service._finish(context)
+    atoms = evidence["evidence_items"]
+    roles = {a["role"]: a["ref"] for a in atoms if a["type"] == "fact"}
+    change = next(a["ref"] for a in atoms if a.get("name") == "difference")
+    if historical:
+        for atom in atoms:
+            atom.pop("role", None)
+    required = {"metric_code": "M1", "org_codes": ["A"]}
+    opts = dict(source=evidence, explicit_comparison_values=True,
+                required_observations=[required, {**required, "comparisons": ["mom"]}])
+    comparison = "环比变动{{" + change + "}}。"
+    assert not report("余额{{" + roles["current"] + "}}。" + comparison, **opts)["partial_analysis"]
+    assert report("余额{{" + roles["base"] + "}}。" + comparison, **opts)["partial_analysis"]
+    assert report(comparison, **opts)["partial_analysis"]
+    opts.update(
+        presentation={"profile": "diagnostic"},
+        interpretations=[observation("本期余额还需核对业务明细。", roles["current"])],
+    )
+    for title in ("", "其他参考{{" + roles["base"] + "}}。"):
+        cited = "最新余额{{" + roles["current"] + "|cite}}。" + title + comparison
+        result = report(cited, **opts)
+        assert result["partial_analysis"]
+        assert result["report"]["requirement_coverage"][0]["status"] != "covered"
+    shown = "本期余额{{" + roles["current"] + "}}。" + comparison
+    assert not report(shown, **opts)["partial_analysis"]
+
 
 
 def test_missing_base_only_limits_calculation_between_the_two_observation_dates():

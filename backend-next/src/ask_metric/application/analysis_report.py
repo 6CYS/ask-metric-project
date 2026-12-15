@@ -4,7 +4,7 @@ import re
 from collections import Counter
 from datetime import date
 from decimal import Decimal, localcontext
-from itertools import groupby
+from itertools import combinations, groupby
 from typing import Literal, NoReturn, NotRequired, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -20,23 +20,19 @@ from ask_metric.application.analysis_filter_report import (
     ranking_filter_steps,
 )
 from ask_metric.application.analysis_lineage import (
-    ClassifiedChange,
     build_report_lineage,
-    change_subject,
-    classified_change_note,
-    compare_lineage_periods,
     comparison_anchors,
     formal_rate_period,
-    ordered_changes,
-    peer_change_summary,
     period_observations,
     report_lineage_evidence,
     supporting_changes,
 )
 from ask_metric.application.analysis_report_coverage import (
+    RequiredObservation,
     comparison_gaps,
     empty_inquiry_narrative,
     grouped_report_gaps,
+    missing_observations,
     shared_trend_window,
     verified_report_coverages,
 )
@@ -62,18 +58,19 @@ from ask_metric.application.report_claims import (
     AMOUNT_NOTE,
     CHANGE_WRAPPER,
     LITERAL_FIRST,
-    PEER_ORDER,
     RANK_COUNT_FIELDS,
     RANK_NOTE,
     RATE_WRAPPER,
     REFERENCE_FIRST,
     REFERENCE_MODES,
     REFERENCE_TOKEN,
+    ModelInterpretation,
     bind_comparison_values,
     check_coordinates,
-    comparison_conclusion,
-    declares_accumulation,
-    period_amount_order,
+    checked_interpretations,
+    numeric_text_supported,
+    comparison_column,
+    comparison_origins,
     revision,
     same_direction,
     sample_size,
@@ -92,6 +89,7 @@ from ask_metric.application.verified_findings import (
     PERIODS,
     analysis_comparison,
     comparison_direction,
+    comparison_groups,
     comparison_label,
 )
 from ask_metric.core.errors import ApplicationError
@@ -100,6 +98,7 @@ from ask_metric.domain.metric_value_semantics import (
     is_raw_amount_difference,
     raw_amount_difference_base,
 )
+from ask_metric.domain.query_execution import MAX_ORG_CODES
 from ask_metric.domain.value_formatting import ValueFormat, format_value, value_presentations
 from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
 
@@ -126,6 +125,7 @@ class BodyEvidence(TypedDict):
     evidence_refs: list[str]
     chart_refs: NotRequired[list[str]]
     attribution_parent_ref: NotRequired[str]
+    interpretation_index: NotRequired[int]
 
 
 class ReportFactBinding(BaseModel):
@@ -151,12 +151,15 @@ class AnalysisReportRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     run_refs: list[str] = Field(min_length=1, max_length=REPORT_SOURCE_LIMIT)
     context_run_refs: list[str] = Field(default_factory=list, max_length=REPORT_SOURCE_LIMIT)
+    requested_org_codes: list[str] = Field(default_factory=list, max_length=MAX_ORG_CODES)
+    required_observations: list[RequiredObservation] = Field(default_factory=list, max_length=300)
     focus_refs: list[str] = Field(default_factory=list)
     attribution_refs: list[str] = Field(default_factory=list, max_length=100)
     lineage_ref: str | None = Field(default=None, min_length=1, max_length=200)
     calculation_refs: list[CalculationReference] = Field(default_factory=list, max_length=16)
     summary: str = Field(default="", max_length=32000)
     fact_bindings: list[ReportFactBinding] = Field(default_factory=list, max_length=300)
+    interpretations: list[ModelInterpretation] | None = Field(default=None, max_length=8)
     sections: list[ReportSection] = Field(default_factory=list, max_length=12)
     planning_gaps: list[str] = Field(default_factory=list, max_length=12)
     availability_requests: list[AvailabilityRequest] = Field(default_factory=list, max_length=3)
@@ -523,6 +526,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             status_code=422,
         )
     sources, current, context_refs = _report_sources(service, actor, request)
+    comparison_sources = sources
     current_queries = current
     coverage_sources = None
     reuse_view = not current
@@ -686,7 +690,13 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         if all(ref in atoms and atoms[ref]["type"] == "fact" and atoms[ref].get("value") is not None for ref in chosen):
             value_refs = chosen
     observation_diagnosis = bool(diagnostic and direct_observation and value_refs)
-    default_amount_refs = set(value_refs) if observation_diagnosis else set()
+    default_amount_refs = set(value_refs or chosen) if diagnostic else set()
+    if observation_diagnosis and request.attribution_refs:
+        # 下钻会补入同轮已核实的直接分项，金额也须从原值换算，不能沿用旧的展示字符串。
+        default_amount_refs.update(
+            ref for ref, fact in atoms.items() if fact["type"] == "fact"
+            and analysis_comparison(fact, metrics[fact["metric_code"]])
+        )
     if request.explicit_comparison_values:
         # 差额的正负表达和展示单位分别确定；已核实量纲的幅度沿用金额格式。
         difference_codes = {code for code, metric in metrics.items()
@@ -758,7 +768,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
 
     # 名次沿用执行器的排序结果，不按报告文字重新排序；历史回执缺字段时不猜名次。
     rankings_by_fact: dict[str, list[dict]] = {}
-    ranking_judgments = set()
+    ranked_facts: dict[str, dict] = {}
     for source in sources:
         source_atoms = {atom["ref"]: atom for atom in source["evidence_items"]}
         facts_by_id = {
@@ -796,7 +806,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             ):
                 continue
             rankings_by_fact.setdefault(fact["ref"], []).append(atom)
-            ranking_judgments.add(atom["ref"])
+            ranked_facts[atom["ref"]] = fact
 
     invalid_binding_refs: set[str] = set()
     for binding in request.fact_bindings:
@@ -926,6 +936,12 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     org_names = {code: name for source in sources
                  for code, name in zip(source["org_codes"], source["org_names"], strict=True)}
 
+    amount_results = {
+        ref: atom for ref, atom in atoms.items()
+        if atom["type"] == "calculation"
+        and atom.get("name") in {"amount_ratio", "amount_difference", "reconcile"}
+    }
+
     def fact_projection(displays, *, compact=False, omit_scope=False, preceding_day=None):
         """只从被选中的事实与判断生成表述，不从不可见来源引用推导原因。"""
         parts = []
@@ -981,6 +997,10 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 part = (org + "：" if org else "") + "{{" + ref + "}}"
             elif mode == "direction":
                 part = scope + comparison_label(metric) + PERIODS[period[0]] + "{{" + ref + "|direction}}。"
+            elif ref in amount_results:
+                part = calculation_paragraph(
+                    atom, atoms, metric, org_names[atom["org_code"]]
+                )["text"]
             elif mode == "cite":
                 continue
             elif atom["type"] == "fact" and atom.get("value") is not None:
@@ -1085,6 +1105,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             return encoding in {"ratio", "percent"} and magnitude.endswith(("%", "个百分点"))
         return bool(unit and magnitude.endswith(unit))
 
+    visible_refs: set[str] = set()
+
     def render(text, references=None, location="主要判断", used_refs=None, *, change_target=None):
         def reject_number(value: str, *, unbound_table: bool = False) -> NoReturn:
             raise ApplicationError(
@@ -1139,7 +1161,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
 
         def rank_amount(ref, field):
             display = atoms[ref].get(field)
-            if ref not in ranking_judgments or not isinstance(display, str) or not display:
+            if ref not in ranked_facts or not isinstance(display, str) or not display:
                 reject_number("该排名缺少可核验的同日金额比较集合，不能计算分布统计量或相应差额")
             return display
 
@@ -1151,7 +1173,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             elif mode in RANK_AMOUNT_FIELDS:
                 presentation = {"display": rank_amount(ref, mode)}
             value = parse_quantity(literal)
-            if (mode is None and ref in ranking_judgments and value
+            if (mode is None and ref in ranked_facts and value
                     and value.unit in {"名", "位"}):
                 if value.value != atoms[ref]["rank"]:
                     reject_number(literal)
@@ -1241,6 +1263,55 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             for index, column in enumerate(header):
                 cell = cells[index][0]
                 caption = plain_cell(column[0])
+                # 横排表的列标题与纵排表的行标题都绑定到本格。名次只认获排名的原值，
+                # 不能把同一比较集合中的另一家机构当成本行的机构。
+                heading = re.sub(
+                    r"[（(]\s*(?:亿元|万元|元|%|％|百分点)\s*[）)]$", "", caption
+                ).strip()
+                column_day = _table_date(heading)
+                # 表头是列坐标，比较基期和量纲相互独立，均须与本格引用一致。
+                column_period, column_role = comparison_column(heading)
+                for ref in cell_references[index]:
+                    subject = ranked_facts.get(ref, atoms[ref])
+                    period = comparison_fact(ref)
+                    if rate := rate_period(ref):
+                        period = (rate, "rate")
+                    if subject.get("type") == "calculation":
+                        role = (
+                            "rate" if subject.get("name") == "change_rate" else subject.get("name")
+                        )
+                        period = (subject.get("comparison"), role)
+                    if ((column_period and (not period or column_period != period[0]))
+                            or (column_role and (not period or column_role != period[1]))):
+                        raise ApplicationError(
+                            "ANALYSIS_REPORT_REFERENCE",
+                            f"{location}第{index + 1}列比较基期或量纲与取值不一致。",
+                            status_code=422,
+                        )
+                    if subject.get("type") != "fact":
+                        continue
+                    metric = metrics[subject["metric_code"]]
+                    # 变动列属于基础指标族，普通值列仍须精确匹配正式指标。
+                    row_names = {subject.get("metric_name")}
+                    if column_period and period:
+                        row_names.add(metric.get("base_name"))
+                        origin = metric.get("base_metric_code") or metric.get(
+                            "source_amount_base_code"
+                        )
+                        if origin in metrics:
+                            row_names.add(metrics[origin]["name"])
+                    if ((heading in issued_orgs and subject.get("org_name") != heading)
+                            or (len(row_metrics) == 1 and row_names.isdisjoint(row_metrics))
+                            or (heading in issued_metrics and subject.get("metric_name") != heading)
+                            or (len(row_orgs) == 1 and subject.get("org_name") not in row_orgs)
+                            or (column_day and not _table_dates_match(
+                                [column_day], [{subject["date"]}]
+                            ))):
+                        raise ApplicationError(
+                            "ANALYSIS_REPORT_REFERENCE",
+                            f"{location}第{index + 1}列的机构或统计日与所引事实不一致。",
+                            status_code=422,
+                        )
                 direct = REFERENCE_TOKEN.fullmatch(plain_cell(cell))
                 if direct and direct[1] in atoms and direct[2] in (
                     None, "signed", "change", "direction"
@@ -1321,11 +1392,11 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 return rank_amount(match[1], field)
             if field in RANK_COUNT_FIELDS:
                 count = atom.get(field)
-                if match[1] not in ranking_judgments or type(count) is not int or count < 0:
+                if match[1] not in ranked_facts or type(count) is not int or count < 0:
                     reject_number("该排名判断缺少已核验的比较家数")
                 return f"{count}家"
             display = presentations.get(match[1], {}).get("display", atom["display"])
-            if mode is None and match[1] in ranking_judgments:
+            if mode is None and match[1] in ranked_facts:
                 ordinal = re.search(r"第[ \t*_]*(\d+)[ \t*_]*[名位][ \t*_]*$", fragments[-1])
                 if ordinal:
                     if int(ordinal[1]) != atom["rank"]:
@@ -1340,16 +1411,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             rate_label = RATE_WRAPPER.search(fragments[-1])
             if (rate_label and (basis := comparison_fact(match[1])) and basis[1] == "difference"
                     and presentations.get(match[1], {}).get("verified_amount")):
-                # 变动额不能充当变动率。change 自带方向；signed 仍须带原始符号。
-                start, end = rate_label.span("label")
-                label = "变动额"
-                if mode == "|change":
-                    value, magnitude = change_value(match[1])
-                    if value:
-                        label = comparison_direction(value) + "额"
-                    display = magnitude
-                fragments[-1] = fragments[-1][:start] + label + fragments[-1][end:]
-                return display
+                reject_number("变动额引用不能用于幅度百分比，请核对展示口径")
             elif rate_label and rate_period(match[1]):
                 # 完整的正式指标名是取值标签，保留目录中的名称与有符号原值。
                 label_text = fragments[-1][:rate_label.end("label")]
@@ -1357,21 +1419,17 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                         and label_text.endswith(metrics[atom["metric_code"]]["name"])):
                     return display
                 value, magnitude = change_value(match[1])
-                label = "降幅" if value < 0 else "增幅" if value > 0 else "变动率"
-                start, end = rate_label.span("label")
-                fragments[-1] = fragments[-1][:start] + label + fragments[-1][end:]
+                if not value or (rate_label["label"] == "降幅") != (value < 0):
+                    reject_number("幅度标注与正式变动率不一致，请使用有符号的变动率")
                 return magnitude
             if mode == "|change":
                 value, magnitude = change_value(match[1])
                 wrapper = CHANGE_WRAPPER.search(fragments[-1])
-                fragments[-1] = CHANGE_WRAPPER.sub(r"\g<opening>", fragments[-1])
-                if (period := comparison_fact(match[1])) and period[1] == "rate":
-                    fragments[-1] = re.sub(r"增幅(?:为)?[ \t]*$", "", fragments[-1])
+                if wrapper and not same_direction(wrapper["verb"], value):
+                    reject_number("方向标注与变动额不一致，请核对原句或仅使用变动引用")
                 if value.is_zero():
-                    return "持平"
-                verb = comparison_direction(value)
-                if wrapper and same_direction(wrapper["verb"], value):
-                    verb = wrapper["verb"]
+                    return "" if wrapper else "持平"
+                verb = "" if wrapper else comparison_direction(value)
                 if (
                     change_target is not None
                     and not (request.preview or (request.fallback and not selective_recovery))
@@ -1446,7 +1504,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 )
                 if shown.get("kind") == "ranking" and not match[2]:
                     # 名次的前缀和量词只处理一次，保留正文原有的“名/位”和加粗范围。
-                    verified_rank = match[1] in ranking_judgments
+                    verified_rank = match[1] in ranked_facts
                     if atoms[match[1]]["type"] == "observation" and not verified_rank:
                         reject_number("该名次缺少已核验的排名依据")
                     before = fragments[-2]
@@ -1510,6 +1568,14 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                         )
         fragments.append(value_text[cursor:])
         if used_refs is not None:
+            # 在最终展示文本上登记交付身份，展开上游引用仅用于验证依赖。
+            visible_refs.update(literal_refs)
+            for token in REFERENCE_TOKEN.finditer(value_text):
+                ref, mode = token[1], token[2]
+                if ref in ranked_facts and mode is not None:
+                    continue
+                if mode != "cite" or citation_has_value(value_text, token):
+                    visible_refs.add(ref)
             used_refs.update(
                 expanded_report_refs(atoms, [*refs, *literal_refs, *(references or [])])
             )
@@ -1590,7 +1656,6 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     omitted_values = False
     omitted_coordinates: list[ApplicationError] = []
     unverified_period = user_display and any(map(unverified_measurement_period, metrics.values()))
-    basis_noted = False
     sample = sample_size(current) if user_display and "家" in request.summary else None
 
     def comparable_observations(displays):
@@ -1613,26 +1678,6 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         dates = [f["date"] for f in facts]
         return facts if dates == sorted(set(dates)) else []
 
-    def peer_comparison(facts):
-        """手写差额无法交付时，用两笔同日同指标原值重述对照。"""
-        if len(facts) != 2 or facts[0]["org_code"] == facts[1]["org_code"]:
-            return ""
-        left, right = facts
-        first, second = (Decimal(str(a["value"])) for a in (left, right))
-        metric = metrics[left["metric_code"]]
-        label = metric.get("base_name") if metric.get("value_basis") == "当日数" else None
-        names = _organization_labels(org_names)
-        day = f"截至{left['date']}，" if len(source_dates) > 1 else ""
-        values = (day + names[left["org_code"]] + (label or metric["name"])
-                  + "{{" + left["ref"] + "|signed}}，" + names[right["org_code"]]
-                  + "{{" + right["ref"] + "|signed}}")
-        if first == second:
-            return values
-        return values + ("，前者低于后者" if first < second else "，前者高于后者")
-
-    previous_changes: set[str] = set()
-    shown_changes: set[str] = set()
-    # 回执可能包含未选中的机构。比较轴取正文实际选用的事实，避免取数范围改变回答。
     selected_orgs = {atoms[r]["org_code"] for r in chosen
                      if r in atoms and atoms[r]["type"] == "fact"}
     peer_amounts = bool(
@@ -1640,11 +1685,16 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         and all(presentations.get(r, {}).get("verified_amount") for r in chosen)
         and any(comparison_fact(r) for r in chosen)
     )
-    repair_peer_order = False
-    peer_notes: list[NarrativeParagraph] = []
+    table_values: set[str] = set()
+    amount_context: set[str] = set()
+    calculation_comments: list[str] = []
+
+    def calculation_evidence(refs):
+        results = amount_results.keys() & refs if user_display else set()
+        return expanded_report_refs(atoms, results) if results else set()
 
     def draft_text(text, previous_scope=None):
-        nonlocal omitted_values, previous_changes, repair_peer_order, basis_noted
+        nonlocal amount_context, omitted_values
         # 表格由 render 按单元格校验；同段落内的前后正文仍按句处理。
         rows = list(report_table_rows(text))
         if rows:
@@ -1655,27 +1705,23 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 if start >= offset:
                     if start > offset:
                         blocks.append(draft_text(text[offset:start])[0].strip())
-                    previous_changes = set()
                     first = start
                     blocks.append("")
                 offset = text.find("\n", cells[0][1])
                 offset = len(text) if offset < 0 else offset + 1
                 blocks[-1] = text[first:offset].rstrip("\n")
+                table_refs = set(prose_refs(blocks[-1]))
+                table_values.update(table_refs)
+                amount_context = calculation_evidence(table_refs)
             if offset < len(text):
                 blocks.append(draft_text(text[offset:])[0].strip())
             return "\n".join(block for block in blocks if block), None
         rendered = []
         previous_projection = None
         preceding_day = None
-        presented = set(summary_refs) if unverified_period else set()
-        shown = shown_changes.copy()
-        recent = presented
-        previous_observations: list[dict] = []
         for statement in re.split(r"(?<=[。！？；\n])(?!\s*\{\{[^{}]+\|cite\}\})", text):
             if not statement:
                 continue
-            prior, previous_changes = previous_changes, set()
-            previous, previous_observations = previous_observations, []
             try:
                 check_coordinates(statement, atoms, metrics, issued_orgs, prose_labels)
             except ApplicationError as error:
@@ -1687,47 +1733,41 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 previous_projection = previous_scope = preceding_day = None
                 continue
             displays, project = reference_displays(statement)
-            if user_display and not displays and (corrected := period_amount_order(
-                statement, shown, atoms, metrics, presentations,
-            )):
-                revision(revision_notes, statement, corrected, "按已展示的变动额核实跨期比较")
-                rendered.append(corrected)
+            if (amount_context and statement.strip() and displays.keys() <= amount_context
+                    and all(mode == "cite" for mode in displays.values())):
+                # 计算值不能为附加说明背书。保留完整、不带额外数值的原文交给同一次模型核对。
+                comment = REFERENCE_TOKEN.sub("", statement).strip()
+                if (comment and not request.preview and numeric_text_supported(comment, set())
+                        and comment not in calculation_comments):
+                    calculation_comments.append(comment)
+                else:
+                    revision(revision_notes, statement, "", "计算结果不能支持未另引依据的结论")
+                    omitted_values = True
                 previous_projection = previous_scope = preceding_day = None
                 continue
-            recommendation = peer_amounts and statement.strip().lstrip("*").startswith("建议")
-            order = (PEER_ORDER.search(statement.rstrip("。；\n *"))
-                     if peer_amounts and not recommendation else None)
-            if order and order["amount"]:
-                # 金额断言保留到各项均完成校验后再按指标核对，不能只凭词语删除原句。
-                repair_peer_order = True
-            elif order:
-                # 保留前面的取值及其校验。没有比率依据时只撤销排序，不按金额换算降幅。
-                head, comma, tail = statement.rpartition("，")
-                if not REFERENCE_TOKEN.search(tail):
-                    kept = head + "。" if comma and displays else ""
-                    revision(revision_notes, statement, kept, "金额变动不能证明变动率的高低")
-                    repair_peer_order = True
-                    if not kept:
-                        previous_projection = previous_scope = preceding_day = None
-                        continue
-                    statement = kept
-            if unverified_period and displays:
-                recent = set(displays)
-            if unverified_period and declares_accumulation(statement, recent, atoms, metrics):
-                values = {ref: mode for ref, mode in displays.items()
-                          if mode != "cite" and ref not in presented}
-                corrected = fact_projection(values, compact=True)
-                if not basis_noted:
-                    corrected += "只核实了报表日取值，累计起点和期间发生额尚不能确定。"
-                    basis_noted = True
-                revision(revision_notes, statement, corrected, "报表日观测没有对应的累计期间依据")
-                rendered.append(corrected)
-                presented.update(values)
-                omitted_values = True
-                previous_projection = previous_scope = preceding_day = None
-                continue
-            if unverified_period:
-                presented.update(ref for ref, mode in displays.items() if mode != "cite")
+            if displays:
+                amount_context = calculation_evidence(displays.keys())
+            if amount_context and displays:
+                # 单独报出结果可沿用签发量名。带解释的计算展示原公式及未舍入的对账结论。
+                field = REFERENCE_TOKEN.sub("", statement).strip(" 。：:*\n").removesuffix("为")
+                result_atom = atoms[next(iter(displays))]
+                if (request.summary.strip() != statement.strip() or len(displays) > 1
+                        or field not in {
+                    result_atom["label"],
+                    "比值" if result_atom["name"] == "amount_ratio" else "差额",
+                }):
+                    verified = fact_projection(displays, compact=True)
+                    revision(revision_notes, statement, verified, "按签发的计算公式及原值核对结果")
+                    rendered.append(verified)
+                    previous_projection = previous_scope = preceding_day = None
+                    continue
+            if peer_amounts and table_values and displays and displays.keys() <= table_values:
+                # 只去掉表格已完整呈现的纯报数句，保留任何解释及不同展示方式。
+                rest = REFERENCE_TOKEN.sub("", statement)
+                for label in sorted(issued_orgs | prose_labels, key=len, reverse=True):
+                    rest = rest.replace(label, "")
+                if not rest.strip("，。、；, \n"):
+                    continue
             observations = comparable_observations(displays) if user_display else []
             unbound = user_display and unbound_quantity(statement, matches_cited_value, sample)
             if unbound and observations and not unscaled_draft_refs:
@@ -1739,14 +1779,11 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     bad and REFERENCE_TOKEN.search(part)
                     for bad, part in zip(invalid, parts, strict=True)
                 ):
-                    corrected = peer_comparison(observations)
-                    if not corrected:
-                        # 手写数值之后仅恢复仍有独立引用的观察，避免保留依赖该数值的推断。
-                        start = invalid.index(True)
-                        corrected = "，".join(
-                            part for i, part in enumerate(parts)
-                            if i < start or REFERENCE_TOKEN.search(part)
-                        )
+                    start = invalid.index(True)
+                    corrected = "，".join(
+                        part for i, part in enumerate(parts)
+                        if i < start or REFERENCE_TOKEN.search(part)
+                    )
                     corrected += end
                     revision(revision_notes, statement, corrected, "仅保留可核实的原值比较")
                     omitted_values = True
@@ -1774,36 +1811,11 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     )
                     statement = corrected
                     unbound = False
-            conclusion = ""
-            repeated = len(displays) == 2 and displays.keys() <= shown
-            if user_display and not unbound:
-                # 紧邻两句各说一个变动时，下一句仍可比较它们。标题、表格和无关句会中断。
-                previous_changes = {ref for ref in displays if comparison_fact(ref)}
-                shown.update(
-                    ref for ref in previous_changes if displays[ref] in {"change", "signed"}
-                )
-                if len(previous_changes) == len(prior) == 1:
-                    previous_changes.update(prior)
-                previous_observations = observations
-                comparable = observations if displays else previous
-                checked, conclusion = comparison_conclusion(
-                    statement, prior, atoms, metrics, comparable
-                )
-                if not checked and displays:
-                    checked = fact_projection(displays, compact=True)
-                    project = False
-                if checked != statement:
-                    revision(revision_notes, statement, checked, "按可比事实核对大小和方向")
-                    omitted_values |= not (conclusion or comparable)
-                    statement = checked
             if unbound and unscaled_draft_refs:
                 raise ApplicationError(
                     "ANALYSIS_REPORT_NUMBER", "比例口径尚未核实，请保留已确认的方向。",
                     status_code=422,
                 )
-            if recommendation and not unbound and not project:
-                # 对照表已重建可证判断，只单独保留建议，不能把未核实的旧推断接回结论。
-                peer_notes.append({"text": statement.strip(), "evidence_refs": list(displays)})
             if unbound:
                 # 只保留本句能按正式来源独立表述的事实。不借用别段的同值、同单位数字。
                 omitted_values = True
@@ -1821,31 +1833,6 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     statement, project = bound, False
             days = {atoms[ref].get("date") for ref in displays}
             last_day = next(iter(days)) if len(days) == 1 else None
-            # 只有两笔金额都已实际展示，才将重复报数改为有依据的大小比较。
-            if repeated and not unbound and set(displays.values()) <= {"change", "signed"}:
-                first, second = (atoms[ref] for ref in displays)
-                if len(selected_orgs) == 1 and (
-                    pair := ordered_changes(first, second, metrics, presentations)
-                ):
-                    more = pair[0]
-                    period = comparison_fact(more["ref"])[0]
-                    change = comparison_direction(Decimal(more["value"]))
-                    a, b = (change_subject(metrics[f["metric_code"]], period) for f in pair)
-                    if a == b:
-                        a, b = (metrics[f["metric_code"]]["base_name"] for f in pair)
-                    org = ""
-                    if len(org_names) > 1:
-                        org = _organization_labels(org_names)[more["org_code"]]
-                    compared = (f"{org}{PERIODS[period]}，{a}的{change}额大于{b}的{change}额。"
-                                + "".join("{{" + ref + "|cite}}" for ref in displays))
-                    revision(revision_notes, statement, compared, "按同口径原值比较已展示的增减额")
-                    rendered.append(compared)
-                    previous_scope = None
-                    continue
-                # 方向绑定只核实单笔正负。跨期、等额等情况不能据此放行两项的大小关系。
-                if first["org_code"] == second["org_code"]:
-                    repair_peer_order |= peer_amounts
-                    project = True
             # 连续两句若被核验投影成完全相同的引用与展示方式，只交付一次。
             # 保留自由表述、期间不同、引用不同或切换展示方式的句子。
             if project and not unbound and displays == previous_projection:
@@ -1876,7 +1863,6 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 omit_scope=bool(scope and all(scope) and scope == previous_scope),
             )
             preceding_day = last_day
-            projected += conclusion
             revision(revision_notes, statement, projected,
                      "手写数值缺少匹配的查询或计算依据"
                      if unbound else "按正式比较口径核对方向和幅度")
@@ -1898,55 +1884,9 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 or atoms[ref]["type"] == "fact" and atoms[ref].get("value") is not None for ref in chosen)
     )
     diagnosis_limit = "仅凭这些指标变化，无法确认具体原因，还需结合同期业务明细核实。"
-    classification_limit = "具体业务原因仍需结合同期明细核实。"
-
     def append_diagnosis_note(paragraphs, text, refs):
         paragraphs.append(text)
         body_evidence.append({"paragraph": len(paragraphs), "evidence_refs": sorted(refs), "chart_refs": []})
-
-    def append_classified_opening(paragraphs, references):
-        if request.fallback or not references:
-            return False
-        groups: dict[tuple[str, str, str], list[dict]] = {}
-        selected = set(references)
-        seen = set()
-        for source in sources if reuse_view else current:
-            if source.get("execution_mode") != "inquiry":
-                continue
-            for fact in source["evidence_items"]:
-                ref = fact["ref"]
-                if ref in seen or (ref not in selected and not request.preview) or not (period := comparison_fact(ref)):
-                    continue
-                metric = metrics[fact["metric_code"]]
-                if period[1] == "difference" and metric.get("value_basis") == PERIODS[period[0]]:
-                    key = fact["org_code"], fact["date"], metric["value_basis"]
-                    groups.setdefault(key, []).append(fact)
-                    seen.add(ref)
-        # 草稿只引用了余额时，仅等待该机构、该日、该主项的分项；一旦选定比较期间就按所选期间核验。
-        balance_coordinates = {
-            (fact.get("org_code"), fact.get("date"), fact.get("metric_code"))
-            for ref in selected if (fact := atoms[ref])["type"] == "fact"
-        } if request.preview and selected.isdisjoint(seen) else set()
-        conclusions: dict[tuple[str, str, ClassifiedChange], dict[str, set[str]]] = {}
-        for (org, day, basis), facts in groups.items():
-            referenced = [fact for fact in facts if fact["ref"] in selected]
-            if request.preview and (referenced or balance_coordinates) and len(referenced) < len(facts):
-                full = classified_change_note(semantics, facts, metrics, presentations)
-                if full:
-                    finding, refs = full
-                    in_scope = bool(selected & refs) or (org, day, finding.parent_code) in balance_coordinates
-                    if in_scope and not refs <= selected:
-                        raise ApplicationError("ANALYSIS_REPORT_REFERENCE", "归因首段的分项依据尚未引用完整。",
-                                               status_code=422, details={"reason": "missing_body_reference"})
-            if classification := classified_change_note(semantics, referenced, metrics, presentations):
-                finding, refs = classification
-                conclusions.setdefault((org, day, finding), {})[basis] = refs
-        for (org, day, finding), periods in conclusions.items():
-            text = finding.describe(list(periods))
-            if len(org_names) > 1 or len(source_dates) > 1:
-                text = f"{day}，{org_names[org]}的{text}"
-            append_diagnosis_note(paragraphs, text, set.union(*periods.values()))
-        return bool(conclusions)
 
     if value_refs:
         selected = set(value_refs)
@@ -1964,21 +1904,114 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 "ANALYSIS_REPORT_REFERENCE", "取值清单须对应本次普通查询所选的原值及其他数值。", status_code=422
             )
 
-    # 逐层下钻与比较查询共用分期核验。主项必须来自本轮，跨轮背景不能补入对照。
+    # 解读不能签发数字或替代事实覆盖，只核对所引用的原始数据和显式运算。
+    comparison_parents: dict[str, str] = {}
+    note_operands: dict[str, list[str]] = {}
+    interpretations: dict[int, ModelInterpretation] = {}
+    interpretation_issues: dict[int, str] = {}
+    comparison_feedback: dict[str, dict[str, list[str]]] = {}
+    calculation_refs: set[str] = set()
+    pairs: set[frozenset[str]] = set()
+    trend_edges: set[frozenset[str]] = set()
+    trend_points: dict[str, dict] = {}
+    model_diagnosis = diagnostic and request.interpretations is not None and not request.fallback
+    if (validate_draft and not (request.preview or request.sections
+            or has_fact_conflicts or empty_inquiry or strict_reference)):
+        scoped_facts = {
+            f["ref"] for source in sources
+            if source.get("scope_id") == first.get("scope_id")
+            and source.get("execution_turn_id") == first.get("execution_turn_id")
+            for f in source["evidence_items"]
+            if f["type"] == "fact" and f.get("value") is not None
+            and magnitude_encoding_confirmed(f["ref"])
+        }
+        # 本次签发的比较回执已核对原始输入。正文只选差额时也允许解读直接引用它。
+        comparisons = {
+            ref for ref in set(atoms) - original_refs
+            if atoms[ref]["type"] == "calculation"
+            and atoms[ref].get("name") in {"difference", "change_rate"}
+            and magnitude_encoding_confirmed(ref)
+        }
+        calculation_refs = set(amount_results) | comparisons
+        available_links = set(chosen) & (scoped_facts | calculation_refs)
+        # 解读可单列由表中两个原值算出的差额或变动率。最终仍核对两个输入均已展示。
+        note_operands = {
+            ref: atoms[ref]["input_refs"] for ref in comparisons - available_links
+            if len(atoms[ref]["input_refs"]) == 2
+            and set(atoms[ref]["input_refs"]) <= available_links
+        }
+        available_links.update(note_operands)
+        # 对账项会随正文中的全部输入一并交付。正文定稿后仍须检查结果确实可见。
+        available_links.update(
+            ref for ref, atom in reconciliations.items()
+            if set(atom["input_refs"]) <= available_links
+        )
+        comparison_parents = comparison_origins(sources, metrics, scoped_facts, available_links)
+        attribution_scope = {
+            (atoms[r]["org_code"], atoms[r]["date"])
+            for r in request.attribution_refs if r in scoped_facts
+        } if diagnostic else set()
+        requested_pairs = {
+            frozenset(check.input_refs)
+            for item in request.interpretations or [] for check in item.comparisons
+        }
+        # 无显式关系的独立说明也可引多项；仅检查它实际引用的坐标能否比较。
+        requested_pairs.update(
+            frozenset(pair) for note in request.interpretations or [] if not note.comparisons
+            for pair in combinations(note.evidence_refs, 2)
+        )
+        for source in comparison_sources:
+            trend_bindings = {
+                binding for step in source["plan"]["steps"] if step["method"] == "trend"
+                for binding in step["metric_refs"]
+            }
+            requested_trends = {
+                metric["code"] for metric in source["metric_descriptors"]
+                if metric.get("binding_ref") in trend_bindings
+            }
+            axis = {
+                (a.get("org_code"), a.get("metric_code")) for a in source["evidence_items"]
+                if a["ref"] in scoped_facts and a.get("metric_code") in requested_trends
+            }
+            # 历史聚焦能限制展示，不能把同一条已授权序列裁掉中间点后再作连续判断。
+            trend_points.update({
+                a["ref"]: a for a in source["evidence_items"] if a["type"] == "fact"
+                and (a.get("org_code"), a.get("metric_code")) in axis
+                and a["ref"] not in source.get("withdrawn_refs", [])
+            })
+            for pair in comparison_groups(source, requested=requested_pairs):
+                edge = frozenset(pair["input_refs"])
+                if edge <= scoped_facts:
+                    pairs.add(edge)
+                if pair["kind"] == "adjacent_values" and edge <= trend_points.keys():
+                    trend_edges.add(edge)
+        interpretations, interpretation_issues, comparison_feedback = checked_interpretations(
+            request.interpretations or [], atoms, metrics, presentations,
+            available_links=available_links, scoped_facts=scoped_facts,
+            comparison_parents=comparison_parents, diagnostic=diagnostic,
+            calculation_refs=calculation_refs, attribution_scope=attribution_scope,
+            pairs=pairs, revision_notes=revision_notes,
+        )
+    interpretation_refs = {ref for item in interpretations.values() for ref in item.evidence_refs}
+
     drill_facts = None
+    comparison_facts: list[dict] = []
     # 模型中断时只对照本轮已核实的分项，不从历史或中断的草稿猜测分析目标。
     partial_drill: list[NarrativeParagraph] = []
     interrupted_drill = (
         concise_observations and compact_observations and direct_observation
-        and first.get("execution_turn_id")
+        # 生产快照以本轮 scope_id 绑定。历史 Agent 的附加轮次字段有值时仍须一致。
+        and first.get("scope_id")
         and not (context_refs or empty_inquiry or strict_reference
                  or request.focus_refs or request.summary or request.planning_gaps)
-        and all(s.get("execution_turn_id") == first["execution_turn_id"]
+        and all(s.get("execution_turn_id") == first.get("execution_turn_id")
                 and not s.get("inquiry_scope_role") for s in sources)
     )
-    if ((observation_diagnosis and not request.fallback or interrupted_drill)
-            and request.attribution_refs and current and first.get("scope_id")
-            and not (has_fact_conflicts or execution_uncertain)):
+    if (current and first.get("scope_id") and not (has_fact_conflicts or execution_uncertain)
+            and (observations_only and not request.fallback
+                 or request.attribution_refs and (
+                     observation_diagnosis and not request.fallback or interrupted_drill
+                 ))):
         active = {a["ref"] for source in current for a in source["evidence_items"]}
         scoped = {
             a["ref"]: a for source in sources
@@ -1988,18 +2021,22 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             for a in source["evidence_items"]
             if a["type"] == "fact" and a.get("value") is not None
         }
-        if interrupted_drill and set(request.attribution_refs) <= scoped.keys():
+        if observations_only:
+            comparison_facts = list(scoped.values())
+        elif interrupted_drill and set(request.attribution_refs) <= scoped.keys():
             facts = list(scoped.values())
             partial_drill = period_observations(
                 facts, metrics, [scoped[ref] for ref in request.attribution_refs], presentations,
-                set(), semantics=semantics, draft="", drill_facts=facts,
+                semantics=semantics, drill_facts=facts,
             )
         elif (set(request.attribution_refs) <= active & set(value_refs)
                 and set(value_refs) <= scoped.keys()):
             drill_facts = list(scoped.values())
 
     concise_incomplete = request.concise_incomplete and not empty_inquiry
-    if (observations_only or drill_facts) and not (
+    model_observations = model_diagnosis and observation_diagnosis
+    missing_interpretation = False
+    if (observations_only or drill_facts or model_observations) and not (
         empty_inquiry or selective_recovery or concise_incomplete
     ):
         tokens = request.summary or "".join("{{" + ref + "}}" for ref in chosen)
@@ -2020,15 +2057,63 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             anchors = [atoms[next(iter(reconciliations.values()))["input_refs"][0]]]
         items = period_observations(
             [atoms[ref] for ref in displays], metrics, anchors, presentations,
-            {item["question"] for source in current for item in source["plan"]["requirements"]},
-            semantics=semantics, draft=tokens, drill_facts=drill_facts,
+            semantics=semantics, drill_facts=drill_facts,
+            comparison_facts=comparison_facts, interpretation_refs=interpretation_refs,
         ) if not set(displays.values()) & {"direction", "cite", "finding"} else []
-        # 只有核实了下一级对照才替代逐项取值，其他情况仍走原血缘与对账。
-        observations_only = observations_only or bool(items)
+        # 即使本次没有可交付的解读，也只交付事实，不切回按措辞生成的归因结论。
+        if (
+            (observations_only or model_diagnosis)
+            and not items
+            and displays
+            and not request.fallback
+            and all(
+                atoms[r]["type"] == "gap"
+                or (
+                    atoms[r]["type"] == "fact"
+                    and atoms[r].get("value") is not None
+                    and mode not in {"cite", "direction"}
+                )
+                for r, mode in displays.items()
+            )
+        ):
+            # 跨机构或统计日的补查不影响已可对齐的一组。单独的取值也保留自己的范围。
+            batches_by_date: dict[tuple[str, str], list[str]] = {}
+            for ref in displays:
+                fact = atoms[ref]
+                if fact["type"] == "gap":
+                    continue
+                batches_by_date.setdefault((fact["org_code"], fact["date"]), []).append(ref)
+            for refs in batches_by_date.values():
+                table = supporting_changes([atoms[r] for r in refs], metrics, presentations)
+                if not table:
+                    table = fact_projection(
+                        {ref: displays[ref] for ref in refs}, compact=True, omit_scope=True
+                    )
+                items.append({"text": table, "evidence_refs": refs})
+            for ref in displays:
+                if atoms[ref]["type"] == "gap":
+                    items.append({"text": "{{" + ref + "}}", "evidence_refs": [ref]})
+        observations_only = observations_only or model_observations or bool(items)
 
     # 没有可用事实且存在冲突或取数异常时，按原始任务区分已查空和未完成。
     has_compound_filter_table = False
     attributed_graphs = {}
+
+    def append_change_proof(paragraphs, evidence):
+        """只有双期原值核对通过才显示占比，图表关闭也可核验分母与符号。"""
+        graph = evidence.graph
+        refs = list(evidence.changes.values())
+        if evidence.reconciliation:
+            append_diagnosis_note(paragraphs, evidence.reconciliation, refs)
+            return
+        shares = [node for node in graph["children"] if "contribution_pct" in node]
+        if shares:
+            title = graph["parent"]["metric_name"].replace("|", "｜").replace("\n", " ")
+            rows = [f'| 分项 | 占{title}{graph["comparison"]}净变动额的比例 |', "|---|---:|"]
+            for node in shares:
+                name = node["metric_name"].replace("|", "｜").replace("\n", " ")
+                rows.append(f'| {name} | {node["contribution_pct"]}% |')
+            append_diagnosis_note(paragraphs, "\n".join(rows), refs)
     # 从事实重建的预览每次返回完整正文；只有逐段核验的普通正文允许追加。
     requires_full_summary = True
     if selective_recovery and strict_reference and not empty_inquiry:
@@ -2042,7 +2127,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         paragraphs: list[str] = []
         append_factual_paragraphs(paragraphs, partial_drill)
         summary, sections = "\n\n".join(paragraphs), []
-    elif filter_sources and not (empty_inquiry and (has_fact_conflicts or execution_uncertain)):
+    elif filter_sources and not empty_inquiry:
         paragraphs = projected_opening("指标筛选")
         sections = []
         filter_views = []
@@ -2063,6 +2148,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     continue
                 paragraphs.append(item["text"])
                 summary_refs.update(item["evidence_refs"])
+                visible_refs.update(item["evidence_refs"])
                 paragraph_evidence: BodyEvidence = {
                     "paragraph": len(paragraphs), "evidence_refs": item["evidence_refs"],
                 }
@@ -2119,30 +2205,52 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         # 已签发的方向判断只说明相对某一基期的变化。其他类型的归因或计算保留原有交付。
         paragraphs = projected_opening("指标变动")
         diagnosis_refs = expanded_report_refs(atoms, chosen)
-        # 同轮调查的下级指标可能也有独立血缘。主项已确定时不能拿下级的关系代替开篇。
-        classified = not request.attribution_refs and append_classified_opening(
-            paragraphs, diagnosis_refs
-        )
-        if items and (len(org_names) > 1 or len(source_dates) > 1):
-            selected_fact = atoms[next(iter(displays))]
-            org = _organization_labels(org_names)[selected_fact["org_code"]]
-            items[0]["text"] = f"{org}（{selected_fact['date']}）　" + items[0]["text"]
-        if not items:
+        if items:
+            missing_interpretation = bool(
+                model_diagnosis and not request.interpretations and not request.preview
+                and not (has_fact_conflicts or execution_uncertain or strict_reference)
+                and any(item["text"].startswith("|") for item in items)
+            )
+            displayed_scope = None
+            for item in items:
+                if (len(org_names) > 1 or len(source_dates) > 1) and item["evidence_refs"]:
+                    selected_fact = atoms[item["evidence_refs"][0]]
+                    code, day = selected_fact.get("org_code"), selected_fact.get("date")
+                    if code and day and displayed_scope != (code, day):
+                        org = _organization_labels(org_names)[code]
+                        append_diagnosis_note(paragraphs, f"{org}（{day}）", [])
+                        displayed_scope = (code, day)
+                append_factual_paragraphs(paragraphs, [item])
+        else:
             items = [{
                 "text": fact_projection(
                     displays, compact=True, omit_scope=len(org_names) == len(source_dates) == 1
                 ),
                 "evidence_refs": chosen,
             }]
-        append_factual_paragraphs(paragraphs, items)
+            append_factual_paragraphs(paragraphs, items)
+        if request.attribution_refs and validate_draft and not request.preview:
+            for ref in dict.fromkeys(request.attribution_refs):
+                if ref not in summary_refs:
+                    continue
+                proof = report_lineage_evidence(
+                    semantics,
+                    current,
+                    ref,
+                    reference_sources=[s for s in sources if s["run_ref"] in context_refs],
+                    presentations=presentations,
+                    include_same_scope_children=bool(drill_facts),
+                )
+                if proof and set(proof.changes.values()) <= summary_refs:
+                    append_change_proof(paragraphs, proof)
+                    attributed_graphs[ref] = proof.graph
         revision(
             revision_notes, tokens, " ".join(paragraphs),
             "按统计日和比较基期核实变动，未签发经营成因",
         )
-        if not request.preview:
-            append_diagnosis_note(
-                paragraphs, classification_limit if classified else diagnosis_limit, diagnosis_refs
-            )
+        if not request.preview and not interpretations:
+            delivery_recovery_incomplete = True
+            append_diagnosis_note(paragraphs, diagnosis_limit, diagnosis_refs)
         summary, sections = "\n\n".join(paragraphs), []
     elif (
         value_refs
@@ -2159,7 +2267,6 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         paragraphs = projected_opening("指标变动" if observation_diagnosis else "指标取值")
         # 从本轮签发事实恢复追问选中的总项；每个统计日和基期各自匹配直接分项。
         covered_changes: set[str] = set()
-        followup_metrics: dict[str, str] = {}
         if observation_diagnosis and request.attribution_refs and not (
             (request.fallback and not selective_recovery) or request.preview
         ):
@@ -2170,22 +2277,27 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                                              presentations=presentations, include_same_scope_children=True)
                 for ref in dict.fromkeys(request.attribution_refs)
             }
-            available = [item for item in lineages.values() if item is not None]
-            overview = compare_lineage_periods(available) if len(available) == len(lineages) else ""
-            if overview:
-                refs = [ref for item in available for ref in item.changes.values()]
-                citations = "".join("{{" + ref + "|cite}}" for ref in refs)
-                append_factual_paragraphs(paragraphs, [{"text": overview + citations, "evidence_refs": refs}])
             for ref, evidence in lineages.items():
                 if evidence:
                     attributed_graphs[ref] = evidence.graph
                     covered_changes.update(evidence.changes.values())
-                    for node in evidence.graph["children"]:
-                        if node["metric_code"] == evidence.leading_child:
-                            followup_metrics[evidence.changes[node["metric_code"]]] = node["metric_name"]
-                    append_factual_paragraphs(paragraphs, [{"text": evidence.paragraph(detail_only=bool(overview)),
-                                                            "evidence_refs": list(evidence.changes.values())}])
+                    # 兼容旧版下钻请求，只展示已核实的同级事实和精确对账结果。
+                    graph = evidence.graph
+                    nodes = [graph["parent"], *graph["children"]]
+                    lines = ["| 指标 | " + graph["comparison"] + "变动 |", "|---|---:|"]
+                    for node in nodes:
+                        name = node["metric_name"].replace("|", "｜").replace("\n", " ")
+                        change_ref = evidence.changes[node["metric_code"]]
+                        lines.append("| " + name + " | {{" + change_ref + "|change}} |")
+                    refs = list(evidence.changes.values())
+                    if len(org_names) > 1 or len(source_dates) > 1:
+                        scope = f'{graph["org_name"]}（{graph["date"]}）'
+                        append_diagnosis_note(paragraphs, scope, [])
+                    append_factual_paragraphs(paragraphs, [{
+                        "text": "\n".join(lines), "evidence_refs": refs,
+                    }])
                     body_evidence[-1]["attribution_parent_ref"] = ref
+                    append_change_proof(paragraphs, evidence)
                 elif any(a["ref"] == ref and a["type"] == "fact" and a.get("value") is not None
                          for s in inquiries for a in s["evidence_items"]) and comparison_fact(ref):
                     metric = metrics[atoms[ref]["metric_code"]]
@@ -2194,12 +2306,10 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                             + "|change}}。当前可用数据不足以按直接下级拆解这项变化。")
                     append_factual_paragraphs(paragraphs, [{"text": text, "evidence_refs": [ref]}])
                     covered_changes.add(ref)
-        classified = (observation_diagnosis and not covered_changes
-                      and append_classified_opening(paragraphs, value_refs))
         remaining_values = [ref for ref in value_refs if ref not in covered_changes]
         displays, _ = reference_displays(request.summary)
         directions = {ref for ref, mode in displays.items() if mode == "direction"}
-        described = set()
+        described: set[str] = set()
         # 原值与未知比例只作取值展示；同一正式金额的已知比较仍能说明变动方向。
         amount_groups: dict[tuple[str, str, str], list[str]] = {}
         selected_differences: set[str] = set()
@@ -2223,12 +2333,17 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 amount_groups.setdefault((atom["org_code"], atom["date"], base), []).append(ref)
 
         # 不能拆解的部分也只报一次，不把每项补查单独写成带日期和机构的段落。
-        if (selected_differences and len(org_names) == len(source_dates) == 1
-                and not (has_fact_conflicts or execution_uncertain or request.fallback)
-                and len({(s.get("scope_id"), s.get("execution_turn_id")) for s in sources}) == 1):
+        if (
+            selected_differences
+            and not (has_fact_conflicts or execution_uncertain or request.fallback)
+            and len({(s.get("scope_id"), s.get("execution_turn_id")) for s in sources}) == 1
+        ):
             change_refs = [ref for ref in remaining_values if ref in selected_differences]
             table = supporting_changes([atoms[ref] for ref in change_refs], metrics, presentations)
             if table:
+                if len(org_names) > 1 or len(source_dates) > 1:
+                    point = atoms[change_refs[0]]
+                    append_diagnosis_note(paragraphs, f'{point["org_name"]}（{point["date"]}）', [])
                 append_factual_paragraphs(paragraphs, [{"text": table, "evidence_refs": change_refs}])
                 remaining_values = [r for r in remaining_values if r not in selected_differences]
 
@@ -2240,8 +2355,6 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             for ref in amount_groups[first_group]
             if (atom := atoms[ref])["metric_code"] != first_group[2]
         } if first_group is not None else {}
-        aligned_refs: set[str] = set()
-        aligned_names: dict[str, None] = {}
         if observation_diagnosis:
             # 流式草稿只能向后追加。按引用顺序写相邻事实，避免后到的科目或比较改写开头。
             keys = {ref: key for key, group in amount_groups.items() for ref in group}
@@ -2267,13 +2380,10 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     basis = metrics[fact["metric_code"]]["value_basis"]
                     coordinate = (org, day, basis)
                     direction = Decimal(str(fact["value"])).compare(0)
-                    if key != first_group and (primary := primary_changes.get(coordinate)) and primary[1] == direction:
-                        if not observation_diagnosis:
-                            basis += "也{{" + primary[0] + "|cite}}"
-                        if direction:
-                            aligned_refs.update((primary[0], ref))
-                            aligned_names[metrics[atoms[primary[0]]["metric_code"]]["base_name"]] = None
-                            aligned_names[name] = None
+                    if (not observation_diagnosis and key != first_group
+                            and (primary := primary_changes.get(coordinate))
+                            and primary[1] == direction):
+                        basis += "也{{" + primary[0] + "|cite}}"
                     parts.append(basis + "{{" + ref + "|change}}")
                 separator = "。" if observation_diagnosis else "，"
                 text = f"截至{day}，{atom['org_name']}的{name}" + separator.join(parts) + "。"
@@ -2307,19 +2417,12 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     if notes:
                         paragraphs[-1] += "指标口径：" + "。".join(notes) + "。"
                     described.add(metric["code"])
-        if not request.preview and observation_diagnosis:
-            note = (f"{first_group[1]}，{'、'.join(aligned_names)}在相同基期的同向变化可作为核查线索。"
-                    if not covered_changes and first_group and aligned_refs else "")
-            if followup_metrics:
-                names = "、".join(dict.fromkeys(followup_metrics.values()))
-                note = f"要进一步判断业务原因，可先核对{names}在对应期间的变动明细，看变化集中在哪些业务。"
-                aligned_refs = covered_changes
-            else:
-                note += diagnosis_limit
-            if classified:
-                paragraphs[-1] += classification_limit
-            else:
-                append_diagnosis_note(paragraphs, note, aligned_refs or value_refs)
+        if not request.preview and observation_diagnosis and not interpretations:
+            delivery_recovery_incomplete = True
+            append_diagnosis_note(paragraphs, diagnosis_limit, covered_changes or value_refs)
+            if request.summary:
+                revision(revision_notes, request.summary, " ".join(paragraphs),
+                         "按同口径分项核验比较，未签发经营成因")
         summary, sections = "\n\n".join(paragraphs), []
     elif (
         (compact_observations or strict_reference)
@@ -2403,7 +2506,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             summary, sections = "\n\n".join(paragraphs), []
     else:
         # 口径补述可能复用前段唯一的观测，预览和终稿必须看同一份已展示依据。
-        requires_full_summary = unverified_period
+        requires_full_summary = unverified_period or bool(amount_results.keys() & set(draft_refs))
         if not request.summary and not (selective_recovery and request.sections):
             raise ApplicationError(
                 "ANALYSIS_REPORT_SUMMARY", "请根据目标与事实提交核心判断。", status_code=422
@@ -2501,42 +2604,19 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     status_code=error.status_code, details=error.details,
                 ))
                 rendered, next_scope = "", None
-                previous_changes = set()
             if selective_recovery and len(failures) > failure_count:
                 dropped_claims += 1
-                previous_changes = set()
                 previous_scope = None
                 continue
             if rendered:
                 paragraphs.append(rendered)
                 summary_refs.update(paragraph_refs)
-                shown_changes.update(
-                    m[1] for m in REFERENCE_TOKEN.finditer(shaped)
-                    if m[2] in {"change", "signed"} and comparison_fact(m[1])
-                )
                 body_evidence.append(body_record(len(paragraphs), paragraph_refs, shaped,
                                                  projected=shaped != paragraph))
             previous_scope = next_scope
-        # 表格已逐格通过校验也只证明数值正确，不能替表外错误的排序作证。
-        if (user_display and len(org_names) == 2 and not (failures or omitted_tables or diagnostic
-                or request.sections or request.fallback or topic_report or request.calculation_refs
-                or has_fact_conflicts or execution_uncertain or context_refs)
-                and repair_peer_order and summary_refs == set(chosen)
-                and {m[1] for m in REFERENCE_TOKEN.finditer(draft_summary)
-                     if m[2] not in {"direction", "cite"}} == set(chosen)):
-            comparison_rows = peer_change_summary(
-                [atoms[ref] for ref in chosen], metrics, presentations,
-                _organization_labels(org_names),
-            )
-            if comparison_rows:
-                revision(revision_notes, draft_summary, comparison_rows[0]["text"],
-                         "同日同指标分别对照两家机构的金额和变动额，不推断变动率")
-                body_evidence.clear()
-                change_anchors.clear()
-                paragraphs.clear()
-                append_factual_paragraphs(paragraphs, [*comparison_rows, *peer_notes])
-                requires_full_summary = True
-        requires_full_summary |= bool(previous_scope or previous_changes or shown_changes)
+        requires_full_summary |= bool(
+            previous_scope or any(comparison_fact(ref) for ref in summary_refs)
+        )
         summary = "\n\n".join(paragraphs)
         # 只有另有可独立交付的事实正文时，才略去完全无引用的附表。表格本身仍须逐格核验。
         if omitted_tables and not any(
@@ -2548,7 +2628,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             failures.extend(omitted_tables)
         sections = []
         for section_number, section in enumerate(request.sections, 1):
-            previous_changes = set()
+            amount_context = set()
             failure_count = len(failures)
             section_refs: set[str] = set()
             section_location = f"章节第{section_number}项"
@@ -2634,6 +2714,58 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     revision_notes, request.summary, paragraphs[-1], "补充已按原值核验的对账差额"
                 )
         summary = "\n\n".join(paragraphs)
+    delivered_interpretations: set[int] = set()
+    if interpretations and not concise_incomplete:
+        # 解释由模型撰写，既不按措辞改写，也不把解读引用计入事实覆盖。
+        paragraphs = summary.split("\n\n") if summary else []
+        # 解读先于证据表，标题仍在首段。图表定位只使用实际数值所在的段落。
+        opening_size = int(bool(paragraphs and paragraphs[0].startswith("# ")))
+        position = opening_size
+        insight_marks: dict[tuple[int | None, int], list[tuple[str, str, str]]] = {}
+        for index, insight in interpretations.items():
+            text = insight.text.strip()
+            required = {
+                parent for ref in insight.evidence_refs
+                for parent in note_operands.get(ref, [comparison_parents.get(ref, ref)])
+            }
+            if not required <= summary_refs:
+                interpretation_issues[index] = "reference"
+                revision(revision_notes, text, "", "解读所依赖的事实未在正文中交付")
+                continue
+            # 仅展开明确的数值引用。解读的标记与证据表的段号在插入完成后统一定位。
+            if REFERENCE_TOKEN.search(text):
+                try:
+                    check_coordinates(text, atoms, metrics, issued_orgs, prose_labels)
+                    text = render(text, change_target=(None, -index))
+                except ApplicationError:
+                    interpretation_issues[index] = "number"
+                    revision(revision_notes, text, "", "解读引用的数值或坐标不符")
+                    continue
+                finally:
+                    marks = change_anchors.pop((None, -index), None)
+                if marks:
+                    insight_marks[None, position] = marks
+            # 每项解读对应一个段落身份，内部分行不得挤占下一项的证据序号。
+            paragraphs.insert(
+                position, "\n".join(line for line in text.splitlines() if line.strip())
+            )
+            delivered_interpretations.add(index)
+            body_evidence.insert(position, {
+                "paragraph": position + 1, "evidence_refs": insight.evidence_refs,
+                "interpretation_index": index,
+                "chart_refs": [],
+            })
+            position += 1
+        for index, record in enumerate(body_evidence, 1):
+            record["paragraph"] = index
+        # 增减标记使用渲染前的零基段号，解读插入后与证据表一起平移。
+        inserted = position - opening_size
+        change_anchors = {
+            (section, row + inserted if section is None and row >= opening_size else row): marks
+            for (section, row), marks in change_anchors.items()
+        }
+        change_anchors.update(insight_marks)
+        summary = "\n\n".join(paragraphs)
     if concise_incomplete:
         paragraphs = summary.split("\n\n") if summary else []
         # 明细保存输入观测值，所选计算须连同其比较对象与期间单独交付。
@@ -2671,10 +2803,13 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             "kind": "analysis_report_preview",
             "status": "succeeded",
             "preview_text": summary,
+            "requires_text_check": bool(validate_draft and (summary_refs or request.summary)),
             **({"requires_full_summary": True} if requires_full_summary else {}),
             "body_evidence": body_evidence,
             **({"value_presentations": presentations} if presentations else {}),
         }
+    # 展示引用在展开计算依赖之前确定。依赖只用于复核，不能补足遗漏的必答项。
+    body_refs = summary_refs.union(*(section["evidence_refs"] for section in sections))
     # 原始子问题不会因最后一次补查缩小而消失；报告必须实际引用各子问题的证据。
     for rendered_section in sections:
         rendered_section["evidence_refs"] = sorted(
@@ -2685,34 +2820,52 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         source for source in coverage_sources if source["run_ref"] not in context_refs
     ]
     requirement_coverage = []
-    context_only = set()
-    if user_display and not (request.fallback or diagnostic):
-        # 仅作来源的引用不能把“待核实”标成已答。已展示数值、正式方向和判断各有交付依据。
-        visible = set()
-        for text in [request.summary, *(s.text for s in request.sections)]:
-            for token in REFERENCE_TOKEN.finditer(text):
-                ref = token[1]
-                if (token[2] == "cite" and atoms[ref]["type"] in {"fact", "calculation"}
-                        and not citation_has_value(text, token) and not comparison_fact(ref)):
-                    context_only.add(ref)
-                else:
-                    visible.add(ref)
-        context_only.difference_update(visible)
+    unanswered_objects: list[str] = []
+    if user_display or request.required_observations:
+        body_refs.intersection_update(visible_refs)
+    # 多对象说明可独立引用已签发的事实。说明不替代数值关系，也不随另一项错误一起失效。
+    covered_edges = {
+        frozenset(check.input_refs) for index in delivered_interpretations
+        for check in interpretations[index].comparisons
+    }
+    covered_edges.update(
+        frozenset(atoms[r]["input_refs"]) for r in body_refs & calculation_refs
+        if atoms[r].get("name") in {"difference", "change_rate"}
+    )
+    missing_edges = trend_edges - covered_edges
+    compared_refs = {ref for edge in covered_edges & pairs for ref in edge}
+    for index in delivered_interpretations:
+        explanation = interpretations[index]
+        if explanation.comparisons:
+            continue
+        explanation_refs = set(explanation.evidence_refs)
+        missing_edges.update(
+            pair for pair in pairs if pair <= explanation_refs and not pair <= compared_refs
+        )
+    missing_inputs = {ref for edge in missing_edges for ref in edge}
     # 不同运行可能使用相同的 q1 表达不同子问；按原始问题去重。
     origins = coverage_current or coverage_sources
     requirements: dict[str, dict] = {}
     for source in origins if filter_sources else origins[:1]:
         for item in source["plan"]["requirements"]:
             requirements.setdefault(item["question"], item)
+    missing = missing_observations(
+        request.required_observations, body_refs, metrics, org_names, origins, ranked_facts,
+    )
+    if missing:
+        missing_labels = sorted(set().union(*missing.values()))
+        unanswered_objects.append("正文尚未覆盖" + "、".join(missing_labels) + "。")
     for requirement in requirements.values():
         # 各批次的q1可以指不同问题；只按完整问题关联后续取证，不凭编号并入。
-        codes, related_atoms = set(), set()
-        for source in coverage_current or coverage_sources:
+        codes, related_atoms, requirement_orgs = set(), set(), set()
+        for source in origins:
             ids = {
                 item["id"]
                 for item in source["plan"]["requirements"]
                 if item["question"] == requirement["question"]
             }
+            if ids:
+                requirement_orgs.update(source["org_codes"])
             requirement_steps = [
                 step for step in source["plan"]["steps"] if ids.intersection(step["answers"])
             ]
@@ -2778,24 +2931,43 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 f"报告遗漏原始子问题：{requirement['question']}。请在正文开篇或展开段落中回应，并引用实际证据；不要求每个子问题单独成章。",
                 status_code=422,
             )
-        answered = bool(related_atoms.intersection(summary_refs - context_only)) or any(
-            related_atoms.intersection(set(section["evidence_refs"]) - context_only)
-            for section in sections
-        )
+        delivered = related_atoms.intersection(body_refs)
+        answered = bool(delivered)
+        if missing and (
+            len(requirements) == 1 or codes.intersection(missing) or missing.keys() - metrics.keys()
+        ):
+            answered = False
+        if (answered and user_display and not (filter_sources or reuse_view)
+                and not request.required_observations and len(requirements) == 1):
+            # 旧端只有已确认的机构范围，不能根据原问中的名称子串擅自新增指标。
+            requested = requirement_orgs.intersection(org_names, request.requested_org_codes)
+            displayed = {atoms[ref].get("org_code") for ref in delivered if ref in atoms}
+            if absent := requested - displayed:
+                answered = False
+                missing_labels = sorted(org_names[org] for org in absent)
+                unanswered_objects.append("正文尚未覆盖" + "、".join(missing_labels) + "。")
+        explanation_ids = [
+            index for index in sorted(delivered_interpretations)
+            if related_atoms.intersection(interpretations[index].evidence_refs)
+            and not missing_inputs.intersection(interpretations[index].evidence_refs)
+        ]
+        has_explanation = bool(explanation_ids)
         requirement_coverage.append(
             {
                 "id": requirement["id"],
                 "question": requirement["question"],
                 "status": "covered"
-                if answered and not (omitted_values or observations_only or diagnostic and any(
-                    source.get("gaps") for source in origins
-                ))
+                if answered and not related_atoms.intersection(missing_inputs) and not (
+                    omitted_values or (observations_only or observation_diagnosis or diagnostic)
+                    and not has_explanation
+                )
                 else "pending"
                 if requirement.get("deferred_reason") and not related_atoms
                 else "gap"
                 if not related_atoms
                 else "facts_only",
                 "sections": titles,
+                **({"interpretation_indices": explanation_ids} if explanation_ids else {}),
             }
         )
     rows = report_rows(filter_views if filter_views is not None else sources,
@@ -2811,6 +2983,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             cleaned
             for item in [
                 *comparison_gaps(coverage_sources, summary_refs),
+                *unanswered_objects,
                 *request.planning_gaps,
                 *companion_gaps,
                 *([table_notice] if omitted_tables else []),
@@ -2913,6 +3086,20 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         scope = f"{scope} · {status}"
     elif separate_snapshots:
         scope += "（各项数据的统计日不同）"
+    ranking_targets = [
+        {"position": step["position"], "top_n": step["top_n"],
+         "data": "available" if source["actual_dates"] else "empty"}
+        for source in sources
+        for step in source["plan"]["steps"] if step["method"] == "ranking"
+        and step.get("position") in {"top", "bottom"} and step.get("top_n")
+    ]
+    if not rows and ranking_targets:
+        # 空榜也保留实际查询的方向和上限。它们描述请求范围，不能作为名次证据。
+        targets = dict.fromkeys(
+            ("前" if target["position"] == "top" else "后") + str(target["top_n"]) + "名"
+            for target in ranking_targets
+        )
+        scope += " · 排名范围：" + "、".join(targets)
     # 范围由服务端统一展示；只去除完全相同且不承载事实的重复首段。
     # 不推断自然语言中的机构或日期，更不能删去与实际范围冲突的表述。
     opening, separator, remainder = summary.partition("\n\n")
@@ -2947,8 +3134,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     if repaired:
         replaced = set(repaired["replaced_gaps"])
         visible_gaps = [gap for gap in gaps if gap not in replaced] + repaired["coverage"]
-    if not filter_sources and not execution_uncertain and (
-        empty_inquiry or all(
+    if not execution_uncertain and (
+        empty_inquiry or not filter_sources and all(
             source.get("execution_mode") == "inquiry"
             and not any(
                 atom.get("type") in {"fact", "calculation"} for atom in source["evidence_items"]
@@ -3005,7 +3192,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             presentation["changes"] = changes
     lineage = attributed_graphs.get(request.lineage_ref) if request.lineage_ref else None
     if (
-        (not request.attribution_refs or observations_only)
+        not lineage and (not request.attribution_refs or observations_only)
         and diagnostic
         and request.lineage_ref
         and validate_draft
@@ -3043,6 +3230,21 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             *[f"**{item['title']}**\n\n{item['text']}" for item in sections],
         ]
     )
+    # 原值、算式和关系是后端可以证明的边界。自然语言尚须在 Agent 交付前单独核对。
+    visible = summary_refs | {
+        ref for index in delivered_interpretations for ref in interpretations[index].evidence_refs
+    }
+    proof_refs = expanded_report_refs(atoms, visible) | visible
+    comparison_points = [a for a in (trend_points | atoms).values()
+             if (a["ref"] in proof_refs or a["ref"] in trend_points) and a.get("value") is not None]
+    def measurement_basis(metric):
+        if unverified_measurement_period(metric):
+            return {"date_role": "observation_only"}
+        return {key: metric[key] for key in ("value_basis", "frequency") if metric.get(key)}
+
+    check_text = bool(
+        (ranking_targets and request.summary) or (validate_draft and comparison_points and summary)
+    )
     data_statuses = {source.get("data_availability", {}).get("status") for source in coverage_sources}
     result = {
         "kind": "business_report",
@@ -3065,6 +3267,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         "public_answer": answer,
         "partial_analysis": bool(request.fallback and current and context_refs)
         or delivery_recovery_incomplete
+        or bool(unanswered_objects)
+        or bool(interpretation_issues) or bool(missing_edges)
         or execution_uncertain
         or bool(companion_gaps)
         or bool(omitted_tables)
@@ -3083,7 +3287,26 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             for source in coverage_sources
         )
         or any(item["status"] != "covered" for item in requirement_coverage),
-        "narrative_repaired": bool(repaired or omitted_tables or omitted_values),
+        "narrative_repaired": bool(repaired or omitted_tables or omitted_values or revision_notes),
+        **({"missing_comparison_count": len(missing_edges)} if missing_edges else {}),
+        **({"calculation_comments": calculation_comments}
+           if check_text and amount_results.keys() & visible and calculation_comments else {}),
+        **({"interpretation_verification": "pending",
+            "comparison_path": [
+                {k: v for k, v in a.items() if k in {
+                    "org_name", "metric_name", "date", "base_date", "value", "unit", "name",
+                    "label", "comparison", "comparison_role", "value_encoding", "rank",
+                }} | {
+                    "ref": a["ref"],
+                    "display": presentations.get(a["ref"], {}).get("display", a.get("display")),
+                } | measurement_basis(metrics.get(a.get("metric_code"), {}))
+                for a in comparison_points
+            ] + ranking_targets} if check_text else {}),
+        **({"comparison_feedback": comparison_feedback} if comparison_feedback else {}),
+        **({"invalid_interpretations": sorted(interpretation_issues),
+            "interpretation_issues": {str(i): code for i, code in interpretation_issues.items()}}
+           if interpretation_issues else {}),
+        **({"missing_interpretation": True} if missing_interpretation else {}),
         "run_refs": [source["run_ref"] for source in coverage_sources],
         "evidence_view": {"kind": "focused_reuse", "focus_refs": request.focus_refs}
         if reuse_view
@@ -3129,7 +3352,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     result["result_completeness"] = (
         "partial" if rows and (result["partial_analysis"]
                                or result["query_execution"]["status"] != "completed")
-        else "complete" if rows
+        else "unknown" if rows and check_text else "complete" if rows
         else "empty" if result["query_execution"]["status"] == "completed"
         and result["data_availability"]["status"] in EMPTY_DATA_STATUSES else "unknown"
     )

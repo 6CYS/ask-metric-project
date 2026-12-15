@@ -282,10 +282,11 @@ def test_change_reference_preserves_direction_on_the_previous_line():
     assert result["report"]["summary"] == "对公存款减少\n增加42元。"
 
 
-@pytest.mark.parametrize(("value", "expected"), [("2", "增加2元"), ("0", "持平")])
-def test_change_reference_uses_verified_sign_even_with_redundant_markdown_wrapper(value, expected):
-    result = report("总额较上月减少**{{total_mom|change}}**。", source=evidence(value))
-    assert result["report"]["summary"] == f"总额较上月**{expected}**。"
+@pytest.mark.parametrize("value", ["2", "0"])
+def test_conflicting_direction_is_returned_to_the_author_without_swapping_verbs(value):
+    with pytest.raises(ApplicationError) as error:
+        report("总额较上月减少**{{total_mom|change}}**。", source=evidence(value))
+    assert error.value.code == "ANALYSIS_REPORT_NUMBER"
 
 
 def test_only_the_bound_change_is_marked_after_removing_a_duplicate_scope_paragraph():
@@ -474,7 +475,8 @@ def test_unknown_growth_encoding_keeps_verified_comparisons_together_within_the_
     linked = next(p for p in result["report"]["body_evidence"] if "personal_mom" in p["evidence_refs"])
     assert {"total_mom", "personal_mom"} <= set(linked["evidence_refs"])
     diagnosis = report(draft, presentation={"profile": "diagnostic"}, **options)["report"]
-    assert "同向变化" in diagnosis["summary"] and "无法确认具体原因" in diagnosis["summary"]
+    assert "同向变化可作为核查线索" not in diagnosis["summary"]
+    assert "无法确认具体原因" in diagnosis["summary"]
     assert "无法确认具体原因" not in summary
     assert {"total_mom", "personal_mom"} <= set(diagnosis["body_evidence"][-1]["evidence_refs"])
     facts["personal_mom"].update(value="50000")
@@ -787,6 +789,11 @@ def test_confirmed_ratio_difference_uses_its_signed_direction_without_a_format_o
 
     options = dict(source=source, explicit_comparison_values=True)
     draft = "不良贷款比率较同期上升{{personal_mom}}，可结合贷款规模观察。"
+    if value != "0.00019":
+        with pytest.raises(ApplicationError) as error:
+            report(draft, **options)
+        assert error.value.code == "ANALYSIS_REPORT_NUMBER"
+        draft = draft.replace("上升{{personal_mom}}", "{{personal_mom|change}}")
     for body in ("存款余额较上月增加{{total_mom}}，" + draft, draft):
         answer = report(body, **options)["report"]["summary"]
         assert any("不良贷款比率较同期" + direction in answer for direction in directions)

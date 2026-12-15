@@ -55,6 +55,8 @@ from ask_metric.domain.calculation import (
     FactBinding,
 )
 from ask_metric.domain.metric_value_semantics import (
+    AMOUNT_DIFFERENCE_PERIODS,
+    COMPARISON_PERIODS,
     comparison_encoding_confirmed,
     is_ordinal_metric,
 )
@@ -210,6 +212,24 @@ def _analysis_scope_changed() -> ApplicationError:
     return ApplicationError(
         "ANALYSIS_SCOPE_CHANGED", "机构集合已变化，请重新解析范围。", status_code=409,
     )
+
+
+def _comparison_descriptors(semantics, metrics):
+    # 这两个展示字段不授予查询权限，每次从已复核的正式目录重建，不能沿用历史快照。
+    catalog_changes = [
+        metric for metric in metrics
+        if metric.get("value_basis") in AMOUNT_DIFFERENCE_PERIODS
+        and not metric.get("source_amount_base_code")
+    ]
+    if not catalog_changes:
+        return metrics
+    _, links = semantics.comparison_links(catalog_changes)
+    transient = {"base_metric_code", "comparison_period"}
+    return [
+        {**{key: value for key, value in metric.items() if key not in transient},
+         **links.get(metric["code"], {})}
+        for metric in metrics
+    ]
 
 
 class GeneralAnalysisService:
@@ -972,6 +992,7 @@ class GeneralAnalysisService:
         codes = list(metrics)
         orgs = context["org_codes"]
         by_metric = defaultdict(dict)
+        queried_by = {}
         uncertain = set()
         row_limit = self.execution.planner.max_limit
         for first in range(0, len(orgs), row_limit):
@@ -988,6 +1009,10 @@ class GeneralAnalysisService:
                     end=end, metric_codes=batch,
                 )
                 result["tasks"].extend(checked["tasks"])
+                if len(checked["tasks"]) == 1:
+                    for code in batch:
+                        for org in org_batch:
+                            queried_by[code, org] = checked["tasks"][0]["task_id"]
                 result["fact_conflicts"].extend(checked.get("conflicts", []))
                 for fact in checked["facts"]:
                     by_metric[fact["metric_code"]][fact["org_code"]] = fact
@@ -1047,11 +1072,13 @@ class GeneralAnalysisService:
             } for fact in chosen.values())
             for org in orgs:
                 if org not in chosen and (code, org) not in uncertain:
-                    missing[org].append(metric["name"])
-        result["gaps"].extend(
-            f"{context['org_names'][org]}在所查期间未取得{'、'.join(names)}的有效值。"
-            for org, names in missing.items()
-        )
+                    missing[org, queried_by.get((code, org))].append(metric["name"])
+        for (org, task), absent_names in missing.items():
+            gap = f"{context['org_names'][org]}在所查期间未取得{'、'.join(absent_names)}的有效值。"
+            result["gaps"].append(gap)
+            owners = result.setdefault("gap_tasks", {})
+            if owners.setdefault(gap, task) != task:
+                owners[gap] = None
         # 同一查询可能先核验再被选中，正式回执仅登记一次。
         result["tasks"] = list({task["task_id"]: task for task in result["tasks"]}.values())
         return result
@@ -1236,12 +1263,24 @@ class GeneralAnalysisService:
                 group_days = list(group)
                 size = 1 if already_checked else batch_size
                 date_batches.extend(group_days[i:i + size] for i in range(0, len(group_days), size))
+            missing_tasks: dict[date, str | None] = {}
             for days in date_batches:
                 complete = True
                 for codes in org_batches:
                     batch = self._query({**context, "org_codes": codes}, metric, days)
                     batches.append(batch)
                     tasks = batch["tasks"]
+                    # 单次查询的缺口随原任务保留来源。说明文字相同但任务不同则不猜归属。
+                    if len(tasks) == 1:
+                        gap_tasks = result.setdefault("gap_tasks", {})
+                        for gap in batch["gaps"]:
+                            owner = gap_tasks.setdefault(gap, tasks[0]["task_id"])
+                            if owner != tasks[0]["task_id"]:
+                                gap_tasks[gap] = None
+                        for day in days:
+                            owner = missing_tasks.setdefault(day, tasks[0]["task_id"])
+                            if owner != tasks[0]["task_id"]:
+                                missing_tasks[day] = None
                     if any(task.get("truncated") for task in tasks):
                         truncated_dates.update(days)
                     if not tasks or any(task.get("status") != "succeeded"
@@ -1291,7 +1330,7 @@ class GeneralAnalysisService:
                 )
             if len(context["org_codes"]) > 1:
                 for day in dates:
-                    if step.method == "filter" and str(day) not in verified_filter_dates[reference]:
+                    if day not in verified_dates:
                         # 查询失败或结果截断不能证明任一机构缺数。
                         continue
                     missing = set(context["org_codes"]) - {
@@ -1310,6 +1349,8 @@ class GeneralAnalysisService:
                         result["gaps"].append(
                             f"{metric['name']}在{day}有{len(missing)}家机构未取得有效值。{coverage_note}"
                         )
+                        if missing_tasks.get(day):
+                            result["gap_tasks"][result["gaps"][-1]] = missing_tasks[day]
             if step.method == "ranking" and not context["state"].get("scope_gap"):
                 if len(context["org_codes"]) < 2:
                     result["gaps"].append(
@@ -1505,10 +1546,15 @@ class GeneralAnalysisService:
         atoms: list[dict] = []
         observations: list[dict] = []
         rows, tasks, gaps = [], [], []
+        gap_tasks: dict[str, str | None] = {}
         fact_atoms: dict[str, dict] = {}
         filter_inputs: dict[str, list[str]] = {}
         for step in state["completed_steps"].values():
             gaps.extend(step["gaps"])
+            for gap in step["gaps"]:
+                task = step.get("gap_tasks", {}).get(gap)
+                if gap_tasks.setdefault(gap, task) != task:
+                    gap_tasks[gap] = None
             tasks.extend(step["tasks"])
             for fact in step["facts"]:
                 if fact["fact_id"] in fact_atoms:
@@ -1526,6 +1572,7 @@ class GeneralAnalysisService:
                         "step_ids": [step["step_id"]],
                         "display": display,
                         "fact_id": fact["fact_id"],
+                        "role": fact["role"],
                         "metric_code": fact["metric_code"],
                         "metric_name": metric["name"],
                         "org_name": fact["org_name"],
@@ -1670,7 +1717,10 @@ class GeneralAnalysisService:
                 gaps.append(requirement.gap_reason)
         # 缺数也是已经执行覆盖检查后形成的证据，空表仍应能交付有引用的说明。
         for index, gap in enumerate(dict.fromkeys(gaps), 1):
-            atoms.append({"ref": f"{prefix}.g{index}", "type": "gap", "display": gap})
+            atom = {"ref": f"{prefix}.g{index}", "type": "gap", "display": gap}
+            if gap_tasks.get(gap):
+                atom["missing_task_id"] = gap_tasks[gap]
+            atoms.append(atom)
         metrics = list({item["code"]: item for item in context["bindings"].values()}.values())
         limitations = list(
             dict.fromkeys(note for metric in metrics for note in metric["limitations"])
@@ -1727,7 +1777,7 @@ class GeneralAnalysisService:
                 if payload.date_selection == "latest_snapshot"
                 else []
             ),
-            "metric_descriptors": metrics,
+            "metric_descriptors": _comparison_descriptors(context["semantics"], metrics),
             # 从既有语义绑定提供后续入口；模型仍需规划，取数权限与实际覆盖照常校验。
             "followup_metrics": context["semantics"].comparison_candidates(
                 [metric for metric in metrics if any(
@@ -1776,6 +1826,22 @@ class GeneralAnalysisService:
         evidence["result_completeness"] = result_completeness(evidence)
         if payload.execution_mode == "inquiry":
             _add_growth_candidates(context, evidence)
+            # 下钻入口只使用已有差额事实和剩余名额，不挤占原比较与增幅候选。
+            followups = evidence["followup_metrics"]
+            remaining = DISCOVERY_RELATED_METRIC_LIMIT - len(followups)
+            changes = {m["code"]: m for m in metrics if m.get("value_basis") in COMPARISON_PERIODS}
+            if changes and remaining > 0:
+                observed = {
+                    fact["metric_code"] for step in payload.plan.steps
+                    if step.method in {"observe", "compare"}
+                    for fact in state["completed_steps"].get(step.id, {}).get("facts", [])
+                    if fact["role"] == "current" and fact["value"] is not None
+                }
+                if observed.intersection(changes):
+                    followups.extend(context["semantics"].child_comparison_candidates(
+                        [m for code, m in changes.items() if code in observed],
+                        {m["code"] for m in [*metrics, *followups]}, remaining,
+                    ))
         return _with_ranking_counts(_with_calculated_percent_encoding(evidence, state))
 
     def _refresh_evidence(self, actor, state, semantics, bindings):
@@ -1980,6 +2046,9 @@ class GeneralAnalysisService:
             evidence = _project_current_metric_evidence(evidence, withdrawn)
         elif any(ref != metric["binding_ref"] for ref, metric in bindings.items()):
             evidence = self._refresh_evidence(actor, state, semantics, bindings)
+        evidence = {**evidence, "metric_descriptors": _comparison_descriptors(
+            semantics, evidence["metric_descriptors"],
+        )}
         return _with_ranking_counts(_with_calculated_percent_encoding(evidence, state))
 
     def run_status(self, actor, key, conversation_id):

@@ -30,6 +30,7 @@ def test_empty_result_can_restate_executed_period_and_ranking_target(body):
 def test_empty_bottom_ranking_uses_its_confirmed_position():
     result = report("没有可用数据，暂不能给出后3名。", source=empty_ranking(position="bottom"))
     assert result["status"] == "succeeded"
+    assert "后3名" in result["report"]["presentation"]["scope"]
 
 
 def test_inquiry_without_values_keeps_gap_metadata_without_appending_diagnostics():
@@ -44,14 +45,16 @@ def test_inquiry_without_values_keeps_gap_metadata_without_appending_diagnostics
 
 
 @pytest.mark.parametrize("body", [
-    "没有可用数据，暂不能给出前4名。",
+    "没有可用数据，暂不能给出前四名。",
     "没有可用数据，暂不能给出后3名。",
+    "目标为前3名，并非后3名。未取得数据。可核对上报状态。",
 ])
-def test_empty_result_ranking_quantities_are_not_actual_ranks(body):
+def test_empty_ranking_binds_the_requested_scope_independently_of_prose(body):
     result = report(body, source=empty_ranking())
-    assert result["status"] == "succeeded"
-    assert result["partial_analysis"] is True
-    assert body in result["report"]["summary"]
+    assert "前3名" in result["report"]["presentation"]["scope"]
+    assert result["comparison_path"] == [{"position": "top", "top_n": 3, "data": "empty"}]
+    assert result["interpretation_verification"] == "pending"
+    assert result["result_completeness"] != "complete"
 
 
 @pytest.mark.parametrize("body", [

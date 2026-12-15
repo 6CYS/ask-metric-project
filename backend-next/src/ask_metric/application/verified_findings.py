@@ -3,8 +3,15 @@
 import hashlib
 import re
 from collections import defaultdict
-from decimal import ROUND_HALF_UP, Decimal, localcontext
-from itertools import combinations
+from datetime import date
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
+from itertools import combinations, pairwise
+
+from ask_metric.domain.metric_value_semantics import (
+    COMPARISON_PERIODS,
+    comparison_encoding_confirmed,
+)
+from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
 
 VERSION = "verified-findings-v1"
 PERIODS = {"mom": "较上月", "yoy": "较同期", "ytd": "较年初"}
@@ -13,6 +20,168 @@ BOUNDARY = "判断仅覆盖所引机构、观测日与比较基期；不证明�
 
 def comparison_direction(value):
     return "增加" if value > 0 else "减少" if value < 0 else "持平"
+
+
+def comparison_relation(left: Decimal, right: Decimal) -> str:
+    """比较引用顺序中的两个原始十进制值，不能用展示精度判断相等。"""
+    return "lt" if left < right else "gt" if left > right else "eq"
+
+
+def _comparison_basis(metric, facts):
+    # 同一正式编码仍须核对回执身份；缺少变动角色时不能用指标名称推断。
+    for key in (
+        "unit", "value_policy", "value_encoding", "source_value_encoding",
+        "metadata_version", "frequency", "value_basis", "quantity_kind",
+    ):
+        if any(f.get(key) is not None and f[key] != metric.get(key) for f in facts):
+            return None
+    if not comparison_encoding_confirmed(metric) or metric.get("quantity_kind") == "ranking":
+        return None
+    raw = metric.get("value_policy") == "source_raw_v1"
+    if raw and not (
+        metric.get("source_amount_base_code")
+        or metric.get("source_value_encoding") in {"ratio", "percent"}
+    ):
+        return None
+    hint = metric.get("analysis_hint") or {}
+    basis = metric.get("value_basis")
+    periods = {row["comparison"] for row in [hint, *facts] if row.get("comparison")}
+    roles = {row["comparison_role"] for row in [hint, *facts] if row.get("comparison_role")}
+    if basis in COMPARISON_PERIODS:
+        periods.add(COMPARISON_PERIODS[basis])
+        if metric.get("source_amount_base_code") or (
+            not raw and metric.get("unit") in MONEY_UNIT_SCALES
+        ):
+            roles.add("difference")
+    elif basis not in (None, "", "当日数") or basis and (periods or roles):
+        return None
+    if not periods and not roles:
+        return {}
+    if len(periods) != 1 or len(roles) != 1:
+        return None
+    period, role = periods.pop(), roles.pop()
+    if period in PERIODS and role in {"difference", "rate"}:
+        return {"period": period, "role": role, "rate_comparable": role == "rate"}
+    return None
+
+
+def comparison_groups(
+    evidence: dict, *, requested: set[frozenset[str]] | None = None,
+) -> list[dict]:
+    """按授权回执的原始时间轴和同日同口径原值确定可比关系。"""
+    atoms = evidence.get("evidence_items", [])
+    if (evidence.get("status") != "succeeded" or evidence.get("has_fact_conflicts")
+            or len({item.get("ref") for item in atoms}) != len(atoms)):
+        return []
+    orgs = evidence.get("org_codes", [])
+    if not orgs or not all(orgs) or len(set(orgs)) != len(orgs):
+        return []
+    # 完整性是回执层属性。仅在缺口能由任务身份精确定位时，保留其他指标的比较。
+    excluded: set[str] = set()
+    gaps = [item for item in atoms if item.get("type") == "gap"]
+    if gaps or evidence.get("gaps") or evidence.get("inquiry_issues") or (
+        evidence.get("complete") is not True
+        or evidence.get("result_completeness", "complete") != "complete"
+        or evidence.get("query_execution", {}).get("status", "completed") != "completed"
+        or evidence.get("data_availability", {}).get("status", "available") != "available"
+    ):
+        tasks = {t["task_id"]: t for t in evidence.get("tasks", []) if t.get("task_id")}
+        if len(gaps) != len(evidence.get("gaps", [])):
+            return []
+        defects = list(evidence.get("inquiry_issues", []))
+        for gap in gaps:
+            task = tasks.get(gap.get("missing_task_id"))
+            if not task or not task.get("request", {}).get("metric_codes"):
+                return []
+            # 正常查空只缺对应坐标。甲乙有数、丙缺数时，甲乙当日仍然可比。
+            if task.get("data_availability", {}).get("missing"):
+                continue
+            defects.append(task["request"])
+        defects.extend(t.get("request", {}) for t in tasks.values()
+                       if t.get("status") != "succeeded" or t.get("truncated"))
+        if not defects and not gaps:
+            return []
+        for defect in defects:
+            codes = defect.get("metric_codes") or [defect.get("metric_code")]
+            if not all(codes):
+                return []
+            excluded.update(codes)
+    metrics = evidence.get("metric_descriptors", [])
+    if len({m.get("code") for m in metrics}) != len(metrics):
+        return []
+    days = sorted(set(evidence.get("actual_dates", [])))
+    axis = sorted(set(evidence.get("_comparison_axis", days)) | {
+        missing["date"] for task in evidence.get("tasks", [])
+        for missing in task.get("data_availability", {}).get("missing", [])
+        if missing.get("date")
+    })
+    by_metric = defaultdict(list)
+    for atom in atoms:
+        if atom.get("type") == "fact":
+            by_metric[atom.get("metric_code")].append(atom)
+    groups = []
+    for metric in metrics:
+        code = metric.get("code")
+        facts = by_metric[code]
+        if (not code or code in excluded or len(facts) < 2
+                or (basis := _comparison_basis(metric, facts)) is None):
+            continue
+        # 日期是整轮并集。单项覆盖不完整时不跳过缺口将前后两点视为相邻。
+        points = {(f.get("date"), f.get("org_code")): f for f in facts}
+        if (len(points) != len(facts) or any(not f.get("ref") or not f.get("display")
+                or f.get("org_code") not in orgs or f.get("date") not in days for f in facts)):
+            continue
+        try:
+            values = {f["ref"]: Decimal(str(f.get("value"))) for f in facts}
+            if (not all(v.is_finite() for v in values.values())
+                    or any(date.fromisoformat(day).isoformat() != day for day, _ in points)):
+                continue
+        except (InvalidOperation, TypeError, ValueError):
+            continue
+        # 提示只列有限的候选。核验按解读给出的两个引用查原始坐标，与候选取样无关。
+        pairs: list[tuple[dict, dict]] = []
+        if not basis:
+            for org in orgs:
+                pairs.extend(
+                    (points[a, org], points[b, org]) for a, b in pairwise(axis)
+                    if (a, org) in points and (b, org) in points
+                )
+        if requested is not None:
+            lookup = {f["ref"]: f for f in facts}
+            for edge in requested:
+                if len(edge) == 2 and edge <= lookup.keys():
+                    left, right = (lookup[r] for r in edge)
+                    if left["date"] == right["date"] and left["org_code"] != right["org_code"]:
+                        pairs.append((left, right))
+        elif len(orgs) > 1:
+            for day in days:
+                peers = [points[day, org] for org in orgs if (day, org) in points]
+                if len(peers) <= 20:
+                    pairs.extend(combinations(peers, 2))
+                else:
+                    pairs.extend(pairwise(sorted(peers, key=lambda f: values[f["ref"]])))
+        for left, right in pairs:
+            if left["org_code"] == right["org_code"]:
+                kind = "adjacent_values"
+            else:
+                if left.get("base_date") != right.get("base_date"):
+                    continue
+                kind = "organization_changes" if basis else "organization_values"
+            refs = [left["ref"], right["ref"]]
+            relation = comparison_relation(values[refs[0]], values[refs[1]])
+            group = {
+                "kind": kind, "metric_code": code, "input_refs": refs,
+                "relation": relation, **basis,
+            }
+            if basis:
+                group["directions"] = ["increase" if values[r] > 0 else "decrease" if values[r] < 0
+                                       else "unchanged" for r in refs]
+            elif kind == "adjacent_values":
+                group["direction"] = {
+                    "lt": "increase", "gt": "decrease", "eq": "unchanged",
+                }[relation]
+            groups.append(group)
+    return groups
 
 
 def _compile(evidence, measures, peer_groups=()):
@@ -206,6 +375,10 @@ def comparison_label(metric):
 
 
 def attach_analysis_findings(evidence):
+    if groups := comparison_groups(evidence):
+        evidence["comparison_groups"] = groups
+    else:
+        evidence.pop("comparison_groups", None)
     descriptors = {item["code"]: item for item in evidence["metric_descriptors"]}
     measures = []
     for atom in evidence["evidence_items"]:

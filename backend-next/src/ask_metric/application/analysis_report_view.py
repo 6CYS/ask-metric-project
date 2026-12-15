@@ -124,6 +124,8 @@ def focused_sources(sources: list[dict], references: list[str]) -> list[dict]:
     views = []
     for original in sources:
         source = deepcopy(original)
+        # 只投影已授权事实，不让缩减后的日期集合重新定义相邻关系。
+        source.setdefault("_comparison_axis", sorted(set(original.get("actual_dates", []))))
         source_codes = {
             atom["metric_code"] for atom in source["evidence_items"]
             if atom["ref"] in selected and atom.get("metric_code")
