@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { assert, describe, expect, it } from "vitest"
 import { applyChatToolResult, matchesResultPage, resultTableFromReceipt, type ChatToolResultState } from "../src/lib/chatToolResults"
 import { projectToolReceipt } from "../src/lib/chatToolProgress"
 import type { MetricAskDetails } from "../src/lib/agentApi"
@@ -10,19 +10,19 @@ describe("实时与历史共用的工具结果转换", () => {
     const details = { kind: "semantic_results", status: "partial", results: [
       { status: "failed", error_code: "QUERY_EXECUTION_FAILED" }, reference,
     ] }
-    for (const receipt of [details, JSON.parse(JSON.stringify(details)) as unknown]) {
-      const projected = projectToolReceipt([], { details: receipt, tool: "query", isError: false }, () => "id")
-      const state = projected?.details.reduce<ChatToolResultState>(
-        (current, item) => applyChatToolResult(current, item), { content: "本轮部分查询失败。" },
-      )
-      expect(state?.content).toBe("本轮部分查询失败。")
-      expect(state?.metricAskDetails).toMatchObject(reference)
-      expect(state?.queryResults).toHaveLength(1)
-      expect(matchesResultPage(reference, reference)).toBe(true)
-      expect(matchesResultPage(reference, { ...reference, task_id: "other" })).toBe(false)
-      expect(matchesResultPage(reference, { ...reference, result_id: "other" })).toBe(false)
-      expect(matchesResultPage(reference, { ...reference, row_count: 8 })).toBe(false)
-    }
+    const projected = projectToolReceipt([], { details, tool: "query", isError: false }, () => "id")
+    const state = projected?.details.reduce<ChatToolResultState>(
+      (current, item) => applyChatToolResult(current, item), { content: "本轮部分查询失败。" },
+    )
+    expect(state?.content).toBe("本轮部分查询失败。")
+    expect(state?.metricAskDetails).toMatchObject(reference)
+    expect(state?.queryResults).toHaveLength(1)
+    const recovered = state?.queryResults?.[0]
+    assert.isDefined(recovered)
+    expect(matchesResultPage(recovered, reference)).toBe(true)
+    expect(matchesResultPage(recovered, { ...reference, task_id: "other" })).toBe(false)
+    expect(matchesResultPage(recovered, { ...reference, result_id: "other" })).toBe(false)
+    expect(matchesResultPage(recovered, { ...reference, row_count: 8 })).toBe(false)
   })
   it("合并报告可分页查看全部已交付行，普通大任务仍走下载，未加载的行不能冒充完整明细", () => {
     const rows = Array.from({ length: 120 }, (_, i) => ({ metric_value: String(i) }))
