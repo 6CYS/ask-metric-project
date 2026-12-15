@@ -194,17 +194,19 @@ export function formatResultCellValue(
   column: string,
   row: Record<string, unknown>,
 ) {
-  const presentation = normalizeResultColumn(column) === "metric_value" ? resultValuePresentation(row) : null
+  const normalizedColumn = normalizeResultColumn(column)
+  const presentation = normalizedColumn === "metric_value" ? resultValuePresentation(row) : null
   if (presentation) return presentation.display
-  const numeric = typeof value === "number" ? value : Number(value)
+  if (typeof value !== "number" && (typeof value !== "string" || !detailNumberPattern.test(value.trim()))) return null
+  const numeric = Number(value)
   if (!Number.isFinite(numeric)) return null
-  const normalizedColumn = column.trim().replace(/`/g, "").toLowerCase()
-  const isStoredRankingMetric = normalizedColumn === "metric_value" && String(row.metric_name ?? "").includes("排名")
-  if (normalizedColumn === "rank" || isStoredRankingMetric || (monetaryValueColumns.has(normalizedColumn) && String(row.unit) === "户")) {
-    return integerFormatter.format(numeric)
-  }
-  if (monetaryValueColumns.has(normalizedColumn) && ["元", "万元"].includes(String(row.unit))) {
-    return amountFormatter.format(numeric)
+  const isRank = normalizedColumn === "rank"
+  if (!isRank && !monetaryValueColumns.has(normalizedColumn)) return null
+  const unit = typeof row.unit === "string" ? row.unit.trim() : ""
+  if (!isRank && ["元", "万元", "亿元"].includes(unit)) return amountFormatter.format(numeric)
+  if (isRank || unit === "户" || unit === "名" || (!unit && row.quantity_kind === "ranking")) {
+    // 数量或名次的异常小数保留原值，不能四舍五入成另一个名次。
+    return Number.isSafeInteger(numeric) ? integerFormatter.format(numeric) : groupThousands(String(value).trim())
   }
   return null
 }
