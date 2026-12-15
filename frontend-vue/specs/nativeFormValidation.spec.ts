@@ -169,10 +169,12 @@ describe("表单使用统一业务校验", () => {
       {
         name: "隔离题集",
         description: "仅供单元测试",
+        execution_mode: "online",
         groups: [
           {
             id: "group-a",
             name: "连续会话",
+            execution_mode: "online",
             turns: [{ id: "turn-a", question: "首问", expected: "业务确认" }],
           },
         ],
@@ -230,6 +232,7 @@ describe("表单使用统一业务校验", () => {
     expect(started).toHaveBeenCalledExactlyOnceWith({
       dataset_id: "dataset-a",
       dataset_version: 1,
+      turn_ids: ["turn-a"],
       name: "批次",
       version_label: "v1",
       data_label: "条件",
