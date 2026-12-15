@@ -25,7 +25,9 @@ import { terminalDisplayStatus, type ExecutionDisplayStatus } from "./executionP
 import { deliveryRevisions, regressionGroup, regressionName, regressionPreview, type RevisionNote } from "./logReview.js";
 import { EvaluationError, evaluationIdentity, evaluationRecord, evaluationVersion } from "./evaluation/store.js";
 import { canReadAllLogs, auditOwner, auditSessionRows, localAuditOwner, type AuditOwner } from "./auditOwnership.js";
-import { auditCatalog, auditFacets, auditSince, matchesOwner } from "./auditCatalog.js";
+import { auditCatalog, auditFacets, auditSince, matchesOwner, byActivity } from "./auditCatalog.js";
+import { canReadDiagnostics, createDiagnosticReader } from "./diagnosticRoutes.js";
+import { diagnosticExecutionAnomaly } from "./diagnosticPresentation.js";
 import { projectEntries, type ProjectedMessage } from "./sessionProjection.js";
 import {
   MODEL_DEADLINE_EXCEEDED,
@@ -406,7 +408,7 @@ function inRange(session: ListSession, since: number, errors: boolean) {
 
 export function filterLogSessions(
   sessions: ListSession[],
-  options: { search: string; range: string; errors: boolean; page: number; pageSize: number },
+  options: { search: string; range: string; errors: boolean; page: number; pageSize: number; order?: string },
   now = Date.now(),
 ) {
   const since = auditSince(options.range, now);
@@ -421,11 +423,7 @@ export function filterLogSessions(
           ...session.rounds.flatMap((round) => [round.question, ...(round.answers ?? [])]),
         ].some((text) => text.toLocaleLowerCase().includes(query)),
     )
-    .sort(
-      (left, right) =>
-        right.last_active_at - left.last_active_at ||
-        left.session_id.localeCompare(right.session_id),
-    );
+    .sort(byActivity(options.order));
   const rounds = filtered.flatMap((session) => session.rounds),
     measured = rounds.filter((round) => round.duration_ms !== null);
   const page = Math.min(options.page, Math.max(1, Math.ceil(filtered.length / options.pageSize)));
@@ -618,6 +616,7 @@ export function createQueryLogRoutes(
   });
   const read = createQueryLogReader(config, host, store, redact, legacySafe);
   const summaryFor = localLogSummaries(host, redact);
+  const readDiagnostics = createDiagnosticReader(host, store, true);
   app.get("/", async (c) => {
     const page = Number(c.req.query("page") ?? 1),
       size = Number(c.req.query("page_size") ?? 10);
@@ -642,6 +641,26 @@ export function createQueryLogRoutes(
     const now = Date.now();
     const since = auditSince(range, now);
     const errors = c.req.query("errors_only") === "true";
+    const order = c.req.query("order") ?? "desc";
+    if (!["asc", "desc"].includes(order)) return c.json({ detail: "排序参数无效" }, 400);
+    const anomaliesOnly = c.req.query("anomalies_only") === "true";
+    const withAnomalies = canReadDiagnostics(actor) && (anomaliesOnly || c.req.query("include_anomalies") === "true");
+    if (anomaliesOnly && !withAnomalies) return c.json({ detail: "需要全行系统管理员权限" }, 403);
+
+    // 默认仅补齐当前页的异常标记。只有显式按异常筛选时才在分页前核对候选会话。
+    const counts = new Map<string, number>();
+    const listed = new Map<string, JsonlSessionMetadata>();
+    async function countAnomalies(items: { session_id: string; legacy?: boolean }[]) {
+      if (!withAnomalies) return;
+      for (const { session_id: id, legacy } of items) {
+        if (counts.has(id)) continue;
+        const diagnostic = legacy ? undefined : await readDiagnostics(actor, id, listed.get(id));
+        counts.set(id, diagnostic?.records.filter(r => r.started_at >= since && diagnosticExecutionAnomaly(r)).length ?? 0);
+      }
+    }
+    function marker(id: string) {
+      return withAnomalies ? { anomaly_count: counts.get(id) } : {};
+    }
     if (store.cluster) {
       let items = (await auditCatalog(store.cluster.database, actor)).filter(item => item.round_count && item.last_active_at >= since);
       if (evaluations) {
@@ -672,10 +691,16 @@ export function createQueryLogRoutes(
         items = items.filter(item=>verified.has(item.session_id));
       }
       const facets = auditFacets(items,ownerFilter);
-      const selected = items.filter(item=>matchesOwner(item.owner,ownerFilter)).sort((a,b)=>b.last_active_at-a.last_active_at || a.session_id.localeCompare(b.session_id));
+      let selected = items.filter(item => matchesOwner(item.owner, ownerFilter)).sort(byActivity(order));
+      if (anomaliesOnly) {
+        await countAnomalies(selected);
+        selected = selected.filter(item => item.failed_count || counts.get(item.session_id));
+      }
       const measured = selected.flatMap(i=>i.rounds).filter(r=>r.duration_ms !== null);
       const selectedPage = Math.min(page,Math.max(1,Math.ceil(selected.length/size)));
-      return c.json({items:selected.slice((selectedPage-1)*size,selectedPage*size).map(({rounds,...item})=>{void rounds;return {...item,
+      const pageItems = selected.slice((selectedPage - 1) * size, selectedPage * size);
+      await countAnomalies(pageItems);
+      return c.json({items:pageItems.map(({rounds,...item})=>{void rounds;return {...item, ...marker(item.session_id),
         last_question: verified.get(item.session_id)?.rounds.at(-1)?.question ?? item.last_question,
         matched_text: verified.get(item.session_id)?.rounds.flatMap(r=>[r.question,...r.answers]).find(t=>t.toLowerCase().includes(search.trim().toLowerCase())) ?? null,
         legacy:false}}),total:selected.length,page:selectedPage,page_size:size,facets,
@@ -684,11 +709,15 @@ export function createQueryLogRoutes(
     }
     const excluded = new Set((await evaluations?.listSessionIds(actor.id)) ?? []);
     const files = (await store.list(actor.id)).filter(file => !excluded.has(file.id));
+    if (withAnomalies) for (const file of files) listed.set(file.id, file);
     const sessions: ListSession[] = [];
     const searching = Boolean(search.trim());
-    const eligible = (item: ListSession) => inRange(item, since, errors)
-      && (!item.owner || matchesOwner(item.owner, ownerFilter))
-      && (state === "all" || item.rounds.at(-1)?.status === state);
+    const owners = new Map<string, { owner: AuditOwner }>();
+    const eligible = (item: ListSession) => {
+      if (!inRange(item, since, errors) || (state !== "all" && item.rounds.at(-1)?.status !== state)) return false;
+      if (item.owner) owners.set(item.session_id, { owner: item.owner });
+      return !item.owner || matchesOwner(item.owner, ownerFilter);
+    };
     // 时间、状态和归属先筛摘要。只有全文搜索需要读取并按当前权限复核回答。
     for (let offset = 0; offset < files.length; offset += 4) {
       const batch = await Promise.all(files.slice(offset, offset + 4).map(file =>
@@ -711,7 +740,14 @@ export function createQueryLogRoutes(
         sessions.push(withSearchText(summary, messages));
       }
     }
-    return c.json(filterLogSessions(sessions, { search, range, errors, page, pageSize: size }, now));
+    if (anomaliesOnly) await countAnomalies(sessions);
+    const selected = anomaliesOnly
+      ? sessions.filter(item => counts.get(item.session_id) || item.rounds.some(r => r.status === "failed"))
+      : sessions;
+    const result = filterLogSessions(selected, { search, range, errors, page, pageSize: size, order }, now);
+    await countAnomalies(result.items);
+    return c.json({ ...result, items: result.items.map(item => ({ ...item, ...marker(item.session_id) })),
+      ...(canReadAllLogs(actor) ? { facets: auditFacets([...owners.values()], ownerFilter) } : {}) });
   });
   async function authorizedLog(actor: BackendUser, id:string, token:string) {
     const ownerRows = store.cluster?await auditSessionRows(store.cluster.database,actor,id):[];

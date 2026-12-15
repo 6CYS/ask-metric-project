@@ -38,6 +38,13 @@ export function matchesOwner(owner: AuditOwner, filter: OwnerFilter) {
     includes([owner.username, owner.display_name], filter.user_search)
   );
 }
+export function byActivity(order = "desc") {
+  type Activity = { last_active_at: number; session_id: string };
+  return (a: Activity, b: Activity) =>
+    (order === "asc" ? 1 : -1) * (a.last_active_at - b.last_active_at) ||
+    a.session_id.localeCompare(b.session_id);
+}
+
 export const auditSince = (range: string, now = Date.now()) => {
   const today = Date.parse(
     new Date(now).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" }) + "T00:00:00+08:00",

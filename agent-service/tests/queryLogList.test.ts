@@ -16,6 +16,7 @@ import { NativeSessionStore } from "../src/nativeSessions.js";
 import type { filterLogSessions, LogSession } from "../src/queryLogs.js";
 import { createApp } from "../src/routes.js";
 import { TEST_ACTOR } from "../src/tools/testUtils.js";
+import { DIAGNOSTIC_NAMESPACE } from "../src/inquiryDiagnostics.js";
 
 const answer = "仅授权后可见的分析结论";
 let directory: string, store: NativeSessionStore, host: HarnessHost, app: ReturnType<typeof createApp>;
@@ -116,6 +117,63 @@ async function fixture(
 }
 
 describe("文件模式问数日志列表", () => {
+  it("在分页前按最近活动排序，非全行管理员不能查询过程异常", async () => {
+    const long = await fixture(["failed", "completed"]);
+    const short = await fixture(["completed"]);
+    const page = await list("order=asc&page_size=1&include_anomalies=true");
+    expect(page.items[0]?.session_id).toBe(short.id);
+    expect(page.items[0]).not.toHaveProperty("anomaly_count");
+    expect((await list("order=asc&page_size=1&page=2")).items[0]?.session_id).toBe(long.id);
+    expect((await get("?anomalies_only=true")).status).toBe(403);
+    expect((await get("/diagnostics?order=desc")).status).toBe(403);
+    expect((await get("?order=invalid")).status).toBe(400);
+  });
+
+  it("两张列表区分最终失败、已恢复及过期的过程异常，筛选与归属均在分页前生效", async () => {
+    me.mockResolvedValue({ ...TEST_ACTOR, role_code: "SYSTEM_ADMIN", can_query_all_organizations: true });
+    const recovered = await fixture(["completed"]);
+    const expired = await fixture(["completed"]);
+    await fixture(["failed"]);
+    for (const file of [recovered, expired]) {
+      const session = await store.open(TEST_ACTOR.id, file);
+      await session.setValue(value(DIAGNOSTIC_NAMESPACE, "round/r1"), {
+        session_id: file.id, request_id: "r1", schema_version: 1,
+        started_at: Date.now(), expires_at: Date.now() + (file === expired ? -1 : 60000),
+        has_anomaly: true, capture_status: "finalized", outcome: "completed",
+        events: [], capture_warnings: [], summary: {},
+      }, ctx);
+      await store.release(TEST_ACTOR.id, file.id);
+    }
+    const alerts = await list("anomalies_only=true&page_size=1");
+    expect(alerts.total).toBe(2);
+    expect(alerts.stats.failed_rounds).toBe(1);
+    const result = await list("status=success&anomalies_only=true");
+    expect(result.items).toMatchObject([{session_id: recovered.id, status:"success", anomaly_count:1}]);
+    expect(result.stats.failed_rounds).toBe(0);
+    const response = await get("/diagnostics?order=desc&anomalies_only=true");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      total: 1, anomaly_sessions: 1, items: [{session_id: recovered.id, anomaly_count:1}],
+      facets: { users: [{value:TEST_ACTOR.id}] },
+    });
+    expect(await (await get("/diagnostics?order=asc&org_code=other")).json()).toMatchObject({total:0,items:[]});
+    expect(task).not.toHaveBeenCalled();
+  });
+
+  it("诊断列表按时间排序后，游标续页不遗漏也不重复", async () => {
+    me.mockResolvedValue({ ...TEST_ACTOR, role_code: "SYSTEM_ADMIN", can_query_all_organizations: true });
+    for (let i=0;i<21;i++) await fixture(["completed"],0);
+    type Page = { items: {session_id:string;last_active_at:number}[]; next_cursor:string|null };
+    const first = await (await get("/diagnostics?order=desc")).json() as Page;
+    expect(first.items).toHaveLength(20);
+    expect(first.next_cursor).toBe(first.items.at(-1)?.session_id);
+    const next = await (await get("/diagnostics?order=desc&cursor=" + first.next_cursor)).json() as Page;
+    expect(next.next_cursor).toBeNull();
+    const all = [...first.items,...next.items];
+    expect(new Set(all.map(i=>i.session_id)).size).toBe(21);
+    expect(all.map(i=>i.last_active_at)).toEqual(all.map(i=>i.last_active_at).sort((a,b)=>b-a));
+  });
+
   it("管理员审计分别记录请求总耗时和身份校验耗时，不记录搜索内容", async () => {
     me.mockResolvedValueOnce({ ...TEST_ACTOR, role_code: "SYSTEM_ADMIN" });
     const audit = vi.spyOn(console, "info").mockImplementation(() => {});
