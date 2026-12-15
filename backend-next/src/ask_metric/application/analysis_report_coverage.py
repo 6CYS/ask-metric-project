@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import date
 from typing import TYPE_CHECKING, Literal, NoReturn
 
@@ -485,53 +486,115 @@ def comparison_gaps(sources: list[dict], displayed: set[str]) -> list[str]:
     return output
 
 
-def grouped_report_gaps(sources: list[dict], gaps: list[str]) -> list[str]:
-    """只折叠同日、同原因且缺报机构集合完全相同的提示，保留回执中的逐项明细。"""
-    remaining = dict.fromkeys(gaps)
-    by_scope: dict[tuple, list[str]] = {}
-    unavailable: dict[tuple, list[str]] = {}
-    for source in sources:
-        if source.get("inquiry_issues") or source.get("has_fact_conflicts"):
+def _missing_method(source: dict, metric: dict, day: str, absent: set[str]) -> str | None:
+    """值查询本身不区分排名和筛选。只认可唯一绑定步骤和该步骤实际产生的结果。"""
+    ref = metric.get("binding_ref")
+    plan = source.get("plan") or {}
+    steps = [step for step in plan.get("steps") or []
+             if ref and ref in (step.get("metric_refs") or [])]
+    if len(steps) != 1:
+        return None
+    step_id, method = steps[0].get("id"), steps[0].get("method")
+    if not step_id or not method:
+        return None
+    present = {
+        atom.get("org_code") for atom in source.get("evidence_items", [])
+        if atom.get("type") == "fact" and atom.get("metric_code") == metric["code"]
+        and atom.get("date") == day and step_id in (atom.get("step_ids") or [])
+    }
+    if present != set(source["org_codes"]) - absent:
+        return None
+    if method == "observe":
+        return "observe"
+    for item in source.get("observations") or []:
+        if (item.get("step_id") != step_id or item.get("date") != day
+                or item.get("type") != method):
             continue
-        orgs = dict(zip(source["org_codes"], source["org_names"], strict=True))
-        metrics = {metric["code"]: metric["name"] for metric in source["metric_descriptors"]}
-        if len(orgs) == 1:
-            for day in source.get("actual_dates", []):
-                for metric in metrics.values():
-                    note = f"{metric}在{day}没有可用数据。"
-                    if note in remaining:
-                        del remaining[note]
-                        unavailable.setdefault((tuple(orgs), day), []).append(metric)
-        for query in source.get("data_availability", {}).get("queries", []):
-            if query.get("missing_scope_truncated"):
+        if (method == "ranking" and item.get("metric") == metric["code"]
+                and item.get("org_code") in present):
+            return "ranking"
+        if (method == "filter" and absent <= set(item.get("missing_org_codes") or [])
+                and any(c.get("metric_ref") == ref for c in item.get("criteria") or [])):
+            return "filter"
+    return None
+
+
+def grouped_report_gaps(sources: list[dict], gaps: list[str]) -> list[str]:
+    """只归并能回到同一查询的明细和范围提示。旧回执缺少关联时保留原文。"""
+    if not gaps:
+        return []
+    remaining = dict.fromkeys(gaps)
+    owners = Counter(note for source in sources for note in source.get("gaps", []))
+    for source in sources:
+        if (source.get("inquiry_issues") or source.get("has_fact_conflicts")
+                or source.get("query_execution", {}).get("truncated")):
+            continue
+        codes, names = source.get("org_codes", []), source.get("org_names", [])
+        if not codes or len(codes) != len(names) or len(set(codes)) != len(codes):
+            continue
+        orgs = dict(zip(codes, names, strict=True))
+        metrics = {m["code"]: m for m in source.get("metric_descriptors", [])
+                   if m.get("code") and m.get("name")}
+        tasks = {t["task_id"]: t for t in source.get("tasks", []) if t.get("task_id")}
+        task_notes: dict[str, set[str]] = {}
+        for atom in source.get("evidence_items", []):
+            if (atom.get("type") == "gap" and atom.get("display")
+                    and (task_id := atom.get("missing_task_id"))):
+                task_notes.setdefault(task_id, set()).add(atom["display"])
+        eligible = {note for note in source.get("gaps", []) if owners[note] == 1}
+        unavailable: dict[str, dict[str, str]] = {}
+        for query in (source.get("data_availability") or {}).get("queries") or []:
+            task_id = query.get("task_id")
+            task = tasks.get(task_id)
+            notes = task_notes.get(task_id)
+            if (not notes or not notes <= eligible or not notes <= remaining.keys()
+                    or not task or task.get("status") != "succeeded"
+                    or task.get("truncated") is not False):
                 continue
-            missing: dict[tuple, set[str]] = {}
-            for row in query.get("missing", []):
-                if row.get("reason") == "no_value" and row.get("date") and row["org_code"] in orgs:
-                    missing.setdefault(
-                        (row["metric_code"], row["date"]), set()
-                    ).add(row["org_code"])
-            for (code, day), codes in missing.items():
-                if code not in metrics or len(codes) < 2:
-                    continue
-                names = tuple(orgs[key] for key in sorted(codes))
-                metric = metrics[code]
-                items = {f"{name}的{metric}在{day}未取得可用数值。" for name in names}
-                ranking = (
-                    f"{metric}在{day}有{len(names)}家机构未取得有效值。"
-                    "排名仅覆盖实际有数据的机构。"
-                )
-                if (len(items) != len(codes) or not items <= remaining.keys()
-                        or ranking not in remaining):
-                    continue
-                for item in (*items, ranking):
-                    del remaining[item]
-                by_scope.setdefault((day, tuple(sorted(codes)), names), []).append(metric)
-    for (_, day), labels in unavailable.items():
-        remaining[f"{'、'.join(labels)}在{day}没有可用数据。"] = None
-    for (day, _, names), labels in by_scope.items():
-        remaining[
-            f"{day}，{'、'.join(names)}共{len(names)}家未取得"
-            f"{'、'.join(labels)}的有效值，未纳入相应排名。"
-        ] = None
+            request = query.get("request")
+            missing = query.get("missing", [])
+            availability = task.get("data_availability") or {}
+            if (not request or request != task.get("request") or not missing
+                    or any(query.get(key) != availability.get(key)
+                           for key in ("missing", "status", "missing_scope_truncated"))
+                    or query.get("missing_scope_truncated") is not False
+                    or query.get("status") != ("no_values" if len(orgs) == 1 else "partial")):
+                continue
+            code, day = missing[0].get("metric_code"), missing[0].get("date")
+            period = request.get("time") or {}
+            if (not day or code not in metrics or request.get("metric_codes") != [code]
+                    or set(request.get("org_codes", [])) != orgs.keys()
+                    or period.get("start") != day or period.get("end") != day
+                    or any(row.get("reason") != "no_value" or row.get("date") != day
+                           or row.get("metric_code") != code for row in missing)):
+                continue
+            absent = {row.get("org_code") for row in missing}
+            if len(absent) != len(missing) or not absent <= orgs.keys():
+                continue
+            metric = metrics[code]
+            method = _missing_method(source, metric, day, absent)
+            if not method:
+                continue
+            if len(orgs) == 1:
+                if len(notes) == 1:
+                    unavailable.setdefault(day, {})[next(iter(notes))] = metric["name"]
+                continue
+            names = [orgs[key] for key in sorted(absent)]
+            if (len(names) < 2 or len(notes) != len(names) + 1
+                    or len(set(orgs.values())) != len(orgs)):
+                continue
+            for note in notes:
+                del remaining[note]
+            suffix = {
+                "ranking": "，未纳入相应排名。",
+                "filter": "，未纳入筛选判断。",
+            }.get(method, "。")
+            remaining[
+                f"{day}，{'、'.join(names)}共{len(names)}家未取得{metric['name']}的有效值{suffix}"
+            ] = None
+        for day, labels in unavailable.items():
+            if len(labels) > 1:
+                for note in labels:
+                    del remaining[note]
+                remaining[f"{'、'.join(labels.values())}在{day}没有可用数据。"] = None
     return list(remaining)

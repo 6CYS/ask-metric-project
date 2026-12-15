@@ -1263,6 +1263,7 @@ class GeneralAnalysisService:
                 group_days = list(group)
                 size = 1 if already_checked else batch_size
                 date_batches.extend(group_days[i:i + size] for i in range(0, len(group_days), size))
+            # 缺数明细和排名范围说明共用原查询身份。跨日明细不能拆给单日排名。
             missing_tasks: dict[date, str | None] = {}
             for days in date_batches:
                 complete = True

@@ -207,7 +207,7 @@ def test_parallel_formal_changes_retain_analysis_and_remove_only_uncalculated_ra
 
 
 @pytest.mark.parametrize("truncated", [True, False])
-def test_rank_gap_lists_only_merge_when_receipt_has_the_exact_missing_sample(truncated):
+def test_rank_wording_without_a_ranking_task_cannot_prove_a_ranking(truncated):
     from ask_metric.application.analysis_report_coverage import grouped_report_gaps
 
     source = paired()
@@ -233,8 +233,8 @@ def test_rank_gap_lists_only_merge_when_receipt_has_the_exact_missing_sample(tru
     notes = details + [
         "各项存款余额当日数在2026-07-31有2家机构未取得有效值。排名仅覆盖实际有数据的机构。"
     ]
-    grouped = grouped_report_gaps([source], notes)
-    assert len(grouped) == (3 if truncated else 1)
+    # 同期样本和排名文案都不能替代实际执行的排名任务。
+    assert grouped_report_gaps([source], notes) == notes
     assert grouped_report_gaps([source], details) == details
 
 
