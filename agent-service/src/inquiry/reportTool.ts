@@ -5,7 +5,7 @@ import { Type, type Static } from "@earendil-works/pi-ai";
 import type { AgentHarnessTool, AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AskMetricRequestContext } from "../requestContext.js";
 import { BackendApiError } from "../backendClient.js";
-import { isCurrentAnalysisEvidence, type EvidenceReference } from "../answerEvidence.js";
+import { currentTurnEvidence, isCurrentAnalysisEvidence, type EvidenceReference } from "../answerEvidence.js";
 import type { AnalysisEvidence } from "../analysis/tools.js";
 import {
   narrativeEvidenceRefs,
@@ -27,11 +27,50 @@ import {
 } from "../analysis/reportCharts.js";
 import { layoutReportCharts } from "../analysis/reportChartLayout.js";
 import { buildInquiryChart, inquiryCharts } from "./chartTool.js";
-import { currentTurnMessages } from "../tools/turnContract.js";
+import { CONVERSATION_REPLY, currentTurnMessages } from "../tools/turnContract.js";
 import { isInquiryCalculation, type InquiryCalculation } from "./calculationTool.js";
 import type { TimeAlternative } from "../business-context/types.js";
-import { currentInquiryAnswerIntent, currentInquiryTarget, inquirySourceContext, inquiryTargetCoverage } from "./target.js";
+import { currentInquiryAnswerIntent, currentInquiryTarget, inquirySourceContext, inquiryTargetCoverage, inquiryTargetGaps, inquiryDeliveryScope } from "./target.js";
+import { checkNumericClaims } from "./numericClaims.js";
 import { verifiedCommonDateGaps } from "./view.js";
+
+/** 只统计实际进入正文处理的回执；参数与准入失败由无进展及关闭阶段交付预算收敛。 */
+export function inquiryAnswerAttempts(messages: AgentMessage[]): number {
+  let attempts = 0,
+    missingEvidenceAttempts = 0,
+    hasEvidence = false;
+  for (const message of currentTurnMessages(messages)) {
+    if (message.role !== "toolResult") continue;
+    const details = message.details as
+      { kind?: string; error_code?: string; validation_stage?: string } | undefined;
+    // Pi 的参数校验失败没有执行器回执，不能当成正文已接受过校验。
+    if (
+      (message.toolName === "analysis_answer" &&
+        details?.validation_stage !== "prerequisite" &&
+        ["analysis_answer", "business_report"].includes(details?.kind ?? "")) ||
+      (message.toolName === CONVERSATION_REPLY &&
+        !hasEvidence &&
+        details?.kind === "conversation_reply")
+    )
+      attempts++;
+    if (
+      !hasEvidence &&
+      message.toolName === "analysis_answer" &&
+      details?.kind === "analysis_answer" &&
+      details.validation_stage !== "prerequisite" &&
+      details.error_code === "ANALYSIS_REPORT_EVIDENCE"
+    )
+      missingEvidenceAttempts++;
+    if (!hasEvidence && currentTurnEvidence([message]).some(item =>
+      item.evidence.kind === "analysis_evidence" && item.evidence.status === "succeeded")) {
+      // 缺来源是尚未满足的前置条件；首次真正取得来源后才解除，不重置正文错误。
+      attempts -= missingEvidenceAttempts;
+      missingEvidenceAttempts = 0;
+      hasEvidence = true;
+    }
+  }
+  return attempts;
+}
 
 const lineageChartSchema = Type.Object({
   type: Type.Literal("lineage"),
@@ -48,14 +87,33 @@ const parameters = Type.Object(
     })),
     diagnosis: Type.Optional(Type.String({
       minLength: 1, maxLength: 24000,
-      description: "解释变化原因或贡献时填写，引用格式同 body。按基期区分已核实的变化与待核查的原因。缺基期原值仍可用正式变动额。只有经核定的组成关系和计算回执能支持定量贡献，说明未解释差额，不能把同向变化当作成因。",
+      description: "解释原因时用 diagnosis 交付有真实引用的事实正文，不另写 body。仅提交带引用的关键数据表，不写分析段落。用 interpretations 分清已核实的变化和待核查的原因。沿正式下钻关系查到有解释力的同级分项，同基期成对取齐，不止于中间汇总项。每个基期用{{引用|change}}对照关键增减额，不逐行复述。缺基期原值仍可用正式变动额。只有核定的组成关系和计算回执能支持定量贡献，对账相符不能证明经营原因。不要手写数字或公式。业务解读放入 interpretations。",
+    })),
+    interpretations: Type.Optional(Type.Array(Type.Object({
+      text: Type.String({minLength: 1, maxLength: 1000,
+        description: "每段只表达一项独立发现或核查建议。先用纯文字说明主要差异、抵消或转折。按需引用关键数值，常规取值用{{e1.v1}}，仅正式变动额用{{e1.v1|change}}。数字、近似值、百分比和倍数都不能手写。对账仅证明算术关系，未查明的原因和未解释差额不能写成事实。"}),
+      evidence_refs: Type.Array(Type.String({minLength: 1, maxLength: 200}), {
+        minItems: 1, maxItems: 20,
+        description: "本段所用的证据短引用。可引用表里的原值、计算结果及原值在同批次同一机构同一日的正式比较指标。",
+      }),
+      comparisons: Type.Optional(Type.Array(Type.Object({
+        input_refs: Type.Array(Type.String({minLength: 1, maxLength: 200}), {minItems: 1, maxItems: 2}),
+        measure: Type.Union([Type.Literal("value"), Type.Literal("change"), Type.Literal("magnitude"), Type.Literal("rate")]),
+        relation: Type.Union([Type.Literal("lt"), Type.Literal("eq"), Type.Literal("gt"), Type.Literal("same"), Type.Literal("opposite")]),
+      }, {additionalProperties: false}), {
+        maxItems: 20,
+        description: "判断大小、同反向或走势时逐对声明数值关系。input_refs 为本段按左右顺序比较的两个引用。仅一个引用时限正式变动额或变动率与零比较。value 原值，change 有符号变动额，magnitude 变动额绝对值，rate 正式变动率。左对右 lt 小于、eq 相等、gt 大于，仅 change 或 rate 可用 same 变动同号或 opposite 变动异号。区分原值升降和对总项的作用，两项同增也可彼此抵消，不要为业务解释声明原值异号。跨机构、跨日只在 comparison_groups 内配对，逐对沿用已给的 input_refs 和原值 relation。趋势按相邻点。不同基期分开比较。勿用金额推断增速。",
+      })),
+    }, {additionalProperties: false}), {
+      maxItems: 8,
+      description: "比较、趋势及归因的首段直接给结论，后续段落只解释关键差异。相同结论合并，引用各自的操作数。归因用 diagnosis 交付数据表，其他分析用 body 交付数据表。解读和表格互补，简单取值或单点说明省略本字段。",
     })),
     body: Type.Optional(
       Type.String({
         minLength: 1,
         maxLength: 24000,
         description:
-          "自然回答原问题。数值使用回执引用。未指定单位时用{{e1.v1}}，服务端按正式定义展示。明确指定金额展示单位或保留两位小数时用{{e1.v1|format=money|unit=亿元}}，unit按题意用元、万元或亿元，未指定时选万元。要求未经换算的精确原值才用{{e1.v1|format=raw}}。两项相等只说明本次取值相等，不能据此断定第三项为零。报表日取值未注明起算日时只称报表值。增幅直接引用有符号值，变动额引用 change。只查到一天且另问其他期间时，先说明请求期间是否有数，再给参考值和唯一统计日。缺数原因只解释一次。结论、建议与表格也须引用。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。只问升降时用正式比较事实{{e1.v1|direction}}；问幅度时用{{e1.v1|change}}生成方向和幅度，或用{{e1.v1|signed}}展示有符号值。{{e1.v1|cite}}关联与回执展示一致的数值。按每行事实的 input_refs 找到对应的排名引用，例如{{e1.j1|format=ranking}}（已含第和名）。仅在问及均值且金额排名回执有mean时，用{{e1.j1|mean}}引用同日有数机构均值（含本机构），用{{e1.j1|difference_from_mean}}表示“本机构减均值”的有符号差额，避免重复写高低方向，不能用单家差额代替。问中位数时用{{e1.j1|median}}及{{e1.j1|difference_from_median}}（本机构减中位数），不得用均值或名次代替。排名计数用{{e1.j1|higher_count}}、{{e1.j1|lower_count}}、{{e1.j1|equal_count}}（相同值家数含该机构）；直接引用已核验筛选结论{{e1.j1}}。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
+          "简单问题或只有一个有效时点时，直接在此作答，省略 interpretations。提供 interpretations 时，本字段只填有引用的表格，所有解释只写入 interpretations，不重复写结论。数值使用回执引用。未指定单位时用{{e1.v1}}，服务端按正式定义展示。明确指定金额展示单位或保留两位小数时用{{e1.v1|format=money|unit=亿元}}，unit按题意用元、万元或亿元，未指定时选万元。要求未经换算的精确原值才用{{e1.v1|format=raw}}。两项相等只说明本次取值相等，不能据此断定第三项为零。报表日取值未注明起算日时只称报表值。增幅直接引用有符号值，变动额引用 change。只查到一天且另问其他期间时，先说明请求期间是否有数，再给参考值和唯一统计日。缺数原因只解释一次。比较以回执 comparison_groups 为准。金额变化不代表增速。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。只问升降时用正式比较事实{{e1.v1|direction}}；问幅度时用{{e1.v1|change}}生成方向和幅度，或用{{e1.v1|signed}}展示有符号值。{{e1.v1|cite}}关联与回执展示一致的数值。按每行事实的 input_refs 找到对应的排名引用，例如{{e1.j1|format=ranking}}（已含第和名）。仅在问及均值且金额排名回执有mean时，用{{e1.j1|mean}}引用同日有数机构均值（含本机构），用{{e1.j1|difference_from_mean}}表示“本机构减均值”的有符号差额，避免重复写高低方向，不能用单家差额代替。问中位数时用{{e1.j1|median}}及{{e1.j1|difference_from_median}}（本机构减中位数），不得用均值或名次代替。排名计数用{{e1.j1|higher_count}}、{{e1.j1|lower_count}}、{{e1.j1|equal_count}}（相同值家数含该机构）；直接引用已核验筛选结论{{e1.j1}}。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
       }),
     ),
     chart: Type.Optional(reportChartSchema),
@@ -84,7 +142,8 @@ function commonGapForDraft(main: Source, sources: Source[], excludedRefs: string
     const receipt = inquirySourceContext(source.evidence);
     if (receipt.inquiry_scope_role || receipt.inquiry_target_snapshot?.ref !== targetRef) return;
     const atoms = source.evidence.evidence_items ?? [];
-    const facts = new Set(atoms.filter(atom => atom.type === "fact" && atom.value != null && atom.value !== "").map(atom => atom.ref));
+    const facts = new Set(atoms.filter(atom => atom.type === "fact" &&
+      atom.value !== null && atom.value !== undefined && atom.value !== "").map(atom => atom.ref));
     for (const ref of facts) localFacts.add(ref);
     for (const [alias, ref] of analysisEvidenceAliases(source.ref, atoms)) if (facts.has(ref)) localFacts.add(alias);
   }
@@ -160,7 +219,7 @@ export function createInquiryReportTool(): AgentHarnessTool<
     label: "回答业务问题",
     parameters,
     description:
-      "完成必要调查后依据真实结果交付自然正文。结合原问题、适用方案的说明和已取得的数据，用body回答，需解释原因或贡献时用diagnosis。比较有可比数据时优先在此一次选 charts（同日同单位分组柱、趋势折线、排名条形），或省略让系统自动选图，无需先调用 analysis_chart。仅需文字或表格时传空数组。来源自动采用本轮成功查询或已鉴权读取的结果；历史结果须先analysis_read。校验错误按所指问题修正，已有数据不重复查询，确实缺少依据时可定向补查。图表只引用现有结果，不提交手写数值。",
+      "完成必要调查后依据真实结果交付自然正文。结合原问题、适用方案的说明和已取得的数据，用body交付事实，解释原因或贡献时改用diagnosis。分析结论写在interpretations，按实际证据附上比较关系。每段为独立判断，依赖该判断的理由放同段，独立核查建议另列一段。比较有可比数据时优先在此一次选 charts（同日同单位分组柱、趋势折线、排名条形），或省略让系统自动选图，无需先调用 analysis_chart。仅需文字或表格时传空数组。来源自动采用本轮成功查询或已鉴权读取的结果；历史结果须先analysis_read。校验错误按所指问题修正，已有数据不重复查询，确实缺少依据时可定向补查。图表只引用现有结果，不提交手写数值。",
     prepareArguments: (args) => {
       if (!args || typeof args !== "object" || Array.isArray(args))
         throw new Error("回答参数必须是对象。");
@@ -190,32 +249,6 @@ export function createInquiryReportTool(): AgentHarnessTool<
       executeInquiryReport(input, request, context.abortSignal),
   };
 }
-
-/** 业务正文保留已核验内容，只遮盖用户明确要求逐字复述的带引号原文。 */
-function omitRequestedLiteral(body: string, request: AskMetricRequestContext, sources: Source[]): string {
-  const quoted = /[“‘「『"']([^”’」』"'\r\n]+)[”’」』"']/gu;
-  const requested = [...request.originalMessage.matchAll(quoted)].flatMap(match => {
-    const prefix = request.originalMessage.slice(0, match.index).trimEnd();
-    const literal = match[1]?.trim();
-    return literal && /(?:复述|原样输出|逐字输出)[\s:：]*$/u.test(prefix) ? [literal] : [];
-  });
-  if (!requested.length) return body;
-
-  // 正式指标或机构标签仍按查询证据显示。去掉复述片段不会改变引用、权限或取数结果。
-  const protectedLabels = new Set(sources.flatMap(({evidence}) => [
-    ...(evidence.metric_descriptors ?? []).map(metric => metric.name),
-    ...(evidence.evidence_items ?? []).flatMap(item =>
-      "org_name" in item && typeof item.org_name === "string" ? [item.org_name] : []),
-  ]));
-  for (const literal of new Set(requested)) {
-    if (literal.length < 4 || [...protectedLabels].some(label => label?.includes(literal))) continue;
-    body = body.split(/(\{\{[^{}]+\}\})/gu).map((chunk, index) =>
-      index % 2 === 0 ? chunk.replaceAll(literal, "〔无关引文已省略〕") : chunk
-    ).join("");
-  }
-  return body;
-}
-
 
 function reportHeading(markdown: string): string | undefined {
   return /^# [ \t]*([^\s][^\r\n]*)\r?\n(?=\s*\S)/u.exec(markdown)?.[1]?.trim();
@@ -255,8 +288,8 @@ async function prepareInquiryReport(
     );
   const turnEvidence = (await request.answerEvidence?.()) ?? [];
   const needsTargetCoverage = Boolean(request.inquiryTargetContext && !request.inquiryAdmission);
-  const messages = !preview || needsTargetCoverage || topicalReport
-    ? ((await request.turnMessages?.()) ?? []) : [];
+  const deferTurnRead = preview && !needsTargetCoverage && !topicalReport;
+  const messages = deferTurnRead ? [] : ((await request.turnMessages?.()) ?? []);
   const target = needsTargetCoverage ? currentInquiryTarget(messages, request.operationId) : undefined;
   const {attributionRequest, chartPreference} = currentInquiryAnswerIntent(messages, request.operationId);
   const overlappingBodies = input.diagnosis !== undefined && input.body !== undefined;
@@ -320,13 +353,13 @@ async function prepareInquiryReport(
     const refs = new Set(candidate.refs);
     const anchors = parentRefs.map(ref => attribution.currentFacts.get(ref));
     if (!diagnosis.error && !candidate.error && diagnosis.refs.every(ref => refs.has(ref))
-        && parentRefs.every(ref => refs.has(ref)) && refs.size > new Set(diagnosis.refs).size
+        && parentRefs.every(ref => refs.has(ref)) && parentRefs.some(ref => !diagnosis.refs.includes(ref))
         && candidate.refs.every(ref => {
           const fact = attribution.currentFacts.get(ref);
           return fact && anchors.some(anchor => anchor?.org_code === fact.org_code && anchor?.date === fact.date);
         })) selected = input.body;
   }
-  const body = omitRequestedLiteral(selected ?? "", request, available);
+  const body = selected ?? "";
   const narrative = normalizeReportNarrative({ body });
   const heading = topicalReport ? reportHeading(narrative.summary) : undefined;
   if (topicalReport && !preview && !fallback && !heading)
@@ -337,8 +370,17 @@ async function prepareInquiryReport(
     .filter(text => text.trim()).map(text => readDraftParagraph(text, rawRef));
   const blocks = heading ? [readDraftParagraph(heading, rawRef), ...paragraphs] : paragraphs;
   const formatError = blocks.find(block => block.error)?.error;
-  const verifiedParagraphs = paragraphs.filter(block => !block.error && block.refs.every(ref => known.has(ref)));
   const recoverDraft = fallback && preserveValidConclusions;
+  const usableParagraph = (block: ReturnType<typeof readDraftParagraph>) =>
+    !block.error && block.refs.every(ref => known.has(ref));
+  const verifiedParagraphs = paragraphs.flatMap(block => {
+    if (usableParagraph(block)) return [block];
+    // 纠错耗尽后仅恢复有独立引用的完整句，表格及多行结构不拆开送审。
+    if (!recoverDraft || block.text.includes("\n") || block.text.startsWith("|")) return [];
+    return block.text.split(/(?<=[。！？；])/u)
+      .map(text => readDraftParagraph(text, rawRef))
+      .filter(part => part.refs.length && usableParagraph(part));
+  });
   if (formatError) {
     if (!verifiedParagraphs.some(block => block.refs.length)) throw formatError;
     if (!recoverDraft) {
@@ -426,8 +468,11 @@ async function prepareInquiryReport(
     ]),
   ];
   const referenced = new Set(focusRefs);
-  // 显式归因任务保留本轮完整三项核对的余差。普通试算、历史和仅选图不扩大交付范围。
-  if (attributionRequest && !fallback) {
+  // 解读可以单独展示本轮计算的差额，但不能借计算回执选入正文未使用的事实。
+  if (!fallback && (attributionRequest || (!preview && input.interpretations?.length))) {
+    const noteRefs = new Set((preview ? [] : input.interpretations ?? []).flatMap(note => [
+      ...note.evidence_refs.map(rawRef), ...readDraftParagraph(note.text, rawRef).refs,
+    ]));
     const cited = new Set(available.filter(({evidence}) =>
       isCurrentAnalysisEvidence(evidence, request.operationId) && evidence.inquiry_scope_role !== "reference",
     ).flatMap(({evidence}) => (evidence.evidence_items ?? []).filter(a =>
@@ -435,8 +480,11 @@ async function prepareInquiryReport(
     ).map(a => a.ref)));
     for (const { evidence } of calculations) {
       for (const atom of evidence.evidence_items) {
-        if (atom.name === "reconcile" && atom.input_refs.length === 3 && atom.input_refs.every(ref => cited.has(ref)))
-          referenced.add(atom.ref);
+        if (!atom.input_refs.every(ref => cited.has(ref))) continue;
+        const reconcile = attributionRequest && atom.name === "reconcile" && atom.input_refs.length === 3;
+        const comparison = evidence.execution_turn_id === request.operationId && noteRefs.has(atom.ref)
+          && (atom.name === "difference" || atom.name === "change_rate") && atom.input_refs.length === 2;
+        if (reconcile || comparison) referenced.add(atom.ref);
       }
     }
   }
@@ -642,12 +690,55 @@ async function prepareInquiryReport(
       "原回答中有依据无法核验，已省略对应内容，仅展示可核验的数据。",
     ] : []),
   ];
+  planningGaps.push(...inquiryTargetGaps(targetCoverage));
+  // 只比较实际展示过的引用。解读声明的依据和没有重复展示数值的建议不触发整理。
+  const shown = new Set<string>();
+  const prose = paragraphs.filter(block => {
+    if (!block.text.split("\n").some(line => line.trimStart().startsWith("|"))) return true;
+    for (const ref of block.refs) shown.add(ref);
+    return false;
+  });
+  const hasTable = shown.size > 0;
+  for (const item of input.interpretations ?? []) {
+    for (const ref of readDraftParagraph(item.text, rawRef).refs) shown.add(ref);
+  }
+  const repeatedEvidence = !topicalReport && Boolean(input.interpretations?.length)
+    && prose.some(block => block.refs.length > 0 && block.refs.every(ref => shown.has(ref)));
+
+  function interpretationReference(token: string, value: string) {
+    try {
+      const {ref, citation, comparison, binding, format} = parseNarrativeReference(value);
+      const canonical = rawRef(ref);
+      const bodyFormat = requestedFormats.get(canonical);
+      // 解读不能改写正文已核实的展示口径。冲突时原样交给后端做段级反馈。
+      if (binding || (format && (format.kind !== bodyFormat?.kind || format.unit !== bodyFormat.unit))) return token;
+      const modifier = citation ? "cite" : comparison;
+      return "{{" + canonical + (modifier ? "|" + modifier : "") + "}}";
+    } catch (error) {
+      if (!(error instanceof NarrativeReferenceError)) throw error;
+      return token;
+    }
+  }
+  // 解读不参与选源或目标覆盖，只还原短引用。无效项交给后端逐段核验并记录修订。
+  const interpretations = (diagnostic || input.interpretations?.length) && !preview && (!fallback || recoverDraft)
+    ? (input.interpretations ?? []).map(({text, evidence_refs, comparisons}) => ({
+        text: text.replace(/\{\{([^{}]+)\}\}/gu, interpretationReference),
+        evidence_refs: evidence_refs.map(rawRef),
+        ...(comparisons?.length ? {comparisons: comparisons.map(pair => ({
+          ...pair, input_refs: pair.input_refs.map(rawRef),
+        }))} : {}),
+      }))
+    : undefined;
   // 服务端重读不可变运行并校验权限、来源、范围、数字、单位和日期。
   const payload = {
     run_refs: runRefs,
     context_run_refs: contextRefs,
+    ...inquiryDeliveryScope(targetCoverage, request.inquiryAdmission),
+    ...(target && !target.organizations.scope && target.organizations.codes.length
+      ? {requested_org_codes: target.organizations.codes} : {}),
     focus_refs: reuseOnly ? focusRefs : fallbackFocus,
     ...(parentRefs.length ? {attribution_refs: parentRefs} : {}),
+    ...(interpretations ? {interpretations} : {}),
     ...(!preview && lineageRef ? {lineage_ref: lineageRef} : {}),
     // 保留正文与引用的邻接关系供后端复核，简短收尾在发送时统一清空草稿。
     summary,
@@ -675,8 +766,45 @@ async function prepareInquiryReport(
     ...(availability.length ? { availability_requests: availability } : {}),
     ...(planningGaps.length ? { planning_gaps: planningGaps } : {}),
   };
+  // 仅在后端指出无效段落时说明引用差异。不回显用户输入、原始 ID 或对日期作取舍。
+  function interpretationIssues(invalid: number[], issues: unknown, feedback: unknown) {
+    const at = (value: unknown, index: number) =>
+      value && typeof value === "object" ? (value as Record<string, unknown>)[index] : undefined;
+    function comparisonIssue(index: number) {
+      const results = at(feedback, index);
+      const mismatches = (interpretations?.[index - 1]?.comparisons ?? []).flatMap((_, pos) => {
+        const allowed = at(results, pos + 1);
+        if (!Array.isArray(allowed)) return [];
+        const verified = ["lt", "eq", "gt", "same", "opposite"].filter(relation => allowed.includes(relation));
+        return ["第" + (pos + 1) + "项" + (verified.length ? "仅支持 " + verified.join("/") : "按此口径不可比")];
+      });
+      return mismatches.length
+        ? "的 comparisons 按原输入顺序，" + mismatches.join("，") + "。请同步修正文字与关系，区分数值升降和对总项的作用，去掉不成立的比较并保留已核实的变化"
+        : "请对每个跨机构或跨期的指标按 comparison_groups 填 comparisons，注意负值的大小顺序。缺少可比对时按机构、统计日分段";
+    }
+    const short = new Map<string, string>();
+    for (const [alias, ref] of aliases) if (!short.has(ref) && alias.length <= 18) short.set(ref, alias);
+    const bodyField = selected === input.diagnosis ? "diagnosis" : "body";
+    const reasons = new Map<string, number[]>();
+    for (const index of invalid) {
+      const missing = (interpretations?.[index - 1]?.evidence_refs ?? []).flatMap((ref, pos) =>
+        refs.includes(ref) ? [] : [short.get(ref) ?? "第" + (pos + 1) + "个引用"]);
+      const code = at(issues, index);
+      const reason = missing.length && (!code || code === "reference") ? missing.slice(0, 4).join("、") + "不在选用的 " + bodyField + " 正文" :
+        code === "comparison" ? comparisonIssue(index) :
+        code === "scope" ? "请只引用所解释的机构和统计日对应的事实，其他日期仅单列参考" :
+        code === "number" ? "有未核实的数字或引用。请保留有依据的判断，改成纯文字，不写日期、金额、百分比、倍数或约数，数值留在表格" : "请检查本段是否引用正文已交付的事实";
+      reasons.set(reason, [...(reasons.get(reason) ?? []), index]);
+    }
+    return Array.from(reasons, ([reason, indices]) => "第" + indices.join("、") + "段" + reason + "。")
+      .join("").slice(0, 300);
+  }
   return {
     payload,
+    interpretationIssues,
+    repeatedEvidence,
+    hasTable,
+    canCorrectAnswer: !preview && !fallback && inquiryAnswerAttempts(messages) === 0,
     refs: refs.filter((ref) => known.has(ref)),
     usable,
     // 计算结果随身份提交后端核验，但没有绘图维度；自动选图仅忽略这些结果引用，保留父事实。
@@ -686,6 +814,8 @@ async function prepareInquiryReport(
       ),
     ),
     selections,
+    disableCharts: explicitSelections?.length === 0,
+    deferTurnRead,
     automaticCharts: !lineageRef && explicitSelections === undefined && !prepared.length,
     runRefs,
     targetCoverage,
@@ -743,7 +873,7 @@ export function createInquiryReportPreview() {
         ...(form === "diagnosis" || form === "report_diagnosis" ? {diagnosis: body} : {body}),
         ...(form === "report_body" || form === "report_diagnosis" ? {document_kind: "report" as const} : {}),
       };
-      const { payload, refs, usable, calculationAtomRefs, automaticCharts: allowAutomaticCharts } =
+      const { payload, refs, usable, calculationAtomRefs, automaticCharts: allowAutomaticCharts, deferTurnRead } =
         await prepareInquiryReport(input, request, {
           preview: true,
         });
@@ -774,6 +904,12 @@ export function createInquiryReportPreview() {
         typeof details.preview_text === "string" &&
         details.preview_text.trim()
       ) {
+        // 诊断解读可能在正文之后才到达，需全文核验的临时结果不能先作为正式分析发布。
+        if (details.requires_text_check === true ||
+            (payload.presentation?.profile === "diagnostic" && details.requires_full_summary === true)) {
+          previous = undefined;
+          return null;
+        }
         const text = reusable
           ? reusable.text + "\n\n" + details.preview_text
           : details.preview_text;
@@ -801,7 +937,12 @@ export function createInquiryReportPreview() {
             ),
             signal,
           );
-          result = { text, charts: layoutReportCharts(presentReportCharts(generated.charts, details.value_presentations), report, true) };
+          // 普通预览可跳过历史读取，但实际配图前必须与终稿核实同一轮的展示决定。
+          const messages = deferTurnRead && generated.charts.length ? await request.turnMessages?.() : undefined;
+          const waitForFinal = messages && (currentInquiryAnswerIntent(messages, request.operationId).chartPreference === "none"
+            || inquiryCharts(messages).length > 0);
+          result = { text, charts: waitForFinal ? [] :
+            layoutReportCharts(presentReportCharts(generated.charts, details.value_presentations), report, true) };
         } else if (automaticCharts && previous?.bodyEvidence) {
           // 映射中途不可用时明确撤下旧图，避免旧图继续附着于无法定位的新正文。
           result = { text, charts: [] };
@@ -867,11 +1008,16 @@ export async function executeInquiryReport(
   try {
     const {
       payload,
+      interpretationIssues,
+      repeatedEvidence,
+      hasTable,
+      canCorrectAnswer,
       refs,
       usable,
       calculationAtomRefs,
       selections,
       automaticCharts,
+      disableCharts,
       runRefs,
       targetCoverage,
     } = await prepareInquiryReport(input, request, { fallback, emptyDraftRun, preserveValidConclusions });
@@ -923,6 +1069,28 @@ export async function executeInquiryReport(
       Array.isArray(details.report)
     )
       throw new Error("INVALID_ANALYSIS_REPORT");
+    // 复用当前轮的回答纠错预算。首次只提示校正问题，第二次保留核验通过的部分。
+    if (canCorrectAnswer && payload.interpretations) {
+      const invalid = payload.interpretations.flatMap((_, i) =>
+        Array.isArray(details.invalid_interpretations) && details.invalid_interpretations.includes(i + 1) ? [i + 1] : []);
+      const missing = details.missing_interpretation === true && !payload.interpretations.length;
+      if (missing || invalid.length || repeatedEvidence) {
+        const task = missing ? "请补写 interpretations。" : !invalid.length ? "" :
+          "请仅重写 interpretations 第" + invalid.join("、") + "段。" + interpretationIssues(invalid, details.interpretation_issues, details.comparison_feedback);
+        const layout = !repeatedEvidence ? "保留其他有效解读和事实。"
+          : hasTable ? "正文有段落重复引用表格已有数据。请将独立发现和建议并入 interpretations，事实正文只留带引用的表格。"
+          : "正文和解读重复展示同一组数值。请合并成简洁的 body，或保留数据表格、用 interpretations 只讲发现。";
+        const calculation = repeatedEvidence && hasTable && !payload.calculation_refs?.length && !payload.attribution_refs
+          ? "需要同指标差额时先用 analysis_calculate 的 compare，表格直接引用 difference，勿展示未求值的算式。"
+          : "";
+        throw new BackendApiError(422, task + layout + calculation +
+          "每段用 evidence_refs 关联依据。删去无证据的数量及依赖该数量的推论，把同段其余正确说明和独立建议分别保留为独立的解读项。请重新提交修改后的 analysis_answer，无需重查。",
+          "ANALYSIS_REPORT_FORMAT");
+      }
+    }
+    if (canCorrectAnswer && Number(details.missing_comparison_count) > 0)
+      throw new BackendApiError(422, "请补齐缺少的机构或相邻时点比较。仅在 comparisons 中绑定实际比较的原值，另列的建议与限定保留，不必重新查询。", "ANALYSIS_REPORT_FORMAT");
+    await checkNumericClaims(details, request, canCorrectAnswer, signal);
     const report = details.report as Record<string, unknown>;
     const verifiedRefs = verifiedNarrativeRefs(report, refs, automaticCharts) ?? [];
     const charts: BusinessReportChart[] = [];
@@ -978,16 +1146,7 @@ export async function executeInquiryReport(
     const notice = [...chartNotices].join("\n\n");
     const gaps = Array.isArray(details.gaps) ? Array.from<unknown>(details.gaps) : [];
     if (targetCoverage?.missing_queries.length) {
-      const missing = targetCoverage.missing_queries.map(({ org_name, time }) => {
-        const period =
-          time.date_selection === "latest_common" ? `截至${time.anchor_date}的最近共同统计日` :
-          time.date_selection === "latest_snapshot"
-            ? `截至${time.anchor_date}的最新可用数据`
-            : (time.dates?.join("、") ??
-              (time.start === time.end ? time.start : `${time.start}至${time.end}`));
-        return `${org_name}（${period}）`;
-      });
-      gaps.push(`尚未完成${missing.join("、")}的查询，当前结果仅代表已查询部分。`);
+      for (const gap of payload.planning_gaps ?? []) if (!gaps.includes(gap)) gaps.push(gap);
     }
     const reportSummary =
       typeof report.summary === "string" ? report.summary : details.public_answer;
@@ -1000,7 +1159,7 @@ export async function executeInquiryReport(
       public_answer: publicAnswer,
       ...(targetCoverage ? { target_coverage: targetCoverage, gaps } : {}),
       ...(timeAlternatives.length ? { time_variants: timeAlternatives } : {}),
-      ...(notice ? { partial_analysis: true, gaps: [...gaps, ...chartNotices] } : {}),
+      ...(notice ? { partial_analysis: true, result_completeness: "partial", gaps: [...gaps, ...chartNotices] } : {}),
       report: {
         ...report,
         charts,
@@ -1025,9 +1184,18 @@ export async function executeInquiryReport(
         ? {...view, document_kind: "report", document_title: title}
         : {...view, document_kind: "answer"};
     }
+    // 空图清单也是签发结果，拒图或未生成可比图时，历史和实时页面均不能从数据明细重新选图。
+    const deliveredCharts = layoutReportCharts(presentReportCharts(charts, details.value_presentations), finalReport, automaticCharts);
+    if (disableCharts || !deliveredCharts.length) {
+      const view = finalReport.presentation;
+      finalReport.presentation = {
+        ...(view && typeof view === "object" ? view : {}),
+        default_result_view: "table",
+      };
+    }
     details = {
       ...details,
-      report: { ...finalReport, charts: layoutReportCharts(presentReportCharts(charts, details.value_presentations), finalReport, automaticCharts) },
+      report: { ...finalReport, charts: deliveredCharts },
     };
     return {
       content: [{ type: "text" as const, text: details.public_answer as string }],

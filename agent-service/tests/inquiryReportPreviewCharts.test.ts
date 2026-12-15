@@ -215,8 +215,15 @@ describe("已核验预览图表", () => {
     expect(await test.preview(first, test.request, undefined, false)).toEqual(response("M1", "规模").preview_text);
   });
 
-  it.each(["none", "auto"] as const)("专题正文未指定 charts 时，预览和正式交付同样遵守本轮配图偏好 %s", async preference => {
+  it.each([
+    { preference: "none", form: "report_body" }, { preference: "auto", form: "report_body" },
+    { preference: "none", form: "body" }, { preference: "auto", form: "body" },
+  ] as const)("$form 未指定 charts 时，预览和正式交付同样遵守本轮配图偏好 $preference", async ({ preference, form }) => {
     const test = fixture();
+    if (form === "body") {
+      test.request.inquiryTargetContext = {version: 1};
+      test.request.inquiryAdmission = { targets: [], answerReceipts: [] };
+    }
     test.request.turnMessages = () => Promise.resolve([{
       role: "toolResult", toolName: "metric_query", toolCallId: "query", timestamp: 1, isError: false, content: [],
       details: {
@@ -234,11 +241,11 @@ describe("已核验预览图表", () => {
       kind: "business_report", status: "succeeded", public_answer: verified.preview_text, partial_analysis: false,
       report: {summary: verified.preview_text, body_evidence: verified.body_evidence},
     });
-    const preview = await test.preview(body, test.request, undefined, true, "report_body");
+    const preview = await test.preview(body, test.request, undefined, true, form);
     expect(typeof preview === "string" ? preview : preview?.text).toBe(verified.preview_text);
     const charts = typeof preview === "object" ? preview?.charts ?? [] : [];
     expect(charts).toHaveLength(preference === "none" ? 0 : 1);
-    const result: unknown = await runTool(createInquiryReportTool(), {body, document_kind: "report"}, test.request);
+    const result: unknown = await runTool(createInquiryReportTool(), form === "report_body" ? {body, document_kind: "report"} : {body}, test.request);
     expect(result).toHaveProperty("details.report.charts", charts);
   });
 

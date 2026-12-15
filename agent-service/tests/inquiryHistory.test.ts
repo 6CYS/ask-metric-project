@@ -5,7 +5,7 @@ import { BackendApiError, type BackendClient } from "../src/backendClient.js";
 import { selectAttributionConclusions } from "../src/inquiry/attributionQuery.js";
 import { getPriorComparisonConclusions } from "../src/inquiry/comparisonConclusions.js";
 import { earlierInquiryQuestions, prepareInquiryHistory, remainingClarification } from "../src/inquiry/history.js";
-import { catalogBindingState, restoreAnalysisDiscovery } from "../src/analysis/bindings.js";
+import { catalogBindingState, catalogBindingView, restoreAnalysisDiscovery } from "../src/analysis/bindings.js";
 import { CONVERSATION_REPLY } from "../src/tools/turnContract.js";
 import { MemoryCommandBridge, testRequestContext } from "../src/tools/testUtils.js";
 
@@ -727,7 +727,7 @@ describe("历史压缩保留已查询指标的一跳关系导航", () => {
     ];
   }
 
-  it("保留完整一跳关系与原引用，丢弃无关候选和二跳，不混入已查询事实", async () => {
+  it("保留完整一跳关系与正式编码，丢弃无关候选和二跳，不混入已查询事实", async () => {
     const messages = [...history(), user("个人和对公分别多少？")];
     const before = structuredClone(messages);
     const result = await prepareInquiryHistory(request(), messages);
@@ -735,7 +735,7 @@ describe("历史压缩保留已查询指标的一跳关系导航", () => {
     expect(result.referenceContext[0]).toMatchObject({
       sources: [{ metrics: [{ code: "TOTAL" }] }],
       related_catalog: {
-        items: descriptors.slice(0, 3),
+        items: descriptors.slice(0, 3).map(item => ({...item, binding_ref: item.code})),
         results: [{ relations: [relation] }],
       },
     });
@@ -746,6 +746,10 @@ describe("历史压缩保留已查询指标的一跳关系导航", () => {
 
     // 执行仍从授权原生回执恢复，投影不重新登记短引用或构造签名。
     const restored = request();
+    catalogBindingView(restored, {items: [
+      {code: "FRESH", name: "本轮新指标", binding_ref: "signed-fresh"},
+      {code: "OTHER", name: "本轮其他指标", binding_ref: "signed-other"},
+    ]});
     restoreAnalysisDiscovery(
       restored,
       result.authorizedMessages.flatMap((message): unknown[] =>
@@ -753,7 +757,8 @@ describe("历史压缩保留已查询指标的一跳关系导航", () => {
       ),
     );
     expect(catalogBindingState(restored)).toMatchObject({
-      k2: "signed-personal",
+      k2: "signed-other",
+      "code:PERSONAL": "signed-personal",
       k3: "signed-corp",
     });
   });

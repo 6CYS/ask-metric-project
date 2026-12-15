@@ -984,7 +984,7 @@ describe("普通问数目标的原生分支与恢复", () => {
     expect(toolRequests).toHaveLength(1);
     expect(toolRequests[0]).toBe(admitted.request);
     expect(requests[0]).toBe(admitted.request);
-    expect(systemPrompts[0]).toContain("普通取值和比较直接写正常assistant正文");
+    expect(systemPrompts[0]).toContain("普通取值可直接写正常assistant正文");
     expect(session.activeRequest).toBeUndefined();
   });
 
@@ -1042,7 +1042,7 @@ describe("普通问数目标的原生分支与恢复", () => {
     await host.drivePrompt(session, admitted);
     expect(answerStreamSnapshots[0]).toEqual({ callSeq: 1, mode: "text" });
     expect(requests[0]?.answerStream?.mode).toBe("none");
-    expect(systemPrompts[0]).toContain("普通取值和比较用body");
+    expect(systemPrompts[0]).toContain("普通取值用body");
     expect(calls).toBe(1);
   });
 

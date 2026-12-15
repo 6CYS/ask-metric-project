@@ -273,6 +273,9 @@ describe("已确认重复调查的部分交付", () => {
         run_refs: currentTurnEvidence(f.messages).map(
           (item) => (item.evidence as { run_ref?: string }).run_ref,
         ),
+        required_observations: ["M1", "M2"].map(metric_code => ({
+          metric_code, org_codes: ["3200", "3201"], dates: ["2026-07-31"],
+        })),
         summary: "",
         sections: [],
         fallback: true,

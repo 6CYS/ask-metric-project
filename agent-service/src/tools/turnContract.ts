@@ -36,6 +36,7 @@ export function isStandaloneReply(args: unknown): boolean {
 
 const recoveryReplies = {
   incomplete: CONVERSATION_INCOMPLETE,
+  filter_scope: "未能确认各指标对应的筛选条件，本次未执行筛选。请确认哪些指标共用门槛，哪些条件需要分别满足。",
   catalog_gap: "本轮检索未能确认符合所问业务口径的正式指标，暂时无法给出完整结果。请补充指标全称或业务口径。",
   catalog_unavailable: "指标检索服务暂时不可用，本次未能核实所问指标。请稍后重试。",
   no_result: "本次未取得可用结果，请稍后重试。",

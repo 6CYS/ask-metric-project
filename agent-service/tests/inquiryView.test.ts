@@ -52,6 +52,29 @@ const loanTopic = readKnowledgePlan({
 }, "loan");
 
 describe("调查模型紧凑证据视图", () => {
+  it("同级分项只给出已绑定且有本批父项事实的补查入口", () => {
+    const candidates = [{code: "L", binding_ref: "k5"}, {code: "R", binding_ref: "k6"}];
+    const source = {...evidence(), candidate_map: candidates,
+      followup_metrics: [...candidates, {code: "unbound", binding_ref: "private"}].map(item =>
+        ({...item, comparison_period: "mom", comparison_parent_code: "M1"}))};
+    const result = inquiryEvidenceView(source, "e3");
+    expect(result).toMatchObject({followup_metrics: candidates.map(item =>
+      ({...item, comparison_parent_code: "M1", comparison_period: "mom"}))});
+    expect(JSON.stringify(result)).not.toContain("private");
+    expect(inquiryEvidenceView({...source, evidence_items: []}, "e3")).not.toHaveProperty("followup_metrics");
+    expect(view(source).recovery?.some(item => item.includes("同级"))).toBe(true);
+  });
+
+  it("筛选回执的默认位置和条数不作为已执行排名展示", () => {
+    const step = {method: "filter", position: "top", top_n: 10};
+    const result = view({...evidence(), plan: {steps: [step]}});
+    expect(result).toHaveProperty("plan.steps", [{method: "filter"}]);
+    expect(result.recovery?.join("")).toContain("未核实名次");
+    expect(step.top_n).toBe(10);
+    const ranked = {method: "ranking", position: "bottom", top_n: 3};
+    expect(view({...evidence(), plan: {steps: [ranked, step]}}))
+      .toHaveProperty("plan.steps", [ranked, {method: "filter"}]);
+  });
   it("接收管理员保存的七组有向比较，并拒绝同向重复与超额", () => {
     const pairs = [["B","A"],["C","D"],["D","C"],["C","B"],["D","A"],["A","D"],["A","B"]];
     const read = (selected: string[][]) => readKnowledgePlan({version: "a".repeat(64), entry: {
@@ -637,4 +660,49 @@ it("没有查询完成证据时不把零行当作正常缺数", () => {
   const result = view({...evidence(), row_count: 0, evidence_items: [], tasks: [{status: "failed"}]});
   expect(result.query_execution).toMatchObject({status: "failed", failed: 1});
   expect(result.recovery).toBeUndefined();
+});
+
+describe("本轮模型上下文只引用已经出现的相同回执", () => {
+  const payload = (message: AgentMessage | undefined) => {
+    if (message?.role !== "toolResult" || message.content[0]?.type !== "text") throw new Error("投影缺失");
+    return JSON.parse(message.content[0].text) as unknown;
+  };
+  const source = {kind: "analysis_evidence", status: "succeeded", evidence_ref: "e1", run_ref: "r1",
+    tables: [{metric_code: "M", rows: [["e1.v1", "A", "100.01"]]}], limitations: ["只有一个统计日"]};
+  const first = tool(source, source, "metric_query");
+  const batch = tool({kind: "semantic_results", status: "partial", results: [
+    source, {...source, evidence_ref: "e2", run_ref: "r2"}, {status: "failed", error_code: "TIMEOUT"},
+  ]}, {}, "metric_query");
+
+  it("新查询、失败和原始明细都保留，裁掉首份后自动恢复完整正文", () => {
+    const before = structuredClone([first, batch]);
+    const projected = projectInquiryMessages([first, batch]);
+    expect(payload(projected[1])).toEqual({kind: "semantic_results", status: "partial", results: [
+      {kind: "inquiry_query_reuse", status: "succeeded", evidence_ref: "e1", run_ref: "r1", no_new_evidence: true},
+      {...source, evidence_ref: "e2", run_ref: "r2"}, {status: "failed", error_code: "TIMEOUT"},
+    ]});
+    expect(projectInquiryMessages([batch])[0]).toBe(batch);
+    expect([first, batch]).toEqual(before);
+  });
+
+  it("同编号而数值、限制改变或换轮时不复用旧正文", () => {
+    const changed = tool({kind: "semantic_results", results: [
+      {...source, limitations: []}, {...source, tables: []},
+    ]}, {}, "metric_query");
+    expect(projectInquiryMessages([first, changed])[1]).toBe(changed);
+    expect(projectInquiryMessages([first, {role: "user", content: "换个口径", timestamp: 1}, batch])[2]).toBe(batch);
+  });
+
+  it("相同的邻接指标与关系只出现一次，仍可按原页索引找到，不改签发目录", () => {
+    const neighbor = {code: "N", name: "相邻指标", binding_ref: "k52", unit: "元", limitations: ["口径需复核"]};
+    const relation = {id: "r", parent: "M", children: ["N"], kind: "classification"};
+    const page = {related_metrics: [neighbor], relations: [relation], has_more: true, matches: [{binding_ref: "k1"}]};
+    const changed = {...page, related_metrics: [{...neighbor, unit: "万元"}], relations: [{...relation, kind: "ratio"}]};
+    const body = {items: [], results: [page, {...page, has_more: false}, changed]};
+    const message = tool(body, {}, "metric_search");
+    const projected = projectInquiryMessages([message]);
+    expect(payload(projected[0])).toEqual({items: [], results: [page, {...page, has_more: false,
+      related_metrics: [{binding_ref: "k52", code: "N"}], relations: [{id: "r"}]}, changed]});
+    expect(payload(message)).toEqual(body);
+  });
 });

@@ -73,6 +73,7 @@ import {
 } from "./inquiry/runtime.js";
 import { projectInquiryMessages } from "./inquiry/view.js";
 import { modelPayloadDiagnostics } from "./modelPayloadDiagnostics.js";
+import { compareWording } from "./inquiry/numericClaims.js";
 import { observeModelWait, type ModelBundle, type ModelWaitPhase } from "./models.js";
 import { materializeAgentRuntime, type AgentRuntimeSnapshot } from "./databaseAgentRuntime.js";
 import type { ConfigurationVersions } from "./configurationVersions.js";
@@ -192,6 +193,7 @@ function canonicalJson(input: unknown): string {
 }
 
 export interface HostedSession {
+  checkNumericClaims?: AskMetricRequestContext["checkNumericClaims"];
   configureRuntime?: (config: AgentServiceConfig, context: Context) => Promise<void>;
   runtimeVersion?: string;
   businessProtocol: "fixed_v1" | "semantic_v2";
@@ -630,6 +632,7 @@ export class HarnessHost {
       const authorize = () => authorization.authorized && !observer &&
         (!this.store.cluster || this.store.cluster.isWriter(sessionId));
       const bundle = this.createModels(authorize);
+      let activeModel = bundle.model;
       // 协议只读判定：无标记或 fixed_v1 的历史会话一律只读，不再按其协议恢复执行。
       const businessProtocol =
         (await session.getValue(businessProtocolValue, BACKGROUND_CONTEXT))?.value ?? "fixed_v1";
@@ -697,10 +700,16 @@ export class HarnessHost {
         lane,
         open,
         createdAt: session.metadata.createdAt,
+        checkNumericClaims: async (proof, signal) => {
+          const response = await compareWording({models: bundle.models, model: activeModel}, proof, signal);
+          if (!authorize()) throw new Error("CONTEXT_ACCESS_CHANGED");
+          return response;
+        },
         configureRuntime: async (runtime, context) => {
           const current = this.createModels(authorize, runtime);
           for (const provider of current.models.getProviders()) bundle.models.setProvider(provider);
           await lane.setModel({ provider: current.model.provider, modelId: current.model.id }, context);
+          activeModel = current.model;
           await harness.setRetryPolicy(this.options.retry ?? runtime.modelRetry, context);
           await harness.setCompactionSettings(runtime.compaction, context);
           await lane.setActiveTools(sessionTools.filter(tool =>
@@ -1293,6 +1302,7 @@ export class HarnessHost {
   }
 
   private async applyRuntime(hosted: HostedSession, request: AskMetricRequestContext, context: Context) {
+    if (hosted.checkNumericClaims) request.checkNumericClaims = hosted.checkNumericClaims;
     if (!request.agentRuntimeVersion) return;
     const runtime = this.runtimeConfig(request);
     const runtimeVersion = `${request.agentRuntimeVersion}:${Boolean(runtime.topicQueryEnabled)}`;

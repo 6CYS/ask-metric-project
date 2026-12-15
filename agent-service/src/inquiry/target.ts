@@ -3,10 +3,13 @@ import { Type, type Static } from "@earendil-works/pi-ai";
 import { Check } from "typebox/value";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ResolvedOrganizations } from "../business-context/types.js";
+import type { InquiryAdmission } from "./admission.js";
 import type { QueryDate } from "./sourceConditions.js";
+import { formalDifferencePeriod } from "./comparisonConclusions.js";
 import { verifiedCommonDateGaps } from "./view.js";
 import { isLatestRecordedDate } from "./availabilityReuse.js";
 import { isCalendarDate } from "../tools/shared.js";
+import {queryExecutionProgress} from "../queryResultStatus.js";
 import { businessEvidences } from "../answerEvidence.js";
 import type { AnalysisEvidence } from "../analysis/tools.js";
 import type { DateModelValue } from "../business-context/types.js";
@@ -66,10 +69,28 @@ export function inquiryAttributionSource(
   return typeof declaration === "string" && hasInputEvidence(originalMessage, declaration)
     ? declaration.trim() : undefined;
 }
+const requiredMeasure = {
+  metric_code: Type.String({ minLength: 1, maxLength: 200 }),
+  ranking: Type.Optional(Type.Boolean({description: "需要给出名次或榜单时填 true，仅作为辅助筛选时省略。"})),
+  comparisons: Type.Optional(Type.Array(Type.Union([
+    Type.Literal("mom"), Type.Literal("yoy"), Type.Literal("ytd"),
+  ]), {minItems: 1, maxItems: 3, uniqueItems: true})),
+};
+const boundMetrics = Type.Array(Type.Object({
+  ...requiredMeasure,
+  org_codes: Type.Optional(names),
+}, {additionalProperties: false}), {minItems: 1, maxItems: 100, uniqueItems: true});
+
 export const inquiryTargetChangeSchema = Type.Object(
   {
     mode: Type.Union([Type.Literal("new"), Type.Literal("update"), Type.Literal("continue")]),
     base_ref: Type.Optional(Type.String({ minLength: 1 })),
+    required_metrics: Type.Optional(Type.Array(Type.Object({
+      ...requiredMeasure, org_names: Type.Optional(names),
+    }, {additionalProperties: false}), {
+      minItems: 1, maxItems: 100, uniqueItems: true,
+      description: "按用户点名的所有必答指标填写正式目录 metric_code，分批查询也要在首次声明完整清单。每项默认覆盖全部目标机构，分别指定不同指标时用 org_names 限定。只问比较时用基础指标编码和所需 comparisons。开放概览可省略。辅助取证不列入。",
+    })),
     attribution_request: attributionRequestSchema,
     chart_preference: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("none")], {
       description: "本轮交付是否允许配图。按用户表达判断，仅需文字或表格时选none，允许配图时选auto。只决定本轮展示形式。",
@@ -149,6 +170,7 @@ export interface InquiryTargetSnapshot {
   analysisQuestion?: string;
   topic: string;
   organizations: ResolvedOrganizations;
+  required_metrics?: Static<typeof boundMetrics>;
   time: QueryDate;
   time_request?: Static<typeof timeRequestSchema>;
   trend_window?: number | "year_to_date";
@@ -176,6 +198,7 @@ const snapshotSchema = Type.Object(
     ref: Type.String({ minLength: 1 }),
     operationId: Type.String({ minLength: 1 }),
     sourceQuestion: Type.String(),
+    required_metrics: Type.Optional(boundMetrics),
     analysisQuestion: Type.Optional(Type.String()),
     topic: Type.String({ minLength: 1 }),
     parentRef: Type.Optional(Type.String({ minLength: 1 })),
@@ -220,6 +243,7 @@ export function readInquiryTargetSnapshot(value: unknown): InquiryTargetSnapshot
   if (!Check(snapshotSchema, value)) return;
   const { organizations, time } = value;
   if (organizations.codes.length !== organizations.names.length) return;
+  if (value.required_metrics?.some(item => item.org_codes?.some(code => !organizations.codes.includes(code)))) return;
   if (value.trend_window !== undefined && time.date_selection !== "latest_snapshot") return;
   if (isLatestSelection(time.date_selection)) {
     if (!time.anchor_date || !isCalendarDate(time.anchor_date)) return;
@@ -276,7 +300,7 @@ export function inquiryTargetHasAncestor(
   return false;
 }
 
-export function currentInquiryTarget(messages: readonly AgentMessage[], operationId: string) {
+export function currentInquiryTarget(messages: readonly AgentMessage[], operationId: string, includeCandidate = false) {
   for (const message of [...messages].reverse()) {
     if (message.role === "user") break;
     if (
@@ -284,8 +308,8 @@ export function currentInquiryTarget(messages: readonly AgentMessage[], operatio
       !["metric_query", "metric_availability", "topic_query"].includes(message.toolName)
     )
       continue;
-    const details = message.details as { inquiry_target_snapshot?: unknown } | undefined;
-    const target = readInquiryTargetSnapshot(details?.inquiry_target_snapshot);
+    const details = message.details as { inquiry_target_snapshot?: unknown; inquiry_target_candidate?: unknown } | undefined;
+    const target = readInquiryTargetSnapshot(details?.inquiry_target_snapshot ?? (includeCandidate ? details?.inquiry_target_candidate : undefined));
     if (target?.operationId === operationId) return target;
   }
   return undefined;
@@ -311,7 +335,46 @@ export function currentInquiryAttributionRequest(messages: readonly AgentMessage
   return currentInquiryAnswerIntent(messages, operationId).attributionRequest;
 }
 
+interface RequiredObservation {
+  metric_code: string;
+  aggregate?: boolean;
+  ranking?: boolean;
+  org_codes: string[];
+  dates?: string[];
+  comparisons?: Array<"mom" | "yoy" | "ytd">;
+}
+
+/** 普通回答与中断恢复共用已经接纳的范围，来源清单不拥有修改目标的权限。 */
+export function inquiryDeliveryScope(coverage?: InquiryTargetCoverage, admission?: InquiryAdmission) {
+  const required = coverage?.required_observations ?? admission?.targets.flatMap(target => {
+    const org_codes = target.organizations?.codes;
+    if (!org_codes?.length) return [];
+    const dates = target.time?.dates ?? (target.time?.start && target.time.start === target.time.end ? [target.time.start] : []);
+    return (target.metrics?.codes ?? []).map(metric_code => ({
+      metric_code, org_codes, ...(dates.length ? {dates} : {}),
+      ...(target.organizations?.scope || target.operation?.kind === "ranking" ? {aggregate: true} : {}),
+      ...(target.operation && target.operation.kind !== "value" ? {ranking: true} : {}),
+    }));
+  });
+  return required?.length ? {required_observations: required} : {};
+}
+
+export function inquiryTargetGaps(coverage?: InquiryTargetCoverage): string[] {
+  if (!coverage?.missing_queries.length) return [];
+  const missing = coverage.missing_queries.slice(0, 3).map(({org_name, time, metric_codes}) => {
+    const period =
+      time.date_selection === "latest_common" ? "截至" + time.anchor_date + "的最近共同统计日" :
+      time.date_selection === "latest_snapshot" ? "截至" + time.anchor_date + "的最新可用数据" :
+      time.dates?.join("、") ?? (time.start === time.end ? time.start : time.start + "至" + time.end);
+    return org_name + "（" + period + (metric_codes?.length ? "，部分指标未完成" : "") + "）";
+  });
+  const remainder = coverage.missing_queries.length > missing.length
+    ? "等" + coverage.missing_queries.length + "项" : "";
+  return ["尚未完成" + missing.join("、") + remainder + "的查询，当前结果仅代表已查询部分。"];
+}
+
 export interface InquiryTargetCoverage {
+  required_observations?: RequiredObservation[];
   target_ref: string;
   common_run_ref?: string;
   common_run_refs?: string[];
@@ -319,7 +382,7 @@ export interface InquiryTargetCoverage {
   covered_org_codes: string[];
   missing_org_codes: string[];
   missing_org_names: string[];
-  missing_queries: Array<{ org_code: string; org_name: string; time: QueryDate }>;
+  missing_queries: Array<{ org_code: string; org_name: string; metric_codes?: string[]; time: QueryDate }>;
   complete: boolean;
 }
 
@@ -329,7 +392,7 @@ function collectExactDayFacts(
 ): void {
   const observed = byDay.get(day) ?? new Map<string, Set<string>>();
   for (const fact of evidence.evidence_items ?? []) {
-    if (fact.type !== "fact" || fact.date !== day || !fact.org_code || !fact.metric_code ||
+    if (fact.type !== "fact" || fact.role === "base" || fact.date !== day || !fact.org_code || !fact.metric_code ||
         !orgs.includes(fact.org_code) || !metrics.has(fact.metric_code) ||
         typeof fact.value !== "string" || !fact.value.trim() || !Number.isFinite(Number(fact.value))) continue;
     const codes = observed.get(fact.org_code) ?? new Set<string>();
@@ -339,11 +402,11 @@ function collectExactDayFacts(
   byDay.set(day, observed);
 }
 
-function coversTargetPeriod(requested: QueryDate, executed: Partial<QueryDate>, referenceOnly: boolean): boolean {
+function coversTargetPeriod(requested: QueryDate, executed: Partial<QueryDate>): boolean {
   if (executed.start !== requested.start || executed.end !== requested.end) return false;
   if (executed.date_selection !== requested.date_selection) {
     // 单日区间只有一个候选日，正式查询按当天精确取数即可完成该期间的查询。
-    return !referenceOnly && requested.date_selection === "latest_in_range" && !requested.dates?.length &&
+    return requested.date_selection === "latest_in_range" && !requested.dates?.length &&
       executed.date_selection === "exact" && !!requested.start && requested.start === requested.end &&
       !executed.dates?.some(day => day !== requested.start);
   }
@@ -386,9 +449,64 @@ export function inquiryTargetCoverage(
       ? [...new Set(target.time.dates)].sort()
       : undefined;
   const coveredDates = new Map<string, Set<string>>();
+  // 以机构、目标期间和指标记录实际执行缺口。其他指标成功不能覆盖缺口，同项补查成功才解除。
+  const pending = new Map<string, {org: string; day: string; metric: string}>();
+  const executed = new Set<string>();
+  const comparisonKey = (code: string, period?: string) => JSON.stringify([code, period]);
+  const primary = new Map<string, Set<"mom" | "yoy" | "ytd">>();
+  const rankings = new Set<string>();
+  const core = new Set<string>();
+  const unbound = new Set<string>();
+  const key = (org: string, day: string, metric: string, period?: string) =>
+    JSON.stringify([org, day, metric, period]);
+  function updateProgress(codes: string[], time: Partial<QueryDate>, completed: Iterable<string>, missing: string[],
+    receipt?: AnalysisEvidence) {
+    const days = targetDates
+      ? time.date_selection === "exact" ? (time.dates ?? (time.start === time.end ? [time.start] : []))
+          .filter((day): day is string => !!day && targetDates.includes(day)) : []
+      : coversTargetPeriod(target.time, time) ? [""] : [];
+    const keys: string[] = [];
+    if (!days.length) return keys;
+    const measures = new Map((receipt?.metric_descriptors ?? []).map(item => [item.code, item]));
+    const steps = receipt?.plan?.steps ?? [];
+    const providers = new Set(steps.flatMap(step => step.ranking_scope_step ? [step.ranking_scope_step] : []));
+    for (const metric of completed) {
+      const descriptor = measures.get(metric);
+      const related = steps.filter(step => descriptor && step.metric_refs?.includes(descriptor.binding_ref));
+      // 只有 compare 执行原值基期查询。其他方法中即便夹带 comparisons 也不是比较回执。
+      const periods = related.flatMap(step => step.method === "compare" ? step.comparisons ?? [] : []);
+      const ranking = related.some(step => step.method === "ranking" && !providers.has(step.id));
+      if (receipt && !related.some(step => step.method === "filter")) {
+        if (ranking) rankings.add(metric);
+        const prior = primary.get(metric) ?? new Set<"mom" | "yoy" | "ytd">();
+        for (const period of periods) prior.add(period);
+        primary.set(metric, prior);
+      }
+      const period = descriptor?.comparison_period ?? formalDifferencePeriod(descriptor?.value_basis ?? undefined);
+      const base = descriptor?.base_metric_code ?? descriptor?.source_amount_base_code;
+      // 共同日与普通分批按同一套已执行坐标核对，不从描述中的基期推断已查询过原值。
+      const register = (code: string, comparison?: string) => {
+        keys.push(comparisonKey(code, comparison));
+        for (const org of codes) for (const day of days) {
+          const cell = key(org, day, code, comparison);
+          executed.add(cell);
+          pending.delete(cell);
+        }
+      };
+      register(metric);
+      if (ranking) register(metric, "ranking");
+      for (const p of periods) register(metric, p);
+      if (period && base) register(base, period);
+    }
+    for (const org of codes) for (const day of days) for (const metric of missing) {
+      const cell = key(org, day, metric);
+      if (!executed.has(cell)) pending.set(cell, {org, day, metric});
+    }
+    return keys;
+  }
   const latest = target.time.date_selection === "latest_snapshot";
   const common = target.time.date_selection === "latest_common";
-  const commonRuns: Array<{ref: string; metrics: string[]; group?: string}> = [];
+  const commonRuns: Array<{ref: string; keys: string[]; group?: string}> = [];
   const availability: unknown[] = [];
   const requiredMetrics = new Set<string>();
   const factsByDay = new Map<string, Map<string, Set<string>>>();
@@ -396,8 +514,8 @@ export function inquiryTargetCoverage(
     origin?.operationId === target.operationId && origin.ref === target.ref &&
     origin.time.date_selection === target.time.date_selection && origin.time.anchor_date === target.time.anchor_date;
   for (const message of currentTurnMessages(messages)) {
-    if (message.role !== "toolResult" || message.isError) continue;
-    if (message.toolName === "metric_availability" && (latest || common)) {
+    if (message.role !== "toolResult") continue;
+    if (!message.isError && message.toolName === "metric_availability" && (latest || common)) {
       const details = message.details as { status?: string; execution_turn_id?: string; inquiry_target_snapshot?: unknown;
         request?: { metric_codes?: string[] }; inquiry_scope_role?: string } | undefined;
       const origin = readInquiryTargetSnapshot(details?.inquiry_target_snapshot);
@@ -412,10 +530,22 @@ export function inquiryTargetCoverage(
     // 本轮回读已核验来源归属与权限；覆盖沿用原查询期间，不伪造新的执行身份。
     const reread = message.toolName === "analysis_read";
     const details = message.details as { inquiry_target_snapshot?: unknown; kind?: string;
-      query_progress?: {requested_metric_codes?: string[]} } | undefined;
+      inquiry_scope?: ResolvedOrganizations; inquiry_date?: QueryDate; inquiry_scope_role?: string;
+      query_progress?: {requested_metric_codes?: string[]; completed_metric_codes?: string[]; pending_metric_codes?: string[]} } | undefined;
     const containerTarget = readInquiryTargetSnapshot(details?.inquiry_target_snapshot);
     if (!reread && containerTarget?.ref !== target.ref)
       continue;
+    if (message.toolName === "topic_query" && !details?.inquiry_scope_role && containerTarget?.operationId === target.operationId) {
+      const topic = (message.details as {topic_execution?: {required_metric_codes?: string[]; unbound_metric_codes?: string[]}}).topic_execution;
+      for (const code of topic?.required_metric_codes ?? []) core.add(code);
+      for (const code of topic?.unbound_metric_codes ?? []) unbound.add(code);
+    }
+    if (details?.query_progress && details.inquiry_scope && details.inquiry_date && !details.inquiry_scope_role &&
+        containerTarget?.operationId === target.operationId) {
+      updateProgress(details.inquiry_scope.codes, details.inquiry_date,
+        details.query_progress.completed_metric_codes ?? [], details.query_progress.pending_metric_codes ?? []);
+    }
+    if (message.isError) continue;
     if (message.toolName === "metric_query" && details?.kind === "semantic_results" && sameLatestTarget(containerTarget)) {
       // 失败或尚未执行的分批没有事实描述，仍属于本轮查询已声明的指标。
       for (const code of details.query_progress?.requested_metric_codes ?? []) requiredMetrics.add(code);
@@ -425,6 +555,8 @@ export function inquiryTargetCoverage(
       const receipt = evidence as AnalysisEvidence & {
         complete?: boolean;
         actual_dates?: string[];
+        unavailable_target_metric_codes?: string[];
+        catalog_service_metric_codes?: string[];
         inquiry_date?: QueryDate;
         inquiry_scope?: ResolvedOrganizations;
         inquiry_target_snapshot?: InquiryTargetSnapshot;
@@ -451,8 +583,14 @@ export function inquiryTargetCoverage(
         ...(receipt.checked_on ? { anchor_date: receipt.checked_on } : {}),
       };
       const codes = receipt.inquiry_scope?.codes ?? receipt.org_codes;
+      if (receipt.inquiry_scope_role === "reference") continue;
+      for (const code of receipt.unavailable_target_metric_codes ?? []) unbound.add(code);
+      for (const code of receipt.catalog_service_metric_codes ?? []) unbound.add(code);
+      const progress = queryExecutionProgress(receipt, (receipt.metric_descriptors ?? []).map(metric => metric.code));
+      const keys = updateProgress(codes, time, progress.completed, progress.pending, receipt);
+      if (progress.incomplete && !progress.completed.size) continue;
       if (common) {
-        if (receipt.inquiry_scope_role === "reference") continue;
+        if (progress.incomplete) continue;
         const metrics = (receipt.metric_descriptors ?? []).map(metric => metric.code);
         for (const metric of metrics) requiredMetrics.add(metric);
         // 共同日由后端针对整组求交。局部查询即使都成功，也可能分别落在不同统计日。
@@ -471,7 +609,7 @@ export function inquiryTargetCoverage(
         // 授权同业的完整空交集只交付本次缺口，不签发可合并的同日排名。
         if (cohort && (!completeDay || !isCalendarDate(day) || !time.anchor_date || day > time.anchor_date)
             && (dates.length || !verifiedCommonDateGaps({...receipt}))) continue;
-        commonRuns.push({ref: receipt.run_ref, metrics, ...(completeDay ? {group: JSON.stringify([day, cohort])} : {})});
+        commonRuns.push({ref: receipt.run_ref, keys, ...(completeDay ? {group: JSON.stringify([day, cohort])} : {})});
         continue;
       }
       if (targetDates) {
@@ -490,7 +628,7 @@ export function inquiryTargetCoverage(
         }
         continue;
       }
-      if (message.toolName === "metric_query" && sameLatestTarget(origin ?? containerTarget) && !receipt.inquiry_scope_role &&
+      if (message.toolName === "metric_query" && sameLatestTarget(origin ?? containerTarget) &&
           (!receipt.scope_id || receipt.scope_id === target.operationId)) {
         const metrics = new Set((receipt.metric_descriptors ?? []).map(metric => metric.code));
         for (const code of metrics) requiredMetrics.add(code);
@@ -500,28 +638,78 @@ export function inquiryTargetCoverage(
           collectExactDayFacts(factsByDay, time.start, receipt, codes, metrics);
         }
       }
-      if (!coversTargetPeriod(target.time, time, receipt.inquiry_scope_role === "reference")) continue;
+      if (!coversTargetPeriod(target.time, time)) continue;
       // 正常缺数也证明请求已执行，覆盖取自请求机构而非有值行。
       for (const code of codes) covered.add(code);
     }
   }
   // 全轮已声明的指标均须有同日实值，后续缩小探查范围不能抹去较早声明的指标。
-  const metrics = [...requiredMetrics], orgs = target.organizations.codes, anchor = target.time.anchor_date;
-  const commonRun = commonRuns.reverse().find(run => metrics.every(metric => run.metrics.includes(metric)));
+  const declared = target.required_metrics;
+  const metrics = declared?.length ? [...new Set(declared.map(item => item.metric_code))] :
+    core.size ? [...core] : [...requiredMetrics];
+  const orgs = target.organizations.codes, anchor = target.time.anchor_date;
+  const requiredKeys = declared?.flatMap(item => [
+    ...(item.ranking ? [comparisonKey(item.metric_code, "ranking")] : []),
+    ...(item.comparisons?.length
+      ? item.comparisons.map(period => comparisonKey(item.metric_code, period))
+      : [comparisonKey(item.metric_code)]),
+  ]) ?? metrics.map(code => comparisonKey(code));
+  const commonRun = commonRuns.reverse().find(run => requiredKeys.every(key => run.keys.includes(key)));
   // 各子集的正式最近共同日相同，并且各机构各指标均有实值，则全组的最近共同日也是该日。
   // 选择同日完整来源，避免为已经证明的交集重新执行整批查询。
   const commonGroup = !commonRun ? [...new Set(commonRuns.flatMap(run => run.group ? [run.group] : []))].flatMap(key => {
     const group = commonRuns.filter(run => run.group === key);
-    const codes = new Set(group.flatMap(run => run.metrics));
-    return metrics.every(metric => codes.has(metric)) ? [group.map(run => run.ref)] : [];
+    const codes = new Set(group.flatMap(run => run.keys));
+    return requiredKeys.every(key => codes.has(key)) ? [group.map(run => run.ref)] : [];
   })[0] : undefined;
   if (commonRun || commonGroup?.length) for (const code of orgs) covered.add(code);
   for (const [day, observed] of factsByDay) {
     if (anchor && orgs.every(org => metrics.every(metric => observed.get(org)?.has(metric))) &&
         availability.some(item => isLatestRecordedDate(item, day, anchor, orgs, metrics))) {
-      for (const code of orgs) covered.add(code);
+      for (const code of orgs) {
+        covered.add(code);
+        for (const metric of metrics) executed.add(key(code, "", metric));
+      }
       break;
     }
+  }
+  // 普通问数按目标逐格核对。独立补查、专题的非核心项和授权集合排名不扩张必答范围。
+  const dates = targetDates ?? (target.time.date_selection === "exact" && target.time.start &&
+    target.time.start === target.time.end ? [target.time.start] : undefined);
+  const goals: Static<typeof boundMetrics> = declared ?? (core.size ? [...core] : [...primary.keys()]).map(metric_code => {
+    const comparisons = [...(primary.get(metric_code) ?? [])];
+    return {metric_code, ...(comparisons.length ? {comparisons} : {})};
+  });
+  const required: RequiredObservation[] = goals.map(item => ({
+    metric_code: item.metric_code,
+    org_codes: item.org_codes ?? orgs,
+    ...(target.organizations.scope && !item.org_codes ? {aggregate: true} : {}),
+    ...(item.ranking || rankings.has(item.metric_code) && !core.has(item.metric_code) ? {ranking: true} : {}),
+    ...(dates?.length ? {dates} : {}),
+    ...(item.comparisons?.length ? {comparisons: item.comparisons} : {}),
+  }));
+  const requiredFor = (metric: string, org: string) =>
+    required.some(item => item.metric_code === metric && item.org_codes.includes(org));
+  if (declared || core.size) {
+    for (const [cell, item] of pending) if (!requiredFor(item.metric, item.org)) pending.delete(cell);
+  }
+  // 已授权的集合查询仍需覆盖必答指标，榜单展示则只要求实际入榜项。
+  const unresolvedMetrics = new Set<string>();
+  for (const {metric_code: metric, org_codes: codes, comparisons, ranking} of required) {
+    if (common && !comparisons?.length && !ranking) continue;
+    for (const org of codes) for (const day of targetDates ?? [""]) {
+      const complete = (!ranking || executed.has(key(org, day, metric, "ranking"))) &&
+        (comparisons?.length
+          ? comparisons.every(period => executed.has(key(org, day, metric, period)))
+          : executed.has(key(org, day, metric)));
+      if (complete) continue;
+      if (unbound.has(metric)) unresolvedMetrics.add(metric);
+      else pending.set(key(org, day, metric), {org, day, metric});
+    }
+  }
+  for (const {org, day} of pending.values()) {
+    covered.delete(org);
+    if (day) coveredDates.get(org)?.delete(day);
   }
   const unresolved = target.organizations.unresolved_names ?? [];
   const missingIndexes = target.organizations.codes.flatMap((code, index) =>
@@ -529,6 +717,7 @@ export function inquiryTargetCoverage(
   );
   return {
     target_ref: target.ref,
+    ...(required.length ? {required_observations: required} : {}),
     ...(commonRun ? {common_run_ref: commonRun.ref} : {}),
     ...(commonGroup?.length ? {common_run_refs: commonGroup} : {}),
     requested_time: target.time,
@@ -538,15 +727,18 @@ export function inquiryTargetCoverage(
     missing_queries: missingIndexes.map((index) => {
       const code = target.organizations.codes[index]!;
       const dates = targetDates?.filter((day) => !coveredDates.get(code)?.has(day));
+      const metrics = [...new Set([...pending.values()].filter(item => item.org === code).map(item => item.metric))];
       return {
         org_code: code,
         org_name: target.organizations.names[index]!,
+        ...(metrics.length ? {metric_codes: metrics} : {}),
         time: dates?.length
           ? { date_selection: "exact", start: dates[0]!, end: dates[dates.length - 1]!, dates }
           : target.time,
       };
     }),
-    complete: missingIndexes.length === 0 && unresolved.length === 0,
+    complete: missingIndexes.length === 0 && unresolved.length === 0 &&
+      unresolvedMetrics.size === 0,
   };
 }
 
@@ -610,12 +802,13 @@ export async function resolveInquiryTarget(
     );
   if (
     change.mode === "continue" &&
-    (change.topic || change.date || hasTime || change.selection || change.organization_alignment || change.organizations)
+    (change.topic || change.required_metrics || change.date || hasTime || change.selection || change.organization_alignment || change.organizations)
   )
     return invalid(
       "沿用目标不包含字段修改；有明确变化请使用update。",
       `target_continue:${[
         change.topic && "topic",
+        change.required_metrics && "required_metrics",
         change.date && "date",
         hasTime && "time",
         change.selection && "selection",
@@ -628,6 +821,7 @@ export async function resolveInquiryTarget(
   if (
     change.mode === "update" &&
     !change.topic &&
+    !change.required_metrics &&
     !change.date &&
     !hasTime &&
     !change.selection &&
@@ -746,6 +940,32 @@ export async function resolveInquiryTarget(
           ...(change.date_calendar ? { calendar: change.date_calendar } : {}),
         }
       : base?.time_request;
+  // 已确认的机构范围只可收窄。机构别名由同一个有权限的目录解析，不能从题面猜配对。
+  let required = base && (!change.topic || change.topic === base.topic) ? base.required_metrics : undefined;
+  if (change.required_metrics) {
+    required = [];
+    const resolvedSubsets = new Map<string, string[]>();
+    for (const {org_names, ...measure} of change.required_metrics) {
+      if (!org_names) {
+        required.push(measure);
+        continue;
+      }
+      const key = JSON.stringify([...org_names].sort());
+      let codes = resolvedSubsets.get(key);
+      if (!codes) {
+        const subset = await context.resolveOrganizations("named", org_names);
+        if (!subset.codes.length || subset.unresolved_names?.length ||
+            subset.codes.some(code => !organizations.codes.includes(code)))
+          return invalid("必答指标的机构须在已核实的目标范围内。", "target_required_metrics");
+        codes = subset.codes;
+        resolvedSubsets.set(key, codes);
+      }
+      required.push({...measure, org_codes: codes});
+    }
+  }
+  if (required?.length && (required.some(item => item.org_codes?.some(code => !organizations.codes.includes(code)))
+    || organizations.codes.some(code => !required.some(item => !item.org_codes || item.org_codes.includes(code)))))
+    return invalid("目标机构与逐项指标范围不一致，请确认各机构所问指标。", "target_required_metrics");
   const analysisQuestion = base && (!change.topic || change.topic === base.topic)
     ? base.analysisQuestion ?? base.sourceQuestion
     : undefined;
@@ -756,6 +976,7 @@ export async function resolveInquiryTarget(
     sourceQuestion: context.sourceQuestion,
     ...(analysisQuestion ? { analysisQuestion } : {}),
     topic: change.topic ?? base!.topic,
+    ...(required?.length ? {required_metrics: required} : {}),
     organizations,
     time,
     ...(timeRequest !== undefined ? { time_request: structuredClone(timeRequest) } : {}),

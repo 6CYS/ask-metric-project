@@ -301,7 +301,7 @@ export function topicEvidenceView(
   };
   if (!execution) return body;
   const full = {...body, topic_execution: execution,
-    execution_notice: "主题已按匹配的正式目录执行，完成标记不证明解释成立。pending_metric_codes为未绑定指标，并非必查清单。日期与机构以原事实为准；缺数、未知比例编码和未覆盖分析原因须披露。默认工具仅处理未完成部分或额外未覆盖目标，保留已有事实，勿整体重做。",
+    execution_notice: "主题已按匹配的正式目录执行，完成标记不证明解释成立。required_metric_codes为必答项，unbound_metric_codes未绑定目录，pending_metric_codes已绑定但尚未完成。日期与机构以原事实为准；缺数、未知比例编码和未覆盖分析原因须披露。默认工具仅处理未完成部分或额外未覆盖目标，保留已有事实，勿整体重做。",
   };
   if (Buffer.byteLength(JSON.stringify(full)) <= 64_000) return full;
 
@@ -309,7 +309,7 @@ export function topicEvidenceView(
   const bounded = {
     kind: source.kind, status: source.status, tables: [], run_ref: source.run_ref, evidence_ref: evidenceRef,
     topic_execution: execution, organizations: body.organizations, metric_dictionary: body.metric_dictionary,
-    notice: "主题查询已完成，模型展示超过预算；用analysis_read的focus按机构编码和至多4个指标编码分页读取该run_ref，不得重新查询。",
+    notice: "主题回执的模型展示超过预算；用analysis_read的focus按机构编码和至多4个指标编码分页读取该run_ref，不得重新查询。",
   };
   if (!large) return bounded;
   const firstRanks = records(view.findings)

@@ -112,7 +112,13 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
     const plan = scope.plan;
     scope.plan = {...plan, steps: rows(plan.steps).map(step => {
       const {rationale, ...rest} = step;
-      return rationale === plan.objective ? rest : step;
+      // 服务端计划为每个步骤序列化了默认排名参数，普通筛选没有签发这些名次。
+      const visible = rationale === plan.objective ? rest : {...step};
+      if (step.method === "filter") {
+        delete visible.top_n;
+        delete visible.position;
+      }
+      return visible;
     })};
   }
   if (evidence.status !== "succeeded") return {...scope, ...pick(evidence, ["error_code", "retryable"])};
@@ -218,6 +224,17 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
       ...pick(atom, ["calculation", "formula", "method"]), input_refs: inputs(atom).map(input => aliases.get(input) ?? input)});
   }
   const byRef = new Map(atoms.map(atom => [text(atom.ref), atom])), rankingOrder = new Map<string, number>();
+  // 比较关系由服务端按原始精度核验，仅把两端都可引用的事实映射到表内短引用。
+  const comparisonGroups = rows(evidence.comparison_groups).flatMap(group => {
+    const refs = strings(group.input_refs);
+    if (refs.length !== 2 || refs[0] === refs[1] || refs.some(ref => {
+      const atom = byRef.get(ref);
+      return atom?.type !== "fact" || atom.metric_code !== group.metric_code || !aliases.has(ref)
+        || unavailable.has(ref) || unknownRawScale.has(ref) || directionOnly.has(ref);
+    })) return [];
+    return [{...pick(group, ["kind", "metric_code", "relation", "period", "role", "directions", "direction", "rate_comparable"]),
+      input_refs: refs.map(ref => aliases.get(ref))}];
+  });
   const findings = atoms.filter(atom => {
     const kind = text(atom.judgment_kind);
     const direction = kind === "comparison_direction" || kind === "baseline_divergence";
@@ -261,17 +278,29 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
     ...(record(task.request) ? {request: pick(task.request, ["metric_codes", "org_codes", "time", "selection", "operation"])} : {}),
   })));
   const boundary = record(evidence.verified_findings) ? text(evidence.verified_findings.boundary) : "";
-  const followupCodes = new Set(rows(evidence.followup_metrics).map(metric => text(metric.code)));
-  // 后续指标是目录入口而非已查询数值；仅发送本回执注册过的短引用描述。
-  const followupMetrics = rows(evidence.candidate_map).filter(metric => followupCodes.has(text(metric.code))).map(compactInquiryMetric);
+  const followupByCode = new Map(rows(evidence.followup_metrics).map(metric => [text(metric.code), metric]));
+  // 下钻候选只带回正式目录关系和短引用，不能将候选当作本批已查到的数值。
+  const queried = new Set(numericAtoms.map(atom => text(atom.metric_code)));
+  const followupMetrics = rows(evidence.candidate_map).flatMap((metric): Row[] => {
+    const binding = followupByCode.get(text(metric.code));
+    if (!binding) return [];
+    const parent = text(binding.comparison_parent_code);
+    if (!parent) return [compactInquiryMetric(metric)];
+    if (!queried.has(parent) || !text(metric.binding_ref)) return [];
+    return [{...compactInquiryMetric(metric), comparison_parent_code: parent,
+      comparison_period: binding.comparison_period}];
+  });
   const recovery = [...new Set([...missing.values()].map(metric => unavailableRecovery(metric.reason, metric.data_status)))];
+  if (followupMetrics.some(metric => metric.comparison_parent_code))
+    recovery.push("归因时，followup_metrics 中 comparison_parent_code 指向本批已查的上级变动额。按期间核对同级分项，沿用本轮已有值，用 observe 合批补查缺项。目录关系仅供定位，不能据此断言成因。");
   // 排名按所选指标执行。仅依据本次回执里的正式候选提示补查，不能把余额榜解释成增速榜。
   const steps = record(evidence.plan) ? rows(evidence.plan.steps) : [];
+  if (steps.some(step => step.method === "filter") && !steps.some(step => step.method === "ranking"))
+    recovery.push("仅执行阈值筛选，未核实名次。名单顺序不表示排名；若要求筛选后的名次，说明未能核实，不能将名单前几行当作榜单。");
   const ranking = steps.some(step => step.method === "ranking" && strings(step.comparisons).length);
   const periods = new Set(steps.flatMap(step =>
     step.method === "compare" || step.method === "ranking" ? strings(step.comparisons) : []));
   if (periods.size && (ranking || evidence.result_completeness === "partial")) {
-    const queried = new Set(numericAtoms.map(atom => text(atom.metric_code)));
     // 目录候选的比较期间来自正式绑定；旧专题才需要 analysis_hint 补充。
     const followups = new Map(rows(evidence.followup_metrics)
       .filter(metric => queried.has(text(metric.base_metric_code)))
@@ -330,6 +359,8 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
   }
   const availability = record(evidence.data_availability) ? evidence.data_availability : undefined;
   const missingScopes = rows(availability?.queries).flatMap(query=>rows(query.missing));
+  if (comparisonGroups.length)
+    recovery.push("需要量化同指标差距时，按 comparison_groups 的两端用 analysis_calculate(operation=compare)，current_ref 为被减数、base_ref 为减数。在表格中引用 difference，不手算、不列算式。");
   if (steps.some(step => step.method === "ranking") && missingScopes.length && strings(evidence.gaps).length)
     recovery.push("排名只覆盖有有效值的机构。交付时系统会附缺数说明和已核实的名单，正文只需说明实际参评范围及对结论的影响，不要再次列名单。");
   // 原始缺数范围仍在回执；模型仅接收有界摘要，避免缺数名单挤占上下文。
@@ -345,6 +376,7 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
     query_execution: queryExecution, ...(boundary ? {finding_boundary: boundary} : {}),
     ...(recovery.length ? {recovery} : {}),
     evidence_ref: evidenceRef, organizations, tables: [...tables.values()], unavailable_metrics: [...missing.values()],
+    ...(comparisonGroups.length ? {comparison_groups: comparisonGroups} : {}),
     findings, calculations,
     ...(followupMetrics.length ? {followup_metrics: followupMetrics} : {})};
 }
@@ -375,18 +407,53 @@ export function inquiryCatalogView(value: unknown): unknown {
   return {...metadata, items: [...items.values()].map(compactInquiryMetric), results: output};
 }
 
-function projectEvidence(value: unknown, full: unknown): unknown {
+/** 同批检索分页可能重叠。只缩写相同身份、完整定义也相同的项，页内保留原顺序。 */
+function projectCatalogPages(value: unknown): unknown {
+  if (!record(value) || !Array.isArray(value.results)) return value;
+  const known = new Map<string, Row>();
+  for (const page of value.results) {
+    if (!record(page)) continue;
+    for (const field of ["related_metrics", "relations"]) {
+      const items = page[field];
+      if (!Array.isArray(items)) continue;
+      page[field] = items.map((item: unknown) => {
+        if (!record(item)) return item;
+        const identity = field === "relations" ? {id: text(item.id)}
+          : {binding_ref: text(item.binding_ref), code: text(item.code)};
+        if (!Object.values(identity).every(Boolean)) return item;
+        const key = JSON.stringify(identity);
+        if (!known.has(key)) known.set(key, item);
+        else if (isDeepStrictEqual(known.get(key), item)) return identity;
+        return item;
+      });
+    }
+  }
+  return value;
+}
+
+function projectEvidence(value: unknown, full: unknown, seen: Map<string, Row>): unknown {
   if (!record(value)) return value;
   if (value.protocol_version === 2 && record(value.state)) {
     const raw = record(full) && record(full.state) ? full.state.evidence : undefined;
-    return {...value, state: {...value.state, evidence: projectEvidence(value.state.evidence, raw)}};
+    return {...value, state: {...value.state, evidence: projectEvidence(value.state.evidence, raw, seen)}};
   }
   if (value.kind === "semantic_results" && Array.isArray(value.results)) {
     const sources = record(full) ? rows(full.results) : [];
     return {...value, results: value.results.map(item => projectEvidence(item,
-      record(item) ? sources.find(source => source.run_ref === item.run_ref) : undefined))};
+      record(item) ? sources.find(source => source.run_ref === item.run_ref) : undefined, seen))};
   }
-  if (value.kind !== "analysis_evidence" || value.status !== "succeeded" || Array.isArray(value.tables)) return value;
+  if (value.kind !== "analysis_evidence" || value.status !== "succeeded") return value;
+  if (Array.isArray(value.tables)) {
+    // 只复用这一份实际发送上下文中已有的原文。压缩裁掉前文后，第一份仍完整交付。
+    const ref = text(value.evidence_ref);
+    if (!ref || !text(value.run_ref)) return value;
+    if (!seen.has(ref)) seen.set(ref, value);
+    else if (isDeepStrictEqual(seen.get(ref), value)) {
+      return {kind: "inquiry_query_reuse", status: "succeeded", evidence_ref: ref,
+        run_ref: value.run_ref, no_new_evidence: true};
+    }
+    return value;
+  }
   const body = rows(value.payloads).find(payload => payload.kind === value.kind && typeof payload.evidence_ref === "string");
   const ref = text(value.evidence_ref) || text(body?.evidence_ref);
   if (!/^e[1-9]\d*$/u.test(ref)) return value;
@@ -440,7 +507,9 @@ function validationFailures(messages: readonly AgentMessage[], tools: ToolSchema
 /** 历史只沿用每条回执签发时的别名，不以本轮证据顺序重新编号。宿主先筛选可访问历史。 */
 export function projectInquiryMessages(messages: readonly AgentMessage[], tools: ToolSchemas = []): AgentMessage[] {
   const failures = validationFailures(messages, tools);
+  const seen = new Map<string, Row>();
   return messages.map(message => {
+    if (message.role === "user") seen.clear();
     if (message.role === "assistant" && message.content.some(block => block.type === "toolCall" && failures.has(block.id)))
       return {...message, content: message.content.map(block => block.type === "toolCall" && failures.has(block.id)
         ? {...block, arguments: {}} : block)};
@@ -449,7 +518,10 @@ export function projectInquiryMessages(messages: readonly AgentMessage[], tools:
     if (message.role !== "toolResult" || message.isError || message.content.length !== 1 || message.content[0]?.type !== "text") return message;
     let value: unknown;
     try {value = JSON.parse(message.content[0].text);} catch {return message;}
-    const view = message.toolName === "analysis_catalog" ? inquiryCatalogView(value) : projectEvidence(value, message.details);
+    // value 是从原消息解析出的独立副本，复用目录与审计仍然读取完整回执。
+    const view = message.toolName === "analysis_catalog" ? inquiryCatalogView(value)
+      : message.toolName === "metric_search" ? projectCatalogPages(value)
+      : projectEvidence(value, message.details, seen);
     const projected = JSON.stringify(view);
     return projected === message.content[0].text ? message : {...message, content: [{type: "text", text: projected}]};
   });

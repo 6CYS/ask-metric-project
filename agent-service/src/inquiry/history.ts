@@ -292,7 +292,8 @@ function relatedCatalog(messages: AgentMessage[], sources: Row[]): unknown {
           relations.set(text(relation.id), relation);
           for (const code of members) {
             const descriptor = candidates.get(code);
-            if (descriptor) metrics.set(code, descriptor);
+            // 短引用只在原轮次有效。正式编码已核对原签名，由当前轮按编码解析。
+            if (descriptor) metrics.set(code, {...descriptor, binding_ref: code});
           }
         }
       }

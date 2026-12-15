@@ -117,7 +117,12 @@ export function catalogBindingView(request: AskMetricRequestContext, value: unkn
       (key !== "binding_ref" || descriptor) && (!descriptor || modelKeys.has(key) && field !== undefined && (field !== null || key === "unit"))).map(([key, field]) => {
       if (key !== "binding_ref" || typeof field !== "string") return [key, visit(field)];
       let alias = [...registry.entries()].find(([key, signed]) => /^k\d+$/.test(key) && signed === field)?.[0];
-      if (!alias) {alias = `k${[...registry.keys()].filter(key => /^k\d+$/.test(key)).length + 1}`; registry.set(alias, field);}
+      if (!alias) {
+        let next = 1;
+        while (registry.has(`k${next}`)) next++;
+        alias = `k${next}`;
+        registry.set(alias, field);
+      }
       return [key, alias];
     }));
     if (descriptor && typeof output.code === "string" && typeof output.name === "string") {

@@ -34,6 +34,18 @@ function fixture() {
 }
 
 describe("已查结果的受控计算", () => {
+  it.each(["model_timeout", "model_failure"] as const)("恢复只重验本轮计算 %s", async reason => {
+    const test = fixture();
+    const current = {...source, result_reused: false, execution_turn_id: "op-1"};
+    const received = {...result, execution_turn_id: "op-1", run_refs: ["run-1"]};
+    test.request.executionFlow = "inquiry_v1";
+    test.request.answerEvidence = async () => [{ref: "e1", evidence: current}, {ref: "e2", evidence: received}];
+    await runTool(createPartialAnalysisTool(), {reason}, test.request);
+    expect(test.analysisReport).toHaveBeenCalledWith(expect.objectContaining({
+      calculation_refs: [result.calculation_ref],
+    }), expect.anything());
+  });
+
   it.each(["current", "stale", "foreign"] as const)("超时恢复仅重验绑定本轮有效来源的计算：%s", async mode => {
     const test = fixture();
     const current = {...source, result_reused: false, execution_turn_id: "op-1"};
@@ -72,6 +84,25 @@ describe("已查结果的受控计算", () => {
       summary: "差额{{calculation.calc.difference}}。", run_refs: ["run-1"], context_run_refs: ["run-1"],
       focus_refs: ["calculation.calc.difference"], calculation_refs: [{task_id: "task", calculation_id: "calc"}],
     }), expect.anything());
+  });
+
+  it.each(["both", "one", "stale"] as const)("解读独有的比较结果只绑定本轮表中两个原值 %s", async mode => {
+    const test = fixture();
+    const current = {...source, result_reused: false, execution_turn_id: "op-1"};
+    const calculation = {...result, execution_turn_id: mode === "stale" ? "op-0" : "op-1"};
+    test.request.answerEvidence = () => Promise.resolve([
+      {ref: "e1", evidence: current}, {ref: "e2", evidence: calculation},
+    ]);
+    await runTool(createInquiryReportTool(), {
+      body: mode === "one" ? "期末{{e1.v1}}。" : "|期末|期初|\n|---|---|\n|{{e1.v1}}|{{e1.v2}}|",
+      interpretations: [{text: "两期相差{{e2.v1}}。", evidence_refs: ["e2.v1"]}],
+    }, test.request);
+    expect(test.analysisReport).toHaveBeenCalledOnce();
+    if (mode === "both") {
+      expect(test.analysisReport.mock.calls).toHaveProperty("0.0.calculation_refs", [result.calculation_ref]);
+    } else {
+      expect(test.analysisReport.mock.calls).not.toHaveProperty("0.0.calculation_refs");
+    }
   });
 
   it.each([

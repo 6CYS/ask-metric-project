@@ -6,7 +6,9 @@ import { BackendApiError, type BackendClient } from "../src/backendClient.js";
 import { historySources } from "../src/historySources.js";
 import { inquiryTargetReference } from "../src/inquiry/targetContext.js";
 import { catalogBindingState } from "../src/analysis/bindings.js";
-import { MemoryCommandBridge, testRequestContext } from "../src/tools/testUtils.js";
+import { createPartialAnalysisTool } from "../src/tools/partialAnalysis.js";
+import { currentTurnEvidence } from "../src/answerEvidence.js";
+import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
 import {
   inquiryTargetCoverage,
   resolveInquiryTarget,
@@ -566,6 +568,121 @@ describe("明确日期集合按机构累计查询覆盖", () => {
       });
     },
   );
+  it("任务失败不能由同机构同日的其他指标覆盖，补查成功才清除缺口", () => {
+    function query(code: string, status: string) {
+      const result = receipt(["A"], day(monthEnd), "succeeded", monthEndTarget);
+      result.details = {...(result.details as Record<string, unknown>), metric_descriptors: [{code}], tasks: [{status}]};
+      return result;
+    }
+    const messages = [query("M1", "succeeded"), query("M2", "failed")];
+    expect(inquiryTargetCoverage(messages, monthEndTarget).complete).toBe(false);
+    expect(inquiryTargetCoverage([...messages, query("M2", "succeeded")], monthEndTarget).complete).toBe(true);
+  });
+  it("模型超时仍传递本轮已接纳的目标和未查询的坐标", async () => {
+    const analysisReport = vi.fn(async () => ({kind: "business_report", status: "succeeded", public_answer: "部分交付"}));
+    const request = testRequestContext({analysisReport} as unknown as BackendClient, new MemoryCommandBridge());
+    request.executionFlow = "inquiry_v1";
+    const scope = {...target, operationId: request.operationId, required_metrics: [{metric_code: "P"}, {metric_code: "Q"}]};
+    const first = receipt(["A"], target.time, "succeeded", scope);
+    first.details = {...first.details as object, org_codes: ["A"], metric_descriptors: [{code: "P"}],
+      evidence_items: [{ref: "id", type: "fact", metric_code: "P", org_code: "A"}]};
+    request.turnMessages = async () => [first];
+    request.answerEvidence = async () => currentTurnEvidence([first]);
+    await runTool(createPartialAnalysisTool(), {reason: "model_timeout"}, request);
+    expect(analysisReport).toHaveBeenCalledWith(expect.objectContaining({
+      required_observations: ["P", "Q"].map(metric_code => ({metric_code, org_codes: ["A", "B"], dates})),
+      planning_gaps: expect.arrayContaining([expect.stringContaining("乙行")]),
+    }), expect.anything());
+  });
+  it("两家机构各查一个不同指标，不能证明两家都已查齐；辅助取证不补足主任务", () => {
+    const one = (org: string, metric: string, reference = false) => {
+      const result = receipt([org], target.time);
+      result.details = {...result.details as object, metric_descriptors: [{code: metric}],
+        ...(reference ? {inquiry_scope_role: "reference"} : {})};
+      return result;
+    };
+    const messages = [one("A", "P"), one("B", "Q"), one("B", "P", true)];
+    expect(inquiryTargetCoverage(messages, target)).toMatchObject({
+      complete: false, missing_queries: [{org_code: "A", metric_codes: ["Q"]}, {org_code: "B", metric_codes: ["P"]}],
+    });
+    expect(inquiryTargetCoverage([...messages, one("B", "P"), one("A", "Q")], target).complete).toBe(true);
+  });
+  it("已声明的必答项按机构分别核验，首次就遗漏的指标和期别也保留", () => {
+    const specific = {...target, required_metrics: [
+      {metric_code: "P", org_codes: ["A"]}, {metric_code: "Q", org_codes: ["B"]},
+    ]};
+    const first = receipt(["A"], target.time, "succeeded", specific);
+    first.details = {...first.details as object, metric_descriptors: [{code: "P"}]};
+    const second = receipt(["B"], target.time, "succeeded", specific);
+    second.details = {...second.details as object, metric_descriptors: [{code: "Q"}]};
+    expect(inquiryTargetCoverage([first], specific)).toMatchObject({
+      complete: false, missing_queries: [{org_code: "B", metric_codes: ["Q"]}],
+    });
+    expect(inquiryTargetCoverage([first, second], specific)).toMatchObject({
+      complete: true, required_observations: [
+        {metric_code: "P", org_codes: ["A"], dates}, {metric_code: "Q", org_codes: ["B"], dates},
+      ],
+    });
+  });
+  it.each(["exact", "latest_common"] as const)("授权集合仍要求每个已声明指标，榜单不逐家展示 %s", selection => {
+    const scope: InquiryTargetSnapshot = {
+      ...target, required_metrics: [{metric_code: "P"}, {metric_code: "Q"}],
+      organizations: {...target.organizations, scope: {kind: "authorized_cohort", cohort: "rural_commercial_banks"}},
+      time: selection === "exact" ? target.time : {date_selection: selection, anchor_date: "2026-08-01"},
+    };
+    const query = (codes: string[]) => {
+      const result = receipt(["A", "B"], scope.time, "succeeded", scope);
+      result.details = {...result.details as object, date_selection: selection, org_codes: ["A", "B"],
+        metric_descriptors: codes.map(code => ({code, binding_ref: code})),
+        plan: {steps: [{method: "ranking", metric_refs: codes}]}};
+      return result;
+    };
+    expect(inquiryTargetCoverage([query(["P"])], scope).complete).toBe(false);
+    expect(inquiryTargetCoverage([query(["P", "Q"])], scope)).toMatchObject({
+      complete: true, required_observations: [{metric_code: "P", aggregate: true}, {metric_code: "Q", aggregate: true}],
+    });
+  });
+  it("独立查询方法不能用夹带的期间冒充比较，目录签发的差额可以按期覆盖", () => {
+    const scope: InquiryTargetSnapshot = {...target, required_metrics: [{metric_code: "P", comparisons: ["mom", "yoy"]}]};
+    const query = (method: string, metric: Record<string, string> = {code: "P"}) => {
+      const result = receipt(["A", "B"], scope.time, "succeeded", scope);
+      result.details = {...result.details as object, metric_descriptors: [{...metric, binding_ref: "ref"}],
+        plan: {steps: [{method, metric_refs: ["ref"], comparisons: ["mom", "yoy"]}]}};
+      return result;
+    };
+    for (const method of ["observe", "ranking"]) expect(inquiryTargetCoverage([query(method)], scope).complete).toBe(false);
+    expect(inquiryTargetCoverage([query("compare")], scope).complete).toBe(true);
+    const formal = (period: string) => query("observe", {code: "P." + period, base_metric_code: "P", comparison_period: period});
+    expect(inquiryTargetCoverage([formal("mom")], scope).complete).toBe(false);
+    expect(inquiryTargetCoverage([formal("mom"), formal("yoy")], scope).complete).toBe(true);
+  });
+  it("专题的必答项沿用到后续缩小机构的提问，目录缺项补查后核销", async () => {
+    const scope = {...target, required_metrics: [{metric_code: "P"}, {metric_code: "Q"}]};
+    const topic = receipt(["A", "B"], target.time, "succeeded", scope);
+    topic.toolName = "topic_query";
+    topic.details = {...topic.details as object, metric_descriptors: [{code: "P"}],
+      topic_execution: {required_metric_codes: ["P", "Q"], unbound_metric_codes: ["Q"]}};
+    const supplement = receipt(["A", "B"], target.time, "succeeded", scope);
+    supplement.details = {...supplement.details as object, metric_descriptors: [{code: "Q"}]};
+    expect(inquiryTargetCoverage([topic], scope)).toMatchObject({complete: false, missing_queries: []});
+    expect(inquiryTargetCoverage([topic, supplement], scope).complete).toBe(true);
+    const next = await resolveInquiryTarget({
+      mode: "update", base_ref: scope.ref, organizations: {mode: "replace", scope: "named", names: ["A"]},
+    }, fixture(scope).context);
+    const one = receipt(["A"], next.time, "succeeded", next);
+    one.details = {...one.details as object, metric_descriptors: [{code: "P"}]};
+    expect(inquiryTargetCoverage([one], next)).toMatchObject({
+      complete: false, missing_queries: [{org_code: "A", metric_codes: ["Q"]}],
+    });
+  });
+  it("日期和指标必须在同一个取数回执上吻合，不能分别满足", () => {
+    const messages = dates.map((date, index) => {
+      const result = receipt(["A", "B"], day(date));
+      result.details = {...result.details as object, metric_descriptors: [{code: index ? "Q" : "P"}]};
+      return result;
+    });
+    expect(inquiryTargetCoverage(messages, target).complete).toBe(false);
+  });
   it("其他机构、其他日期、失败和仅供参考的查询不能覆盖单日目标", () => {
     const reference = receipt(["A"], day(monthEnd), "succeeded", monthEndTarget);
     reference.details = { ...reference.details, inquiry_scope_role: "reference" };

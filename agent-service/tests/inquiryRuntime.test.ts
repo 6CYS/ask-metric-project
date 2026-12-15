@@ -54,6 +54,8 @@ describe("正文交付通道提示", () => {
     expect(prompt).toMatch(/比较、趋势、归因和报告[^。]*结论[^。]*证据/);
     expect(prompt).toMatch(/同比[^。]*环比[^。]*分开/);
     expect(prompt).toContain("{{e1.v1|change}}");
+    expect(prompt).toMatch(/比较或趋势[^。]*body[^。]*interpretations/);
+    expect(prompt).toMatch(/comparisons[^。]*操作数/);
     expect(prompt).toMatch(/差额[^。]*比例[^。]*签发/);
     expect(prompt).toMatch(/变动额[^。]*不能[^。]*增幅/);
     const { diagnosis } = createInquiryReportTool().parameters.properties;
@@ -78,7 +80,7 @@ describe("正文交付通道提示", () => {
   it("默认及关闭流式时保留自然 assistant 正文契约", () => {
     const prompt = inquirySystemPrompt("2026-10-28");
     expect(prompt).toBe(inquirySystemPrompt("2026-10-28", false, false));
-    expect(prompt).toContain("普通取值和比较直接写正常assistant正文");
+    expect(prompt).toContain("普通取值可直接写正常assistant正文");
     expect(prompt).toContain("要求解释原因或贡献时用diagnosis");
   });
 
@@ -86,7 +88,7 @@ describe("正文交付通道提示", () => {
     "流式开启后按任务选择正文字段，目标协议开关仍独立：%s",
     (targetContext) => {
       const prompt = inquirySystemPrompt("2026-10-28", targetContext, true);
-      expect(prompt).toContain("普通取值和比较用body");
+      expect(prompt).toContain("普通取值用body");
       expect(prompt).toContain("要求解释原因或贡献时用diagnosis");
       expect(prompt).not.toContain("report_layout");
       expect(prompt).toContain("charts");
@@ -1093,6 +1095,19 @@ describe("连续无进展的原生工具批次", () => {
     expect(reply.content).toMatchObject([{name: CONVERSATION_REPLY, arguments: {reply_type: "clarification", missing: ["period"]}}]);
   });
 
+  it("筛选未绑定且没有取数结果时交付对应原因", () => {
+    const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
+    const attempted = {name: "metric_query", args: {method: "filter"}, details: {
+      kind: "inquiry_query_error", status: "error", code: "ANALYSIS_FILTER_SOURCE_REQUIRED"}};
+    const messages = ["first", "second", "third"].flatMap(id => batch(id, [attempted]));
+    messages.push({role: "toolResult", toolName: CONVERSATION_REPLY, toolCallId: conversationRouteCorrectionId(request.operationId),
+      isError: false, content: [], timestamp: 0, details: {kind: CONVERSATION_ROUTE_CORRECTION, status: "retry"}});
+    const next = batch("next", [attempted])[0];
+    if (next?.role !== "assistant") throw new Error("缺少本轮工具选择");
+    inquiryResponse({...next, stopReason: "toolUse"}, request, messages);
+    expect(request.conversationReplyRecovery?.reason).toBe("filter_scope");
+  });
+
   it.each([
     {tool: "metric_query", args: {date: "待确定期间"}, code: "ANALYSIS_DATE_UNRESOLVED", evidence: false},
     {tool: "metric_availability", args: {page: 1}, code: "BACKEND_UNAVAILABLE", evidence: false},
@@ -1167,6 +1182,24 @@ describe("连续无进展的原生工具批次", () => {
       name: "metric_search", failed: false, details: { kind: "analysis_catalog", status: "succeeded" },
     }])).flat();
     expect(inquiryResponse({ ...next, stopReason: "toolUse" }, request, [...failed, ...catalog])).toEqual(next);
+  });
+
+  it("已有正式回执却反复空转，纠正轮先交付。只在该轮收窄动作，缺依据仍可补查", () => {
+    const tools = [{name: "analysis_answer"}, {name: "metric_query"}, {name: "analysis_read"}];
+    const evidence = batch("source", [{failed: false, details: {kind: "analysis_evidence", status: "succeeded"}}]);
+    const args = {metric_refs: ["k1"]};
+    const stalled = [...evidence, ...batch("first", [{args}]), ...batch("second", [{args}])];
+    const correcting: AgentMessage = {
+      role: "toolResult", toolCallId: conversationRouteCorrectionId("op"), toolName: CONVERSATION_REPLY,
+      isError: false, content: [], timestamp: 0, details: {kind: CONVERSATION_ROUTE_CORRECTION, status: "retry"},
+    };
+    expect(inquiryPayload({tools}, stalled).tools).toEqual(tools);
+    expect(inquiryPayload({tools}, [...stalled, correcting]).tools).toEqual([tools[0]]);
+    expect(inquiryPayload({tools}, [...evidence, correcting]).tools).toEqual(tools);
+    const missing = batch("missing", [{name: "analysis_answer", failed: true, details: {
+      validation_stage: "prerequisite", error_code: "INQUIRY_TARGET_INCOMPLETE",
+    }}]);
+    expect(inquiryPayload({tools}, [...stalled, correcting, ...missing]).tools).toEqual(tools);
   });
 
   it.each([false, true])("重复参数失败后保留修正输入，混合批=%s", (mixed) => {
