@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT, value, type JsonlSessionMetadata } from "@earendil-works/pi-agent-core";
 import { Hono } from "hono";
 import type { BackendUser } from "./backendClient.js";
+import { hasModule } from "./moduleAccess.js";
 import type { HarnessHost, RequestAssociation } from "./harnessHost.js";
 import type { NativeSessionStore } from "./nativeSessions.js";
 import type { SqlRow } from "./sessionDatabase.js";
@@ -39,8 +40,7 @@ function matchesStatus(record: InquiryDiagnostic, status: string) {
     (status === "normal" && !anomaly && execution === "success")
   );
 }
-export const canReadDiagnostics = (user: BackendUser) =>
-  user.role_code === "SYSTEM_ADMIN" && user.can_query_all_organizations === true;
+export const canReadDiagnostics = (user: BackendUser) => hasModule(user, "query-runs");
 
 function readRecord(row: SqlRow, sessionId: string): InquiryDiagnostic | undefined {
   try {
@@ -196,7 +196,7 @@ export function createDiagnosticRoutes(host: HarnessHost, store: NativeSessionSt
   const app = new Hono<{ Variables: { user: BackendUser; token: string } }>();
   app.use("*", async (c, next) => {
     if (!canReadDiagnostics(c.get("user")))
-      return c.json({ detail: "需要全行系统管理员权限" }, 403);
+      return c.json({ detail: "未获得问数日志权限" }, 403);
     c.header("Cache-Control", "no-store");
     await next();
     const parts = c.req.path.split("/").filter(Boolean);

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { canAccess } from "@/config/navigation"
 import { computed, onMounted, reactive, ref } from "vue"
 import {
   Building2,
@@ -31,7 +32,7 @@ import { organizationConflicts, organizationParentOptions } from "@/lib/organiza
 import type { OrganizationLevels, OrgItem, OrgPayload } from "@/types/api"
 
 const { user } = useAuth()
-const canManage = computed(() => user.value?.role_code === "SYSTEM_ADMIN")
+const canManage = computed(() => canAccess(user.value, "orgs"))
 const hierarchyLevels = ref<OrganizationLevels | null>(null)
 const resource = useManagementResource<OrgItem>(async () => {
   const result = await listOrgs()

@@ -26,7 +26,8 @@ import { deliveryRevisions, regressionGroup, regressionName, regressionPreview, 
 import { EvaluationError, evaluationIdentity, evaluationRecord, evaluationVersion } from "./evaluation/store.js";
 import { canReadAllLogs, auditOwner, auditSessionRows, localAuditOwner, type AuditOwner } from "./auditOwnership.js";
 import { auditCatalog, auditFacets, auditSince, matchesOwner, byActivity } from "./auditCatalog.js";
-import { canReadDiagnostics, createDiagnosticReader } from "./diagnosticRoutes.js";
+import { createDiagnosticReader } from "./diagnosticRoutes.js";
+import { hasModule } from "./moduleAccess.js";
 import { diagnosticExecutionAnomaly } from "./diagnosticPresentation.js";
 import { projectEntries, type ProjectedMessage } from "./sessionProjection.js";
 import {
@@ -602,8 +603,9 @@ export function createQueryLogRoutes(
 ) {
   const app = new Hono<{ Variables: Variables }>();
   app.use("*", async (c, next) => {
+    if (!hasModule(c.get("user"), "query-runs"))
+      return c.json({ detail: "未获得问数日志权限" }, 403);
     await next();
-    if (c.get("user").role_code !== "SYSTEM_ADMIN") return;
     console.info(JSON.stringify({
       event: "query_log_audit_access",
       actor_id: c.get("user").id,
@@ -644,8 +646,7 @@ export function createQueryLogRoutes(
     const order = c.req.query("order") ?? "desc";
     if (!["asc", "desc"].includes(order)) return c.json({ detail: "排序参数无效" }, 400);
     const anomaliesOnly = c.req.query("anomalies_only") === "true";
-    const withAnomalies = canReadDiagnostics(actor) && (anomaliesOnly || c.req.query("include_anomalies") === "true");
-    if (anomaliesOnly && !withAnomalies) return c.json({ detail: "需要全行系统管理员权限" }, 403);
+    const withAnomalies = anomaliesOnly || c.req.query("include_anomalies") === "true";
 
     // 默认仅补齐当前页的异常标记。只有显式按异常筛选时才在分页前核对候选会话。
     const counts = new Map<string, number>();
@@ -759,6 +760,7 @@ export function createQueryLogRoutes(
   app.on(["GET","POST"],"/:id/regression/:round",async c=>{
     c.header("Cache-Control","no-store");
     const actor=c.get("user");
+    if (!hasModule(actor, "evaluations")) return c.json({detail:"未获得测评中心权限"},403);
     if(!evaluations) return c.json({detail:"测评服务暂不可用"},503);
     try {
       const session=await authorizedLog(actor,c.req.param("id"),c.get("token"));

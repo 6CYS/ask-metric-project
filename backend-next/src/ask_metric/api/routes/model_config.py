@@ -255,10 +255,10 @@ def _require_config_write(
     actor: ActorContext,
     admin_token: str | None,
 ) -> None:
-    if actor.role_code != "SYSTEM_ADMIN":
+    if not actor.has_module("llm"):
         raise ApplicationError(
             "CONFIG_ADMIN_REQUIRED",
-            "System administrator permission is required",
+            "未获得该模块权限。",
             status_code=403,
         )
     if not settings.model_admin_write_enabled:
@@ -281,10 +281,10 @@ def _require_config_write(
 
 
 def _require_config_read(actor: ActorContext) -> None:
-    if actor.role_code != "SYSTEM_ADMIN":
+    if not actor.has_module("llm"):
         raise ApplicationError(
             "CONFIG_ADMIN_REQUIRED",
-            "System administrator permission is required",
+            "未获得该模块权限。",
             status_code=403,
         )
 

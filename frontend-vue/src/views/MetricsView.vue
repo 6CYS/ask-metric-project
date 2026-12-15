@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { canAccess } from "@/config/navigation"
 import { computed, nextTick, onActivated, onMounted, reactive, ref, watch } from "vue"
 import { useRoute, useRouter, type LocationQuery } from "vue-router"
 import { TabsContent, TabsList, TabsRoot, TabsTrigger } from "reka-ui"
@@ -93,7 +94,8 @@ const previousLabel = computed(() => {
 let directoryScroll = 0
 let detailTrigger: HTMLElement | null = null
 const auth = useAuth()
-const canManage = computed(() => auth.user.value?.role_code === "SYSTEM_ADMIN")
+const canManage = computed(() => canAccess(auth.user.value, "metrics"))
+const canManageKnowledge = computed(() => canAccess(auth.user.value, "knowledge"))
 type RefreshablePanel = { refresh(): Promise<unknown> }
 const relationsPanel = ref<RefreshablePanel | null>(null)
 const knowledgePanel = ref<RefreshablePanel | null>(null)
@@ -102,7 +104,8 @@ const knowledgeBusy = ref(false)
 const activeTab = computed(() => {
   const tab = route.query.section
   if (tab === "derived" && isBase.value) return tab
-  if ((tab === "relations" || tab === "knowledge") && canManage.value) return tab
+  if (tab === "relations" && canManage.value) return tab
+  if (tab === "knowledge" && canManageKnowledge.value) return tab
   return "info"
 })
 const routeError = ref("")
@@ -556,7 +559,7 @@ onActivated(async () => {
             >指标血缘</TabsTrigger
           >
           <TabsTrigger
-            v-if="canManage"
+            v-if="canManageKnowledge"
             class="metric-tab"
             value="knowledge"
             :disabled="workspaceBusy"
@@ -652,7 +655,7 @@ onActivated(async () => {
           />
         </TabsContent>
         <TabsContent
-          v-if="canManage"
+          v-if="canManageKnowledge"
           value="knowledge"
           class="outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >

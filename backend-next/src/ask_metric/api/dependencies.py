@@ -16,7 +16,7 @@ from ask_metric.api.configuration import (
     semantic_repository,
 )
 from ask_metric.application.actor_provider import ActorProvider, ContextActorProvider
-from ask_metric.application.auth_service import AuthenticationService, require_valid_account
+from ask_metric.application.auth_service import AuthenticatedUser, AuthenticationService
 from ask_metric.application.metric_candidates import metric_candidate_index
 from ask_metric.application.metric_semantics import MetricSemantics
 from ask_metric.application.ports import ScopedOrganizationPermissionService
@@ -64,51 +64,57 @@ def initialize_query_catalog(request: Request) -> None:
 
 
 def get_authentication_service(request: Request) -> AuthenticationService:
-    return AuthenticationService(request.app.state.settings)
+    return AuthenticationService(request.app.state.settings, SqlAlchemyUnitOfWork)
 
 
-def require_actor(
+def require_user(
     request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
-) -> ActorContext:
+) -> AuthenticatedUser:
     """验证令牌后再核对当前账号，防止停用账号或旧登录凭证继续访问。"""
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise AuthenticationError("AUTH_TOKEN_INVALID", "请先登录")
-    return authenticate_access_token(request, credentials.credentials)
+    return verified_user(request, credentials.credentials)
 
 
-def authenticate_access_token(request: Request, token: str) -> ActorContext:
-    """在线请求与刷新恢复共用账号校验；Cookie 不会成为业务接口的备用认证方式。"""
+def verified_user(request: Request, token: str) -> AuthenticatedUser:
+    """使用同一份账号和授权完成会话校验及响应，避免复查时读到另一个版本。"""
     settings: Settings = request.app.state.settings
     claims = decode_access_token(token, settings)
     user_id = str(claims.get("sub") or "")
-    with SqlAlchemyUnitOfWork() as uow:
-        row = uow.users.get_with_org(user_id)
-        if row is None:
-            raise AuthenticationError("AUTH_TOKEN_INVALID", "账号或所属机构已失效，请联系管理员")
-        user, _ = row
-        require_valid_account(user)
-        if user.session_version != claims.get("session_version"):
-            raise AuthenticationError(
-                "AUTH_SESSION_REPLACED", "账号已在其他位置重新登录，请重新认证"
-            )
-        if any(
-            claims.get(key) != value
-            for key, value in {
-                "username": user.username,
-                "org_code": user.org_code,
-                "role_code": user.role_code,
-            }.items()
-        ):
-            raise AuthenticationError("AUTH_TOKEN_INVALID", "登录凭证无效，请重新登录")
+    user = get_authentication_service(request).get_user(user_id)
+    if user is None:
+        raise AuthenticationError("AUTH_TOKEN_INVALID", "账号或所属机构已失效，请联系管理员")
+    if user.session_version != claims.get("session_version"):
+        raise AuthenticationError(
+            "AUTH_SESSION_REPLACED", "账号已在其他位置重新登录，请重新认证"
+        )
+    if any(
+        claims.get(key) != value
+        for key, value in {
+            "username": user.username,
+            "org_code": user.org_code,
+            "role_code": user.role_code,
+        }.items()
+    ):
+        raise AuthenticationError("AUTH_TOKEN_INVALID", "登录凭证无效，请重新登录")
+    return user
+
+
+def require_actor(user: Annotated[AuthenticatedUser, Depends(require_user)]) -> ActorContext:
     return ActorContext(
         subject=user.username,
         user_id=user.id,
         org_id=user.org_code,
         role_code=user.role_code,
+        modules=user.modules,
         authentication_method="local_jwt",
         trust_level="authenticated",
     )
+
+
+def authenticate_access_token(request: Request, token: str) -> ActorContext:
+    return require_actor(verified_user(request, token))
 
 
 def get_actor_provider(actor: Annotated[ActorContext, Depends(require_actor)]) -> ActorProvider:

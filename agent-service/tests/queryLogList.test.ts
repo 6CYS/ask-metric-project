@@ -37,7 +37,9 @@ beforeEach(async () => {
   });
   store = new NativeSessionStore(directory);
   host = new HarnessHost(config, () => { throw new Error("日志不得执行模型"); }, store, []);
-  me = vi.spyOn(BackendClient.prototype, "getMe").mockResolvedValue(TEST_ACTOR);
+  me = vi.spyOn(BackendClient.prototype, "getMe").mockResolvedValue({
+    ...TEST_ACTOR, modules: ["query-runs"],
+  });
   task = vi.spyOn(BackendClient.prototype, "getTask").mockImplementation(readTask);
   scope = vi.spyOn(BackendClient.prototype, "resolveBusinessField").mockImplementation(
     (_field, codes) => Promise.resolve({ status: "resolved", value: { codes } }),
@@ -117,16 +119,23 @@ async function fixture(
 }
 
 describe("文件模式问数日志列表", () => {
-  it("在分页前按最近活动排序，非全行管理员不能查询过程异常", async () => {
+  it("普通账号获准使用日志后可查看本人诊断，回收模块后接口立即拒绝", async () => {
     const long = await fixture(["failed", "completed"]);
     const short = await fixture(["completed"]);
     const page = await list("order=asc&page_size=1&include_anomalies=true");
     expect(page.items[0]?.session_id).toBe(short.id);
-    expect(page.items[0]).not.toHaveProperty("anomaly_count");
+    expect(page.items[0]).toHaveProperty("anomaly_count", 0);
     expect((await list("order=asc&page_size=1&page=2")).items[0]?.session_id).toBe(long.id);
+    expect((await get("/diagnostics?order=desc")).status).toBe(200);
+    expect((await get("?order=invalid")).status).toBe(400);
+    me.mockResolvedValue(TEST_ACTOR);
     expect((await get("?anomalies_only=true")).status).toBe(403);
     expect((await get("/diagnostics?order=desc")).status).toBe(403);
-    expect((await get("?order=invalid")).status).toBe(400);
+    expect((await get("/" + short.id)).status).toBe(403);
+    for (const path of ["/evaluations/datasets", "/model-diagnostics", "/query-logs"]) {
+      const result = await app.request(path, { headers: { Authorization: "Bearer test" } });
+      expect(result.status).toBe(403);
+    }
   });
 
   it("两张列表区分最终失败、已恢复及过期的过程异常，筛选与归属均在分页前生效", async () => {
@@ -224,7 +233,7 @@ describe("文件模式问数日志列表", () => {
     open.mockClear();
     expect((await list("status=success")).items[0]?.title).toBe("改名后");
     expect(open).toHaveBeenCalledTimes(1);
-    me.mockResolvedValueOnce({ ...TEST_ACTOR, id: "other-owner" });
+    me.mockResolvedValueOnce({ ...TEST_ACTOR, id: "other-owner", modules: ["query-runs"] });
     expect((await list()).total).toBe(0);
     await store.delete(TEST_ACTOR.id, file);
     expect((await list()).total).toBe(1);

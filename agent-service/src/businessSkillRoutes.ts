@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { hasModule } from "./moduleAccess.js";
 import { BackendApiError, BackendClient, type BackendUser } from "./backendClient.js";
 import type { AgentServiceConfig } from "./config.js";
 import { BusinessSkillStore, SkillConfigError } from "./businessSkillStore.js";
@@ -44,8 +45,8 @@ export function createBusinessSkillRoutes(
   });
   router.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
-    if (c.get("user")?.role_code !== "SYSTEM_ADMIN")
-      return c.json({ code: "CONFIG_ADMIN_REQUIRED", detail: "需要系统管理员权限" }, 403);
+    if (!hasModule(c.get("user"), "llm"))
+      return c.json({ code: "CONFIG_ADMIN_REQUIRED", detail: "未获得智能配置权限" }, 403);
     await next();
   });
   if (tools) router.get("/tools", async (c) => {

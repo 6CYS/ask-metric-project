@@ -10,6 +10,7 @@ import ChatView from "@/views/ChatView.vue"
 import LoginView from "@/views/LoginView.vue"
 import KnowledgeView from "@/views/KnowledgeView.vue"
 import { useAuth } from "@/composables/useAuth"
+import { canAccess } from "@/config/navigation"
 import { setAuthFailureReason } from "@/lib/authSession"
 
 const router = createRouter({
@@ -35,6 +36,7 @@ const router = createRouter({
     { path: "/metrics", name: "metrics", component: MetricsView, meta: { requiresAuth: true } },
     { path: "/orgs", name: "orgs", component: OrgsView, meta: { requiresAuth: true } },
     { path: "/datasets", name: "datasets", component: DatasetsView, meta: { requiresAuth: true } },
+    { path: "/users", name: "users", component: () => import("@/views/UsersView.vue"), meta: { requiresAuth: true } },
   ],
 })
 
@@ -69,7 +71,7 @@ router.beforeEach(async (to) => {
   if (requiresAuth && !auth.isAuthenticated.value) {
     return { name: "login", query: { redirect: to.fullPath } }
   }
-  if (["llm", "knowledge"].includes(String(to.name)) && auth.user.value?.role_code !== "SYSTEM_ADMIN") {
+  if (requiresAuth && !canAccess(auth.user.value, String(to.name))) {
     return { name: "chat" }
   }
   if (["login", "admin-login"].includes(String(to.name)) && auth.isAuthenticated.value) {

@@ -13,9 +13,10 @@ from ask_metric.api.browser_session import (
     set_session_cookie,
 )
 from ask_metric.api.dependencies import (
-    authenticate_access_token,
     get_authentication_service,
     require_actor,
+    require_user,
+    verified_user,
 )
 from ask_metric.application.auth_service import AuthenticatedUser, AuthenticationService
 from ask_metric.application.requests import ActorContext
@@ -68,6 +69,7 @@ class UserResponse(BaseModel):
     org_name: str
     role_code: str
     can_query_all_organizations: bool = False
+    modules: tuple[str, ...] = ()
 
 
 class LoginResponse(BaseModel):
@@ -144,32 +146,26 @@ def sso_login(
 def restore_session(
     request: Request,
     response: Response,
-    service: Annotated[AuthenticationService, Depends(get_authentication_service)],
 ) -> LoginResponse:
     """恢复原令牌，不签发新令牌、不续期，也不改变单账号会话版本。"""
     token = request.cookies.get(session_cookie_name(request))
     if not token:
         raise AuthenticationError("AUTH_TOKEN_INVALID", "请先登录")
-    actor = authenticate_access_token(request, token)
+    user = verified_user(request, token)
     claims = decode_access_token(token, request.app.state.settings)
     expires_in = int(claims["exp"] - time())
     if expires_in <= 0:
         raise AuthenticationError("AUTH_TOKEN_EXPIRED", "登录已过期，请重新登录")
-    user = service.get_user(actor.user_id or "")
-    if user is None:
-        raise AuthenticationError("AUTH_TOKEN_INVALID", "登录凭证无效，请重新登录")
     no_store(response)
     return LoginResponse(access_token=token, expires_in=expires_in, user=_response(user))
 
 
 @router.get("/me", response_model=UserResponse)
 def me(
-    actor: Annotated[ActorContext, Depends(require_actor)],
-    service: Annotated[AuthenticationService, Depends(get_authentication_service)],
+    response: Response,
+    user: Annotated[AuthenticatedUser, Depends(require_user)],
 ) -> UserResponse:
-    user = service.get_user(actor.user_id or "")
-    if user is None:
-        raise AuthenticationError("AUTH_TOKEN_INVALID", "登录凭证无效，请重新登录")
+    no_store(response)
     return _response(user)
 
 

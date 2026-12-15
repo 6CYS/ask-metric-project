@@ -286,34 +286,63 @@ class DatabaseConfigRepository:
                     raise _missing()
                 if head["revision"] != expected_revision:
                     raise _conflict()
-                snapshot = self._snapshot(
-                    key,
-                    content,
-                    actor,
-                    head["version_number"] + 1,
-                    action,
-                    source_version_id,
+                snapshot = self.append_version(
+                    connection, key, content, actor=actor, previous_version=head["version_number"],
+                    action=action, source_version_id=source_version_id,
                 )
-                changed = connection.execute(
-                    update(config_resources)
-                    .where(
-                        config_resources.c.resource_key == key,
-                        config_resources.c.version_number == head["version_number"],
-                    )
-                    .values(
-                        current_version_id=snapshot.id,
-                        revision=snapshot.revision,
-                        version_number=snapshot.version_number,
-                    )
-                )
-                if changed.rowcount != 1:
-                    raise _conflict()
-                connection.execute(insert(config_versions).values(**snapshot.__dict__))
                 if projection is not None:
                     projection(connection, snapshot)
                 return snapshot
         except SQLAlchemyError as error:
             raise _unavailable() from error
+
+    @classmethod
+    def append_version(
+        cls,
+        connection: Connection,
+        key: str,
+        content: str,
+        *,
+        actor: str,
+        previous_version: int,
+        resource_type: str | None = None,
+        action: str = "publish",
+        source_version_id: str | None = None,
+    ) -> ConfigSnapshot:
+        """在调用方事务内写入历史并切换当前版本，可与账号角色变更一同提交。"""
+        snapshot = cls._snapshot(
+            key, content, actor, previous_version + 1, action, source_version_id,
+        )
+        if previous_version == 0:
+            if not resource_type:
+                raise ValueError("首次发布须指定配置类型")
+            connection.execute(
+                insert(config_resources).values(
+                    resource_key=key,
+                    resource_type=resource_type,
+                    current_version_id=snapshot.id,
+                    default_version_id=snapshot.id,
+                    version_number=1,
+                    revision=snapshot.revision,
+                )
+            )
+        else:
+            changed = connection.execute(
+                update(config_resources)
+                .where(
+                    config_resources.c.resource_key == key,
+                    config_resources.c.version_number == previous_version,
+                )
+                .values(
+                    current_version_id=snapshot.id,
+                    revision=snapshot.revision,
+                    version_number=snapshot.version_number,
+                )
+            )
+            if changed.rowcount != 1:
+                raise _conflict()
+        connection.execute(insert(config_versions).values(**snapshot.__dict__))
+        return snapshot
 
     def versions(self, key: str, *, limit: int | None = None) -> list[ConfigSnapshot]:
         try:

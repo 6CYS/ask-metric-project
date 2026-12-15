@@ -30,5 +30,9 @@ class ActorContext(BaseModel):
     user_id: str | None = None
     org_id: str | None = None
     role_code: str = "USER"
+    modules: tuple[str, ...] = Field(default=(), exclude=True)
     authentication_method: str
     trust_level: Literal["anonymous", "development", "authenticated"]
+
+    def has_module(self, name: str) -> bool:
+        return self.role_code == "SYSTEM_ADMIN" or name in self.modules

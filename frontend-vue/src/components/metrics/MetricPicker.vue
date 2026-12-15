@@ -5,12 +5,12 @@ import { ChevronLeft, ChevronRight, LoaderCircle, RefreshCw, Search, X } from "@
 
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseCheckbox from "@/components/ui/BaseCheckbox.vue"
-import type { MetricItem } from "@/types/api"
+import type { MetricOption } from "@/types/api"
 
 const props = withDefaults(
   defineProps<{
     modelValue: string[]
-    items: MetricItem[]
+    items: MetricOption[]
     disabled?: boolean
     loading?: boolean
     error?: string

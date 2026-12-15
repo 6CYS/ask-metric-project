@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { canAccess } from "@/config/navigation"
 import { computed, onBeforeUnmount, ref, watch } from "vue"
 import { useRoute, useRouter, type LocationQueryRaw } from "vue-router"
 import {
@@ -41,11 +42,7 @@ import "@/styles/auditSessions.css"
 const route = useRoute(),
   router = useRouter()
 const auth = useAuth()
-const admin = computed(
-  () =>
-    auth.user.value?.role_code === "SYSTEM_ADMIN" &&
-    auth.user.value.can_query_all_organizations === true,
-)
+const admin = computed(() => canAccess(auth.user.value, "query-runs"))
 const diagnostic = computed(() => admin.value && route.query.view === "diagnostics")
 const text = (key: string) => (typeof route.query[key] === "string" ? route.query[key] : "")
 // 共用筛选条件，同时识别旧诊断页面的独立链接。
@@ -533,6 +530,7 @@ onBeforeUnmount(() => {
       <AuditSessionDrawer
         :session-id="selected"
         :admin="admin"
+        :can-evaluate="canAccess(auth.user.value, 'evaluations')"
         :diagnostic="diagnostic"
         @close="closeSession"
         @restore-focus="restoreFocus"

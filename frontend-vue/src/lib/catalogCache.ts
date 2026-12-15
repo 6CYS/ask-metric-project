@@ -1,4 +1,4 @@
-import type { MetricItem, OrgItem } from "@/types/api"
+import type { MetricOption, OrgItem } from "@/types/api"
 
 const TTL_MS = 5 * 60 * 1000
 
@@ -27,7 +27,7 @@ function createCatalogCache<T>() {
 }
 
 // 只保存在当前页面内存中，不写入 Web Storage 或磁盘。
-export const metricCatalogCache = createCatalogCache<{ items: MetricItem[] }>()
+export const metricCatalogCache = createCatalogCache<{ items: MetricOption[] }>()
 export const organizationCatalogCache = createCatalogCache<{ items: OrgItem[] }>()
 
 export function clearCatalogCaches() {

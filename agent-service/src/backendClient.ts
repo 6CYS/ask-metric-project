@@ -16,6 +16,7 @@ export interface BackendUser {
   org_code: string;
   org_name: string;
   role_code: string;
+  modules?: string[];
   can_query_all_organizations?: boolean;
 }
 

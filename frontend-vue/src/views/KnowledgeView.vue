@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import KnowledgeMetricLink from "@/components/knowledge/KnowledgeMetricLink.vue"
 import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import { computed, onActivated, onDeactivated, ref, watch } from "vue"
 import { Check, Library, LoaderCircle, Plus, RefreshCw, X } from "@lucide/vue"
@@ -19,9 +20,9 @@ import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseModal from "@/components/ui/BaseModal.vue"
 import BaseTextPreview from "@/components/ui/BaseTextPreview.vue"
 import { useKnowledgeManagement } from "@/composables/useKnowledgeManagement"
-import { listMetrics } from "@/lib/api"
+import { listMetricOptions } from "@/lib/api"
 import type { KnowledgeDraft } from "@/lib/businessKnowledge"
-import type { BusinessKnowledgeItem, KnowledgeWorkbookPreview, MetricItem } from "@/types/api"
+import type { BusinessKnowledgeItem, KnowledgeWorkbookPreview, MetricOption } from "@/types/api"
 
 const PAGE_SIZE = 15
 const route = useRoute()
@@ -54,7 +55,7 @@ const showDisabled = ref(false)
 const searchKeyword = ref("")
 const page = ref(1)
 const togglingId = ref<string | null>(null)
-const metrics = ref<MetricItem[]>([])
+const metrics = ref<MetricOption[]>([])
 const metricsLoaded = ref(false)
 const metricsLoading = ref(false)
 const metricsError = ref("")
@@ -163,7 +164,7 @@ async function loadMetrics() {
   metricsLoading.value = true
   metricsError.value = ""
   try {
-    metrics.value = (await listMetrics()).items
+    metrics.value = (await listMetricOptions("knowledge")).items
     metricsLoaded.value = true
   } catch (error) {
     metricsError.value = error instanceof Error ? error.message : "指标目录加载失败，请重试。"
@@ -415,7 +416,7 @@ onDeactivated(() => {
                       <BaseTooltip :content="item.title"
                         ><button
                           type="button"
-                          class="line-clamp-2 cursor-pointer rounded-sm text-left break-words hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                          class="line-clamp-2 cursor-pointer rounded-sm text-left break-words focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                           :aria-label="`查看${entryName}：${item.title}`"
                           @click="showDetails(item)"
                         >
@@ -435,12 +436,12 @@ onDeactivated(() => {
                           v-for="code in item.metric_codes.slice(0, 3)"
                           :key="code"
                           :content="metricByCode.get(code)?.metric_name || code"
-                          ><RouterLink
-                            :to="{ name: 'metrics', query: { metric: code } }"
+                          ><KnowledgeMetricLink
+                            :code="code"
                             class="block line-clamp-1 break-all text-sm hover:underline"
                           >
                             {{ metricByCode.get(code)?.metric_name || code }}
-                          </RouterLink></BaseTooltip
+                          </KnowledgeMetricLink></BaseTooltip
                         >
                         <button
                           v-if="item.metric_codes.length > 3"
@@ -534,18 +535,18 @@ onDeactivated(() => {
             class="form-control"
             placeholder="输入指标名称或编号"
         /></label>
-        <RouterLink
+        <KnowledgeMetricLink
           v-for="code in viewedMetricItems"
           :key="code"
-          :to="{ name: 'metrics', query: { metric: code } }"
+          :code="code"
           class="block rounded-md border px-3 py-2 hover:bg-muted/35"
-          @click="viewingMetrics = null"
+          @open="viewingMetrics = null"
         >
           <span class="block break-words text-sm">{{
             metricByCode.get(code)?.metric_name || code
           }}</span>
           <span class="mt-1 block break-all text-xs text-muted-foreground">{{ code }}</span>
-        </RouterLink>
+        </KnowledgeMetricLink>
         <p v-if="!viewedMetricItems.length" class="py-4 text-center text-sm text-muted-foreground">
           没有匹配的关联指标。
         </p>

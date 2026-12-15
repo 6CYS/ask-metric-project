@@ -409,6 +409,11 @@ def test_old_task_read_still_checks_all_rows_under_current_permissions(sql_api):
 def test_log_detail_rechecks_entire_result_scope(sql_api, suffix):
     client, sessions, _ = sql_api
     path = BASE.removesuffix("/sql") + suffix
+    if suffix != "/sql":
+        assert client.get(path).status_code == 403
+    client.app.dependency_overrides[require_actor] = lambda: ACTOR.model_copy(
+        update={"modules": ("query-runs",)},
+    )
     assert client.get(path).status_code == 200
     edit_state(
         sessions,

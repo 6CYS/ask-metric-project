@@ -11,12 +11,16 @@ import type {
   PromptTemplateConfig,
   SmartConfigResponse,
   MetricItem,
+  MetricOption,
   MetricPayload,
   OrgItem,
   OrgPayload,
   OrganizationLevels,
   QueryRunItem,
   AuthUser,
+  ManagedUser,
+  UserAccess,
+  UserPage,
   LoginResponse,
   Sm2PublicKeyResponse,
   BusinessKnowledgeList,
@@ -386,11 +390,22 @@ export function rollbackPromptConfig(name: string, versionId: string, adminToken
   })
 }
 
-export function listMetrics() {
-  return listBackendNextMetrics()
+export function listUsers(search: string, page: number, pageSize: number, signal: AbortSignal) {
+  const params = new URLSearchParams({ search, page: String(page), page_size: String(pageSize) })
+  return request<UserPage>(apiUrl(backendNextBase, "/api/v1/users?" + params.toString()), { cache: "no-store", signal })
 }
 
-export function listBackendNextMetrics() {
+export function updateUserAccess(payload: UserAccess) {
+  return request<ManagedUser>(apiUrl(backendNextBase, "/api/v1/users/access"), {
+    method: "PUT", body: JSON.stringify(payload),
+  })
+}
+
+export function listMetricOptions(purpose: "chat" | "knowledge") {
+  return request<{ items: MetricOption[] }>(apiUrl(backendNextBase, `/api/v1/catalog/metrics?purpose=${purpose}`))
+}
+
+export function listMetrics() {
   return request<{ items: MetricItem[] }>(apiUrl(backendNextBase, "/api/v1/catalog/metrics"))
 }
 
@@ -523,11 +538,15 @@ export function getBackendTaskResult(taskId: string, offset = 0, limit = 100) {
 }
 
 export function getCachedMetricCatalog() {
-  return getAccessToken() ? metricCatalogCache.read(listBackendNextMetrics) : listBackendNextMetrics()
+  const load = () => listMetricOptions("chat")
+  return getAccessToken() ? metricCatalogCache.read(load) : load()
 }
 
 export function getCachedOrganizationCatalog() {
-  return getAccessToken() ? organizationCatalogCache.read(listOrgs) : listOrgs()
+  const load = () => request<{ items: OrgItem[]; hierarchy_levels: OrganizationLevels }>(
+    apiUrl(backendNextBase, "/api/v1/catalog/organizations?purpose=chat"),
+  )
+  return getAccessToken() ? organizationCatalogCache.read(load) : load()
 }
 
 /** 读取任务诊断，沿用当前用户 Bearer 和后端任务权限校验。 */

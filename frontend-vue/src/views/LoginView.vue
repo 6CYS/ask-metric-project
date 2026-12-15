@@ -42,7 +42,7 @@ const redirect = computed(() => {
 })
 
 async function loadOptions() {
-  // 管理员使用独立的密码入口，不依赖普通用户的登录方式配置。
+  // 超级管理员使用独立的密码入口，不依赖普通用户的登录方式配置。
   if (administrator.value) return
   loginMode.value = "loading"
   try {
@@ -104,7 +104,7 @@ async function submit() {
 
       <div class="flex flex-col justify-center px-7 py-10 sm:px-12 md:px-10 lg:px-16 lg:py-14">
         <h1 id="login-heading" class="text-2xl font-semibold tracking-tight md:text-[26px]">
-          {{ administrator ? "管理员登录" : "用户登录" }}
+          {{ administrator ? "超级管理员登录" : "用户登录" }}
         </h1>
         <BaseAlert v-if="error" class="mt-5" title="无法登录" variant="destructive">
           <template #icon><CircleAlert /></template>
@@ -182,7 +182,7 @@ async function submit() {
           class="mt-5 inline-flex min-h-9 items-center gap-1.5 self-center rounded-md px-2 text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
         >
           <ArrowLeft v-if="administrator" class="size-4" aria-hidden="true" />
-          {{ administrator ? "返回用户入口" : "管理员入口" }}
+          {{ administrator ? "返回用户入口" : "超级管理员入口" }}
           <ArrowRight v-if="!administrator" class="size-4" aria-hidden="true" />
         </RouterLink>
       </div>

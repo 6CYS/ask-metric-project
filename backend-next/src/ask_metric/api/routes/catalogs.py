@@ -183,10 +183,24 @@ def _metric_response(term: RowMapping, synonyms: list[str]) -> dict[str, object]
 @router.get("/metrics", response_model=MetricCatalogResponse)
 def list_metrics(
     uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)],
+    actor: Annotated[ActorContext, Depends(require_actor)],
+    purpose: Literal["management", "chat", "knowledge"] = "management",
 ) -> MetricCatalogResponse:
+    if purpose != "chat":
+        _require_module(actor, "knowledge" if purpose == "knowledge" else "metrics")
     with uow:
+        assert uow.session is not None
+        query = (
+            _management_metric_query(uow)
+            if purpose == "management"
+            else select(MetricTerm.metric_code, MetricTerm.metric_name, MetricTerm.enabled)
+        )
+        if purpose == "chat":
+            query = query.where(MetricTerm.enabled.is_(True))
+        elif purpose == "knowledge":
+            query = query.add_columns(MetricTerm.unit)
         terms = uow.session.execute(
-            _management_metric_query(uow).order_by(MetricTerm.metric_code)
+            query.order_by(MetricTerm.metric_code)
         ).mappings().all()
         aliases: dict[str, list[str]] = {}
         for code, alias in uow.session.execute(
@@ -196,7 +210,12 @@ def list_metrics(
         ):
             aliases.setdefault(code, []).append(alias)
     return MetricCatalogResponse(
-        items=[_metric_response(term, aliases.get(term["metric_code"], [])) for term in terms]
+        items=[
+            _metric_response(term, aliases.get(term["metric_code"], []))
+            if purpose == "management"
+            else {**term, "synonyms": aliases.get(term["metric_code"], [])}
+            for term in terms
+        ]
     )
 
 
@@ -286,9 +305,9 @@ def search_metric_catalog(
     }
 
 
-def _require_system_admin(actor: ActorContext) -> None:
-    if actor.role_code != "SYSTEM_ADMIN":
-        raise HTTPException(status_code=403, detail="系统管理员权限是必需的")
+def _require_module(actor: ActorContext, name: str) -> None:
+    if not actor.has_module(name):
+        raise HTTPException(status_code=403, detail="未获得该模块权限")
 
 
 def _normalized_synonyms(values: Iterable[str]) -> list[str]:
@@ -313,7 +332,7 @@ def create_metric(
     uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)],
     actor: Annotated[ActorContext, Depends(require_actor)],
 ) -> dict[str, object]:
-    _require_system_admin(actor)
+    _require_module(actor, "metrics")
     synonyms = _normalized_synonyms(payload.synonyms)
     with uow:
         if uow.session.execute(
@@ -341,7 +360,7 @@ def update_metric(
     uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)],
     actor: Annotated[ActorContext, Depends(require_actor)],
 ) -> dict[str, object]:
-    _require_system_admin(actor)
+    _require_module(actor, "metrics")
     synonyms = _normalized_synonyms(payload.synonyms)
     with uow:
         term = uow.session.execute(
@@ -374,7 +393,7 @@ def delete_metric(
     uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)],
     actor: Annotated[ActorContext, Depends(require_actor)],
 ) -> None:
-    _require_system_admin(actor)
+    _require_module(actor, "metrics")
     with uow:
         term = uow.session.execute(
             select(MetricTerm).where(MetricTerm.metric_code == metric_code)
@@ -400,10 +419,13 @@ def list_organizations(
     uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)],
     settings: Annotated[Settings, Depends(get_overview_settings)],
     permissions: Annotated[ScopedOrganizationPermissionService, Depends(get_overview_permissions)],
+    purpose: Literal["management", "chat"] = "management",
 ) -> OrganizationCatalogResponse:
     query = select(OrgTerm).order_by(OrgTerm.org_code)
-    # 管理员需要维护停用条目，普通账号的选择列表只展示可查询机构。
-    if actor.role_code != "SYSTEM_ADMIN":
+    # 维护机构目录不扩大问数输入框的可选范围。
+    if purpose == "management":
+        _require_module(actor, "orgs")
+    else:
         allowed = _visible_org_codes(actor, permissions)
         query = query.where(OrgTerm.org_code.in_(allowed), OrgTerm.enabled.is_(True))
     with uow:
@@ -520,7 +542,7 @@ def create_organization(
     actor: Annotated[ActorContext, Depends(require_actor)],
     settings: Annotated[Settings, Depends(get_overview_settings)],
 ) -> dict[str, object]:
-    _require_system_admin(actor)
+    _require_module(actor, "orgs")
     try:
         with uow:
             # 结构写入按相同顺序锁定目录，避免并发调整上级形成环。
@@ -553,7 +575,7 @@ def update_organization(
     actor: Annotated[ActorContext, Depends(require_actor)],
     settings: Annotated[Settings, Depends(get_overview_settings)],
 ) -> dict[str, object]:
-    _require_system_admin(actor)
+    _require_module(actor, "orgs")
     org_code = org_code.strip()
     if payload.org_code != org_code:
         raise HTTPException(status_code=400, detail="机构编号不可修改。")
@@ -586,7 +608,7 @@ def delete_organization(
     actor: Annotated[ActorContext, Depends(require_actor)],
     settings: Annotated[Settings, Depends(get_overview_settings)],
 ) -> None:
-    _require_system_admin(actor)
+    _require_module(actor, "orgs")
     with uow:
         organizations = list(uow.session.scalars(
             select(OrgTerm).order_by(OrgTerm.org_code).with_for_update()
@@ -603,7 +625,9 @@ def delete_organization(
 @router.get("/datasets", response_model=MetricCatalogResponse)
 def list_datasets(
     uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)],
+    actor: Annotated[ActorContext, Depends(require_actor)],
 ) -> MetricCatalogResponse:
+    _require_module(actor, "datasets")
     with uow:
         rows = list(uow.session.execute(select(Dataset).order_by(Dataset.id)).scalars())
     return MetricCatalogResponse(
@@ -629,7 +653,7 @@ def create_dataset(
     uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)],
     actor: Annotated[ActorContext, Depends(require_actor)],
 ) -> dict[str, object]:
-    _require_system_admin(actor)
+    _require_module(actor, "datasets")
     with uow:
         existing = uow.session.execute(
             select(Dataset.id).where(Dataset.name == payload.name)
@@ -650,7 +674,7 @@ def update_dataset(
     uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)],
     actor: Annotated[ActorContext, Depends(require_actor)],
 ) -> dict[str, object]:
-    _require_system_admin(actor)
+    _require_module(actor, "datasets")
     with uow:
         dataset = uow.session.execute(
             select(Dataset).where(Dataset.id == dataset_id)
@@ -678,7 +702,7 @@ def delete_dataset(
     uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)],
     actor: Annotated[ActorContext, Depends(require_actor)],
 ) -> None:
-    _require_system_admin(actor)
+    _require_module(actor, "datasets")
     with uow:
         dataset = uow.session.execute(
             select(Dataset).where(Dataset.id == dataset_id)
@@ -697,6 +721,7 @@ class QueryRunPageResponse(MetricCatalogResponse):
 
 def _visible_log_tasks(actor: ActorContext):
     """列表、总数和详情仅限本人；管理员与同机构账号也不能跨账号读取。"""
+    _require_module(actor, "query-runs")
     if not actor.user_id:
         raise HTTPException(status_code=403, detail="当前身份缺少账号标识，无法查看问数日志")
     return select(QueryTask.id).join(

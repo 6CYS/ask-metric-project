@@ -20,7 +20,7 @@ import { keepReadingPosition } from "@/lib/readingPosition"
 import type { DiagnosticSessionDetail, DiagnosticRound } from "@/types/inquiryDiagnostics"
 import type { LogSession, LogRound } from "@/types/queryLogs"
 
-const props = defineProps<{ sessionId: string; admin: boolean; diagnostic: boolean }>()
+const props = defineProps<{ sessionId: string; admin: boolean; diagnostic: boolean; canEvaluate: boolean }>()
 defineEmits<{ close: []; restoreFocus: [event: Event] }>()
 const route = useRoute(),
   router = useRouter()
@@ -376,7 +376,7 @@ async function download(ids?: string[]) {
         <div v-if="mode === 'log' && current?.log" class="flex items-center">
           <BaseButton
             v-if="
-              !session?.legacy &&
+              canEvaluate && !session?.legacy &&
               !current.log.access_restricted &&
               ['success', 'failed', 'waiting_user'].includes(current.log.status)
             "

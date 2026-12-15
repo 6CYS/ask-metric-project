@@ -96,7 +96,7 @@ Decimal 计算与回执存储，报告重新核对全部输入来源，不重复
 
 ## 本地运行
 
-系统管理员可在「智能配置 → skill管理」查看部署内的 Skill，当前普通问数接入
+获授智能配置模块的用户可在「智能配置 → skill管理」查看部署内的 Skill，当前普通问数接入
 `inquiry-analysis`，支持修改正文、保存和恢复默认，其他 Skill 仅供查看。
 管理接口位于 `/skills`；写入由后端 `/api/v1/model-config/authorize-write` 复用现有
 配置写入开关与管理令牌规则。升级时先部署后端，再部署 Agent 和前端。
@@ -127,9 +127,9 @@ npm run dev            # 默认 127.0.0.1:8020
 
 接口只读原生会话账本及可兼容的旧会话，不恢复在途执行、不调用模型。当前账号归属和历史结果权限沿用聊天接口校验，测评会话不混入日志。查询 SQL 和参数仍由前端按任务编号读取后端受控接口；没有会话账本的独立后端任务不拼造为会话。
 
-两个列表均支持按最近活动时间排序（`order=desc|asc`），通过 `org_code` 和 `user_id` 筛选提问人归属。会话日志的 `status` 按末轮状态筛选，`errors_only=true` 只选含失败轮次的会话。全行系统管理员可传 `include_anomalies=true` 读取当前页会话的 `anomaly_count`，传 `anomalies_only=true` 在分页前筛出含失败轮次或过程异常的会话。过程异常不计入失败轮数，诊断记录仅计所选期间内、尚未过期的最近 100 轮。
+两个列表均支持按最近活动时间排序（`order=desc|asc`），通过 `org_code` 和 `user_id` 筛选提问人归属。会话日志的 `status` 按末轮状态筛选，`errors_only=true` 只选含失败轮次的会话。获授问数日志的账号可传 `include_anomalies=true` 读取当前页会话的 `anomaly_count`，传 `anomalies_only=true` 在分页前筛出含失败轮次或过程异常的会话。过程异常不计入失败轮数，诊断记录仅计所选期间内、尚未过期的最近 100 轮。
 
-`GET /query-logs/diagnostics` 仅供全行系统管理员使用。指定 `order` 时按活动时间排序，翻页传上次返回的 `next_cursor` 作为 `cursor`。切换筛选或顺序时清空游标。`session_name` 搜索会话名，`status` 匹配期间内任一轮次，`anomalies_only=true` 只选存在过程异常的会话。页面三项统计按本页计算，`anomaly_sessions` 为筛选结果中有过程异常的会话数。
+`GET /query-logs/diagnostics` 与会话日志共用问数日志模块权限。仅具有全行数据范围的账号可跨用户查看日志，其他账号只可查看本人会话。指定 `order` 时按活动时间排序，翻页传上次返回的 `next_cursor` 作为 `cursor`。切换筛选或顺序时清空游标。`session_name` 搜索会话名，`status` 匹配期间内任一轮次，`anomalies_only=true` 只选存在过程异常的会话。页面三项统计按本页计算，`anomaly_sessions` 为筛选结果中有过程异常的会话数。
 
 未填写搜索词时，日志列表默认只使用会话摘要，保留登录和会话归属校验，不逐笔回查历史任务或解析机构范围。JSONL 模式首次读取或文件变更时从账本生成摘要，复用同账号下未变化的已结束会话摘要。进程重启后重新生成，不新增索引文件。统计覆盖筛选后的全部会话，翻页不改变统计口径。
 

@@ -21,8 +21,10 @@ from ask_metric.infrastructure.config_center.nacos import (
     ConfigCenterError,
     decode_document,
 )
+from ask_metric.infrastructure.db.configuration import TABLES
 from ask_metric.infrastructure.db.models import AppUser, OrgTerm
 from ask_metric.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
+from ask_metric.infrastructure.db.user_modules import UserModuleRepository
 
 
 @pytest.fixture
@@ -30,6 +32,8 @@ def sso(monkeypatch):
     engine = create_engine("sqlite://")
     OrgTerm.__table__.create(engine)
     AppUser.__table__.create(engine)
+    for table in TABLES:
+        table.create(engine)
     sessions = sessionmaker(engine, expire_on_commit=False)
     uid = external_user_id("jsrcb", "staff")
     with sessions.begin() as session:
@@ -55,6 +59,16 @@ def test_sso_uses_enabled_registered_target_and_preserves_role(sso):
     assert (user.id, user.org_code, user.org_name, user.role_code) == (
         uid, "320000000", "原机构", "SYSTEM_ADMIN",
     )
+
+
+def test_managed_account_keeps_its_selected_modules_on_sso(sso):
+    service, sessions, uid = sso
+    with sessions.begin() as db:
+        account = db.get(AppUser, uid)
+        account.role_code = "ADMIN"
+        UserModuleRepository(db).save(account, ["knowledge"], actor="root")
+    _, _, user = service.login_sso("test-token")
+    assert (user.role_code, user.modules) == ("ADMIN", ("knowledge",))
 
 
 def test_sso_admin_transfer_suspends_once_and_never_moves_account(sso):

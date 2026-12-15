@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { canAccess } from "@/config/navigation"
 import { computed, onMounted, reactive, ref, watch } from "vue"
 import { CheckCircle2, Database, LoaderCircle, Pencil, Plus, RefreshCw, Table2 } from "@lucide/vue"
 
@@ -19,7 +20,7 @@ import type { DatasetItem, DatasetPayload } from "@/types/api"
 
 const PAGE_SIZE = 15
 const { user } = useAuth()
-const canManage = computed(() => user.value?.role_code === "SYSTEM_ADMIN")
+const canManage = computed(() => canAccess(user.value, "datasets"))
 const resource = useManagementResource<DatasetItem>(listDatasets)
 const rowBusy = computed(
   () => resource.isMutating.value || resource.isRefreshing.value || resource.isRefreshError.value,

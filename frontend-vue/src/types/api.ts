@@ -165,6 +165,8 @@ export type MetricItem = {
   enabled: boolean
 }
 
+export type MetricOption = Pick<MetricItem, "metric_code" | "metric_name" | "enabled" | "synonyms" | "unit">
+
 export type MetricPayload = Omit<
   MetricItem,
   "unit" | "source_metric_code" | "base_name" | "value_basis"
@@ -474,13 +476,33 @@ export type BackendNextConversationSnapshot = {
   tasks: BackendNextConversationTask[]
 }
 
+export type ModuleKey = "metrics" | "orgs" | "datasets" | "query-runs" | "llm" | "knowledge" | "evaluations"
+export type UserRole = "USER" | "ADMIN" | "SYSTEM_ADMIN"
+export type UserAccess = {
+  user_id: string
+  role_code: UserRole
+  modules: ModuleKey[]
+}
+export type ManagedUser = AuthUser & {
+  enabled: boolean
+  modules: ModuleKey[]
+  can_be_super_admin: boolean
+}
+export type UserPage = {
+  items: ManagedUser[]
+  total: number
+  page: number
+  admin_defaults: ModuleKey[]
+}
+
 export type AuthUser = {
   id: string
   username: string
   display_name: string
   org_code: string
   org_name: string
-  role_code: "USER" | "SYSTEM_ADMIN"
+  role_code: UserRole
+  modules?: readonly ModuleKey[]
   can_query_all_organizations?: boolean
 }
 
