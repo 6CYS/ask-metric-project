@@ -172,6 +172,28 @@ async function view() {
   return { state, router, run }
 }
 
+it.each([true, false])("测评列表首次读取失败与成功空列表分别显示（失败 %s）", async (failed) => {
+  vi.spyOn(evaluationApi, "listDatasets").mockResolvedValue([])
+  const runs = vi.spyOn(evaluationApi, "listRuns").mockResolvedValue([])
+  if (failed) runs.mockRejectedValueOnce(new Error("暂不可用"))
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: "/evaluations", name: "evaluations", component: EvaluationView as Component }],
+  })
+  await router.push("/evaluations")
+  const app = createSSRApp(RouterView).use(router)
+  app.mixin({
+    async serverPrefetch(this: ComponentPublicInstance) {
+      if (this.$.type !== EvaluationView) return
+      const { state } = Reflect.get(this.$, "setupState") as { state: { refresh(): Promise<void> } }
+      await state.refresh()
+    },
+  })
+  const html = await renderToString(app)
+  expect(html.includes("测评中心加载失败")).toBe(failed)
+  expect(html.includes("还没有测评批次")).toBe(!failed)
+})
+
 describe("测评页离开与停止确认", () => {
   it("已有复核再编辑时撤下已记录提示，提交前后均以实际回执为准", async () => {
     const review = { verdict: "passed", note: "已核对", reviewer: "复核员", updated_at: "" }

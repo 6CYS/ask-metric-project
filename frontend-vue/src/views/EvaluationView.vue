@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from "vue"
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from "vue-router"
-import { ClipboardCheck, Plus, RefreshCw } from "@lucide/vue"
+import { ClipboardCheck, Plus } from "@lucide/vue"
 import AppShell from "@/components/AppShell.vue"
 import PageHeader from "@/components/PageHeader.vue"
 import BaseAlert from "@/components/ui/BaseAlert.vue"
@@ -299,17 +299,29 @@ function retryDetail() {
     <div class="evaluation-center space-y-5">
       <PageHeader
         title="测评中心"
-        description="用真实问数链路验证问题集，保留执行结果、人工复核和版本差异。"
+        :refreshing="loading"
+        :refresh-disabled="busy"
+        @refresh="state.refresh()"
       >
-        <template #actions
-          ><BaseButton variant="outline" :disabled="loading || busy" @click="state.refresh()"
-            ><RefreshCw :class="{ 'animate-spin': loading }" />刷新</BaseButton
-          ><BaseButton
+        <nav class="workspace-tabs" aria-label="测评中心分区">
+          <button
+            v-for="tab in tabs"
+            :key="tab.id"
+            type="button"
+            :aria-current="currentTab === tab.id ? 'page' : undefined"
+            @click="changeTab(tab.id)"
+          >
+            {{ tab.label }}
+          </button>
+        </nav>
+
+        <template #primary>
+          <BaseButton
             :disabled="!hasLoaded || !datasets.length || busy || Boolean(activeRun)"
             @click="openRun()"
             ><Plus />发起测评</BaseButton
-          ></template
-        >
+          >
+        </template>
       </PageHeader>
       <BaseAlert
         v-if="loadError"
@@ -330,24 +342,15 @@ function retryDetail() {
         <ClipboardCheck class="size-4 shrink-0" /><span
           >“{{ activeRun.name }}”{{
             activeRun.status === "cancelling" ? "正在停止" : "正在执行"
-          }}，当前页面自动刷新进度。</span
+          }}</span
         ><BaseButton variant="link" size="sm" @click="selectRun(activeRun.id)">查看批次</BaseButton>
       </div>
-      <nav class="evaluation-tabs" aria-label="测评中心分区">
-        <button
-          v-for="tab in tabs"
-          :key="tab.id"
-          type="button"
-          :aria-current="currentTab === tab.id ? 'page' : undefined"
-          :class="{ active: currentTab === tab.id }"
-          @click="changeTab(tab.id)"
-        >
-          {{ tab.label }}
-        </button>
-      </nav>
-      <div v-if="loading && !hasLoaded" class="evaluation-panel evaluation-empty" role="status">
-        <h2>正在加载测评中心…</h2>
-      </div>
+
+      <template v-if="!hasLoaded">
+        <div v-if="loading" class="evaluation-panel evaluation-empty" role="status">
+          <h2>正在加载测评中心…</h2>
+        </div>
+      </template>
       <EvaluationDatasetPanel
         v-else-if="currentTab === 'datasets'"
         ref="datasetEditor"

@@ -53,6 +53,7 @@ export interface LogSession {
 }
 export interface LogSessionItem extends Omit<LogSession, "rounds"> {
   round_count: number
+  anomaly_count?: number
   failed_count: number
   status: LogStatus
   last_question: string
@@ -80,6 +81,9 @@ export interface LogFilters {
   search: string
   range: "today" | "7d" | "all"
   errors_only: boolean
+  anomalies_only?: boolean
+  include_anomalies?: boolean
+  order?: "asc" | "desc"
   page: number
   page_size: number
 }

@@ -1,147 +1,124 @@
 <script setup lang="ts">
-import { useId } from "vue"
-import BaseSelect from "@/components/ui/BaseSelect.vue"
+import { computed, ref, watch } from "vue"
+import { Check, ListFilter, Search } from "@lucide/vue"
+import {
+  PopoverRoot,
+  PopoverTrigger,
+  PopoverPortal,
+  PopoverContent,
+  TabsRoot,
+  TabsList,
+  TabsTrigger,
+  ListboxRoot,
+  ListboxFilter,
+  ListboxContent,
+  ListboxItem,
+} from "reka-ui"
+import BaseButton from "@/components/ui/BaseButton.vue"
 import type { AuditFacets } from "@/types/auditOwnership"
-defineProps<{
+
+const props = defineProps<{
   facets?: AuditFacets
   orgCode: string
   userId: string
-  orgSearch: string
-  userSearch: string
-  disabled?: boolean
+  count: number
 }>()
-const fieldId = useId()
-const emit = defineEmits<{
-  "update:orgCode": [value: string]
-  "update:userId": [value: string]
-  "update:orgSearch": [value: string]
-  "update:userSearch": [value: string]
-}>()
+const emit = defineEmits<{ select: [kind: "org" | "user", value: string, fuzzy: boolean] }>()
+const open = ref(false)
+const kind = ref<"org" | "user">("org")
+const term = ref("")
+const byOrg = computed(() => kind.value === "org")
+const selected = computed(() => (byOrg.value ? props.orgCode : props.userId))
+const options = computed(() => {
+  const values = byOrg.value ? props.facets?.organizations : props.facets?.users
+  const query = term.value.trim().toLowerCase()
+  return (values ?? []).filter((item) => item.label.toLowerCase().includes(query))
+})
+watch([kind, open], () => {
+  term.value = ""
+})
+function apply(value: string, fuzzy = false) {
+  emit("select", kind.value, value, fuzzy)
+  open.value = false
+}
 </script>
+
 <template>
-  <div class="audit-ownership-filters">
-    <fieldset
-      class="audit-ownership-field"
-      :disabled="disabled"
-      :aria-describedby="`${fieldId}-help`"
-    >
-      <legend>提问人所属机构</legend>
-      <div class="audit-ownership-controls">
-        <label class="sr-only" :for="`${fieldId}-org`">搜索机构名称或机构码</label>
-        <input
-          :id="`${fieldId}-org`"
-          class="form-control"
-          :value="orgSearch"
-          :disabled="disabled"
-          placeholder="机构名称或编码"
-          autocomplete="off"
-          @input="emit('update:orgSearch', ($event.target as HTMLInputElement).value)"
-        />
-        <BaseSelect
-          :model-value="orgCode"
-          :options="[
-            { value: '', label: '全部机构' },
-            ...(facets?.organizations ?? []).map((i) => ({
-              ...i,
-              label: i.label + ' · ' + i.count + ' 个会话',
-            })),
-          ]"
-          aria-label="选择归属机构"
-          :disabled="disabled"
-          @update:model-value="emit('update:orgCode', $event)"
-        />
-      </div>
-    </fieldset>
-    <fieldset
-      class="audit-ownership-field"
-      :disabled="disabled"
-      :aria-describedby="`${fieldId}-help`"
-    >
-      <legend>创建用户</legend>
-      <div class="audit-ownership-controls">
-        <label class="sr-only" :for="`${fieldId}-user`">搜索用户账号或姓名</label>
-        <input
-          :id="`${fieldId}-user`"
-          class="form-control"
-          :value="userSearch"
-          :disabled="disabled"
-          placeholder="账号或姓名"
-          autocomplete="off"
-          @input="emit('update:userSearch', ($event.target as HTMLInputElement).value)"
-        />
-        <BaseSelect
-          :model-value="userId"
-          :options="[
-            { value: '', label: orgCode ? '该机构全部用户' : '全部用户' },
-            ...(facets?.users ?? []).map((i) => ({
-              ...i,
-              label: i.label + ' · ' + i.count + ' 个会话',
-            })),
-          ]"
-          aria-label="选择创建用户"
-          :disabled="disabled"
-          @update:model-value="emit('update:userId', $event)"
-        />
-      </div>
-    </fieldset>
-    <small :id="`${fieldId}-help`">按机构码精确筛选，仅代表会话创建归属，不代表查询对象。</small>
-  </div>
+  <PopoverRoot v-model:open="open">
+    <PopoverTrigger as-child>
+      <BaseButton variant="outline" class="audit-filter-trigger"
+        ><ListFilter />筛选
+        <span v-if="count" class="rounded-full bg-foreground px-1.5 text-xs text-background">{{
+          count
+        }}</span>
+      </BaseButton>
+    </PopoverTrigger>
+    <PopoverPortal>
+      <PopoverContent
+        align="end"
+        :side-offset="7"
+        :collision-padding="12"
+        aria-label="按会话归属筛选"
+        class="z-[70] w-80 max-w-[calc(100vw-24px)] rounded-xl border bg-popover p-3 text-sm text-popover-foreground shadow-lg"
+      >
+        <TabsRoot v-model="kind">
+          <TabsList aria-label="筛选条件" class="mb-3 flex gap-1 rounded-lg bg-muted p-1">
+            <TabsTrigger
+              v-for="opt in [
+                { value: 'org', label: '提问人所属机构' },
+                { value: 'user', label: '提问人' },
+              ]"
+              :key="opt.value"
+              :value="opt.value"
+              class="flex-1 rounded-md py-1.5 text-muted-foreground data-[state=active]:bg-background data-[state=active]:text-foreground data-[state=active]:shadow-sm"
+              >{{ opt.label }}</TabsTrigger
+            >
+          </TabsList>
+        </TabsRoot>
+        <ListboxRoot
+          :key="kind"
+          :model-value="selected"
+          @update:model-value="apply(String($event ?? ''))"
+        >
+          <label
+            class="mb-2 flex h-9 items-center gap-2 rounded-lg border px-3 focus-within:ring-2 focus-within:ring-ring/40"
+          >
+            <Search class="size-4 text-muted-foreground" />
+            <ListboxFilter
+              v-model="term"
+              :maxlength="byOrg ? 255 : 128"
+              class="min-w-0 flex-1 outline-none"
+              :aria-label="byOrg ? '搜索机构名称或编码' : '搜索姓名或账号'"
+              :placeholder="byOrg ? '机构名称或编码' : '姓名或账号'"
+            />
+          </label>
+          <ListboxContent
+            class="max-h-56 overflow-auto"
+            :aria-label="byOrg ? '所属机构' : '提问人'"
+          >
+            <ListboxItem
+              v-for="item of options"
+              :key="item.value"
+              :value="item.value"
+              class="flex cursor-pointer items-center gap-2 rounded-md px-2 py-2 data-[highlighted]:bg-muted hover:bg-muted"
+            >
+              <span class="min-w-0 flex-1 break-words">{{ item.label }}</span>
+              <Check v-if="item.value === selected" class="size-4 shrink-0" />
+              <span v-else class="text-xs text-muted-foreground">{{ item.count }}</span>
+            </ListboxItem>
+            <p v-if="!options.length" class="p-4 text-center text-muted-foreground">
+              {{ term ? "无匹配项" : "暂无可选项" }}
+            </p>
+          </ListboxContent>
+        </ListboxRoot>
+        <BaseButton
+          v-if="term.trim()"
+          variant="ghost"
+          class="mt-1 w-full"
+          @click="apply(term.trim(), true)"
+          >按关键词筛选</BaseButton
+        >
+      </PopoverContent>
+    </PopoverPortal>
+  </PopoverRoot>
 </template>
-<style scoped>
-.audit-ownership-filters {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px 24px;
-  width: 100%;
-  min-width: 0;
-}
-.audit-ownership-field {
-  flex: 1 1 380px;
-  min-width: 0;
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
-.audit-ownership-field legend {
-  margin-bottom: 8px;
-  padding: 0;
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 18px;
-  color: var(--muted-foreground);
-}
-.audit-ownership-controls {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 156px), 1fr));
-  gap: 8px;
-  min-width: 0;
-}
-.audit-ownership-controls :deep(.form-control) {
-  width: 100%;
-  min-width: 0;
-  max-width: none;
-  height: 36px;
-  min-height: 36px;
-  padding: 0 12px;
-  font-size: 14px;
-  line-height: 20px;
-  color: var(--foreground);
-  text-align: left;
-}
-.audit-ownership-controls input::placeholder {
-  color: var(--muted-foreground);
-  font-size: 13px;
-  opacity: 1;
-}
-/* 只保留公共 form-control 的边框和光晕，避免日志页外轮廓叠加。 */
-.audit-ownership-controls :deep(.form-control:focus-visible) {
-  outline: none;
-  outline-offset: 0;
-}
-.audit-ownership-filters small {
-  flex: 1 0 100%;
-  color: var(--muted-foreground);
-  font-size: 12px;
-  line-height: 18px;
-}
-</style>

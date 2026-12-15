@@ -112,6 +112,7 @@ export interface DiagnosticSession {
 export interface DiagnosticSessionList {
   facets?: import("./auditOwnership").AuditFacets
   total?: number
+  anomaly_sessions?: number
   items: (DiagnosticSession & {
     round_count: number
     anomaly_count: number

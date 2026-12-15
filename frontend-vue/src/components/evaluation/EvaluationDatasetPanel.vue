@@ -194,7 +194,7 @@ function handleImport(event: Event) {
       <aside class="evaluation-dataset-list" aria-label="问题集列表">
         <header class="evaluation-dataset-list-header">
           <div class="flex items-center justify-between gap-2">
-            <h2 class="text-sm font-semibold">问题集</h2>
+            <h2 class="text-sm font-semibold">问题集 <span class="text-xs font-normal text-muted-foreground">{{ datasets.length }}</span></h2>
             <BaseButton
               data-evaluation-new-dataset
               variant="outline"
@@ -204,7 +204,6 @@ function handleImport(event: Event) {
               ><Plus />新建问题集</BaseButton
             >
           </div>
-          <p class="field-help">一组为连续会话，组内按顺序追问。</p>
         </header>
         <p v-if="!datasets.length" class="p-5 text-sm leading-6 text-muted-foreground">
           暂无问题集。新建或导入已有业务题集后即可发起测评。

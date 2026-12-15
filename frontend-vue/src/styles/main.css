@@ -165,9 +165,52 @@
   }
 }
 
-.app-workspace-bg {
-  /* 对齐原应用内容区右上角的低对比度品牌色光晕。 */
-  background-image: radial-gradient(circle at top right, color-mix(in oklch, var(--primary), transparent 92%), transparent 36rem);
+.management-workspace {
+  --page-gutter: clamp(1rem, 2vw, 2rem);
+  min-width: 0;
+  padding: 0 var(--page-gutter) 1.5rem;
+}
+
+.management-list .table-head {
+  height: 2.25rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+.management-workspace .list-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+.management-workspace .list-toolbar .form-control {
+  height: 2.25rem;
+  border-radius: 0.5rem;
+  font-size: 0.8125rem;
+}
+.management-workspace .list-toolbar .list-search {
+  position: relative;
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+.management-workspace .list-search input {
+  padding-inline: 2.125rem;
+}
+.management-workspace .list-search > svg {
+  position: absolute;
+  top: 50%;
+  left: 0.75rem;
+  width: 1rem;
+  height: 1rem;
+  transform: translateY(-50%);
+  color: var(--muted-foreground);
+  pointer-events: none;
+}
+.management-workspace .list-toolbar .list-switch {
+  flex-direction: row-reverse;
+  font-size: 0.8125rem;
+  color: var(--foreground);
 }
 
 @layer components {

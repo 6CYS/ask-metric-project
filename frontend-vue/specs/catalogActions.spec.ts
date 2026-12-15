@@ -29,6 +29,8 @@ const org: OrgItem = {
 type Catalog<T> = {
   resource: { load(): Promise<boolean>; mutationError: { value: string } }
   showDisabled: boolean
+  searchKeyword: string
+  visibleItems: T[]
   toggleEnabled(item: T): Promise<void>
   confirmDisable(): Promise<void>
   closeDisable(): void
@@ -40,7 +42,7 @@ type Catalog<T> = {
 async function renderCatalog<T>(
   page: Component,
   admin: boolean,
-  action?: (view: Catalog<T>) => Promise<void>,
+  action?: (view: Catalog<T>) => void | Promise<void>,
 ) {
   vi.spyOn(api, "ssoLoginUser").mockResolvedValue({
     user: {
@@ -209,6 +211,26 @@ it("首次数据集读取失败时不把三项统计误报成零", async () => {
   vi.spyOn(api, "listDatasets").mockRejectedValue(new Error("暂不可用"))
   const { html } = await renderCatalog(DatasetsView as Component, true)
   expect(html).toContain("数据集列表请求失败")
-  expect(html.match(/>--<\/h2>/g)).toHaveLength(3)
+  expect(html.match(/<dd[^>]*>\s*—/g)).toHaveLength(3)
   expect(html).not.toContain("暂无启用的数据集")
+})
+
+it("数据集搜索按名称、Schema 或表名匹配，保留启停筛选且不改变总数", async () => {
+  vi.spyOn(api, "listDatasets").mockResolvedValue({
+    items: [dataset, { ...dataset, id: 22, name: "停用项", enabled: false }],
+  })
+  const { html } = await renderCatalog<DatasetItem>(DatasetsView as Component, true, (view) => {
+    view.showDisabled = false
+    for (const keyword of ["隔离", "SCHEMA", " Facts "]) {
+      view.searchKeyword = keyword
+      expect(view.visibleItems.map((item) => item.id)).toEqual([21])
+    }
+    view.searchKeyword = "停用项"
+    expect(view.visibleItems).toHaveLength(0)
+    view.showDisabled = true
+    expect(view.visibleItems.map((item) => item.id)).toEqual([22])
+  })
+  expect(html).toContain("匹配 1 条")
+  const labels = html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ")
+  expect(labels).toContain("数据集总数 2 已启用 1")
 })

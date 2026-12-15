@@ -31,24 +31,6 @@
   font-size: 12px;
   line-height: 1.7;
 }
-.evaluation-tabs {
-  display: flex;
-  gap: 28px;
-  border-bottom: 1px solid var(--border);
-}
-.evaluation-tabs button {
-  border-bottom: 2px solid transparent;
-  padding: 3px 2px 12px;
-  color: var(--muted-foreground);
-  font-size: 14px;
-  cursor: pointer;
-}
-.evaluation-tabs button.active {
-  border-color: var(--primary);
-  color: var(--primary);
-  font-weight: 600;
-}
-.evaluation-tabs button:focus-visible,
 .evaluation-link:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 3px;
