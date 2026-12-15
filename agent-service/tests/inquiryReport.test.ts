@@ -18,6 +18,7 @@ import {
 } from "../src/inquiry/limits.js";
 import type { InquiryTargetSnapshot } from "../src/inquiry/target.js";
 import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
+import { createPartialAnalysisTool } from "../src/tools/partialAnalysis.js";
 
 // 隔离工具边界回归；后端桩不用于本地业务运行或真实模型验收。
 function source(run = "run-1", operation = "op-1") {
@@ -323,6 +324,35 @@ describe("报告收尾复用主目标实际执行覆盖", () => {
   const lineage = {type: "lineage" as const, evidence_refs: ["e1.v1"]};
   const bar = {type: "bar" as const, evidence_refs: ["e1.v1", "e1.v2"]};
 
+  it.each(["model_timeout", "model_failure", "tool_budget", "history", "other_scope", "unanchored"])(
+    "模型异常时部分交付仅保留同轮同范围已签发的归因主项 %s", async mode => {
+      const receipt = queryReceipt(["A"]);
+      const {evidence, message} = receipt;
+      const day = evidence.analysis_date;
+      evidence.evidence_items = evidence.evidence_items.filter(atom => atom.org_code === "A");
+      const anchor = {metric_code: "P", org_code: "A", date: day};
+      const current = {...target, organizations: {codes: ["A"], names: ["甲行"]}};
+      message.details = {...evidence, inquiry_target_snapshot: current, inquiry_attribution_request: "说明变动",
+        inquiry_attribution_anchors: mode === "unanchored" ? [] : [anchor]};
+      const second = queryReceipt(["A"], day, mode === "history" ? "prior" : "op-1");
+      second.evidence.run_ref = "detail-run";
+      second.evidence.evidence_items = second.evidence.evidence_items.filter(atom => atom.org_code === "A")
+        .map(atom => ({...atom, ref: "detail-run.f1", metric_code: "sub", date: mode === "other_scope" ? "2026-07-31" : day}));
+      second.message.details = {...second.evidence, inquiry_target_snapshot: current};
+      const test = withQueries([receipt, second]);
+      test.request.executionFlow = "inquiry_v1";
+      const reason = mode === "model_timeout" || mode === "tool_budget" ? mode : "model_failure";
+      const result: unknown = await runTool(createPartialAnalysisTool(), {reason}, test.request);
+      expect(result).toMatchObject({details: {partial_analysis: true, fallback_reason: reason}});
+      expect(test.analysisReport.mock.lastCall?.[0]).toEqual({
+        run_refs: mode === "history" ? [evidence.run_ref] : [evidence.run_ref, "detail-run"],
+        summary: "", sections: [], fallback: true, concise_incomplete: true,
+        ...(reason === "model_timeout" ? {fallback_summary: true} : {}),
+        ...(["model_timeout", "model_failure"].includes(mode) ? {attribution_refs: [evidence.run_ref + ".f1"]} : {}),
+      });
+    },
+  );
+
   it.each(["implicit", "child", "text"])("追问结论的正式差额决定归因主项 %s", async mode => {
     const query = queryReceipt(["A", "B"]);
     const reasons = [{metric_code: "P", org_code: "A", date: "2026-08-27"}];
@@ -426,6 +456,38 @@ describe("报告收尾复用主目标实际执行覆盖", () => {
     await executeInquiryReport({body, diagnosis, charts: [lineage]}, ordinary.request);
     expect(ordinary.analysisReport.mock.calls[0]?.[0]).toHaveProperty("summary", "乙行{{run-A-B-2026-08-27.f2}}。");
     expect(ordinary.analysisReport.mock.calls[0]?.[0]).not.toHaveProperty("lineage_ref");
+  });
+
+  it("双正文按已签发的主项覆盖选择，保留另一基期和增幅，不拼接两份文案", async () => {
+    const query = queryReceipt(["A", "B"]);
+    const [main] = query.evidence.evidence_items;
+    if (!main) throw new Error("缺少测试事实");
+    const month = {...main, ref: query.evidence.run_ref + ".mom", metric_code: "M"};
+    const rate = {...main, ref: query.evidence.run_ref + ".rate", metric_code: "R", unit: "%"};
+    query.evidence.evidence_items = [main, month, rate, ...query.evidence.evidence_items.slice(1)];
+    query.message.details = {...query.evidence, inquiry_target_snapshot: target,
+      inquiry_attribution_request: "比较两个基期并说明变化",
+      inquiry_attribution_anchors: [main, month]};
+    const test = withQueries([query]);
+    const body = "较上月{{e1.v2|change}}，变动率{{e1.v3}}。较同期{{e1.v1|change}}。";
+    const input = {body, diagnosis, charts: []};
+    test.analysisReport.mockResolvedValueOnce({
+      kind: "analysis_report_preview", status: "succeeded", preview_text: answer,
+    });
+    await createInquiryReportPreview()(body, test.request, undefined, false);
+    await executeInquiryReport(input, test.request);
+    const [preview, final] = test.analysisReport.mock.calls;
+    expect(final?.[0]).toMatchObject({
+      summary: preview?.[0].summary, attribution_refs: [main.ref, month.ref],
+      presentation: {profile: "diagnostic"},
+    });
+    expect(final?.[0].summary).toContain(rate.ref);
+    expect(final?.[0].summary).not.toContain("甲行");
+    for (const extra of ["{{e1.v4}}", "{{e1.v99}}", "{{e1.v"]) {
+      await executeInquiryReport({...input, body: body + extra}, test.request);
+      expect(test.analysisReport.mock.lastCall?.[0].summary).toBe("甲行净利润较同期{{" + main.ref + "|change}}。");
+    }
+    expect(test.analysisExecute).not.toHaveBeenCalled();
   });
 
   it("本轮已明确追问原因时，普通正文在预览和交付时都使用已有归因处理", async () => {

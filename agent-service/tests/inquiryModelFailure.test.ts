@@ -22,7 +22,7 @@ const model: Model<"openai-completions"> = {id: "isolated", name: "isolated", ap
 const confirmed = "2026-07-31甲行存款余额12元。";
 type Scenario = "fresh" | "mixed" | "no-source" | "historical" | "cancelled" | "reference-error"
   | "denied" | "unauthenticated" | "unavailable" | "retry-exhausted" | "timeout-exhausted" | "timeout-rate-limited"
-  | "rate-limited" | "quota";
+  | "rate-limited" | "quota" | "access-changed";
 
 // 真实宿主、原生错误事件和既有部分交付工具；只隔离模型服务与业务 HTTP。
 async function runScenario(scenario: Scenario) {
@@ -72,7 +72,7 @@ async function runScenario(scenario: Scenario) {
   const api = {stream, streamSimple: stream};
   models.setProvider(createProvider({id: model.provider, name: model.name, models: [model],
     auth: {apiKey: {name: "isolated", resolve: async () => ({auth: {apiKey: "unused"}})}},
-    api: wrapStreamsWithAuthorization(api, () => true)}));
+    api: wrapStreamsWithAuthorization(api, () => scenario !== "access-changed" || !queryCalls)}));
   const evidence = (operation: string, historical: boolean) => ({kind: "analysis_evidence", status: "succeeded",
     run_ref: historical ? "old-run" : "current-run", scope_id: historical ? "old-operation" : operation,
     execution_turn_id: historical ? "old-operation" : operation, result_reused: historical,
@@ -174,6 +174,16 @@ describe("问数中途模型异常的有界交付", () => {
     expect(result.answers).toContain(confirmed);
     expect(result.answers).toContain("未能完成分析");
     expect(result.result).toMatchObject({ok: true, outcome: {kind: "settled", outcome: {status: "completed"}}});
+  });
+  it("查询后上下文授权失效时停止，不能按模型故障交付部分数据", async () => {
+    const result = await runScenario("access-changed");
+    expect(result.modelCalls).toBe(1);
+    expect(result.queryCalls).toBe(1);
+    expect(result.reports).toHaveLength(0);
+    expect(result.receipts.some(item => item.toolName === PARTIAL_ANALYSIS)).toBe(false);
+    expect(result.result).toMatchObject({ok: true, outcome: {kind: "settled", outcome: {status: "failed"}}});
+    expect(result.answers).toContain("访问权限");
+    expect(result.answers).not.toContain(confirmed);
   });
   it.each(["no-source", "historical", "cancelled", "reference-error"] as const)("%s不能自动铺开历史或越过失败边界", async scenario => {
     const result = await runScenario(scenario);

@@ -2,6 +2,7 @@ import {selectReportSources} from "../analysis/reportSources.js";
 import type {AnalysisEvidence} from "../analysis/tools.js";
 import type {InquiryEvidence} from "../inquiry/queryTools.js";
 import {isInquiryCalculation} from "../inquiry/calculationTool.js";
+import {currentInquiryAttributionRequest, currentInquiryTarget, readInquiryTargetSnapshot} from "../inquiry/target.js";
 import type {EvidenceReference} from "../answerEvidence.js";
 import {Type} from "@earendil-works/pi-ai";
 import type {AgentHarnessTool, AgentMessage} from "@earendil-works/pi-agent-core";
@@ -174,6 +175,33 @@ export function markPartialAnalysisReport(details: Record<string, unknown>, reas
     partial_analysis: true, fallback_reason: reason};
 }
 
+/** 把本轮查询已接纳的追问坐标绑定到同一轮已取到的正式差额。 */
+export function attributionFacts(messages: readonly AgentMessage[], sources: readonly {evidence: AnalysisEvidence}[], operationId: string) {
+  const currentFacts = sources.filter(({evidence}) =>
+    isCurrentAnalysisEvidence(evidence, operationId) && evidence.inquiry_scope_role !== "reference",
+  ).flatMap(({evidence}) => evidence.evidence_items ?? []).filter(atom =>
+    atom.type === "fact" && atom.value !== undefined && atom.value !== null,
+  );
+  const refs = new Set<string>();
+  for (const message of currentTurnMessages(messages)) {
+    if (message.role !== "toolResult" || message.isError || message.toolName !== "metric_query") continue;
+    const receipt = message.details as {inquiry_target_snapshot?: unknown; inquiry_attribution_anchors?: unknown} | undefined;
+    if (readInquiryTargetSnapshot(receipt?.inquiry_target_snapshot)?.operationId !== operationId ||
+        !Array.isArray(receipt?.inquiry_attribution_anchors)) continue;
+    const coordinates: unknown[] = receipt.inquiry_attribution_anchors;
+    for (const coordinate of coordinates) {
+      if (!coordinate || typeof coordinate !== "object" ||
+          !("metric_code" in coordinate) || typeof coordinate.metric_code !== "string" ||
+          !("org_code" in coordinate) || typeof coordinate.org_code !== "string" ||
+          !("date" in coordinate) || typeof coordinate.date !== "string") continue;
+      const fact = currentFacts.find(atom =>
+        atom.metric_code === coordinate.metric_code && atom.org_code === coordinate.org_code && atom.date === coordinate.date);
+      if (fact) refs.add(fact.ref);
+    }
+  }
+  return {parentRefs: [...refs], currentFacts: new Map(currentFacts.map(fact => [fact.ref, fact]))};
+}
+
 /** 宿主的有界降级动作：不让模型重写事实，仍走原生工具回执和当前身份授权。 */
 export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestContext, typeof parameters> {
   return {name: PARTIAL_ANALYSIS, label: "交付已核验的部分分析", parameters,
@@ -200,7 +228,8 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
         let focused = request.executionFlow === "inquiry_v1"
           ? {run_refs: selectReportSources(sources.filter((item): item is EvidenceReference & {evidence: AnalysisEvidence} => item.evidence.kind === "analysis_evidence"), request.operationId).runRefs, summary: "", sections: []}
           : sources.every(item => item.evidence.kind === "analysis_evidence") ? reportSelection(request, runRefs) : undefined;
-        if (request.executionFlow === "inquiry_v1" && input.reason === "model_timeout" && !emptyRun) {
+        let attributionRefs: string[] = [];
+        if (request.executionFlow === "inquiry_v1" && ["model_timeout", "model_failure"].includes(input.reason) && !emptyRun) {
           const available = turnEvidence.filter((item): item is EvidenceReference & {evidence: AnalysisEvidence} =>
             item.evidence.kind === "analysis_evidence" && item.evidence.status === "succeeded");
           const main = selectReportSources(available, request.operationId);
@@ -208,7 +237,7 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
             .filter(item => item.execution_turn_id === request.operationId &&
               item.run_refs.some(ref => main.runRefs.includes(ref)) &&
               item.run_refs.every(ref => available.some(source => source.evidence.run_ref === ref)));
-          if (calculations.length) {
+          if (input.reason === "model_timeout" && calculations.length) {
             // 已绑定的计算可带入它明确使用的历史输入；主查询仍保留本轮完整事实。
             const outputs = calculations.flatMap(item => item.evidence_items);
             const selection = selectReportSources(available, request.operationId, new Set(outputs.flatMap(atom => atom.input_refs)));
@@ -216,6 +245,19 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
             focused = {summary: "", sections: [], run_refs: selection.runRefs, context_run_refs: selection.contextRunRefs,
               focus_refs: [...new Set([...mainFacts, ...outputs.map(atom => atom.ref)])],
               calculation_refs: [...new Map(calculations.map(item => [item.calculation_ref.calculation_id, item.calculation_ref])).values()]};
+          } else if (focused && !("focus_refs" in focused) && !turnEvidence.some(item => item.evidence.kind === "metric_calculate") &&
+              currentInquiryAttributionRequest(messages, request.operationId)) {
+            // 只把同一机构、同一观察日的本轮主查询交给后端复核，不能混入历史输入或参考范围。
+            const target = currentInquiryTarget(messages, request.operationId);
+            if (target && target.organizations.codes.length === 1 && target.time.date_selection === "exact" &&
+                target.time.start && target.time.start === target.time.end && available.every(({evidence}) =>
+                  evidence.execution_turn_id === request.operationId && evidence.scope_id === request.operationId &&
+                  !evidence.inquiry_scope_role && evidence.org_codes?.length === 1 &&
+                  evidence.org_codes[0] === target.organizations.codes[0] && evidence.analysis_date === target.time.start)) {
+              const {parentRefs, currentFacts} = attributionFacts(messages, available, request.operationId);
+              if ([...currentFacts.values()].every(fact => fact.org_code === target.organizations.codes[0] &&
+                  fact.date === target.time.start)) attributionRefs = parentRefs;
+            }
           }
         }
         if (focused) {
@@ -223,6 +265,7 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
           const gaps = [...inquiryBatchGaps(messages, request.operationId), ...inquirySourceGaps(sources)];
           const details = await request.backend.analysisReport({
             ...focused, fallback: true, concise_incomplete: true,
+            ...(attributionRefs.length ? {attribution_refs: attributionRefs} : {}),
             ...(input.reason === "model_timeout" ? {fallback_summary: true} : {}),
             ...(gaps.length ? { planning_gaps: gaps } : {}),
           }, {signal: context.abortSignal});

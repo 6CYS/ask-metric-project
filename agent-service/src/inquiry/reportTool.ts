@@ -1,6 +1,6 @@
 import type { AnswerPreviewForm, AnswerStreamPreview } from "../answerStream.js";
 import { selectReportSources } from "../analysis/reportSources.js";
-import { emptyCurrentRun, inquiryBatchGaps, inquirySourceGaps, markPartialAnalysisReport } from "../tools/partialAnalysis.js";
+import { attributionFacts, emptyCurrentRun, inquiryBatchGaps, inquirySourceGaps, markPartialAnalysisReport } from "../tools/partialAnalysis.js";
 import { Type, type Static } from "@earendil-works/pi-ai";
 import type { AgentHarnessTool, AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AskMetricRequestContext } from "../requestContext.js";
@@ -30,7 +30,7 @@ import { buildInquiryChart, inquiryCharts } from "./chartTool.js";
 import { currentTurnMessages } from "../tools/turnContract.js";
 import { isInquiryCalculation, type InquiryCalculation } from "./calculationTool.js";
 import type { TimeAlternative } from "../business-context/types.js";
-import { currentInquiryAnswerIntent, currentInquiryTarget, inquirySourceContext, inquiryTargetCoverage, readInquiryTargetSnapshot } from "./target.js";
+import { currentInquiryAnswerIntent, currentInquiryTarget, inquirySourceContext, inquiryTargetCoverage } from "./target.js";
 import { verifiedCommonDateGaps } from "./view.js";
 
 const lineageChartSchema = Type.Object({
@@ -48,14 +48,14 @@ const parameters = Type.Object(
     })),
     diagnosis: Type.Optional(Type.String({
       minLength: 1, maxLength: 24000,
-      description: "用户要求说明变化的原因或贡献时，在此填写归因分析正文。引用格式同 body，按比较基期说明总项、已核定的直接分项和对账差额。无正式关系不扩大查询范围，不为补公式反复试探目录。缺基期原值仍可用正式变动额。仅凭同向变化不得断言成因。普通取值和比较用 body。",
+      description: "解释变化原因或贡献时填写，引用格式同 body。按基期区分已核实的变化与待核查的原因。缺基期原值仍可用正式变动额。只有经核定的组成关系和计算回执能支持定量贡献，说明未解释差额，不能把同向变化当作成因。",
     })),
     body: Type.Optional(
       Type.String({
         minLength: 1,
         maxLength: 24000,
         description:
-          "自然回答原问题。数值使用回执引用。未指定单位时用{{e1.v1}}，服务端按正式定义展示。明确指定金额展示单位或保留两位小数时用{{e1.v1|format=money|unit=亿元}}，unit按题意用元、万元或亿元，未指定时选万元。要求未经换算的精确原值才用{{e1.v1|format=raw}}。同一数值、日期、方向各说一次。两项相等只说明本次取值相等，不能据此断定第三项为零。报表日取值未注明起算日时只称报表值。增幅直接引用有符号值，变动额引用 change。只查到一天且另问其他期间时，先说明请求期间是否有数，再给参考值和唯一统计日。缺数原因只解释一次。结论、建议与表格也须引用，差额和倍数须用已签发计算值。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。只问升降时用正式比较事实{{e1.v1|direction}}；问幅度时用{{e1.v1|change}}生成方向和幅度，或用{{e1.v1|signed}}展示有符号值。{{e1.v1|cite}}关联与回执展示一致的数值。按每行事实的 input_refs 找到对应的排名引用，例如{{e1.j1|format=ranking}}（已含第和名）。仅在问及均值且金额排名回执有mean时，用{{e1.j1|mean}}引用同日有数机构均值（含本机构），用{{e1.j1|difference_from_mean}}表示“本机构减均值”的有符号差额，避免重复写高低方向，不能用单家差额代替。问中位数时用{{e1.j1|median}}及{{e1.j1|difference_from_median}}（本机构减中位数），不得用均值或名次代替。排名计数用{{e1.j1|higher_count}}、{{e1.j1|lower_count}}、{{e1.j1|equal_count}}（相同值家数含该机构）；直接引用已核验筛选结论{{e1.j1}}。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
+          "自然回答原问题。数值使用回执引用。未指定单位时用{{e1.v1}}，服务端按正式定义展示。明确指定金额展示单位或保留两位小数时用{{e1.v1|format=money|unit=亿元}}，unit按题意用元、万元或亿元，未指定时选万元。要求未经换算的精确原值才用{{e1.v1|format=raw}}。两项相等只说明本次取值相等，不能据此断定第三项为零。报表日取值未注明起算日时只称报表值。增幅直接引用有符号值，变动额引用 change。只查到一天且另问其他期间时，先说明请求期间是否有数，再给参考值和唯一统计日。缺数原因只解释一次。结论、建议与表格也须引用。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。只问升降时用正式比较事实{{e1.v1|direction}}；问幅度时用{{e1.v1|change}}生成方向和幅度，或用{{e1.v1|signed}}展示有符号值。{{e1.v1|cite}}关联与回执展示一致的数值。按每行事实的 input_refs 找到对应的排名引用，例如{{e1.j1|format=ranking}}（已含第和名）。仅在问及均值且金额排名回执有mean时，用{{e1.j1|mean}}引用同日有数机构均值（含本机构），用{{e1.j1|difference_from_mean}}表示“本机构减均值”的有符号差额，避免重复写高低方向，不能用单家差额代替。问中位数时用{{e1.j1|median}}及{{e1.j1|difference_from_median}}（本机构减中位数），不得用均值或名次代替。排名计数用{{e1.j1|higher_count}}、{{e1.j1|lower_count}}、{{e1.j1|equal_count}}（相同值家数含该机构）；直接引用已核验筛选结论{{e1.j1}}。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
       }),
     ),
     chart: Type.Optional(reportChartSchema),
@@ -73,28 +73,6 @@ const parameters = Type.Object(
 type Source = EvidenceReference & {
   evidence: AnalysisEvidence & { time_variants?: TimeAlternative[] };
 };
-
-/** 把本轮查询已接纳的追问坐标绑定到同一轮已取到的正式差额。 */
-function attributionParentRefs(messages: readonly AgentMessage[], sources: Source[], operationId: string) {
-  const currentFacts = sources.filter(({evidence}) =>
-    isCurrentAnalysisEvidence(evidence, operationId) && evidence.inquiry_scope_role !== "reference",
-  ).flatMap(({evidence}) => evidence.evidence_items ?? []);
-  const refs = new Set<string>();
-  for (const message of currentTurnMessages(messages)) {
-    if (message.role !== "toolResult" || message.isError || message.toolName !== "metric_query") continue;
-    const receipt = message.details as {inquiry_target_snapshot?: unknown; inquiry_attribution_anchors?: unknown} | undefined;
-    if (readInquiryTargetSnapshot(receipt?.inquiry_target_snapshot)?.operationId !== operationId ||
-        !Array.isArray(receipt?.inquiry_attribution_anchors)) continue;
-    for (const coordinate of receipt.inquiry_attribution_anchors) {
-      if (!coordinate || typeof coordinate.metric_code !== "string" ||
-          typeof coordinate.org_code !== "string" || typeof coordinate.date !== "string") continue;
-      const fact = currentFacts.find(atom => atom.type === "fact" && atom.value != null &&
-        atom.metric_code === coordinate.metric_code && atom.org_code === coordinate.org_code && atom.date === coordinate.date);
-      if (fact) refs.add(fact.ref);
-    }
-  }
-  return [...refs];
-}
 
 function commonGapForDraft(main: Source, sources: Source[], excludedRefs: string[], targetRef: string) {
   const {evidence} = main;
@@ -182,7 +160,7 @@ export function createInquiryReportTool(): AgentHarnessTool<
     label: "回答业务问题",
     parameters,
     description:
-      "完成必要调查后依据真实结果交付自然正文。结合原问题、适用方案的说明和已取得的数据，用body回答，需解释原因或贡献时用diagnosis。综合分析先概括差异，再分主题引用。比较有可比数据时优先在此一次选 charts（同日同单位分组柱、趋势折线、排名条形），或省略让系统自动选图，无需先调用 analysis_chart。仅需文字或表格时传空数组。来源自动采用本轮成功查询或已鉴权读取的结果；历史结果须先analysis_read。校验错误按所指问题修正，已有数据不重复查询，确实缺少依据时可定向补查。图表只引用现有结果，不提交手写数值。",
+      "完成必要调查后依据真实结果交付自然正文。结合原问题、适用方案的说明和已取得的数据，用body回答，需解释原因或贡献时用diagnosis。比较有可比数据时优先在此一次选 charts（同日同单位分组柱、趋势折线、排名条形），或省略让系统自动选图，无需先调用 analysis_chart。仅需文字或表格时传空数组。来源自动采用本轮成功查询或已鉴权读取的结果；历史结果须先analysis_read。校验错误按所指问题修正，已有数据不重复查询，确实缺少依据时可定向补查。图表只引用现有结果，不提交手写数值。",
     prepareArguments: (args) => {
       if (!args || typeof args !== "object" || Array.isArray(args))
         throw new Error("回答参数必须是对象。");
@@ -284,8 +262,6 @@ async function prepareInquiryReport(
   const overlappingBodies = input.diagnosis !== undefined && input.body !== undefined;
   if (overlappingBodies && (!target && !attributionRequest || topicalReport))
     throw new NarrativeReferenceError("请根据问题选择普通正文或归因分析，只提交一种。");
-  // 模型偶尔用两种正文重复回答。按本轮已接纳目标保留一份，仍由原证据链核验。
-  const ordinaryBody = overlappingBodies && !attributionRequest ? input.body : input.diagnosis ?? input.body;
   const targetCoverage = target ? inquiryTargetCoverage(messages, target) : undefined;
   const commonRun = targetCoverage?.common_run_ref;
   const commonRefs = targetCoverage?.common_run_refs ?? (commonRun ? [commonRun] : undefined);
@@ -311,7 +287,6 @@ async function prepareInquiryReport(
       ),
   );
   const sourcesWithCalculations = [...available, ...calculations];
-  const body = omitRequestedLiteral(ordinaryBody ?? "", request, available);
   // 未查询的已知机构仍可补查；无法解析的机构只说明缺口，不要求重复取数。
   if (targetCoverage?.missing_queries.length && !fallback)
     throw new BackendApiError(
@@ -333,6 +308,25 @@ async function prepareInquiryReport(
     ),
   );
   const rawRef = (ref: string) => aliases.get(ref) ?? ref;
+  const diagnostic = Boolean(attributionRequest) || input.diagnosis !== undefined && (!target || topicalReport);
+  const attributed = Boolean(attributionRequest) && !fallback && !topicalReport;
+  const attribution = attributed ? attributionFacts(messages, available, request.operationId) : undefined;
+  const parentRefs = attribution?.parentRefs ?? [];
+  let selected = overlappingBodies && !attributionRequest ? input.body : input.diagnosis ?? input.body;
+  if (attribution && input.body && input.diagnosis && parentRefs.length) {
+    // 归因短稿可能只解释一个基期。仅当完整正文覆盖其全部依据、补齐主项且没有跨范围引用时换稿。
+    const diagnosis = readDraftParagraph(input.diagnosis, rawRef);
+    const candidate = readDraftParagraph(input.body, rawRef);
+    const refs = new Set(candidate.refs);
+    const anchors = parentRefs.map(ref => attribution.currentFacts.get(ref));
+    if (!diagnosis.error && !candidate.error && diagnosis.refs.every(ref => refs.has(ref))
+        && parentRefs.every(ref => refs.has(ref)) && refs.size > new Set(diagnosis.refs).size
+        && candidate.refs.every(ref => {
+          const fact = attribution.currentFacts.get(ref);
+          return fact && anchors.some(anchor => anchor?.org_code === fact.org_code && anchor?.date === fact.date);
+        })) selected = input.body;
+  }
+  const body = omitRequestedLiteral(selected ?? "", request, available);
   const narrative = normalizeReportNarrative({ body });
   const heading = topicalReport ? reportHeading(narrative.summary) : undefined;
   if (topicalReport && !preview && !fallback && !heading)
@@ -553,9 +547,6 @@ async function prepareInquiryReport(
     return !fallback && requested === "ranking" && atom && "judgment_kind" in atom && atom.judgment_kind === "ranking"
       ? [{ref, kind: "ranking"}] : [];
   });
-  const diagnostic = Boolean(attributionRequest) || input.diagnosis !== undefined && (!target || topicalReport);
-  const attributed = Boolean(attributionRequest) && diagnostic && !fallback && !topicalReport;
-  const parentRefs = attributed ? attributionParentRefs(messages, usable, request.operationId) : [];
   const wantsLineage = !explicitSelections || lineageRefs.size > 0;
   // 正式主项来自追问所选结论，选图只决定展示哪个已核实的基期。空数组保留纯文字。
   const anchor = [...lineageRefs].find(ref => parentRefs.includes(ref)) ?? parentRefs[0];

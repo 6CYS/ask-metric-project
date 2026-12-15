@@ -29,7 +29,10 @@ import { businessDate } from "../business-context/resolvers.js";
 import { businessKey } from "../business-context/service.js";
 import { inquiryCatalogView, inquiryEvidenceView, inquiryMetadataBlockers, type InquiryMetadataBlocker } from "./view.js";
 import { formalDifferencePeriod, getPriorComparisonConclusions, type ComparisonConclusion } from "./comparisonConclusions.js";
-import { attributionMetricCodes, selectAttributionConclusions, type AttributionMetricScope } from "./attributionQuery.js";
+import {
+  attributionMetricCodes, drillLinks, drillQuerySuggestion, selectAttributionConclusions, verifiedDrillChanges,
+  type AttributionMetricScope,
+} from "./attributionQuery.js";
 import { MAX_QUERY_METRICS, PLAN_METRIC_LIMIT } from "./limits.js";
 import { isCalendarDate } from "../tools/shared.js";
 import { hasInputEvidence, normalizeInputEvidence } from "../business-context/inputEvidence.js";
@@ -188,19 +191,33 @@ const queryParameters = Type.Object(
 );
 type QueryInput = Static<typeof queryParameters>;
 
-/** 同轮补查复用已成功执行的一层目录范围，用户下一轮可以重新选取下钻目标。 */
-function currentDrillScope(messages: readonly AgentMessage[], operationId: string) {
+/** 同轮补查从成功回执恢复主项及已选择的直接分项，旧回执只支持原有的同层查询。 */
+function currentDrillScope(messages: readonly AgentMessage[], operationId: string, selected: readonly ComparisonConclusion[]) {
   for (const message of currentTurnMessages(messages)) {
     if (message.role !== "toolResult" || message.isError || message.toolName !== "metric_query") continue;
     const receipt = record(message.details);
     if (readInquiryTargetSnapshot(receipt.inquiry_target_snapshot)?.operationId !== operationId) continue;
-    const anchor = records(receipt.inquiry_attribution_anchors)[0];
+    const anchors = records(receipt.inquiry_attribution_anchors);
+    // 补查允许重申原结论，新增、删减或更换比较期间均须重新核定直接下级。
+    if (selected.length && (selected.length !== anchors.length || !selected.every(item => anchors.some(anchor =>
+      anchor.metric_code === item.metric_code && anchor.date === item.date && anchor.org_code === item.org_code)))) continue;
+    const anchor = anchors[0];
     const scope = record(receipt.inquiry_attribution_metric_scope);
     if (anchor && typeof anchor.date === "string" && typeof anchor.org_code === "string" &&
         Array.isArray(scope.bases) && Array.isArray(scope.differences))
-      return {org:anchor.org_code, date:anchor.date, bases:strings(scope.bases), differences:strings(scope.differences)};
+      return {org:anchor.org_code, date:anchor.date, bases:strings(scope.bases),
+        differences:strings(scope.differences), branches:records(scope.branches)};
   }
   return undefined;
+}
+
+function currentDrillCatalogs(messages: readonly AgentMessage[], operationId: string) {
+  return currentTurnMessages(messages).flatMap(message => {
+    if (message.role !== "toolResult" || message.toolName !== "metric_search" || message.isError) return [];
+    const receipt = record(message.details);
+    return receipt.kind === "analysis_catalog" && receipt.status === "succeeded" &&
+      receipt.execution_turn_id === operationId ? [receipt] : [];
+  });
 }
 
 /** 正式比较指标本身就是两期比较结果，按本轮的期间选择取数，无须再次计算差额。 */
@@ -1681,10 +1698,23 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
       const candidateCodes = new Set(boundResults.flatMap(result => records(result.items)
         .filter(item => item.match_type !== "semantic" && typeof item.binding_ref === "string" && typeof item.code === "string")
         .map(item => item.code)));
+      const links = drillLinks(boundResults);
+      const scope = links.length && !reused ? currentDrillScope(messages, request.operationId, []) : undefined;
+      let drillQuery: Awaited<ReturnType<typeof drillQuerySuggestion>>;
+      if (scope?.branches.length) {
+        try {
+          const prior = currentDrillCatalogs(messages, request.operationId).flatMap(item => records(item.drill_links));
+          drillQuery = await drillQuerySuggestion(request, scope, [...links, ...prior], context.abortSignal);
+        } catch (cause) {
+          if (context.abortSignal?.aborted || !(cause instanceof BackendApiError) || cause.status < 500) throw cause;
+          // 补充差额暂时不可用时，原目录查询仍然有效。
+        }
+      }
       const searchSummary = { candidate_count: candidateCodes.size,
         has_more: boundResults.some(result => result.has_more === true), reused,
         exhausted: boundResults.every(result => result.pagination_status === "exhausted") };
       const view: Record<string, unknown> = {
+        ...(drillQuery ? {drill_query: drillQuery} : {}),
         ...(repeatedCandidatePage ? {
           search_notice: "本次首页没有新增正式指标、更强匹配或新线索。已有合适指标时，用相应引用调用 metric_query 取得数据再分析；不同口径会改变结论且确需用户选择时，在澄清的 metric_choices 中列出适用的候选引用。其他缺少的指标和未读页仍可检索。",
         } : {}),
@@ -1736,6 +1766,8 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           ...(noNewEvidence ? { no_new_evidence: true } : {}),
           search_summary: searchSummary,
           search_pages: searchPages,
+          ...(links.length ? {drill_links: links} : {}),
+          ...(drillQuery ? {drill_query: drillQuery, drill_scope: scope} : {}),
           ...bindingSnapshot(request),
         },
       };
@@ -1755,7 +1787,11 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
       const selected = selectAttributionConclusions(prior, refs ?? [], change?.attribution_selection);
       if (refs !== undefined && (!attribution || request.inquiryAdmission || !request.inquiryTargetContext || input.independent))
         return error("INQUIRY_ATTRIBUTION_SCOPE", "只有本轮主目标的归因查询可以引用历史比较结论。", undefined, ["target_change"]);
-      if ((attribution && prior.length && refs === undefined) || !selected)
+      // compare 明确按本轮基础指标和基期重新取数。上轮曾展示的变动不限定本轮的比较范围。
+      const comparing = input.method === "compare" && input.metric_refs.length > 0 && !!input.comparisons?.length;
+      const fresh = comparing && !change?.attribution_selection && request.inquiryTargetContext
+        && !request.inquiryAdmission && !input.independent;
+      if ((attribution && prior.length && refs === undefined && !fresh) || !selected)
         return error("INQUIRY_ATTRIBUTION_REFS_REQUIRED", "请按本轮追问在target_change.attribution_refs选取所指的上轮比较结论；独立新分析用空数组。", {
           comparison_conclusions: comparisonReferences(prior),
         }, ["target_change"]);
@@ -1768,6 +1804,11 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
       if (first && selected.some(item => item.org_code !== first.org_code || item.date !== first.date))
         return error("INQUIRY_ATTRIBUTION_SCOPE", "所选结论属于不同机构或统计日，请按相同机构和实际日期分批查取。", undefined, ["target_change"]);
       if (first) {
+        if (comparing || input.method === "observe" && input.comparisons &&
+            input.comparisons.some(period => !selected.some(item => item.period === period)))
+          return error("INQUIRY_ATTRIBUTION_SCOPE",
+            "本轮重新比较时用compare、基础指标和原comparisons，保留目标机构和时间，设target_change.attribution_refs=[]并省略attribution_selection。仅解释上轮已选变化时用observe并省略comparisons。",
+            {attribution_refs: [], comparisons: input.comparisons}, ["target_change", "method", "metric_refs", "comparisons"]);
         if (input.method !== "observe" || request.timeOverride &&
             (request.timeOverride.start !== first.date || request.timeOverride.end !== first.date))
           return error("INQUIRY_ATTRIBUTION_SCOPE", "归因引用对应既有观测日的正式差额，请核对所选日期并用observe取数。", undefined, ["target_change", "method"]);
@@ -1787,7 +1828,19 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
         return error("ANALYSIS_BINDING_INVALID", "请选择正式指标，或用attribution_refs引用要解释的上轮比较结论。", undefined, ["metric_refs"]);
       }
       const messages = (await request.turnMessages?.()) ?? [];
-      const inheritedDrill = !change && !input.independent ? currentDrillScope(messages, request.operationId) : undefined;
+      let inheritedDrill = !input.independent && (!change || first && input.metric_refs.length)
+        ? currentDrillScope(messages, request.operationId, selected) : undefined;
+      // 明确重选直接分项仍走首次绑定；同一批结论下的深层分项则按本轮目录核验。
+      if (first && inheritedDrill) {
+        const bindings = catalogBindingState(request);
+        const direct = new Set([...inheritedDrill.bases, ...inheritedDrill.differences]);
+        const signed = new Set([...direct].map(code => bindings[`code:${code}`]).filter(Boolean));
+        if (input.metric_refs.every(ref => direct.has(ref) || signed.has(bindings[ref]))) inheritedDrill = undefined;
+      }
+      if ((first || inheritedDrill) && input.method === "observe" && input.relation_id) {
+        input = {...input};
+        delete input.relation_id;
+      }
       let drillScope: AttributionMetricScope | undefined;
       if (input.method === "observe" && !attribution && !inheritedDrill && !request.inquiryAdmission &&
           (input.comparisons || request.inquiryTargetContext?.baseline && !input.independent)) {
@@ -1806,6 +1859,8 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
             if (queryConditions?.organizations.codes.length !== 1 || queryConditions.organizations.codes[0] !== first.org_code ||
                 queryConditions.time.start !== first.date || queryConditions.time.end !== first.date)
               return error("INQUIRY_ATTRIBUTION_SCOPE", "查询机构或实际日期与所选历史结论不一致，请核对本轮目标。", undefined, ["target_change", "scope", "date"]);
+          }
+          if (first && !inheritedDrill) {
             const metrics = await attributionMetricCodes(request, selected, input.metric_refs, context.abortSignal);
             if ("error" in metrics) {
               if (metrics.error === "limit")
@@ -1914,7 +1969,34 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
             (ref) => bindings[ref] ?? bindings[`code:${ref}`],
           );
           const refs = resolvedRefs.filter((ref): ref is string => !!ref);
-          if (refs.length !== resolvedRefs.length)
+          const unbound = refs.length !== resolvedRefs.length;
+          let drillHints: Awaited<ReturnType<typeof verifiedDrillChanges>>;
+          if (inheritedDrill) {
+            const sameDay = queryConditions?.time.start === inheritedDrill.date && queryConditions.time.end === inheritedDrill.date;
+            const allowed = [...inheritedDrill.bases, ...(sameDay ? inheritedDrill.differences : [])];
+            const allowedBindings = new Set(allowed.map(code => bindings[`code:${code}`]));
+            const extra = refs.filter(ref => !allowedBindings.has(ref));
+            const sameOrg = queryConditions?.organizations.codes.length === 1 &&
+              queryConditions.organizations.codes[0] === inheritedDrill.org;
+            const catalogs = currentDrillCatalogs(messages, request.operationId);
+            const sameScope = sameOrg && sameDay && queryConditions.time.date_selection === "exact" && input.method === "observe";
+            if (extra.length && sameScope && !unbound)
+              drillHints = await verifiedDrillChanges(request, extra, inheritedDrill,
+                catalogs.flatMap(item => records(item.drill_links)), context.abortSignal);
+            if (sameScope && (unbound || extra.length && !drillHints)) {
+              const retry = catalogs.reverse().find(item => JSON.stringify(item.drill_scope) === JSON.stringify(inheritedDrill)
+                && records(record(item.drill_query).candidates).every(({code, binding_ref}) =>
+                  typeof binding_ref === "string" && typeof code === "string" &&
+                  bindings[binding_ref] && bindings[binding_ref] === bindings[`code:${code}`]));
+              if (retry)
+                return error(unbound ? "ANALYSIS_BINDING_INVALID" : "INQUIRY_ATTRIBUTION_SCOPE",
+                  "本批含未绑定或超出已选分支的指标。请用 resolution.metric_refs 中适用的短引用替换原列表，不要重复提交原组合。",
+                  retry.drill_query, ["metric_refs"], unbound ? {validation_stage: "binding_resolution"} : undefined);
+            }
+            if (!sameOrg || extra.length && !drillHints)
+              return error("INQUIRY_ATTRIBUTION_SCOPE", "本轮只查所选机构的主项和直接分项。继续下钻须有本轮目录关系，使用 observe 查询同日、同期间的正式差额。", undefined, ["metric_refs","scope","date"]);
+          }
+          if (unbound)
             return error(
               "ANALYSIS_BINDING_INVALID",
               "指标引用不属于当前目录回执，请先用metric_search检索。不能编造引用或直接传入签名。",
@@ -1922,14 +2004,6 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               ["metric_refs"],
               { validation_stage: "binding_resolution" },
             );
-          if (inheritedDrill) {
-            const sameDay = queryConditions?.time.start === inheritedDrill.date && queryConditions.time.end === inheritedDrill.date;
-            const allowed = [...inheritedDrill.bases, ...(sameDay ? inheritedDrill.differences : [])];
-            const allowedBindings = new Set(allowed.map(code => bindings[`code:${code}`]));
-            if (queryConditions?.organizations.codes.length !== 1 || queryConditions.organizations.codes[0] !== inheritedDrill.org ||
-                refs.some(ref => !allowedBindings.has(ref)))
-              return error("INQUIRY_ATTRIBUTION_SCOPE", "本轮归因已定位到主指标及其直接分项。现有证据足够时直接交付，需要补查时请选择同层余额或同日、同期间的正式差额。", undefined, ["metric_refs","scope","date"]);
-          }
           if (new Set(refs).size !== refs.length)
             return error(
               "ANALYSIS_BINDING_INVALID",
@@ -2445,6 +2519,14 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                   ].includes(cause.code ?? ""))) break;
             }
           }
+          // 首次下钻的空列表只绑定直接分项。给出实际可继续查目录的父项，避免重复空查。
+          const followup = drillScope?.branches.length ? {
+            drill_next: {
+              tool: "metric_search",
+              parents: [...new Set(drillScope.branches.map(item => item.base))],
+              notice: "若直接分项仍未解释变化，用需继续拆解的父项编码检索目录。按 drill_query.metric_refs 合批补查，勿重复空列表。已能解释差异时直接交付，未核实的原因留作建议。",
+            },
+          } : drillHints;
           if (batches.length === 1 && !initialSources.length) {
             if (!results.length)
               return reused(received[0]!, !input.independent);
@@ -2452,7 +2534,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               content: [
                 {
                   type: "text",
-                  text: JSON.stringify(inquiryEvidenceView({ ...results[0]! }, received[0]!.ref)),
+                  text: JSON.stringify({...inquiryEvidenceView({ ...results[0]! }, received[0]!.ref), ...followup}),
                 },
               ],
               details: results[0]!,
@@ -2493,6 +2575,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                   kind: "semantic_results",
                   status,
                   ...reuse,
+                  ...followup,
                   query_progress: progress,
                   results: [
                     ...received.map((item) => metadataReuse.blockers.has(item.ref)
@@ -2519,12 +2602,27 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                   }
                 : {}),
               query_progress: progress,
-              results: [...results, ...failures],
+              // 复用项也要逐项复核原任务和机构。只保留来源，不能重复签发事实或留下空的成功批次。
+              results: [...received.map(item => {
+                const source = item.evidence as InquiryEvidence;
+                if (results.includes(source)) return source;
+                return {
+                  kind: "inquiry_query_reuse", status: source.status,
+                  evidence_ref: item.ref, run_ref: source.run_ref, no_new_evidence: true,
+                  source: {
+                    kind: source.kind, status: source.status, org_codes: source.org_codes,
+                    inquiry_scope: source.inquiry_scope,
+                    tasks: source.tasks?.map(task => ({
+                      task_id: task.task_id, result_id: record(task).result_id, status: task.status,
+                    })),
+                  },
+                };
+              }), ...failures],
             },
           };
         },
       );
-      if (first && ["succeeded", "partial"].includes(String(record(result.details).status))) {
+      if (drillScope && ["succeeded", "partial"].includes(String(record(result.details).status))) {
         result.details = {...record(result.details), inquiry_attribution_metric_scope: drillScope, inquiry_attribution_anchors:
           selected.map(({metric_code, org_code, date}) => ({metric_code, org_code, date}))};
       }

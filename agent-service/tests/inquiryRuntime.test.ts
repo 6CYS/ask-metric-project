@@ -3,6 +3,7 @@ import type { AgentMessage, AgentToolResult } from "@earendil-works/pi-agent-cor
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { BackendApiError, BackendClient } from "../src/backendClient.js";
 import { createInquiryQueryTools } from "../src/inquiry/queryTools.js";
+import { createInquiryReportTool } from "../src/inquiry/reportTool.js";
 import { createTopicQueryTool } from "../src/inquiry/topics/tool.js";
 import { testLoanPlan, testPlanMetrics } from "./topicPlanFixture.js";
 import {
@@ -48,6 +49,27 @@ describe("普通问数首次声明的字段归位", () => {
 });
 
 describe("正文交付通道提示", () => {
+  it.each([false, true])("SSE=%s 时分析和报告均要求先给结论、按基期引用关键变化", (streaming) => {
+    const prompt = inquirySystemPrompt("2026-12-08", true, streaming);
+    expect(prompt).toMatch(/比较、趋势、归因和报告[^。]*结论[^。]*证据/);
+    expect(prompt).toMatch(/同比[^。]*环比[^。]*分开/);
+    expect(prompt).toContain("{{e1.v1|change}}");
+    expect(prompt).toMatch(/差额[^。]*比例[^。]*签发/);
+    expect(prompt).toMatch(/变动额[^。]*不能[^。]*增幅/);
+    const { diagnosis } = createInquiryReportTool().parameters.properties;
+    expect(diagnosis).toHaveProperty("description", expect.stringMatching(/已核实[^。]*待核查/));
+  });
+
+  it("归因先查直接分项，重复主项的中间汇总仅按目录和工具范围继续下钻", () => {
+    const prompt = inquirySystemPrompt("2026-12-08", true, true);
+    expect(prompt).toMatch(/直接分项[^。]*正式增减额/);
+    expect(prompt).toMatch(/中间汇总[^。]*目录[^。]*工具[^。]*下一层/);
+    expect(prompt).toMatch(/同级[^。]*同一批[^。]*基期/);
+    expect(prompt).toContain("drill_query.metric_refs");
+    expect(prompt).toContain("resolution.metric_refs");
+    expect(prompt).not.toContain("沿主指标的一层正式关系");
+  });
+
   it.each([false, true])("专题报告的交付字段在流式开关为 %s 时均对模型可见", (streaming) => {
     const prompt = inquirySystemPrompt("2026-12-08", false, streaming);
     expect(prompt).toContain('document_kind="report"');

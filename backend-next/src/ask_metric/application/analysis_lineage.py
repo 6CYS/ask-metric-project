@@ -7,7 +7,8 @@ from decimal import ROUND_HALF_UP, Decimal, localcontext
 
 from ask_metric.application.analysis_report_view import NarrativeParagraph
 from ask_metric.application.business_overview import month_end
-from ask_metric.application.metric_semantics import MetricSemantics
+from ask_metric.application.metric_semantics import GROWTH_RATE_PERIODS, MetricSemantics
+from ask_metric.application.report_claims import REFERENCE_TOKEN, paired_change_clause
 from ask_metric.application.verified_findings import (
     PERIODS,
     analysis_comparison,
@@ -425,10 +426,11 @@ def report_lineage_evidence(
 def build_report_lineage(
     semantics: MetricSemantics, sources: list[dict], parent_ref: str,
     *, reference_sources: list[dict] | None = None, presentations: dict | None = None,
+    include_same_scope_children: bool = False,
 ) -> dict | None:
     evidence = report_lineage_evidence(
         semantics, sources, parent_ref, reference_sources=reference_sources,
-        presentations=presentations,
+        presentations=presentations, include_same_scope_children=include_same_scope_children,
     )
     return evidence.graph if evidence else None
 
@@ -445,26 +447,246 @@ def comparison_anchors(sources: list[dict]) -> list[dict]:
     return anchors
 
 
-def period_observations(
-    facts: list[dict], metrics: dict[str, dict], anchors: list[dict],
+def _amount_unit(fact: dict, metrics: dict, presentations: dict) -> tuple | None:
+    shown = presentations.get(fact["ref"], {})
+    original = fact.get("unit")
+    if (shown.get("verified_amount") and original in MONEY_UNIT_SCALES
+            and original == metrics[fact["metric_code"]].get("unit")):
+        return original, shown.get("unit")
+    return None
+
+
+def ordered_changes(
+    first: dict, second: dict, metrics: dict, presentations: dict,
+) -> tuple[dict, dict] | None:
+    """比较同口径的正式增减额，不从舍入展示值或增幅推导。"""
+    left, right = (metrics[f["metric_code"]] for f in (first, second))
+    period = analysis_comparison(first, left)
+    unit = _amount_unit(first, metrics, presentations)
+    if (not period or period[1] != "difference" or period != analysis_comparison(second, right)
+            or not first.get("org_code") or not first.get("date")
+            or any(m.get("value_basis") != PERIODS[period[0]] for m in (left, right))
+            or not unit or unit != _amount_unit(second, metrics, presentations)
+            or any(first.get(k) != second.get(k) for k in ("org_code", "date", "base_date"))
+            or left.get("frequency") != right.get("frequency")
+            or not left.get("base_name") or not right.get("base_name")
+            or left["base_name"] == right["base_name"]):
+        return None
+    a, b = (Decimal(f["value"]) for f in (first, second))
+    if a == b or comparison_direction(a) != comparison_direction(b):
+        return None
+    return (first, second) if a.copy_abs() > b.copy_abs() else (second, first)
+
+
+def _spread_matches_change(larger: dict, smaller: dict, observed: dict) -> bool:
+    """同口径分项仅核对金额差距，不由数值吻合推断构成公式或因果。"""
+    with localcontext() as ctx:
+        ctx.prec = 64
+        high, low, total = (
+            _yuan(f, f["unit"]).copy_abs() for f in (larger, smaller, observed)
+        )
+        cent = Decimal("0.01")
+        gap = (high - low).quantize(cent, rounding=ROUND_HALF_UP)
+        return bool(gap and gap == total.quantize(cent, rounding=ROUND_HALF_UP))
+
+
+def change_subject(metric: dict, period: str) -> str:
+    """只有同一期间的正式别名可用作正文简称，保持基础指标的完整限定语。"""
+    name = str(metric["base_name"])
+    short = name.removesuffix("金额")
+    title = {"yoy": "同比", "mom": "环比"}.get(period)
+    return short if short and title and short + title in (metric.get("aliases") or []) else name
+
+
+def _observation_pair(
+    semantics: MetricSemantics, comparable: set[tuple], parent: tuple, *, nested: bool = False,
+) -> tuple[tuple[tuple, ...], tuple | None]:
+    """只在主项下钻路径中取唯一完整的两项同级对照。导航可经过未取值的中间项。"""
+    codes = {}
+    for key in comparable:
+        bases = semantics.source_bases.get(key, [])
+        if len(bases) == 1:
+            codes[bases[0]] = key
+    if parent not in codes.values():
+        return (), None
+    branches: dict[str, set[str]] = {}
+    for relation in semantics.discovery_relations():
+        # 可按正式构成关系对账的主项仍由原血缘路径处理。
+        if (nested and codes.get(relation["parent"]) == parent
+                and relation.get("kind") == "composition" and relation.get("status") == "approved"
+                and relation.get("usage") != "navigation_only"):
+            return (), None
+        if relation.get("kind", "classification") in {"classification", "composition"}:
+            branches.setdefault(relation["parent"], set()).update(relation["children"])
+
+    pending = [code for code, key in codes.items() if key == parent]
+    visited: set[str] = set()
+    pairs = []
+    while pending:
+        code = pending.pop()
+        if code in visited:
+            continue
+        visited.add(code)
+        children = branches.get(code, set())
+        pending.extend(children - visited)
+        if (code in codes and (not nested or codes[code] != parent)
+                and len(children) == 2 and code not in children
+                and all(c in codes and codes[c] != parent for c in children)):
+            pairs.append((tuple(sorted(codes[c] for c in children)), codes[code]))
+    return pairs[0] if len(pairs) == 1 else ((), None)
+
+
+def formal_rate_period(fact: dict, metric: dict, shown: dict) -> str | None:
+    """正式增幅有独立的目录口径。原值、百分点或矛盾的角色不能作变动率。"""
+    if (shown.get("kind") != "ratio" or shown.get("unit") != "%"
+            or shown.get("encoding_unconfirmed")):
+        return None
+    basis = GROWTH_RATE_PERIODS.get(metric.get("value_basis", ""))
+    comparison = analysis_comparison(fact, metric)
+    if comparison:
+        if comparison[1] != "rate" or basis and comparison[0] != basis:
+            return None
+        return str(comparison[0])
+    return basis
+
+
+_PERIOD_TITLES = {"yoy": "同比", "mom": "环比", "ytd": "年初以来"}
+
+
+def _change_table(focus: list[tuple], changes: dict, rates: dict) -> str:
+    """增幅和增量各自对齐。没有签发的格子不能按零值补全。"""
+    columns = [
+        (title + label, group, mode)
+        for p, title in _PERIOD_TITLES.items() if p in changes
+        for label, group, mode in (
+            ("变动", changes[p], "change"), ("变动率", rates.get(p, {}), "signed")
+        )
+        if any(k in group for k in focus)
+    ]
+    lines = ["| 指标 | " + " | ".join(label for label, _, _ in columns) + " |",
+             "|---|" + "---:|" * len(columns)]
+    for key in focus:
+        if any(c in key[1] for c in "|\r\n{}"):
+            return ""
+        cells = [
+            "{{" + group[key]["ref"] + "|" + mode + "}}" if key in group else "—"
+            for _, group, mode in columns
+        ]
+        lines.append("| " + key[1] + " | " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def peer_change_summary(
+    facts: list[dict], metrics: dict, presentations: dict, labels: dict[str, str],
 ) -> list[NarrativeParagraph]:
-    """同一时点按基期分组的观察只描述变动关系，不根据分项名称认定加减公式或原因。"""
-    if not facts or len({(f.get("org_code"), f.get("date")) for f in facts}) != 1:
+    """多指标比较被手写差额或重复引用破坏时，按指标横比，避免在同一家机构内跨指标比大小。"""
+    if len(labels) != 2:
         return []
-    periods: dict[str, list[dict]] = {}
-    balances = []
+    levels: dict[tuple, dict] = {}
+    changes: dict[tuple, dict] = {}
+    coordinates = set()
+    periods = set()
     for fact in facts:
         if fact["type"] != "fact" or fact.get("value") is None:
             return []
         metric = metrics[fact["metric_code"]]
-        period = analysis_comparison(fact, metric)
-        if period and period[1] == "difference":
-            periods.setdefault(period[0], []).append(fact)
-        elif metric.get("value_basis") == "当日数":
-            balances.append(fact)
-        elif (metric.get("value_basis") or "").removesuffix("增幅") not in PERIODS.values():
+        unit = _amount_unit(fact, metrics, presentations)
+        family = metric.get("source_metric_code"), metric.get("base_name")
+        if not unit or not all(family) or not fact.get("date"):
             return []
-    if not periods:
+        coordinates.add((fact["date"], unit, metric.get("frequency")))
+        comparison = analysis_comparison(fact, metric)
+        if not comparison and metric.get("value_basis") == "当日数":
+            row = levels.setdefault(family, {})
+        elif (comparison and comparison[1] == "difference"
+              and metric.get("value_basis") == PERIODS[comparison[0]]):
+            periods.add((comparison[0], fact.get("base_date")))
+            row = changes.setdefault(family, {})
+        else:
+            return []
+        if fact["org_code"] in row:
+            return []
+        row[fact["org_code"]] = fact
+    names = [*labels.values(), *(key[1] for key in levels)]
+    if (len(levels) < 2 or len(coordinates) != 1 or len(periods) != 1
+            or levels.keys() != changes.keys()
+            or len({k[1] for k in levels}) != len(levels)
+            or any(c in name for name in names for c in "|{}\r\n")):
+        return []
+    left, right = labels
+    basis = _PERIOD_TITLES[next(iter(periods))[0]]
+    lines = [f"| 指标 | {labels[left]} | {labels[right]} |", "|---|---:|---:|"]
+    findings = []
+    for group, mode in ((levels, "signed"), (changes, "change")):
+        comparisons: dict[str, list[str]] = {}
+        for key, row in group.items():
+            if row.keys() != labels.keys() or row[left]["metric_code"] != row[right]["metric_code"]:
+                return []
+            a, b = (Decimal(str(row[o]["value"])) for o in labels)
+            title = key[1]
+            if group is levels:
+                more, less = (left, right) if a > b else (right, left)
+                claim = ("两家的{}相同" if a == b
+                         else labels[more] + "的{}高于" + labels[less])
+            elif a == b:
+                claim = "两家的{}变动额相同"
+            elif a.compare(0) == b.compare(0):
+                leader = left if a.copy_abs() > b.copy_abs() else right
+                claim = labels[leader] + "的{}" + comparison_direction(a) + "更多"
+            else:
+                claim = ("{}方面，" + labels[left] + comparison_direction(a)
+                         + "、" + labels[right] + comparison_direction(b))
+            comparisons.setdefault(claim, []).append(title)
+            cells = ["{{" + row[o]["ref"] + "|" + mode + "}}" for o in labels]
+            label = title if group is levels else title + basis + "变动"
+            lines.append(f"| {label} | {cells[0]} | {cells[1]} |")
+        prefix = "" if group is levels else f"按{basis}变动额看，"
+        claims = [claim.format("、".join(items)) for claim, items in comparisons.items()]
+        findings.append(prefix + "，".join(claims) + "。")
+    refs = [f["ref"] for f in facts]
+    citations = "".join("{{" + ref + "|cite}}" for ref in refs)
+    return [
+        {"text": "".join(findings) + citations, "evidence_refs": refs},
+        {"text": "\n".join(lines), "evidence_refs": refs},
+        {"text": "以上比较的是金额变化，不能据此判断变动率的高低。" + citations,
+         "evidence_refs": refs},
+    ]
+
+
+def supporting_changes(facts: list[dict], metrics: dict, presentations: dict) -> str:
+    """主项未经选择或没有完整拆分关系时，补充的正式变动额仍可对照，不推定因果。"""
+    if len(facts) < 3:
+        return ""
+    coordinates = {
+        (f["org_code"], f["date"], metrics[f["metric_code"]].get("frequency"),
+         _amount_unit(f, metrics, presentations)) for f in facts
+    }
+    if len(coordinates) != 1 or not next(iter(coordinates))[-1]:
+        return ""
+    changes: dict[str, dict[tuple, dict]] = {}
+    rows: dict[str, tuple] = {}
+    for fact in facts:
+        metric = metrics[fact["metric_code"]]
+        period = analysis_comparison(fact, metric)
+        if not period or period[1] != "difference":
+            return ""
+        key = metric["source_metric_code"], metric["base_name"]
+        group = changes.setdefault(period[0], {})
+        if key in group or rows.setdefault(key[1], key) != key:
+            return ""
+        if group and next(iter(group.values())).get("base_date") != fact.get("base_date"):
+            return ""
+        group[key] = fact
+    return _change_table(list(rows.values()), changes, {}) if len(rows) > 1 else ""
+
+
+def period_observations(
+    facts: list[dict], metrics: dict[str, dict], anchors: list[dict], presentations: dict,
+    questions: set[str], *, semantics: MetricSemantics, draft: str,
+    drill_facts: list[dict] | None = None,
+) -> list[NarrativeParagraph]:
+    """按本轮选中的指标族和正式期间核对草稿。下钻关系只选对照对象，不签发贡献。"""
+    if not facts or len({(f.get("org_code"), f.get("date")) for f in facts}) != 1:
         return []
 
     def family(fact: dict) -> tuple:
@@ -473,60 +695,299 @@ def period_observations(
 
     parents = {family(f) for f in anchors if f["type"] == "fact"
                and f["org_code"] == facts[0]["org_code"] and f["date"] == facts[0]["date"]}
-    if len(parents) != 1:
+    if len(parents) != 1 or not all(parent := next(iter(parents))):
         return []
-    parent = next(iter(parents))
-    if not all(parent):
+
+    # 同一行只能来自一个指标族；基期原值、正式差额和增幅不能互相代替。
+    changes: dict[str, dict[tuple, dict]] = {}
+    rates: dict[str, dict[tuple, dict]] = {}
+    balances: dict[tuple, dict] = {}
+    for fact in facts:
+        if fact["type"] != "fact" or fact.get("value") is None or not all(key := family(fact)):
+            return []
+        metric = metrics[fact["metric_code"]]
+        basis = metric.get("value_basis") or ""
+        period = analysis_comparison(fact, metric)
+        if period and period[1] == "difference" and basis == PERIODS[period[0]]:
+            group = changes.setdefault(period[0], {})
+            if key in group:
+                return []
+            group[key] = fact
+        elif basis == "当日数" and not period and key not in balances:
+            balances[key] = fact
+        else:
+            basis_period = formal_rate_period(fact, metric, presentations.get(fact["ref"], {}))
+            if not basis_period or key in rates.get(basis_period, {}):
+                return []
+            rates.setdefault(basis_period, {})[key] = fact
+
+    titles = _PERIOD_TITLES
+    periods = [p for p in titles if p in changes]
+    if not periods or not rates.keys() <= changes.keys():
+        return []
+    if drill_facts is not None:
+        # 逐层补查只补齐已引用的同级对照，不因取到更多值扩展指标或期间。
+        main_refs = {g[parent]["ref"] for g in changes.values() if parent in g}
+        if main_refs != {f["ref"] for f in anchors}:
+            return []
+        pair, owner = _observation_pair(
+            semantics, set().union(*changes.values()), parent, nested=True,
+        )
+        if not pair:
+            return []
+        for period, group in changes.items():
+            for key in pair:
+                if key in group:
+                    continue
+                matches = [
+                    f for f in drill_facts
+                    if f["org_code"] == facts[0]["org_code"] and f["date"] == facts[0]["date"]
+                    and family(f) == key
+                    and metrics[f["metric_code"]].get("value_basis") == PERIODS[period]
+                    and analysis_comparison(f, metrics[f["metric_code"]]) == (period, "difference")
+                ]
+                if len(matches) == 1:
+                    candidate = matches[0]
+                    main = group.get(parent)
+                    if (main and candidate.get("base_date") == main.get("base_date")
+                            and _amount_unit(candidate, metrics, presentations)
+                            == _amount_unit(main, metrics, presentations)
+                            and metrics[candidate["metric_code"]].get("frequency")
+                            == metrics[main["metric_code"]].get("frequency")):
+                        group[key] = candidate
+    for period, group in changes.items():
+        main = group.get(parent)
+        period_rates = rates.get(period, {})
+        if not main or not period_rates.keys() <= group.keys():
+            return []
+        for fact in [*group.values(), *period_rates.values()]:
+            if (fact.get("base_date") != main.get("base_date")
+                    or metrics[fact["metric_code"]].get("frequency")
+                    != metrics[main["metric_code"]].get("frequency")):
+                return []
+
+    def token(fact: dict, mode: str = "change") -> str:
+        return "{{" + str(fact["ref"]) + "|" + mode + "}}"
+
+    def named(fact: dict) -> bool:
+        metric = metrics[fact["metric_code"]]
+        labels = (metric["name"], metric.get("base_name"), *(metric.get("aliases") or []))
+        return any(label and label in question for label in labels for question in questions)
+
+    def direction(fact: dict) -> str:
+        return str(comparison_direction(Decimal(fact["value"])))
+
+    common = set.intersection(*(set(group) for group in changes.values()))
+    # 正式单位、展示单位和基期在每行每列均一致，才可比较大小、并排展示。
+    def unit(fact: dict) -> tuple | None:
+        return _amount_unit(fact, metrics, presentations)
+
+    units = {unit(group[parent]) for group in changes.values()}
+    comparable = {
+        key for key in (common if drill_facts is None else common.union(pair))
+        if len(units) == 1 and None not in units
+        and all(unit(group[key]) in units for group in changes.values() if key in group)
+    }
+    if len({key[1] for key in comparable}) != len(comparable):
+        return []
+
+    # 下钻关系和原值决定表内对照。草稿可提供已核实的措辞，不能改变对照对象。
+    if drill_facts is None:
+        pair, owner = _observation_pair(semantics, comparable, parent)
+    elif not {parent, owner, *pair} <= comparable or not any(
+        set(pair) <= group.keys() for group in changes.values()
+    ):
         return []
     rows: list[NarrativeParagraph] = []
-    directions = {}
-    for period, group in periods.items():
-        basis = PERIODS[period]
-        main = [f for f in group if family(f) == parent]
-        if len(main) != 1:
-            return []
-        first = main[0]
-        direction = comparison_direction(Decimal(first["value"]))
-        directions[period] = direction
-        title = {"yoy": "同比", "mom": "环比", "ytd": "年初以来"}[period]
-        text = f"**{title}**　{parent[1]}{basis}" + "{{" + first["ref"] + "|change}}"
-        rates = [f for f in facts if family(f) == parent
-                 and metrics[f["metric_code"]].get("value_basis") == basis + "增幅"]
-        refs = [first["ref"]]
-        if len(rates) == 1:
-            text += "，增幅为{{" + rates[0]["ref"] + "|signed}}"
-            refs.append(rates[0]["ref"])
-        text += "。"
-        movements: dict[str, list[str]] = {}
-        for fact in group:
-            if fact is first:
-                continue
-            name = family(fact)[1]
-            if not name:
-                return []
-            sign = comparison_direction(Decimal(fact["value"]))
-            movements.setdefault(sign, []).append(name + "{{" + fact["ref"] + "|change}}")
-            refs.append(fact["ref"])
-        for sign, parts in movements.items():
-            relation = ("另看" if "持平" in (sign, direction) else
-                        "与其同向的有" if sign == direction else "与其反向的有")
-            text += relation + "，".join(parts) + "。"
+
+    def add(text: str) -> None:
+        refs = list(dict.fromkeys(m[1] for m in REFERENCE_TOKEN.finditer(text)))
         rows.append({"text": text, "evidence_refs": refs})
-    if len(directions) > 1:
-        conclusion = (f"{parent[1]}在不同基期下均{direction}。"
-                      if len(set(directions.values())) == 1
-                      else "两者比较的基期不同，方向不能相互替代。" if len(directions) == 2
-                      else "比较基期不同，变动方向不完全一致。")
-        rows[-1]["text"] += conclusion
-        for group in list(periods.values())[:-1]:
-            other = next(f["ref"] for f in group if family(f) == parent)
-            rows[-1]["text"] += "{{" + other + "|cite}}"
-            rows[-1]["evidence_refs"].append(other)
-    if balances:
-        rows.insert(0, {"text": "，".join(
-            family(f)[1] + "为{{" + f["ref"] + "|signed}}" for f in balances if family(f)[1]
-        ) + "。", "evidence_refs": [f["ref"] for f in balances]})
-    # 不支持的引用（例如另一个分项的增幅）交回原有逐项展示，不静默丢弃。
-    if {f["ref"] for f in facts} != {ref for row in rows for ref in row["evidence_refs"]}:
-        return []
+
+    def movement(fact: dict, period: str) -> str:
+        key = family(fact)
+        text = str(names[key]) + token(fact)
+        if rate := rates.get(period, {}).get(key):
+            text += "（变动率" + token(rate, "signed") + "）"
+        return text
+
+    mains = [changes[p][parent] for p in periods]
+    focus = [parent]
+    if owner:
+        if owner != parent:
+            focus.append(owner)
+        focus.extend(dict.fromkeys(k for group in changes.values() for k in group if k in pair))
+    # 导航关系决定重点对照，不应排除正文已引用且能与变动额对齐的增幅。
+    focus.extend(
+        k for k, fact in changes[periods[0]].items()
+        if k in comparable and k not in focus
+        and (not owner or len(common) <= 4 or named(fact) or any(k in g for g in rates.values()))
+    )
+    table = (
+        (len(periods) > 1 or drill_facts is not None)
+        and len(focus) > 1 and set(focus) <= comparable
+    )
+
+    # 正文可用正式期间别名，表内保留完整基础名。补齐的对照项无需草稿再写一遍。
+    names = {k: k[1] for group in changes.values() for k in group}
+    for p, group in changes.items():
+        for k, fact in group.items():
+            metric = metrics[fact["metric_code"]]
+            short = change_subject(metric, p)
+            if short != k[1] and sum(key[1].startswith(short) for key in names) == 1:
+                names[k] = short
+                continue
+            for alias in metric.get("aliases") or []:
+                label = alias.removesuffix(titles[p])
+                if (label and label != alias and alias in draft and k[1].startswith(label)
+                        and sum(key[1].startswith(label) for key in names) == 1):
+                    names[k] = label
+                    break
+
+    # 同向时比较变动额绝对值，不把增减额当成增幅；相等、反向或持平时各述其变化。
+    contrasts = {}
+    if pair:
+        for p in periods:
+            if not set(pair) <= changes[p].keys():
+                continue
+            first, second = (changes[p][k] for k in pair)
+            if contrast := ordered_changes(first, second, metrics, presentations):
+                contrasts[p] = contrast
+    # 两期主项都已核实而分项不齐时，先并列总项，避免把某一期的解释沿用到另一期。
+    uneven = any(len(group) == 1 for group in changes.values()) and any(
+        len(group) > 1 for group in changes.values()
+    )
+    overview = uneven and parent in comparable
+    lead = names[parent]
+    if parent in balances:
+        lead += "为" + token(balances[parent], "signed") + "，"
+    if table:
+        if len(periods) > 1 and len(set(map(direction, mains))) == 1:
+            lead += "、".join(titles[p] for p in periods) + "均" + direction(mains[0])
+        else:
+            lead += "，".join(titles[p] + direction(changes[p][parent]) for p in periods)
+        lead += "".join(token(f, "cite") for f in mains)
+        # 变动方向和相对大小都发生变化时，先说明同一分项相对不同基期的表现。
+        if (len(periods) == len(contrasts) == 2
+                and family(contrasts[periods[0]][0]) == family(contrasts[periods[1]][1])
+                and direction(contrasts[periods[0]][0]) != direction(contrasts[periods[1]][0])):
+            before, after = periods
+            a, _ = contrasts[before]
+            b, counterpart = contrasts[after]
+            lead += (f"。{names[family(a)]}{titles[before]}{direction(a)}，"
+                     f"{titles[after]}{direction(counterpart)}，但{names[family(b)]}"
+                     f"{titles[after]}{direction(b)}得更多"
+                     + token(a, "cite") + token(counterpart, "cite") + token(b, "cite"))
+        elif contrasts:
+            lead += "。" + "，".join(
+                f"{names[family(more)]}{titles[p]}{direction(more)}得更多"
+                + token(more, "cite") + token(less, "cite")
+                for p, (more, less) in contrasts.items()
+            )
+        add(lead + "。")
+        aligned = _change_table(focus, changes, rates)
+        if not aligned:
+            return []
+        add(aligned)
+    elif overview:
+        lead += "，".join(
+            PERIODS[p] + token(changes[p][parent])
+            + ("（" + titles[p] + "变动率" + token(rate, "signed") + "）"
+               if (rate := rates.get(p, {}).get(parent)) else "")
+            for p in periods
+        )
+        add(lead + "。")
+
+    peers = pair or tuple(k for k in focus if k != parent)
+    for p in periods:
+        group = changes[p]
+        main = group[parent]
+        text = f"**{titles[p]}**　"
+        if not (table or overview):
+            text += parent[1] + PERIODS[p] + token(main) + "。"
+        if uneven and len(group) == 1:
+            text += f"缺少同口径的{titles[p]}分项，暂时无法拆解这项变化。" + token(main, "cite")
+        # 原句只在该基期、该表行已核实的情况下保留，不能据此推断另一基期的重点。
+        proposal = paired_change_clause(
+            draft, {group[k]["ref"]: group[k] for k in peers if k in group}, metrics,
+        ) if table else None
+        if pair and not set(pair) <= group.keys():
+            missing = "、".join(names[k] for k in pair if k not in group)
+            text += f"缺少{missing}的同口径变动额，暂无法比较两项变化。" + token(main, "cite")
+        elif proposal:
+            text += proposal[2]
+        elif table and p in contrasts:
+            larger, smaller = contrasts[p]
+            change = direction(larger)
+            text += (names[family(larger)] + "的" + change + "额大于"
+                     + names[family(smaller)] + "的" + change + "额。"
+                     + token(larger, "cite") + token(smaller, "cite"))
+        elif table and not pair:
+            # 缺少完整下钻关系时，仅对照表中真实方向，不把相关指标认作贡献项。
+            trend = direction(main)
+            different = [k for k in focus if direction(group[k]) != trend]
+            if not different:
+                text += f"表中各项均{trend}。"
+            elif len(different) == 1:
+                other = different[0]
+                text += f"表中仅{names[other]}{direction(group[other])}，其余指标均{trend}。"
+            else:
+                text += f"{names[parent]}{trend}，各项变动方向不一。"
+            text += "".join(token(group[k], "cite") for k in focus)
+        elif pair:
+            text += "，".join(movement(group[k], p) for k in pair) + "。"
+        if owner and owner != parent:
+            observed = group[owner]
+            if p in contrasts and _spread_matches_change(*contrasts[p], observed):
+                text += movement(observed, p) + "，与两项变动额的差距相符"
+                main_change = Decimal(main["value"]).copy_abs()
+                intermediate = Decimal(observed["value"]).copy_abs()
+                if direction(main) == direction(observed) and main_change != intermediate:
+                    size = "较小" if main_change < intermediate else "较大"
+                    text += f"。相比之下，{names[parent]}的{direction(main)}额{size}"
+                    text += token(main, "cite")
+                text += "。"
+            else:
+                text += movement(observed, p) + "。"
+        if not (overview or table) and (rate := rates.get(p, {}).get(parent)):
+            text += names[parent] + "变动率为" + token(rate, "signed") + "。"
+        # 同向观察只举例或列出点名项，其余引用随本段保留。
+        others = [f for k, f in group.items() if k != parent]
+        if overview and len(others) > 2 and all(
+            unit(f) == unit(main) and direction(f) == direction(main) for f in others
+        ):
+            examples = [f for f in others if named(f)] or others[:1]
+            text += "本次核对的其他指标也均" + direction(main) + "，其中"
+            text += "，".join(movement(f, p) for f in examples) + "。"
+            add(text + "".join(token(f, "cite") for f in others if f not in examples))
+            continue
+        for key, fact in group.items():
+            if key in (parent, owner, *pair) or table and key in focus:
+                continue
+            if not pair or named(fact):
+                if (not pair and len(group) == 2 and unit(main) and unit(main) == unit(fact)
+                        and direction(main) != direction(fact)
+                        and "持平" not in (direction(main), direction(fact))):
+                    text += "与总项反向，"
+                text += movement(fact, p) + "。"
+        if REFERENCE_TOKEN.search(text):
+            add(text)
+
+    displayed = {ref for row in rows for ref in row["evidence_refs"]}
+    values = [f for f in balances.values() if f["ref"] not in displayed
+              and (not (pair or table) or named(f))]
+    if values:
+        add("，".join(family(f)[1] + "为" + token(f, "signed") for f in values) + "。")
+    if pair:
+        follow_up = [titles[p] + "重点核对" + names[family(more)]
+                     for p, (more, _) in contrasts.items()]
+        checks = "，".join(follow_up) or "分别核对" + "、".join(names[k] for k in pair)
+        suggestion = f"**建议核查**　{checks}，对照同口径明细，确认变化集中在哪些项目。"
+        add(suggestion + "".join(token(group[k], "cite") for group in changes.values()
+                                 for k in pair if k in group))
+    displayed = {ref for row in rows for ref in row["evidence_refs"]}
+    remaining = [f for f in facts if f["ref"] not in displayed]
+    if remaining:
+        rows[-1]["text"] += "其他取值详见明细。" + "".join(token(f, "cite") for f in remaining)
+        rows[-1]["evidence_refs"].extend(f["ref"] for f in remaining)
     return rows
