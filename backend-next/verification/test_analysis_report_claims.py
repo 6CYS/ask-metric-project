@@ -836,7 +836,7 @@ def test_target_codes_narrow_coverage_without_adding_auxiliary_or_unknown_organi
     assert "OUTSIDE" not in str(wrong)
 
 
-def test_distinct_measures_per_organization_do_not_require_unqueried_cross_product():
+def test_legacy_organization_scope_accepts_one_issued_measure_per_requested_organization():
     from test_inquiry_report_claims import paired
 
     source = paired()
@@ -851,6 +851,33 @@ def test_distinct_measures_per_organization_do_not_require_unqueried_cross_produ
         source=source, explicit_comparison_values=True, requested_org_codes=["O1", "O2"],
     )
     assert not complete["partial_analysis"]
+
+
+@pytest.mark.parametrize("body,missing", [
+    ("甲机构各项存款余额{{total}}，乙机构个人存款余额{{second_personal}}。", set()),
+    ("甲机构个人存款余额{{personal}}，乙机构各项存款余额{{second_total}}。", {"O1", "O2"}),
+    ("甲机构各项存款余额{{total}}。", {"O2"}),
+    ("乙机构个人存款余额{{second_personal}}。", {"O1"}),
+])
+def test_required_measures_are_bound_to_their_requested_organizations(body, missing):
+    from test_inquiry_report_claims import paired
+
+    source = paired()
+    source["plan"]["requirements"][0]["question"] = (
+        "甲机构各项存款余额、乙机构个人存款余额分别是多少？"
+    )
+    required = [
+        {"metric_code": "total", "org_codes": ["O1"]},
+        {"metric_code": "personal", "org_codes": ["O2"]},
+    ]
+    result = report(body, source=source, explicit_comparison_values=True,
+                    required_observations=required)
+    assert result["partial_analysis"] is bool(missing)
+    expected = "facts_only" if missing else "covered"
+    assert result["report"]["requirement_coverage"][0]["status"] == expected
+    labels = {"O1": "甲机构的各项存款余额", "O2": "乙机构的个人存款余额"}
+    gaps = "、".join(result["gaps"])
+    assert {code for code, label in labels.items() if label in gaps} == missing
 
 
 @pytest.mark.parametrize("remaining", [{"second_total"}, {"second_total", "personal"}])

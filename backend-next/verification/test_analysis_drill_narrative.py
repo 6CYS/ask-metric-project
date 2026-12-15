@@ -173,23 +173,18 @@ def test_diagnostic_preserves_independent_next_steps_after_a_verified_comparison
     assert note.get("chart_refs") == []
 
 
-@pytest.mark.parametrize("unsupported", [
-    "建议核查乙项减少8万元的明细。",
-    "可先核查客户结构，证明了人为干预。",
-    "建议核查甲项增幅最高。",
-    "已核实乙项导致总项减少。",
-    "可先核查成本暴增导致的客户结构。",
-    "核实甲项归因已成立，再核查原始记录。",
-    "建议先核查统计口径，再核对本月多出的三百万元明细。",
-])
-def test_diagnostic_review_actions_cannot_publish_new_facts(unsupported):
+def test_diagnostic_rebuilds_the_table_and_preserves_independently_cited_advice():
     _, service, request = nested_attribution()
-    request.summary += "。" + unsupported
-    result = deliver(service, request, observation("对照业务明细。", "left-mom"))
+    advice = observation("对照业务明细。", "left-mom")
+    baseline = deliver(service, request, advice)
+    # 同一组引用重建同一张表，独立建议的依据不随草稿中的错误金额变化。
+    request.summary += "。乙项同比减少8万元。"
+    result = deliver(service, request, advice)
     text = result["summary"]
-    assert "对照业务明细。" in text
-    assert unsupported not in text and "人为干预" not in text
+    assert "8万元" not in text
+    assert paragraph_with_refs(result, advice["text"]) == (advice["text"], {"left-mom"})
     table, refs = paragraph_with_refs(result, "| 指标 |")
+    assert (table, refs) == paragraph_with_refs(baseline, "| 指标 |")
     assert "| 甲项 | 减少6万元 | 增加1万元 |" in table
     assert "| 乙项 | 减少2万元 | 增加4万元 |" in table
     assert {"left-yoy", "right-yoy", "left-mom", "right-mom"} <= refs

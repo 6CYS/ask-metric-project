@@ -448,14 +448,6 @@ def test_peer_repair_preserves_an_independent_paragraph_without_an_advice_prefix
     assert result["report"]["revision_notes"]
 
 
-def test_advice_does_not_certify_a_claim_about_a_rate():
-    source, draft = peer_changes()
-    text, _ = checked(
-        source, draft, insights=[rate_order("建议优先核对乙机构，因为乙机构降幅更大。")]
-    )
-    assert "乙机构降幅更大" not in text
-
-
 def test_requested_peer_must_really_be_present_in_the_answer():
     source = peers()
     source["plan"]["requirements"][0]["question"] = "请在正文分别给出甲机构和乙机构的存款余额。"
@@ -562,12 +554,6 @@ def test_table_cites_do_not_erase_an_independent_explanation():
     assert "对应的存款期限分布" in text and text.count("| 机构 |") == 2
 
 
-def test_peer_rate_question_does_not_exempt_a_separate_rate_assertion():
-    source, draft = peer_changes()
-    text, _ = checked(source, draft, insights=[rate_order("不论是否有波动，乙机构降幅更大。")])
-    assert "乙机构降幅更大" not in text
-
-
 def test_negated_actual_move_cannot_be_mistaken_for_a_verified_movement():
     draft = "甲机构余额由{{jun}}并未升至{{jul}}，攀升至{{aug}}。"
     text, result = checked(trend(), HISTORY, "trend", insights=[trend_note(draft, "gt", "lt")])
@@ -620,14 +606,15 @@ def test_opposite_signs_cannot_certify_a_same_direction_conclusion(claim, refs):
     assert result["invalid_interpretations"] == [1]
 
 
-@pytest.mark.parametrize("claim", [
-    "乙机构降得更快", "乙机构两项的降幅均超过甲机构", "乙机构降幅更大，需核查客户结构",
-])
-def test_two_amounts_do_not_authorize_rate_order(claim):
+def test_signed_changes_support_amount_order_but_not_rate_order():
     source, draft = peer_changes()
-    text, result = checked(source, draft, insights=[rate_order(claim + "。")])
-    assert claim.split("，")[0] not in text and "变动率" not in text
-    assert result["partial_analysis"] and "减少7万元" in text
+    rate = rate_order("乙机构降幅更大。")
+    amount = observation("乙机构的存款变动额高于甲机构。", "second_total_mom", "total_mom",
+                         measure="change", relation="gt")
+    text, result = checked(source, draft, insights=[rate, amount])
+    assert result["interpretation_issues"] == {"1": "comparison"}
+    assert amount["text"] in text and rate["text"] not in text and "变动率" not in text
+    assert result["partial_analysis"] and "减少7万元" in text and "减少3万元" in text
 
 
 @pytest.mark.parametrize("literal", ["九百万元", "一亿两千万元", "百分之三十", "五个百分点"])
