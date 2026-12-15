@@ -7,6 +7,8 @@ export type VisualizationPoint = {
   label: string
   value: number
   row: Record<string, unknown>
+  // 旧版比较的两个点共用一行，须记录各自取值列，不能用缩放后的数值反推。
+  sourceField?: "left_value" | "right_value"
 }
 
 export type VisualizationDecision = {
@@ -250,14 +252,14 @@ function comparisonPoints(rows: Record<string, unknown>[], legacyComparison: boo
   const points: VisualizationPoint[] = []
   for (const row of rows) {
     const pairs = [
-      [row.left_org, row.left_value],
-      [row.right_org, row.right_value],
+      [row.left_org, "left_value"],
+      [row.right_org, "right_value"],
     ] as const
-    for (const [label, rawValue] of pairs) {
-      const value = toNumber(rawValue)
+    for (const [label, sourceField] of pairs) {
+      const value = toNumber(row[sourceField])
       const name = chartText(label)
       if (name && value !== null) {
-        points.push({ label: name, value, row })
+        points.push({ label: name, value, row, sourceField })
       }
     }
   }

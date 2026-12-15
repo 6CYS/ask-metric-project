@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest"
-import { createSSRApp, type Component } from "vue"
+import { createSSRApp, type Component, type ComponentPublicInstance } from "vue"
 import { renderToString } from "vue/server-renderer"
 
+import ChatResultChart from "../src/components/chat/ChatResultChart.vue"
 import ResultContent from "../src/components/chat/ChatResultContent.vue"
 import { businessReportPresentation } from "../src/lib/businessReportPresentation"
 import { resolveResultVisualization } from "../src/lib/resultVisualization"
@@ -22,6 +23,73 @@ function response(tableRows: Record<string, unknown>[] = rows, type = "metric_ra
     metric_definition: null, clarification: null, debug: null,
   }
 }
+
+// 走实际的图表决策和 Vue 提示框，只有悬停事件由测试提供。
+async function chartTooltips(input: ChatResponse) {
+  const decision = resolveResultVisualization(input)
+  expect(decision.allowedViews).toContain("horizontal_bar")
+  const app = createSSRApp(ChatResultChart as Component, { decision, view: "horizontal_bar" })
+  type ChartState = { chartOption: { tooltip: { formatter(items: unknown): string } } }
+  let state: ChartState | undefined
+  app.mixin({
+    created(this: ComponentPublicInstance) {
+      if (!this.$parent) state = Reflect.get(this.$, "setupState") as ChartState
+    },
+  })
+  await renderToString(app)
+  if (!state) throw new Error("图表组件未初始化")
+  const { formatter } = state.chartOption.tooltip
+  return decision.points.map(({ value }, dataIndex) => formatter([{ dataIndex, value }]))
+}
+
+describe("旧查询图表的数值核验", () => {
+  it("排序和缩放后仍能逐个核对相邻分位，展示文案不替代原值", async () => {
+    const input = response([
+      { ...rows[0], rank: 2, rank_position: "top", metric_value: "80000000000000.01" },
+      { ...rows[1], rank: 1, rank_position: "top", metric_value: "约80万亿", raw_value: "80000000000000.02" },
+    ])
+    const [first, second] = await chartTooltips(input)
+    expect(first).toContain("乙行")
+    expect(first).toContain("800,000.00 亿元")
+    expect(first).toContain("80000000000000.02 元")
+    expect(second).toContain("80000000000000.01 元")
+    expect(second).not.toContain("80000000000000.02")
+  })
+
+  it("旧版左右机构共用一行时各自核对本侧原值和原单位", async () => {
+    const [left, right] = await chartTooltips(response([{
+      left_org: "甲行", left_value: "12345.0000000000001",
+      right_org: "乙行", right_value: "12345.0000000000002", unit: "万元",
+    }], "entity_compare"))
+    expect(left).toContain("12345.0000000000001 万元")
+    expect(right).toContain("12345.0000000000002 万元")
+    expect(right).not.toContain("12345.0000000000001")
+  })
+
+  it("同单位只显示正确的原金额，普通金额保持千分位和两位小数", async () => {
+    const [large, normal] = await chartTooltips(response([
+      { ...rows[0], unit: "亿元", metric_value: "80000000000000.01" },
+      { ...rows[1], unit: "亿元", metric_value: "1234.5000" },
+    ]))
+    expect(large).toContain("80,000,000,000,000.01 亿元")
+    expect(large).not.toContain("000.02")
+    expect(normal).toContain("1,234.50 亿元")
+    expect(normal).not.toContain("完整原值")
+  })
+
+  it("无缩放时保留异常数量小数，已签发的展示不附加原值或重复单位", async () => {
+    const [quantity, signed] = await chartTooltips(response([
+      { ...rows[0], unit: "名", metric_value: "2.0000000000000001" },
+      { ...rows[1], unit: "名", metric_value: "3.0000000000000001",
+        value_presentation: { display: "第3名", value: "3", unit: "名" } },
+    ]))
+    expect(quantity).toContain("2.0000000000000001 名")
+    expect(quantity).not.toContain("2 名")
+    expect(signed).toContain("第3名")
+    expect(signed).not.toContain("第3名 名")
+    expect(signed).not.toContain("3.0000000000000001")
+  })
+})
 
 describe("按真实结果选择图表", () => {
   it.each([

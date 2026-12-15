@@ -101,7 +101,7 @@ function resultSourceValue(value: unknown, column: string, row: Record<string, u
 }
 
 /** 所有数值都可查看完整原值，保留来源字符串中的精度和尾零。 */
-export function getResultValueTooltip(
+export function getResultOriginalNumber(
   value: unknown,
   column: string,
   row: Record<string, unknown> = {},
@@ -114,7 +114,12 @@ export function getResultValueTooltip(
     : resultSourceValue(value, normalized, row)
   if (typeof source !== "string" && typeof source !== "number") return undefined
   const raw = String(source)
-  return detailNumberPattern.test(raw.trim()) ? `完整原值：${raw}` : undefined
+  return detailNumberPattern.test(raw.trim()) ? raw : undefined
+}
+
+export function getResultValueTooltip(value: unknown, column: string, row: Record<string, unknown> = {}) {
+  const raw = getResultOriginalNumber(value, column, row)
+  return raw === undefined ? undefined : `完整原值：${raw}`
 }
 
 /** 按字符串给整数部分加千分位，不经过 Number，避免大数或长小数丢精度；非普通十进制文本原样返回。 */

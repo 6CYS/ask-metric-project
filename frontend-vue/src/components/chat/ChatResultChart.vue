@@ -17,7 +17,7 @@ import {
   type ComponentPublicInstance,
 } from "vue"
 
-import { formatResultCellValue, resultValuePresentation } from "@/lib/resultColumns"
+import { formatResultCellValue, getResultOriginalNumber, groupThousands, resultValuePresentation } from "@/lib/resultColumns"
 import { reportChartKey } from "@/lib/reportChartLayout"
 import type { ResultView, VisualizationDecision } from "@/lib/resultVisualization"
 import {
@@ -134,9 +134,23 @@ const chartOption = computed<EChartsCoreOption | null>(() => {
         { dataIndex?: number; axisValueLabel?: string; value?: unknown } | undefined
       const point = typeof item?.dataIndex === "number" ? points[item.dataIndex] : undefined
       const value = point?.value ?? item?.value
-      const formatted = formatResultCellValue(value, valueField, point?.row ?? {})
+      const row = point?.row ?? {}
+      let formatted = formatResultCellValue(value, valueField, row)
         ?? new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 }).format(Number(value))
-      return `<div style="min-width:120px"><div style="margin-bottom:6px;color:#71717a">${escapeHtml(categoryLabel)}：${escapeHtml(point?.label ?? item?.axisValueLabel ?? "-")}</div><div><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#64748b;margin-right:7px"></span>${escapeHtml(valueLabel)}：<strong>${escapeHtml(formatted)}${unit && !resultValuePresentation(point?.row ?? {}) ? ` ${escapeHtml(unit)}` : ""}</strong></div></div>`
+      // 绘图数值可能已经缩放或舍入。未签发展示的旧查询从明细核对原值，原单位只和原值一起显示。
+      const presentation = resultValuePresentation(row)
+      const sourceField = point?.sourceField ?? valueField
+      const original = presentation ? undefined : getResultOriginalNumber(row[sourceField], sourceField, row)?.trim()
+      const sourceUnit = typeof row.unit === "string" ? row.unit.trim() : ""
+      let detail = ""
+      if (original && sourceUnit !== unit) {
+        detail = `<div>完整原值：${escapeHtml(original)} ${escapeHtml(sourceUnit)}</div>`
+      } else if (original) {
+        // 同单位只显示一个值。忽略格式化补的尾零，数值不一致时以原始十进制为准。
+        const exact = groupThousands(original)
+        if (withoutFractionPadding(exact) !== withoutFractionPadding(formatted)) formatted = exact
+      }
+      return `<div style="min-width:120px"><div style="margin-bottom:6px;color:#71717a">${escapeHtml(categoryLabel)}：${escapeHtml(point?.label ?? item?.axisValueLabel ?? "-")}</div><div><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#64748b;margin-right:7px"></span>${escapeHtml(valueLabel)}：<strong>${escapeHtml(formatted)}${unit && !presentation ? ` ${escapeHtml(unit)}` : ""}</strong></div>${detail}</div>`
     },
   }
   const series = {
@@ -204,6 +218,10 @@ const chartOption = computed<EChartsCoreOption | null>(() => {
     series: [series],
   }
 })
+
+function withoutFractionPadding(text: string) {
+  return text.includes(".") && !/[eE]/.test(text) ? text.replace(/0+$/, "").replace(/\.$/, "") : text
+}
 
 function displayDate(value: string) {
   return value.replace(
