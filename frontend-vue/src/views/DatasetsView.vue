@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { canAccess } from "@/config/navigation"
 import { computed, onMounted, reactive, ref, watch } from "vue"
 import { CheckCircle2, Database, LoaderCircle, Pencil, Plus, RefreshCw, Table2 } from "@lucide/vue"
 
@@ -19,7 +20,7 @@ import type { DatasetItem, DatasetPayload } from "@/types/api"
 
 const PAGE_SIZE = 15
 const { user } = useAuth()
-const canManage = computed(() => user.value?.role_code === "SYSTEM_ADMIN")
+const canManage = computed(() => canAccess(user.value, "datasets"))
 const resource = useManagementResource<DatasetItem>(listDatasets)
 const rowBusy = computed(
   () => resource.isMutating.value || resource.isRefreshing.value || resource.isRefreshError.value,
@@ -32,9 +33,21 @@ const disablingDataset = ref<DatasetItem | null>(null)
 const togglingDatasetId = ref<number | null>(null)
 const form = reactive({ name: "", schemaName: "public", tableName: "metric_values" })
 
-const visibleItems = computed(() =>
-  showDisabled.value ? resource.items.value : resource.items.value.filter((item) => item.enabled),
-)
+const searchKeyword = ref("")
+const visibleItems = computed(() => {
+  const keyword = searchKeyword.value.trim().toLowerCase()
+  return resource.items.value.filter(
+    (item) =>
+      (showDisabled.value || item.enabled) &&
+      (!keyword ||
+        [item.name, item.schema_name, item.table_name].some((value) =>
+          value?.toLowerCase().includes(keyword),
+        )),
+  )
+})
+watch([searchKeyword, showDisabled], () => {
+  page.value = 1
+})
 const totalPages = computed(() => Math.max(1, Math.ceil(visibleItems.value.length / PAGE_SIZE)))
 const pageItems = computed(() =>
   visibleItems.value.slice((page.value - 1) * PAGE_SIZE, page.value * PAGE_SIZE),
@@ -43,30 +56,21 @@ const enabledCount = computed(() => resource.items.value.filter((item) => item.e
 const mysqlCount = computed(
   () => resource.items.value.filter((item) => item.datasource_type === "mysql").length,
 )
-const listDescription = computed(() =>
-  resource.isLoading.value
-    ? "加载中"
-    : resource.isBlockingError.value
-      ? "加载失败"
-      : showDisabled.value
-        ? `显示全部 ${resource.items.value.length} 个数据集（含已停用）`
-        : `${visibleItems.value.length} 个启用的数据集 / 共 ${resource.items.value.length} 个`,
-)
 const stats = computed(() => [
   {
-    label: "数据集总数",
-    value: !resource.hasLoaded.value ? "--" : String(resource.items.value.length),
-    detail: "已接入的可查询数据资产。",
+    icon: Database,
+    title: "数据集总数",
+    value: resource.hasLoaded.value ? resource.items.value.length : undefined,
   },
   {
-    label: "已启用",
-    value: !resource.hasLoaded.value ? "--" : String(enabledCount.value),
-    detail: "当前参与查询计划的数据集。",
+    icon: CheckCircle2,
+    title: "已启用",
+    value: resource.hasLoaded.value ? enabledCount.value : undefined,
   },
   {
-    label: "GoldenDB/MySQL",
-    value: !resource.hasLoaded.value ? "--" : String(mysqlCount.value),
-    detail: "当前项目唯一支持的查询方言。",
+    icon: Table2,
+    title: "GoldenDB/MySQL",
+    value: resource.hasLoaded.value ? mysqlCount.value : undefined,
   },
 ])
 
@@ -169,21 +173,17 @@ onMounted(() => resource.load())
 <template>
   <AppShell>
     <PageHeader
-      eyebrow="Data Foundation"
       title="数据集"
-      description="维护问数系统可查询的数据来源、Schema 和事实表位置，让指标语义与真实数据结构稳定对齐。"
       :stats="stats"
+      :refreshing="resource.isRefreshing.value"
+      :refresh-disabled="resource.isMutating.value || resource.isLoading.value"
+      @refresh="refresh"
     >
-      <template #actions
-        ><BaseButton v-if="canManage" :disabled="rowBusy" @click="openCreateDialog"
-          ><Plus />新增数据集</BaseButton
-        ><BaseButton
-          variant="outline"
-          :disabled="resource.isMutating.value || resource.isRefreshing.value"
-          @click="refresh"
-          ><RefreshCw :class="resource.isRefreshing.value && 'animate-spin'" />刷新</BaseButton
-        ></template
-      >
+      <template #primary>
+        <BaseButton v-if="canManage" :disabled="rowBusy" @click="openCreateDialog()">
+          <Plus />新增数据集
+        </BaseButton>
+      </template>
     </PageHeader>
 
     <BaseAlert
@@ -196,26 +196,28 @@ onMounted(() => resource.load())
     <ManagementListPanel
       v-model:show-disabled="showDisabled"
       title="数据集列表"
-      badge="GoldenDB/MySQL"
-      :description="listDescription"
+      v-model:search="searchKeyword"
+      search-label="搜索数据集"
+      search-placeholder="搜索数据集名称、Schema 或表名"
+      :match-count="visibleItems.length"
       :is-loading="resource.isLoading.value"
       :is-empty="visibleItems.length === 0"
       :blocking-error="resource.isBlockingError.value ? resource.loadError.value : ''"
       :refresh-error="resource.isRefreshError.value ? resource.loadError.value : ''"
       error-title="数据集列表请求失败"
       refresh-error-title="数据集列表刷新失败，请刷新后再操作"
-      :empty-title="showDisabled ? '暂无任何数据集' : '暂无启用的数据集'"
+      :empty-title="
+        searchKeyword.trim() ? '未找到匹配数据集' : showDisabled ? '暂无数据集' : '暂无启用的数据集'
+      "
       :empty-description="
-        !canManage
+        !canManage && !searchKeyword.trim() && !resource.items.value.length
           ? '请联系管理员维护数据集。'
-          : showDisabled
-            ? '新增数据集后，问数系统才能把指标映射到真实表。'
-            : '打开「显示已停用」开关可查看已停用项，或直接新增一个数据集。'
+          : undefined
       "
     >
       <template #errorIcon><Database /></template><template #refreshIcon><RefreshCw /></template
-      ><template #emptyIcon><Table2 class="size-5" /></template><template #empty />
-      <div class="overflow-hidden rounded-lg border">
+      ><template #emptyIcon><Table2 class="size-5" /></template>
+      <div class="overflow-hidden">
         <div class="overflow-x-auto">
           <table class="w-full min-w-[820px] text-sm">
             <thead>
@@ -224,7 +226,7 @@ onMounted(() => resource.load())
                 <th class="table-head">类型</th>
                 <th class="table-head">Schema</th>
                 <th class="table-head">表名</th>
-                <th class="table-head">Dialect</th>
+                <th class="table-head">数据库方言</th>
                 <th class="table-head">状态</th>
                 <th v-if="canManage" scope="col" class="w-36 table-head text-center!">操作</th>
               </tr>

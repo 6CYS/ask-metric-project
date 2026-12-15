@@ -14,10 +14,12 @@ from ask_metric.api.routes.metric_relationships import router as metric_relation
 from ask_metric.api.routes.model_config import router as model_config_router
 from ask_metric.api.routes.runtime_configuration import router as runtime_configuration_router
 from ask_metric.api.routes.tasks import router as tasks_router
+from ask_metric.api.routes.users import router as users_router
 
 api_router = APIRouter()
 api_router.include_router(health_router)
 api_router.include_router(auth_router)
+api_router.include_router(users_router)
 api_router.include_router(analysis_router)
 api_router.include_router(business_context_router)
 api_router.include_router(business_knowledge_router)

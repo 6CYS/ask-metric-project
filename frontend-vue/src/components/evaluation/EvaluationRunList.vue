@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from "vue"
-import { X } from "@lucide/vue"
+import BaseSearch from "@/components/ui/BaseSearch.vue"
 import ManagementRowActions from "@/components/ManagementRowActions.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
-import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import EvaluationStatusBadge from "./EvaluationStatusBadge.vue"
 import {
   cancellationUnconfirmed,
@@ -19,7 +18,6 @@ const emit = defineEmits<{
   delete: [run: EvaluationRun]
 }>()
 const keyword = ref("")
-const searchInput = ref<HTMLInputElement | null>(null)
 const shown = computed(() =>
   props.runs.filter((run) =>
     `${run.name} ${run.version_label} ${run.dataset.name}`
@@ -28,53 +26,21 @@ const shown = computed(() =>
   ),
 )
 
-const summaries = computed(() => new Map(shown.value.map(run => [run.id, evaluationSummary(run)])))
-
-function clearSearch() {
-  keyword.value = ""
-  searchInput.value?.focus()
-}
-
-function handleSearchEscape(event: KeyboardEvent) {
-  if (event.isComposing) return
-  event.preventDefault()
-  clearSearch()
-}
+const summaries = computed(
+  () => new Map(shown.value.map((run) => [run.id, evaluationSummary(run)])),
+)
 </script>
 <template>
-  <section class="evaluation-panel" aria-label="测评批次列表" tabindex="-1">
-    <header class="evaluation-panel-header">
-      <div>
-        <h2>测评批次</h2>
-        <p>执行状态与业务复核分别记录；每次重跑生成新批次。</p>
-      </div>
-      <div class="relative w-full max-w-64">
-        <input
-          ref="searchInput"
-          v-model="keyword"
-          type="text"
-          role="searchbox"
-          class="form-control pr-9!"
-          aria-label="搜索测评批次"
-          placeholder="搜索批次、版本或问题集"
-          @keydown.esc="handleSearchEscape"
-        />
-        <BaseTooltip v-if="keyword" content="清空搜索">
-          <BaseButton
-            variant="ghost"
-            size="icon"
-            class="absolute top-1/2 right-1 size-7 -translate-y-1/2 text-muted-foreground"
-            aria-label="清空搜索"
-            @click="clearSearch"
-          >
-            <X />
-          </BaseButton>
-        </BaseTooltip>
-      </div>
-    </header>
+  <section aria-label="测评批次列表" tabindex="-1">
+    <div class="list-toolbar">
+      <BaseSearch v-model="keyword" label="搜索测评批次" placeholder="搜索批次、版本或问题集" />
+      <span v-if="keyword.trim()" class="text-xs text-muted-foreground" role="status"
+        >匹配 {{ shown.length }} 条</span
+      >
+    </div>
     <div v-if="!shown.length" class="evaluation-empty">
       <h3>{{ runs.length ? "没有匹配的批次" : "还没有测评批次" }}</h3>
-      <p>{{ runs.length ? "请调整搜索条件。" : "先维护问题集，再使用当前配置发起一次测评。" }}</p>
+      <p v-if="!runs.length">请先创建问题集，再发起测评。</p>
     </div>
     <div v-else class="overflow-x-auto">
       <table class="evaluation-table min-w-[850px]">
@@ -102,7 +68,9 @@ function handleSearchEscape(event: KeyboardEvent) {
             </td>
             <td>
               {{ run.dataset.name }}
-              <p class="evaluation-note">v{{ run.dataset.version }} · {{ summaries.get(run.id)?.total }} 轮</p>
+              <p class="evaluation-note">
+                v{{ run.dataset.version }} · {{ summaries.get(run.id)?.total }} 轮
+              </p>
             </td>
             <td>
               <EvaluationStatusBadge :status="run.status" batch />
@@ -118,7 +86,9 @@ function handleSearchEscape(event: KeyboardEvent) {
                   {{ summaries.get(run.id)?.failed }} 未通过
                 </p>
                 <p class="evaluation-note">{{ summaries.get(run.id)?.pendingReview }} 待复核</p>
-                <p v-if="summaries.get(run.id)?.missing.length" class="evaluation-note">{{ summaries.get(run.id)?.missing.length }} 缺执行记录</p>
+                <p v-if="summaries.get(run.id)?.missing.length" class="evaluation-note">
+                  {{ summaries.get(run.id)?.missing.length }} 缺执行记录
+                </p>
               </template>
             </td>
             <td class="text-xs">{{ evaluationDate(run.created_at) }}</td>

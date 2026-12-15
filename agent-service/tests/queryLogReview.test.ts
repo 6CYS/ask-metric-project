@@ -254,7 +254,7 @@ it("原生日志按角色投影，保存时重验权限，重复追加与跨账�
     createSessionEvaluationClient(() => Promise.reject(Error("不得调用问数"))),
     config,
   );
-  let actor = { ...TEST_ACTOR },
+  let actor: typeof TEST_ACTOR = { ...TEST_ACTOR, modules: ["query-runs"] },
     restricted = false;
   try {
     const session = await store.create(actor.id);
@@ -305,7 +305,9 @@ it("原生日志按角色投影，保存时重验权限，重复追加与跨账�
     expect((await read()).rounds[0]?.trace?.revision_notes).toBeUndefined();
     actor.can_query_all_organizations = true;
     expect((await read()).rounds[0]?.trace?.revision_notes).toEqual([note]);
-    actor = { ...TEST_ACTOR };
+    actor = { ...TEST_ACTOR, modules: ["query-runs"] };
+    expect((await app.request(url)).status).toBe(403);
+    actor = { ...TEST_ACTOR, modules: ["query-runs", "evaluations"] };
     const response = await app.request(url);
     expect(response.status).toBe(200);
     const draft = (await response.json()) as {

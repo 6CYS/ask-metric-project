@@ -15,6 +15,7 @@ from ask_metric.infrastructure.db.session import (
     get_app_session_factory,
     reset_active_app_session,
 )
+from ask_metric.infrastructure.db.user_modules import UserModuleRepository
 from ask_metric.infrastructure.semantic.catalogs import (
     SqlAlchemyMetricCatalogRepository,
     SqlAlchemyOrganizationCatalogRepository,
@@ -39,6 +40,7 @@ class SqlAlchemyUnitOfWork:
         self._active_token = bind_active_app_session(self.session)
         self.conversations = SqlAlchemyConversationRepository(self.session)
         self.users = SqlAlchemyAppUserRepository(self.session)
+        self.modules = UserModuleRepository(self.session)
         self.messages = SqlAlchemyChatMessageRepository(self.session)
         self.tasks = SqlAlchemyQueryTaskRepository(self.session)
         self.runs = SqlAlchemyQueryRunRepository(self.session)

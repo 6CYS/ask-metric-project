@@ -1,13 +1,14 @@
-import { BACKGROUND_CONTEXT, value } from "@earendil-works/pi-agent-core";
+import { BACKGROUND_CONTEXT, value, type JsonlSessionMetadata } from "@earendil-works/pi-agent-core";
 import { Hono } from "hono";
 import type { BackendUser } from "./backendClient.js";
+import { hasModule } from "./moduleAccess.js";
 import type { HarnessHost, RequestAssociation } from "./harnessHost.js";
 import type { NativeSessionStore } from "./nativeSessions.js";
 import type { SqlRow } from "./sessionDatabase.js";
 import { diagnosticAssessment, diagnosticLabel, importantDiagnosticEvents, diagnosticExecutionAnomaly } from "./diagnosticPresentation.js";
 import { diagnosticExecutionStatus } from "./executionPresentation.js";
-import { auditOwner, auditSessionRows, localAuditOwner, type AuditOwner } from "./auditOwnership.js";
-import { auditCatalog, auditFacets, matchesOwner } from "./auditCatalog.js";
+import { auditOwner, auditSessionRows, canReadAllLogs, localAuditOwner } from "./auditOwnership.js";
+import { auditCatalog, auditFacets, matchesOwner, byActivity } from "./auditCatalog.js";
 import { diagnosticBusinessContext, diagnosticExplanation, diagnosticSafeValue, type DiagnosticBusinessContext } from "./diagnosticEvidence.js";
 import type { QueryLogReader, LogSession } from "./queryLogs.js";
 import {
@@ -39,8 +40,7 @@ function matchesStatus(record: InquiryDiagnostic, status: string) {
     (status === "normal" && !anomaly && execution === "success")
   );
 }
-export const canReadDiagnostics = (user: BackendUser) =>
-  user.role_code === "SYSTEM_ADMIN" && user.can_query_all_organizations === true;
+export const canReadDiagnostics = (user: BackendUser) => hasModule(user, "query-runs");
 
 function readRecord(row: SqlRow, sessionId: string): InquiryDiagnostic | undefined {
   try {
@@ -128,28 +128,10 @@ export function diagnosticText(records: InquiryDiagnostic[], contexts: Map<strin
   return String(diagnosticSafeValue(lines.join("\n")));
 }
 
-/** 技术诊断独立授权；业务上下文通过只读审计和业务重授权读取，不取得写租约。 */
-export function createDiagnosticRoutes(host: HarnessHost, store: NativeSessionStore, readLog?: QueryLogReader) {
-  const app = new Hono<{ Variables: { user: BackendUser; token: string } }>();
-  app.use("*", async (c, next) => {
-    if (!canReadDiagnostics(c.get("user")))
-      return c.json({ detail: "需要全行系统管理员权限" }, 403);
-    c.header("Cache-Control", "no-store");
-    await next();
-    const parts = c.req.path.split("/").filter(Boolean);
-    const at = parts.indexOf("diagnostics");
-    const sessionId = parts[at + 1];
-    const requestId = parts[at + 3];
-    console.info(JSON.stringify({
-      event:"inquiry_diagnostic_access",actor_id:c.get("user").id,
-      action:parts.at(-1)==="export"?"export":sessionId?"read":"list",
-      session_id:sessionId&&validId(sessionId)?sessionId:null,
-      request_id:requestId&&validId(requestId)?requestId:null,
-      http_status:c.res.status,at:new Date().toISOString(),
-    }));
-  });
-  const read = async (actor: BackendUser, id: string) => {
-    if (!validId(id)) return undefined;
+/** 仅在诊断权限通过后使用，列表和详情共用同一份未过期记录。 */
+export function createDiagnosticReader(host: HarnessHost, store: NativeSessionStore, canReadLog: boolean) {
+  return async (actor: BackendUser, id: string, listed?: JsonlSessionMetadata) => {
+    if (!canReadDiagnostics(actor) || !validId(id)) return undefined;
     if (store.cluster) {
       const db = store.cluster.database;
       const [session] = await auditSessionRows(db, actor, id);
@@ -170,7 +152,7 @@ export function createDiagnosticRoutes(host: HarnessHost, store: NativeSessionSt
         owner_display_name: textValue(session.owner_display_name) ?? (own ? textValue(actor.display_name) : null),
         title: textValue(session.title) ?? "问数会话",
         own,
-        can_read_log: Boolean(readLog),
+        can_read_log: canReadLog,
         owner: auditOwner(session),
         created_at: Number(session.created_ms),
         last_active_at: Number(session.modified_ms),
@@ -196,7 +178,7 @@ export function createDiagnosticRoutes(host: HarnessHost, store: NativeSessionSt
         owner_display_name: textValue(actor.display_name),
         title: (await session.getName(BACKGROUND_CONTEXT)) ?? "问数会话",
         own: true,
-        can_read_log: Boolean(readLog),
+        can_read_log: canReadLog,
         created_at: session.metadata.createdAt,
         last_active_at: Math.max(
           session.metadata.createdAt,
@@ -205,13 +187,40 @@ export function createDiagnosticRoutes(host: HarnessHost, store: NativeSessionSt
         records: diagnostics.slice(-ROUND_LIMIT),
         more: diagnostics.length > ROUND_LIMIT,
       };
-    });
+    }, listed);
   };
+}
+
+/** 技术诊断独立授权；业务上下文通过只读审计和业务重授权读取，不取得写租约。 */
+export function createDiagnosticRoutes(host: HarnessHost, store: NativeSessionStore, readLog?: QueryLogReader) {
+  const app = new Hono<{ Variables: { user: BackendUser; token: string } }>();
+  app.use("*", async (c, next) => {
+    if (!canReadDiagnostics(c.get("user")))
+      return c.json({ detail: "未获得问数日志权限" }, 403);
+    c.header("Cache-Control", "no-store");
+    await next();
+    const parts = c.req.path.split("/").filter(Boolean);
+    const at = parts.indexOf("diagnostics");
+    const sessionId = parts[at + 1];
+    const requestId = parts[at + 3];
+    console.info(JSON.stringify({
+      event:"inquiry_diagnostic_access",actor_id:c.get("user").id,
+      action:parts.at(-1)==="export"?"export":sessionId?"read":"list",
+      session_id:sessionId&&validId(sessionId)?sessionId:null,
+      request_id:requestId&&validId(requestId)?requestId:null,
+      http_status:c.res.status,at:new Date().toISOString(),
+    }));
+  });
+  const read = createDiagnosticReader(host, store, Boolean(readLog));
   const readRound = async (actor: BackendUser, id: string, requestId: string) => {
     if (store.cluster) {
+      // 单轮可以独立读取，在取记录时同步核对归属和删除状态。
       const [row] = await store.cluster.database.query(
-        "SELECT r.address_key, r.data_json FROM agent_session_records r JOIN agent_sessions s ON s.session_id = r.session_id WHERE s.deleted = 0 AND r.session_id = ? AND r.kind = 'value' AND r.namespace_name = ? AND r.address_key = ?",
-        [id, DIAGNOSTIC_NAMESPACE, `round/${requestId}`],
+        `SELECT r.address_key, r.data_json FROM agent_session_records r
+         JOIN agent_sessions s ON s.session_id = r.session_id
+         WHERE s.deleted = 0 AND (s.owner_user_id = ? OR ? = 1)
+           AND r.session_id = ? AND r.kind = 'value' AND r.namespace_name = ? AND r.address_key = ?`,
+        [actor.id, Number(canReadAllLogs(actor)), id, DIAGNOSTIC_NAMESPACE, `round/${requestId}`],
       );
       return row ? readRecord(row, id) : undefined;
     }
@@ -279,22 +288,39 @@ export function createDiagnosticRoutes(host: HarnessHost, store: NativeSessionSt
     const since = range === "all" ? 0 : range === "today" ? today : today - 6 * 86400000;
     const ownerFilter = {org_code:c.req.query("org_code"),user_id:owner||undefined,org_search:c.req.query("org_search"),user_search:username||undefined};
     if (Object.values(ownerFilter).some(v=>v&&v.length>255)) return c.json({detail:"归属筛选参数无效"},400);
-    if (store.cluster) {
-      const catalog = await auditCatalog(store.cluster.database, actor);
-      const matches: Array<{session_id:string;owner:AuditOwner;round_count:number;anomaly_count:number;latest:ReturnType<typeof summarize>;[key:string]:unknown}> = [];
-      for (const item of catalog) {
-        if (item.last_active_at<since || search && item.session_id!==search || sessionName && !includesText(item.title,sessionName)) continue;
-        const session = await read(actor,item.session_id);
-        if (!session) continue;
-        const records = session.records.filter(r=>r.started_at>=since);
-        if (!records.length || status!=="all" && !records.some(r=>matchesStatus(r,status))) continue;
-        const {records:ignored,...metadata}=session; void ignored;
-        matches.push({...metadata,owner:item.owner,round_count:records.length,anomaly_count:records.filter(diagnosticExecutionAnomaly).length,latest:summarize(records.at(-1)!)});
+    const order = c.req.query("order");
+    if (order && !["asc", "desc"].includes(order)) return c.json({ detail: "排序参数无效" }, 400);
+    const anomaliesOnly = c.req.query("anomalies_only") === "true";
+    if (store.cluster || order || anomaliesOnly) {
+      const catalog = store.cluster
+        ? (await auditCatalog(store.cluster.database, actor))
+            .filter(item => item.last_active_at >= since && (!sessionName || includesText(item.title, sessionName)))
+            .map(item => ({ id: item.session_id, listed: undefined }))
+        : (await store.list(actor.id)).map(listed => ({ id: listed.id, listed }));
+      const matches = [];
+      for (const { id, listed } of catalog) {
+        if (search && id !== search) continue;
+        const session = await read(actor, id, listed);
+        if (!session || session.last_active_at < since || (sessionName && !includesText(session.title, sessionName))) continue;
+        const records = session.records.filter(r => r.started_at >= since);
+        if ((store.cluster && !records.length) || (status !== "all" && !records.some(r => matchesStatus(r, status)))) continue;
+        const anomalyCount = records.filter(diagnosticExecutionAnomaly).length;
+        if (anomaliesOnly && !anomalyCount) continue;
+        const { records: ignored, ...metadata } = session;
+        void ignored;
+        matches.push({ ...metadata, round_count: records.length, anomaly_count: anomalyCount,
+          latest: records.length ? summarize(records.at(-1)!) : null });
       }
-      const facets = auditFacets(catalog.filter(item=>matches.some(match=>match.session_id===item.session_id)),ownerFilter);
-      const filtered = matches.filter(item=>matchesOwner(item.owner,ownerFilter)).sort((a,b)=>a.session_id.localeCompare(b.session_id));
-      const after = filtered.filter(item=>!cursor||item.session_id>cursor);
-      return c.json({items:after.slice(0,PAGE_SIZE),total:filtered.length,next_cursor:after.length>PAGE_SIZE?after[PAGE_SIZE-1]!.session_id:null,facets,shared_storage:true});
+      const facets = auditFacets(matches, ownerFilter);
+      const filtered = matches.filter(item => matchesOwner(item.owner, ownerFilter))
+        .sort(order ? byActivity(order) : (a, b) => a.session_id.localeCompare(b.session_id));
+      // 日期排序后，游标表示上一页末行的位置，不能再按 ID 的大小截断。
+      const start = cursor ? filtered.findIndex(item => item.session_id === cursor) + 1 : 0;
+      if (cursor && !start) return c.json({detail:"会话列表已变化，请返回第一页"}, 400);
+      const items = filtered.slice(start, start + PAGE_SIZE);
+      return c.json({ items, total: filtered.length, anomaly_sessions: filtered.filter(item => item.anomaly_count).length,
+        next_cursor: start + items.length < filtered.length ? items.at(-1)!.session_id : null,
+        facets, shared_storage: Boolean(store.cluster) });
     }
     const ids: string[] = [];
     if ((!owner || owner === actor.id) &&

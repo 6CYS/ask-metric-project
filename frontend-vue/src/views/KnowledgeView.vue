@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import KnowledgeMetricLink from "@/components/knowledge/KnowledgeMetricLink.vue"
 import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import { computed, onActivated, onDeactivated, ref, watch } from "vue"
 import { Check, Library, LoaderCircle, Plus, RefreshCw, X } from "@lucide/vue"
@@ -19,9 +20,9 @@ import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseModal from "@/components/ui/BaseModal.vue"
 import BaseTextPreview from "@/components/ui/BaseTextPreview.vue"
 import { useKnowledgeManagement } from "@/composables/useKnowledgeManagement"
-import { listMetrics } from "@/lib/api"
+import { listMetricOptions } from "@/lib/api"
 import type { KnowledgeDraft } from "@/lib/businessKnowledge"
-import type { BusinessKnowledgeItem, KnowledgeWorkbookPreview, MetricItem } from "@/types/api"
+import type { BusinessKnowledgeItem, KnowledgeWorkbookPreview, MetricOption } from "@/types/api"
 
 const PAGE_SIZE = 15
 const route = useRoute()
@@ -54,7 +55,7 @@ const showDisabled = ref(false)
 const searchKeyword = ref("")
 const page = ref(1)
 const togglingId = ref<string | null>(null)
-const metrics = ref<MetricItem[]>([])
+const metrics = ref<MetricOption[]>([])
 const metricsLoaded = ref(false)
 const metricsLoading = ref(false)
 const metricsError = ref("")
@@ -75,14 +76,16 @@ const activeTab = computed(() => {
 const isPlanTab = computed(() => activeTab.value === "plans")
 const entryName = computed(() => (isPlanTab.value ? "方案" : "知识"))
 const sectionName = computed(() => (isPlanTab.value ? "查询方案" : "业务知识"))
-const sectionDescription = computed(() =>
-  isPlanTab.value
-    ? "维护常用问题对应的指标和回答要点。"
-    : "维护业务口径、分析方法和使用边界，为问数提供参考。",
-)
-const tabItems = computed(() =>
-  items.value.filter((item) => (item.batch_query_enabled === true) === isPlanTab.value),
-)
+const groups = computed(() => {
+  const knowledge: BusinessKnowledgeItem[] = []
+  const plans: BusinessKnowledgeItem[] = []
+  for (const item of items.value) {
+    const group = item.batch_query_enabled === true ? plans : knowledge
+    group.push(item)
+  }
+  return { knowledge, plans }
+})
+const tabItems = computed(() => groups.value[activeTab.value])
 const metricByCode = computed(() => new Map(metrics.value.map((item) => [item.metric_code, item])))
 function linkWarning(item: BusinessKnowledgeItem) {
   if (!item.metric_codes?.length) return ""
@@ -123,13 +126,6 @@ const pageItems = computed(() =>
 )
 const hasSearch = computed(() => Boolean(searchKeyword.value.trim()))
 const editorBusy = computed(() => isMutating.value || isRefreshing.value)
-const listDescription = computed(() =>
-  isLoading.value
-    ? "加载中"
-    : !hasLoaded.value
-      ? "加载失败"
-      : `当前显示 ${visibleItems.value.length} 条 / 共 ${tabItems.value.length} 条`,
-)
 const noticeItem = computed(() => items.value.find((item) => item.id === notice.value?.item.id))
 const noticeText = computed(() => {
   if (!notice.value) return ""
@@ -168,7 +164,7 @@ async function loadMetrics() {
   metricsLoading.value = true
   metricsError.value = ""
   try {
-    metrics.value = (await listMetrics()).items
+    metrics.value = (await listMetricOptions("knowledge")).items
     metricsLoaded.value = true
   } catch (error) {
     metricsError.value = error instanceof Error ? error.message : "指标目录加载失败，请重试。"
@@ -289,37 +285,36 @@ onDeactivated(() => {
 
 <template>
   <AppShell>
-    <PageHeader eyebrow="Business Knowledge" title="业务知识" :description="sectionDescription">
-      <template #actions>
-        <BaseButton :disabled="!hasLoaded || isMutating || isRefreshing" @click="createKnowledge">
-          <Plus />新增{{ entryName }}
-        </BaseButton>
-        <KnowledgeWorkbookActions
-          :key="activeTab"
-          :kind="isPlanTab ? 'plan' : 'knowledge'"
-          :disabled="!hasLoaded || isMutating || isRefreshing"
-          @imported="afterWorkbookImport"
-          @export-finished="workbookFeedback = $event ? { message: $event, error: true } : null"
-        />
-        <BaseButton
-          variant="outline"
-          :disabled="isLoading || isRefreshing || isMutating"
-          @click="load"
-        >
-          <RefreshCw :class="isRefreshing && 'animate-spin'" />刷新
-        </BaseButton>
-      </template>
-    </PageHeader>
-
     <TabsRoot :model-value="activeTab" @update:model-value="changeTab">
-      <TabsList class="mb-5 flex gap-6 border-b" aria-label="知识与查询方案管理">
-        <TabsTrigger class="knowledge-tab" value="knowledge" :disabled="editorOpen || editorBusy"
-          >业务知识</TabsTrigger
-        >
-        <TabsTrigger class="knowledge-tab" value="plans" :disabled="editorOpen || editorBusy"
-          >查询方案</TabsTrigger
-        >
-      </TabsList>
+      <PageHeader
+        title="业务知识"
+        :refreshing="isRefreshing"
+        :refresh-disabled="isLoading || isMutating"
+        @refresh="load"
+      >
+        <TabsList class="workspace-tabs" aria-label="知识与查询方案管理">
+          <TabsTrigger value="knowledge" :disabled="editorOpen || editorBusy">
+            业务知识 <span v-if="hasLoaded" class="tab-count">{{ groups.knowledge.length }}</span>
+          </TabsTrigger>
+          <TabsTrigger value="plans" :disabled="editorOpen || editorBusy">
+            查询方案 <span v-if="hasLoaded" class="tab-count">{{ groups.plans.length }}</span>
+          </TabsTrigger>
+        </TabsList>
+        <template #actions>
+          <KnowledgeWorkbookActions
+            :key="activeTab"
+            :kind="isPlanTab ? 'plan' : 'knowledge'"
+            :disabled="!hasLoaded || isMutating || isRefreshing"
+            @imported="afterWorkbookImport"
+            @export-finished="workbookFeedback = $event ? { message: $event, error: true } : null"
+          />
+        </template>
+        <template #primary>
+          <BaseButton :disabled="!hasLoaded || isMutating || isRefreshing" @click="createKnowledge">
+            <Plus />新增{{ entryName }}
+          </BaseButton>
+        </template>
+      </PageHeader>
       <TabsContent
         :key="activeTab"
         :value="activeTab"
@@ -385,8 +380,7 @@ onDeactivated(() => {
           v-model:show-disabled="showDisabled"
           v-model:search="searchKeyword"
           :title="`${entryName}列表`"
-          :badge="sectionName"
-          :description="listDescription"
+          :match-count="visibleItems.length"
           :is-loading="isLoading"
           :is-empty="visibleItems.length === 0"
           :blocking-error="!hasLoaded ? loadError : ''"
@@ -395,18 +389,12 @@ onDeactivated(() => {
           :refresh-error-title="`${sectionName}刷新失败`"
           :search-label="`搜索${sectionName}`"
           :search-placeholder="isPlanTab ? '搜索方案名称或适用场景' : '搜索标题或知识内容'"
-          :search-hint="`当前条件匹配 ${visibleItems.length} 条`"
           :empty-title="hasSearch ? `未找到匹配${entryName}` : `暂无可显示的${entryName}`"
-          :empty-description="
-            hasSearch
-              ? '请调整关键词，或打开「显示已停用」后再试。'
-              : `可新增${sectionName}，或打开「显示已停用」查看已有内容。`
-          "
         >
           <template #errorIcon><Library /></template>
           <template #refreshIcon><RefreshCw /></template>
           <template #emptyIcon><Library class="size-5" /></template>
-          <div class="overflow-hidden rounded-lg border">
+          <div class="overflow-hidden">
             <div class="overflow-x-auto">
               <table class="w-full min-w-[880px] table-fixed text-sm">
                 <thead>
@@ -428,7 +416,7 @@ onDeactivated(() => {
                       <BaseTooltip :content="item.title"
                         ><button
                           type="button"
-                          class="line-clamp-2 cursor-pointer rounded-sm text-left break-words hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                          class="line-clamp-2 cursor-pointer rounded-sm text-left break-words focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                           :aria-label="`查看${entryName}：${item.title}`"
                           @click="showDetails(item)"
                         >
@@ -448,12 +436,12 @@ onDeactivated(() => {
                           v-for="code in item.metric_codes.slice(0, 3)"
                           :key="code"
                           :content="metricByCode.get(code)?.metric_name || code"
-                          ><RouterLink
-                            :to="{ name: 'metrics', query: { metric: code } }"
+                          ><KnowledgeMetricLink
+                            :code="code"
                             class="block line-clamp-1 break-all text-sm hover:underline"
                           >
                             {{ metricByCode.get(code)?.metric_name || code }}
-                          </RouterLink></BaseTooltip
+                          </KnowledgeMetricLink></BaseTooltip
                         >
                         <button
                           v-if="item.metric_codes.length > 3"
@@ -547,18 +535,18 @@ onDeactivated(() => {
             class="form-control"
             placeholder="输入指标名称或编号"
         /></label>
-        <RouterLink
+        <KnowledgeMetricLink
           v-for="code in viewedMetricItems"
           :key="code"
-          :to="{ name: 'metrics', query: { metric: code } }"
+          :code="code"
           class="block rounded-md border px-3 py-2 hover:bg-muted/35"
-          @click="viewingMetrics = null"
+          @open="viewingMetrics = null"
         >
           <span class="block break-words text-sm">{{
             metricByCode.get(code)?.metric_name || code
           }}</span>
           <span class="mt-1 block break-all text-xs text-muted-foreground">{{ code }}</span>
-        </RouterLink>
+        </KnowledgeMetricLink>
         <p v-if="!viewedMetricItems.length" class="py-4 text-center text-sm text-muted-foreground">
           没有匹配的关联指标。
         </p>
@@ -574,26 +562,3 @@ onDeactivated(() => {
     </BaseModal>
   </AppShell>
 </template>
-
-<style scoped>
-.knowledge-tab {
-  margin-bottom: -1px;
-  border-bottom: 2px solid transparent;
-  padding: 0.5rem 0 0.75rem;
-  color: var(--muted-foreground);
-  font-size: 0.875rem;
-}
-.knowledge-tab[data-state="active"] {
-  border-bottom-color: var(--foreground);
-  color: var(--foreground);
-  font-weight: 600;
-}
-.knowledge-tab:focus-visible {
-  outline: 2px solid var(--ring);
-  outline-offset: 3px;
-}
-.knowledge-tab:disabled {
-  cursor: default;
-  opacity: 0.5;
-}
-</style>

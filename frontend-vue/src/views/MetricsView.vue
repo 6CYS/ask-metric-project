@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { canAccess } from "@/config/navigation"
 import { computed, nextTick, onActivated, onMounted, reactive, ref, watch } from "vue"
 import { useRoute, useRouter, type LocationQuery } from "vue-router"
 import { TabsContent, TabsList, TabsRoot, TabsTrigger } from "reka-ui"
@@ -16,7 +17,7 @@ import {
 import AppShell from "@/components/AppShell.vue"
 import MetricKnowledgePanel from "@/components/metrics/MetricKnowledgePanel.vue"
 import MetricRelationsPanel from "@/components/metrics/MetricRelationsPanel.vue"
-import PageHeader from "@/components/PageHeader.vue"
+import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import BaseAlert from "@/components/ui/BaseAlert.vue"
 import BaseBadge from "@/components/ui/BaseBadge.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
@@ -93,7 +94,8 @@ const previousLabel = computed(() => {
 let directoryScroll = 0
 let detailTrigger: HTMLElement | null = null
 const auth = useAuth()
-const canManage = computed(() => auth.user.value?.role_code === "SYSTEM_ADMIN")
+const canManage = computed(() => canAccess(auth.user.value, "metrics"))
+const canManageKnowledge = computed(() => canAccess(auth.user.value, "knowledge"))
 type RefreshablePanel = { refresh(): Promise<unknown> }
 const relationsPanel = ref<RefreshablePanel | null>(null)
 const knowledgePanel = ref<RefreshablePanel | null>(null)
@@ -102,7 +104,8 @@ const knowledgeBusy = ref(false)
 const activeTab = computed(() => {
   const tab = route.query.section
   if (tab === "derived" && isBase.value) return tab
-  if ((tab === "relations" || tab === "knowledge") && canManage.value) return tab
+  if (tab === "relations" && canManage.value) return tab
+  if (tab === "knowledge" && canManageKnowledge.value) return tab
   return "info"
 })
 const routeError = ref("")
@@ -383,100 +386,109 @@ onActivated(async () => {
 
 <template>
   <AppShell>
-    <PageHeader title="指标管理" description="查找指标，维护它的业务定义、关系和知识。">
-      <template #actions>
-        <BaseButton
-          v-if="canManage"
-          variant="outline"
-          :disabled="
-            workspaceBusy || !resource.items.value.length || Boolean(resource.loadError.value)
-          "
-          @click="exportCatalog"
-          ><Download />导出全部定义与衍生指标</BaseButton
-        >
-        <BaseButton
-          variant="outline"
-          :disabled="workspaceBusy || resource.isLoading.value"
-          @click="refreshWorkspace"
-        >
-          <RefreshCw
-            :class="(resource.isRefreshing.value || refreshingWorkspace) && 'animate-spin'"
-          />刷新
-        </BaseButton>
-      </template>
-    </PageHeader>
-
-    <BaseAlert
-      v-if="resource.loadError.value"
-      :title="resource.isBlockingError.value ? '指标目录读取失败' : '刷新失败，保留上次读取的指标'"
-      variant="destructive"
-    >
-      {{ resource.loadError.value }}
-      <BaseButton
-        class="mt-2"
-        size="sm"
-        variant="outline"
-        :disabled="workspaceBusy"
-        @click="resource.load(true)"
-        ><RefreshCw />重新读取</BaseButton
-      >
-    </BaseAlert>
-    <BaseAlert v-if="routeError" title="指标定位提示">{{ routeError }}</BaseAlert>
-    <BaseAlert
-      v-if="resource.mutationError.value && !isDialogOpen && !disablingMetric"
-      title="操作未完成"
-      variant="destructive"
-      >{{ resource.mutationError.value }}</BaseAlert
-    >
-
-    <BaseAlert
-      v-if="resource.hasLoaded.value && selectedCode && !selectedMetric"
-      title="未找到链接中的指标"
-    >
-      指标可能已被删除，请从目录重新选择。
-    </BaseAlert>
-    <p
-      v-if="resource.isLoading.value && !resource.hasLoaded.value"
-      class="p-6 text-sm text-muted-foreground"
-      role="status"
-    >
-      正在读取指标目录…
-    </p>
-    <div v-show="!selectedMetric" ref="directoryFrame">
+    <div ref="directoryFrame">
       <MetricCatalogDirectory
-        v-if="resource.hasLoaded.value"
         ref="directory"
         :items="resource.items.value"
         :initial-view="route.query.record === '1' ? 'all' : 'base'"
         :can-manage="canManage"
         :read-only="catalogReadOnly"
-        :busy="workspaceBusy"
+        :busy="workspaceBusy || resource.isLoading.value"
+        :refreshing="resource.isRefreshing.value || refreshingWorkspace"
+        :hide-directory="!!selectedMetric || !resource.hasLoaded.value"
+        @refresh="refreshWorkspace"
         @open="openDirectoryMetric"
         @create="openCreateDialog"
         @edit="openEditDialog"
-      />
+      >
+        <template v-if="selectedMetric" #navigation>
+          <div class="flex flex-wrap gap-3 text-muted-foreground">
+            <BaseButton
+              v-if="previousLabel"
+              variant="ghost"
+              size="sm"
+              :disabled="workspaceBusy"
+              @click="returnToMetric"
+            >
+              <ArrowLeft />返回 {{ previousLabel }}
+            </BaseButton>
+            <BaseButton
+              variant="ghost"
+              size="sm"
+              :disabled="workspaceBusy"
+              @click="returnToDirectory"
+            >
+              <ArrowLeft v-if="!previousLabel" />返回{{
+                directory?.view === "all" ? "全部" : "基础"
+              }}指标列表
+            </BaseButton>
+          </div>
+        </template>
+        <template #actions>
+          <BaseTooltip v-if="canManage" content="导出全部定义与衍生指标">
+            <BaseButton
+              variant="outline"
+              :disabled="
+                workspaceBusy || !resource.items.value.length || Boolean(resource.loadError.value)
+              "
+              aria-label="导出全部定义与衍生指标"
+              @click="exportCatalog"
+              ><Download />导出</BaseButton
+            >
+          </BaseTooltip>
+        </template>
+        <template #notices>
+          <BaseAlert
+            class="mb-4"
+            v-if="resource.loadError.value"
+            :title="
+              resource.isBlockingError.value ? '指标目录读取失败' : '刷新失败，保留上次读取的指标'
+            "
+            variant="destructive"
+          >
+            {{ resource.loadError.value }}
+            <BaseButton
+              class="mt-2"
+              size="sm"
+              variant="outline"
+              :disabled="workspaceBusy"
+              @click="resource.load(true)"
+              ><RefreshCw />重新读取</BaseButton
+            >
+          </BaseAlert>
+          <BaseAlert class="mb-4" v-if="routeError" title="指标定位提示">{{
+            routeError
+          }}</BaseAlert>
+          <BaseAlert
+            class="mb-4"
+            v-if="resource.mutationError.value && !isDialogOpen && !disablingMetric"
+            title="操作未完成"
+            variant="destructive"
+            >{{ resource.mutationError.value }}</BaseAlert
+          >
+
+          <BaseAlert
+            class="mb-4"
+            v-if="resource.hasLoaded.value && selectedCode && !selectedMetric"
+            title="未找到链接中的指标"
+          >
+            指标可能已被删除，请从目录重新选择。
+          </BaseAlert>
+          <p
+            v-if="resource.isLoading.value && !resource.hasLoaded.value"
+            class="p-6 text-sm text-muted-foreground"
+            role="status"
+          >
+            正在读取指标目录…
+          </p>
+        </template>
+      </MetricCatalogDirectory>
     </div>
     <article
       v-if="selectedMetric"
       class="min-w-0 rounded-xl border bg-card p-5"
       aria-label="当前指标工作区"
     >
-      <div class="mb-4 flex flex-wrap gap-3 text-muted-foreground">
-        <BaseButton
-          v-if="previousLabel"
-          variant="ghost"
-          size="sm"
-          :disabled="workspaceBusy"
-          @click="returnToMetric"
-        >
-          <ArrowLeft />返回 {{ previousLabel }}
-        </BaseButton>
-        <BaseButton variant="ghost" size="sm" :disabled="workspaceBusy" @click="returnToDirectory">
-          <ArrowLeft v-if="!previousLabel" />返回{{
-            directory?.view === "all" ? "全部" : "基础"
-          }}指标列表
-        </BaseButton>
-      </div>
       <header class="flex flex-wrap items-start justify-between gap-3 pb-5">
         <div class="min-w-0 flex-1">
           <h2 ref="heading" tabindex="-1" class="break-words text-lg font-semibold">
@@ -547,7 +559,7 @@ onActivated(async () => {
             >指标血缘</TabsTrigger
           >
           <TabsTrigger
-            v-if="canManage"
+            v-if="canManageKnowledge"
             class="metric-tab"
             value="knowledge"
             :disabled="workspaceBusy"
@@ -643,7 +655,7 @@ onActivated(async () => {
           />
         </TabsContent>
         <TabsContent
-          v-if="canManage"
+          v-if="canManageKnowledge"
           value="knowledge"
           class="outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
@@ -733,7 +745,10 @@ onActivated(async () => {
           type="submit"
           form="metric-form"
           :disabled="
-            catalogReadOnly || !form.metricCode.trim() || !form.metricName.trim() || resource.isMutating.value
+            catalogReadOnly ||
+            !form.metricCode.trim() ||
+            !form.metricName.trim() ||
+            resource.isMutating.value
           "
           ><LoaderCircle v-if="resource.isMutating.value" class="animate-spin" />{{
             resource.isMutating.value ? "保存中…" : "保存指标"

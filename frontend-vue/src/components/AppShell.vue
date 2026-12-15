@@ -6,7 +6,7 @@ import { RouterLink, useRoute } from "vue-router"
 
 import BaseButton from "@/components/ui/BaseButton.vue"
 import { useSidebarPreference } from "@/composables/useSidebarPreference"
-import { navigationItems } from "@/config/navigation"
+import { canAccess, navigationItems, roleLabels } from "@/config/navigation"
 import { useAuth } from "@/composables/useAuth"
 import BaseBadge from "@/components/ui/BaseBadge.vue"
 import { computed, ref, watch } from "vue"
@@ -37,10 +37,10 @@ const auth = useAuth()
 const logoutError = ref("")
 const loggingOut = ref(false)
 const organizationName = computed(() => auth.user.value?.org_name?.trim())
-const accountRole = computed(() => auth.user.value?.role_code === "SYSTEM_ADMIN" ? "系统管理员" : "普通用户")
+const accountRole = computed(() => auth.user.value ? roleLabels[auth.user.value.role_code] : "")
 const accountScope = computed(() => auth.user.value?.can_query_all_organizations ? "全行可查" : "本机构可查")
 const accountTitle = computed(() => `账号：${auth.user.value?.username || ""}\n所属机构：${organizationName.value || "未提供"}\n查询范围：${accountScope.value}`)
-const visibleNavigationItems = computed(() => navigationItems.filter((item) => !item.adminOnly || auth.user.value?.role_code === "SYSTEM_ADMIN"))
+const visibleNavigationItems = computed(() => navigationItems.filter(item => canAccess(auth.user.value, item.routeName)))
 const { isSidebarCollapsed: sidebarPreference, toggleSidebarCollapsed } = useSidebarPreference()
 // 执行详情需要横向空间；临时收起不写入用户的导航偏好，关闭后自动恢复。
 const inspectionNavigationExpanded = ref(false)
@@ -123,7 +123,7 @@ async function handleLogout() {
       </div>
 
       <!-- 桌面导航使用真实路由状态，不再依赖数组下标模拟选中项。 -->
-      <nav class="flex flex-1 flex-col gap-1 p-3" :class="isSidebarCollapsed && 'items-center'" aria-label="主导航">
+      <nav class="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto p-3" :class="isSidebarCollapsed && 'items-center'" aria-label="主导航">
         <RouterLink
           v-for="item in visibleNavigationItems"
           :key="item.href"
@@ -209,14 +209,14 @@ async function handleLogout() {
       <!-- 页面内容独立滚动，保证侧边栏和移动端顶部导航固定在应用框架内。 -->
       <main
         class="min-h-0 flex-1 overflow-y-auto"
-        :class="fullBleed ? 'flex' : 'app-workspace-bg'"
+        :class="{ flex: fullBleed }"
       >
         <div
           class="min-h-0 w-full"
           :class="[
             fullBleed
               ? ['flex flex-1 flex-col', contentPadding && 'p-3']
-              : 'mx-auto flex max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6 lg:px-8 lg:py-8',
+              : 'management-workspace',
             contentClassName,
           ]"
         >

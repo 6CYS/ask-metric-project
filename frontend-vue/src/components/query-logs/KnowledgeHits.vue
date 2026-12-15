@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, ref } from "vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
+import { useAuth } from "@/composables/useAuth"
+import { canAccess } from "@/config/navigation"
 import { listBusinessKnowledge } from "@/lib/api"
 import type { DiagnosticEvent } from "@/types/inquiryDiagnostics"
 
 const props = defineProps<{ fields: DiagnosticEvent["fields"] }>()
+const { user } = useAuth()
 const reasons = new Map([
   ["metric", "关联指标"],
   ["title", "标题"],
@@ -72,7 +75,7 @@ async function lookup() {
     {{ titles.get(item.hash) || item.hash }} · 命中依据 {{ item.reason || "未单列" }}
   </p>
   <BaseButton
-    v-if="hits.length && fields.knowledge_revision && !titles.size"
+    v-if="hits.length && fields.knowledge_revision && !titles.size && canAccess(user, 'knowledge')"
     size="sm"
     variant="ghost"
     :disabled="loading"

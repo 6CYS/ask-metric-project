@@ -18,6 +18,7 @@ from ask_metric.core.config import Settings
 from ask_metric.core.errors import ApplicationError
 from ask_metric.core.security import hash_password
 from ask_metric.domain.organization_access import HEAD_OFFICE
+from ask_metric.infrastructure.db.configuration import TABLES
 from ask_metric.infrastructure.db.models import AppUser, OrgTerm
 from ask_metric.infrastructure.db.organization_scope import SqlAlchemyOrganizationScopeProvider
 from ask_metric.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
@@ -28,6 +29,8 @@ def accounts(monkeypatch):
     engine = create_engine("sqlite://")
     OrgTerm.__table__.create(engine)
     AppUser.__table__.create(engine)
+    for table in TABLES:
+        table.create(engine)
     sessions = sessionmaker(engine, expire_on_commit=False)
     with sessions.begin() as db:
         db.add_all([

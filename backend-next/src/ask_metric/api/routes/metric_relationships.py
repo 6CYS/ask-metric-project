@@ -27,9 +27,9 @@ from ask_metric.infrastructure.model.configuration import resolve_config_path
 
 
 def require_relationship_admin(actor: Annotated[ActorContext, Depends(require_actor)]) -> None:
-    if actor.role_code != "SYSTEM_ADMIN":
+    if not actor.has_module("metrics"):
         raise ApplicationError(
-            "METRIC_RELATION_FORBIDDEN", "需要系统管理员权限。", status_code=403,
+            "METRIC_RELATION_FORBIDDEN", "未获得该模块权限。", status_code=403,
         )
 
 

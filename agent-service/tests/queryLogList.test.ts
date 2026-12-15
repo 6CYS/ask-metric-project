@@ -1,6 +1,8 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { Hono } from "hono";
 import {
   BACKGROUND_CONTEXT as ctx, operationMeta, operationResult, value,
   type OperationResultRecord,
@@ -16,6 +18,9 @@ import { NativeSessionStore } from "../src/nativeSessions.js";
 import type { filterLogSessions, LogSession } from "../src/queryLogs.js";
 import { createApp } from "../src/routes.js";
 import { TEST_ACTOR } from "../src/tools/testUtils.js";
+import { DIAGNOSTIC_NAMESPACE } from "../src/inquiryDiagnostics.js";
+import { DatabaseSessionStore } from "../src/databaseSessions.js";
+import { createDiagnosticRoutes } from "../src/diagnosticRoutes.js";
 
 const answer = "仅授权后可见的分析结论";
 let directory: string, store: NativeSessionStore, host: HarnessHost, app: ReturnType<typeof createApp>;
@@ -36,7 +41,9 @@ beforeEach(async () => {
   });
   store = new NativeSessionStore(directory);
   host = new HarnessHost(config, () => { throw new Error("日志不得执行模型"); }, store, []);
-  me = vi.spyOn(BackendClient.prototype, "getMe").mockResolvedValue(TEST_ACTOR);
+  me = vi.spyOn(BackendClient.prototype, "getMe").mockResolvedValue({
+    ...TEST_ACTOR, modules: ["query-runs"],
+  });
   task = vi.spyOn(BackendClient.prototype, "getTask").mockImplementation(readTask);
   scope = vi.spyOn(BackendClient.prototype, "resolveBusinessField").mockImplementation(
     (_field, codes) => Promise.resolve({ status: "resolved", value: { codes } }),
@@ -115,7 +122,122 @@ async function fixture(
   return session.metadata;
 }
 
+it("共享库单轮诊断按会话归属读取，只有全行日志账号能跨用户，删除后不可见", async () => {
+  // 在内存库执行实际的会话关联和筛选，不能让查询桩预先决定可见性。
+  const db = new DatabaseSync(":memory:");
+  const shared = new DatabaseSessionStore(directory, {
+    query(sql, params = []) {
+      if (!params.every((v) => typeof v === "string" || typeof v === "number"))
+        throw new Error("意外的诊断查询参数");
+      return Promise.resolve(db.prepare(sql).all(...params));
+    },
+    execute: () => Promise.reject(new Error("诊断不能写入")),
+    transaction: () => Promise.reject(new Error("诊断不能获取写租约")),
+    now: () => Promise.resolve(Date.now()),
+    close: () => Promise.resolve(db.close()),
+  });
+  try {
+    db.exec(`
+      CREATE TABLE agent_sessions (session_id TEXT, owner_user_id TEXT, deleted INTEGER);
+      CREATE TABLE agent_session_records (session_id TEXT, kind TEXT, namespace_name TEXT, address_key TEXT, data_json TEXT);
+      INSERT INTO agent_sessions VALUES ('s1', 'owner', 0);
+    `);
+    db.prepare("INSERT INTO agent_session_records VALUES ('s1','value',?,'round/r1',?)").run(
+      DIAGNOSTIC_NAMESPACE,
+      JSON.stringify({ value: {
+        session_id: "s1", request_id: "r1", schema_version: 1, events: [],
+        expires_at: Date.now() + 60000, capture_warnings: [], summary: {},
+      } }),
+    );
+    const api = new Hono<{ Variables: { user: typeof TEST_ACTOR; token: string } }>();
+    const actor = { ...TEST_ACTOR, id: "owner", modules: ["query-runs"], can_query_all_organizations: false };
+    api.use("*", async (c, next) => { c.set("user", actor); await next(); });
+    api.route("/diagnostics", createDiagnosticRoutes(host, shared));
+    const read = (round = "r1") => api.request(`/diagnostics/s1/rounds/${round}`);
+    expect(await (await read()).json()).toMatchObject({ session_id: "s1", request_id: "r1" });
+    const missing = await read("missing");
+    expect(missing.status).toBe(404);
+    actor.id = "other";
+    const denied = await read();
+    expect(denied.status).toBe(404);
+    expect(await denied.json()).toEqual(await missing.json());
+    actor.can_query_all_organizations = true;
+    expect(await (await read()).json()).toMatchObject({ session_id: "s1", request_id: "r1" });
+    actor.modules = [];
+    expect((await read()).status).toBe(403);
+    actor.modules = ["query-runs"];
+    db.exec("UPDATE agent_sessions SET deleted = 1");
+    expect((await read()).status).toBe(404);
+  } finally {
+    await shared.close();
+  }
+});
+
 describe("文件模式问数日志列表", () => {
+  it("普通账号获准使用日志后可查看本人诊断，回收模块后接口立即拒绝", async () => {
+    const long = await fixture(["failed", "completed"]);
+    const short = await fixture(["completed"]);
+    const page = await list("order=asc&page_size=1&include_anomalies=true");
+    expect(page.items[0]?.session_id).toBe(short.id);
+    expect(page.items[0]).toHaveProperty("anomaly_count", 0);
+    expect((await list("order=asc&page_size=1&page=2")).items[0]?.session_id).toBe(long.id);
+    expect((await get("/diagnostics?order=desc")).status).toBe(200);
+    expect((await get("?order=invalid")).status).toBe(400);
+    me.mockResolvedValue(TEST_ACTOR);
+    expect((await get("?anomalies_only=true")).status).toBe(403);
+    expect((await get("/diagnostics?order=desc")).status).toBe(403);
+    expect((await get("/" + short.id)).status).toBe(403);
+    for (const path of ["/evaluations/datasets", "/model-diagnostics", "/query-logs"]) {
+      const result = await app.request(path, { headers: { Authorization: "Bearer test" } });
+      expect(result.status).toBe(403);
+    }
+  });
+
+  it("两张列表区分最终失败、已恢复及过期的过程异常，筛选与归属均在分页前生效", async () => {
+    me.mockResolvedValue({ ...TEST_ACTOR, role_code: "SYSTEM_ADMIN", can_query_all_organizations: true });
+    const recovered = await fixture(["completed"]);
+    const expired = await fixture(["completed"]);
+    await fixture(["failed"]);
+    for (const file of [recovered, expired]) {
+      const session = await store.open(TEST_ACTOR.id, file);
+      await session.setValue(value(DIAGNOSTIC_NAMESPACE, "round/r1"), {
+        session_id: file.id, request_id: "r1", schema_version: 1,
+        started_at: Date.now(), expires_at: Date.now() + (file === expired ? -1 : 60000),
+        has_anomaly: true, capture_status: "finalized", outcome: "completed",
+        events: [], capture_warnings: [], summary: {},
+      }, ctx);
+      await store.release(TEST_ACTOR.id, file.id);
+    }
+    const alerts = await list("anomalies_only=true&page_size=1");
+    expect(alerts.total).toBe(2);
+    expect(alerts.stats.failed_rounds).toBe(1);
+    const result = await list("status=success&anomalies_only=true");
+    expect(result.items).toMatchObject([{session_id: recovered.id, status:"success", anomaly_count:1}]);
+    expect(result.stats.failed_rounds).toBe(0);
+    const response = await get("/diagnostics?order=desc&anomalies_only=true");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      total: 1, anomaly_sessions: 1, items: [{session_id: recovered.id, anomaly_count:1}],
+      facets: { users: [{value:TEST_ACTOR.id}] },
+    });
+    expect(await (await get("/diagnostics?order=asc&org_code=other")).json()).toMatchObject({total:0,items:[]});
+    expect(task).not.toHaveBeenCalled();
+  });
+
+  it("诊断列表按时间排序后，游标续页不遗漏也不重复", async () => {
+    me.mockResolvedValue({ ...TEST_ACTOR, role_code: "SYSTEM_ADMIN", can_query_all_organizations: true });
+    for (let i=0;i<21;i++) await fixture(["completed"],0);
+    type Page = { items: {session_id:string;last_active_at:number}[]; next_cursor:string|null };
+    const first = await (await get("/diagnostics?order=desc")).json() as Page;
+    expect(first.items).toHaveLength(20);
+    expect(first.next_cursor).toBe(first.items.at(-1)?.session_id);
+    const next = await (await get("/diagnostics?order=desc&cursor=" + first.next_cursor)).json() as Page;
+    expect(next.next_cursor).toBeNull();
+    const all = [...first.items,...next.items];
+    expect(new Set(all.map(i=>i.session_id)).size).toBe(21);
+    expect(all.map(i=>i.last_active_at)).toEqual(all.map(i=>i.last_active_at).sort((a,b)=>b-a));
+  });
+
   it("管理员审计分别记录请求总耗时和身份校验耗时，不记录搜索内容", async () => {
     me.mockResolvedValueOnce({ ...TEST_ACTOR, role_code: "SYSTEM_ADMIN" });
     const audit = vi.spyOn(console, "info").mockImplementation(() => {});
@@ -166,7 +288,7 @@ describe("文件模式问数日志列表", () => {
     open.mockClear();
     expect((await list("status=success")).items[0]?.title).toBe("改名后");
     expect(open).toHaveBeenCalledTimes(1);
-    me.mockResolvedValueOnce({ ...TEST_ACTOR, id: "other-owner" });
+    me.mockResolvedValueOnce({ ...TEST_ACTOR, id: "other-owner", modules: ["query-runs"] });
     expect((await list()).total).toBe(0);
     await store.delete(TEST_ACTOR.id, file);
     expect((await list()).total).toBe(1);

@@ -58,7 +58,7 @@ type ViewState = {
   activeTab: string
   visibleItems: BusinessKnowledgeItem[]
   tabItems: BusinessKnowledgeItem[]
-  listDescription: string
+  groups: Record<"knowledge" | "plans", BusinessKnowledgeItem[]>
   showDisabled: boolean
   searchKeyword: string
   page: number
@@ -135,7 +135,8 @@ describe("知识与查询方案分类管理", () => {
     await state.changeTab("plans")
     expect(state.visibleItems.map((item) => item.id)).toEqual(["plan"])
     expect(state.tabItems.map((item) => item.id)).toEqual(["plan", "disabled-plan"])
-    expect(state.listDescription).toContain("共 2 条")
+    expect(state.groups.plans).toHaveLength(2)
+    expect(state.groups.knowledge).toHaveLength(1)
     expect(state.page).toBe(1)
     expect(state.searchKeyword).toBe("")
     state.showDisabled = true

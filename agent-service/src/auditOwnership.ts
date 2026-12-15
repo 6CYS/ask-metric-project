@@ -1,10 +1,11 @@
 import { BACKGROUND_CONTEXT, value, type Session } from "@earendil-works/pi-agent-core";
 import type { BackendUser } from "./backendClient.js";
+import { hasModule } from "./moduleAccess.js";
 import type { SessionSql, SqlRow } from "./sessionDatabase.js";
 
 export const auditCreatorAddress = value<CreatorSnapshot>("askmetric.audit.v1", "creator");
 export const canReadAllLogs = (actor: BackendUser) =>
-  actor.role_code === "SYSTEM_ADMIN" && actor.can_query_all_organizations === true;
+  hasModule(actor, "query-runs") && actor.can_query_all_organizations === true;
 export interface CreatorSnapshot {
   version: 1;
   user_id: string;

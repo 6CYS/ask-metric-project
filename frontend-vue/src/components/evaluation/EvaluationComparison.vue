@@ -90,13 +90,7 @@ async function openComparison(row: EvaluationComparisonRow) {
 }
 </script>
 <template>
-  <section class="evaluation-panel">
-    <header class="evaluation-panel-header">
-      <div>
-        <h2>版本逐题对比</h2>
-        <p>按同一题集的冻结题目和前文对齐。重新导入会生成新题集，不能直接比分。</p>
-      </div>
-    </header>
+  <section class="evaluation-panel" aria-label="版本逐题对比">
     <div class="grid gap-5 border-b p-5 lg:grid-cols-2">
       <label class="form-field"
         >基准批次<BaseSelect
@@ -114,7 +108,7 @@ async function openComparison(row: EvaluationComparisonRow) {
     </div>
     <div v-if="!comparison" class="evaluation-empty">
       <h3>选择两个不同批次</h3>
-      <p>请选择同一问题集的另一批次。不同题集不会按相同题号合并。</p>
+      <p>仅支持同一问题集的批次。</p>
     </div>
     <template v-else-if="before && after">
       <div class="space-y-4 p-5">

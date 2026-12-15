@@ -336,7 +336,9 @@ def test_branch_directory_search_and_explicit_target(organization_catalog):
         ScopedOrganizationPermissionService(all_organization_org_codes={"320000000"},
             organization_scope_provider=SqlAlchemyOrganizationScopeProvider(sessions))
     )
-    assert [item["org_code"] for item in client.get(BASE).json()["items"]] == ["legal-a"]
+    assert client.get(BASE).status_code == 403
+    options = client.get(BASE, params={"purpose": "chat"}).json()["items"]
+    assert [item["org_code"] for item in options] == ["legal-a"]
     result = client.get(f"{BASE}/search", params={"keyword": "测试"}).json()
     assert result["total"] == 1
     assert "测试乙法人" not in str(result)

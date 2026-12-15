@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { canAccess } from "@/config/navigation"
 import { computed, onMounted, reactive, ref } from "vue"
 import {
   Building2,
@@ -31,7 +32,7 @@ import { organizationConflicts, organizationParentOptions } from "@/lib/organiza
 import type { OrganizationLevels, OrgItem, OrgPayload } from "@/types/api"
 
 const { user } = useAuth()
-const canManage = computed(() => user.value?.role_code === "SYSTEM_ADMIN")
+const canManage = computed(() => canAccess(user.value, "orgs"))
 const hierarchyLevels = ref<OrganizationLevels | null>(null)
 const resource = useManagementResource<OrgItem>(async () => {
   const result = await listOrgs()
@@ -108,44 +109,24 @@ const aliasCount = computed(() =>
     .reduce((total, item) => total + item.aliases.length, 0),
 )
 const hasSearch = computed(() => Boolean(searchKeyword.value.trim()))
-const listDescription = computed(() =>
-  resource.isLoading.value
-    ? "加载中"
-    : resource.isBlockingError.value
-      ? "加载失败"
-      : hasSearch.value
-        ? `匹配 ${tree.value.matchedCount} 个机构 / 共 ${resource.items.value.length} 个`
-        : showDisabled.value
-          ? `显示全部 ${resource.items.value.length} 个机构（含已停用）`
-          : `${tree.value.matchedCount} 个启用的机构 / 共 ${resource.items.value.length} 个`,
-)
 const emptyTitle = computed(() =>
-  hasSearch.value ? "未找到匹配机构" : showDisabled.value ? "暂无任何机构" : "暂无启用的机构",
-)
-const emptyDescription = computed(() =>
-  hasSearch.value
-    ? "请调整关键词，或打开「显示已停用」后再试。"
-    : !canManage.value
-      ? "请联系管理员维护机构。"
-      : showDisabled.value
-        ? "新增机构后，可维护标准名称和别名。"
-        : "打开「显示已停用」开关可查看已停用项，或直接新增一个机构。",
+  hasSearch.value ? "未找到匹配机构" : showDisabled.value ? "暂无机构" : "暂无启用的机构",
 )
 const stats = computed(() => [
   {
-    label: "机构总数",
-    value: !resource.hasLoaded.value ? "--" : String(resource.items.value.length),
-    detail: "已维护的机构标准名数量。",
+    icon: Building2,
+    title: "机构总数",
+    value: resource.hasLoaded.value ? resource.items.value.length : undefined,
   },
   {
-    label: "已启用",
-    value: !resource.hasLoaded.value ? "--" : String(enabledCount.value),
-    detail: "当前可参与机构目录的机构数量。",
+    icon: CheckCircle2,
+    title: "已启用",
+    value: resource.hasLoaded.value ? enabledCount.value : undefined,
   },
   {
-    label: "别名",
-    value: !resource.hasLoaded.value ? "--" : String(aliasCount.value),
-    detail: "覆盖简称、旧称和常用输入方式。",
+    icon: Tags,
+    title: "启用机构别名",
+    value: resource.hasLoaded.value ? aliasCount.value : undefined,
   },
 ])
 
@@ -304,24 +285,21 @@ onMounted(() => resource.load())
 <template>
   <AppShell>
     <PageHeader
-      eyebrow="Organization Catalog"
       title="机构别名"
-      description="按上下级关系查看机构，维护机构编号、标准机构名和常用别名。"
       :stats="stats"
+      :refreshing="resource.isRefreshing.value"
+      :refresh-disabled="resource.isMutating.value || resource.isLoading.value"
+      @refresh="refresh"
     >
-      <template #actions
-        ><BaseButton
+      <template #primary>
+        <BaseButton
           v-if="canManage"
-          @click="openCreateDialog()"
           :disabled="!hierarchyLevels || resource.isLoading.value || rowBusy"
-          ><Plus />新增机构</BaseButton
-        ><BaseButton
-          variant="outline"
-          :disabled="resource.isRefreshing.value || resource.isMutating.value"
-          @click="refresh"
-          ><RefreshCw :class="resource.isRefreshing.value && 'animate-spin'" />刷新</BaseButton
-        ></template
-      >
+          @click="openCreateDialog()"
+        >
+          <Plus />新增机构
+        </BaseButton>
+      </template>
     </PageHeader>
 
     <BaseAlert
@@ -335,8 +313,7 @@ onMounted(() => resource.load())
       v-model:show-disabled="showDisabled"
       v-model:search="searchKeyword"
       title="机构目录"
-      badge="层级目录"
-      :description="listDescription"
+      :match-count="tree.matchedCount"
       :is-loading="resource.isLoading.value"
       :is-empty="tree.rows.length === 0"
       :blocking-error="resource.isBlockingError.value ? resource.loadError.value : ''"
@@ -345,17 +322,16 @@ onMounted(() => resource.load())
       refresh-error-title="机构列表刷新失败，请刷新后再操作"
       search-label="搜索机构"
       search-placeholder="搜索机构编号、标准机构名或别名"
-      :search-hint="
-        hasSearch
-          ? `匹配 ${tree.matchedCount} 个机构，保留上级路径`
-          : '点击机构前的箭头展开或收起下级'
-      "
       :empty-title="emptyTitle"
-      :empty-description="emptyDescription"
+      :empty-description="
+        !canManage && !hasSearch && !resource.items.value.length
+          ? '请联系管理员维护机构。'
+          : undefined
+      "
     >
       <template #errorIcon><Building2 /></template><template #refreshIcon><RefreshCw /></template
-      ><template #emptyIcon><Tags class="size-5" /></template><template #empty />
-      <div class="overflow-hidden rounded-lg border">
+      ><template #emptyIcon><Tags class="size-5" /></template>
+      <div class="overflow-hidden">
         <div class="overflow-x-auto">
           <table class="w-full min-w-[900px] table-fixed text-sm">
             <thead>

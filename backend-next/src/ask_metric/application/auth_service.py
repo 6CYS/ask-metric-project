@@ -70,6 +70,7 @@ class AuthenticatedUser:
     role_code: str
     session_version: int
     can_query_all_organizations: bool = False
+    modules: tuple[str, ...] = ()
 
 
 class AuthenticationService:
@@ -126,7 +127,7 @@ class AuthenticationService:
                 # 注意：session 关闭 autoflush，必须在 increment 的 populate_existing
                 # 刷新之后再赋值，才能随 commit 落库。
                 user.password_hash = legacy_rehash
-            authenticated = _authenticated_user(user, org_name, self.settings)
+            authenticated = _authenticated_user(user, org_name, self.settings, uow)
             uow.commit()
         return self._issue_token(authenticated)
 
@@ -220,7 +221,7 @@ class AuthenticationService:
             user = uow.users.increment_session_version(user.id, login=True)
             if user is None:
                 raise LoginFailedError()
-            authenticated = _authenticated_user(user, org_name, self.settings)
+            authenticated = _authenticated_user(user, org_name, self.settings, uow)
             uow.commit()
         return self._issue_token(authenticated)
 
@@ -243,7 +244,7 @@ class AuthenticationService:
             if row is None:
                 return None
             user, org_name = row
-            return _authenticated_user(user, org_name, self.settings)
+            return _authenticated_user(user, org_name, self.settings, uow)
 
     def logout(self, user_id: str) -> None:
         with self.uow_factory() as uow:
@@ -258,7 +259,9 @@ def _mark_alert_logged(exc: Exception) -> None:
         pass
 
 
-def _authenticated_user(user, org_name: str, settings: Settings) -> AuthenticatedUser:
+def _authenticated_user(
+    user, org_name: str, settings: Settings, uow: SqlAlchemyUnitOfWork,
+) -> AuthenticatedUser:
     require_valid_account(user)
     return AuthenticatedUser(
         id=user.id,
@@ -267,6 +270,7 @@ def _authenticated_user(user, org_name: str, settings: Settings) -> Authenticate
         org_code=user.org_code,
         org_name=org_name,
         role_code=user.role_code,
+        modules=uow.modules.for_user(user),
         session_version=user.session_version,
         # 仅供界面区分所属机构与授权范围，业务接口仍独立复核权限。
         can_query_all_organizations=can_query_all(

@@ -5,6 +5,7 @@
  */
 import { BACKGROUND_CONTEXT, operationResult } from "@earendil-works/pi-agent-core";
 import { Hono } from "hono";
+import { hasModule } from "./moduleAccess.js";
 import { streamSSE } from "hono/streaming";
 import { BackendClient, BackendApiError, type BackendUser } from "./backendClient.js";
 import type { ModelWaitPhase } from "./models.js";
@@ -140,6 +141,11 @@ export function createApp(
     return redactInaccessibleHistory(messages, authorize);
   };
   const readLog = createQueryLogReader(config, host, store, redactLog, legacyMessagesWithVerifiableAnswers);
+  app.use("/evaluations/*", async (c, next) => {
+    if (!hasModule(c.get("user"), "evaluations"))
+      return c.json({ detail: "未获得测评中心权限" }, 403);
+    await next();
+  });
   if (evaluations) app.route("/evaluations", createEvaluationRoutes(evaluations, readLog));
   else app.all("/evaluations/*", c => c.json({code: "EVALUATION_UNAVAILABLE", detail: "测评存储暂不可用，请联系管理员检查"}, 503));
 

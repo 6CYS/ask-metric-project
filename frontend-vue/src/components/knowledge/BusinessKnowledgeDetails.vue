@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onDeactivated } from "vue"
-import { RouterLink } from "vue-router"
+import KnowledgeMetricLink from "@/components/knowledge/KnowledgeMetricLink.vue"
 import BaseSelect from "@/components/ui/BaseSelect.vue"
 import { useKnowledgeHistory } from "@/composables/useKnowledgeHistory"
 import type { KnowledgeDraft } from "@/lib/businessKnowledge"
@@ -9,12 +9,12 @@ import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
 import BaseModal from "@/components/ui/BaseModal.vue"
 import { copyQueryPolicy, hasCustomQueryPolicy, queryDateLabels } from "@/lib/businessKnowledge"
-import type { BusinessKnowledgeItem, MetricItem } from "@/types/api"
+import type { BusinessKnowledgeItem, MetricOption } from "@/types/api"
 
 const props = withDefaults(
   defineProps<{
     item: BusinessKnowledgeItem | null
-    metrics: MetricItem[]
+    metrics: MetricOption[]
     revision: string
     busy?: boolean
   }>(),
@@ -102,15 +102,15 @@ const metricName = (code: string) => metricByCode.value.get(code)?.metric_name |
         </p>
         <ul v-if="item.metric_codes?.length" class="divide-y">
           <li v-for="code in item.metric_codes" :key="code" class="py-2 text-sm">
-            <RouterLink
-              :to="{ path: '/metrics', query: { metric: code } }"
-              class="block break-words rounded-sm text-primary underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-ring"
-              @click="emit('close')"
+            <KnowledgeMetricLink
+              :code="code"
+              class="block break-words rounded-sm text-primary underline-offset-4 focus-visible:outline-2 focus-visible:outline-ring"
+              @open="emit('close')"
             >
               <span>{{ metricByCode.get(code)?.metric_name || "指标名称暂不可用" }}</span>
               <span v-if="metricByCode.get(code)?.enabled === false" class="ml-2 text-xs">已停用</span>
               <span class="mt-1 block break-all text-xs text-muted-foreground">{{ code }}</span>
-            </RouterLink>
+            </KnowledgeMetricLink>
           </li>
         </ul>
         <p v-else class="text-sm text-muted-foreground">未关联指标。</p>

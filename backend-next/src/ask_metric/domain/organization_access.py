@@ -3,12 +3,12 @@
 from collections.abc import Collection
 
 HEAD_OFFICE = "320000000"
-ADMIN_ORG_MESSAGE = "系统管理员仅允许归属于总行，请联系管理员核对所属机构及角色。"
+ADMIN_ORG_MESSAGE = "超级管理员仅允许归属于总行，请联系管理员核对所属机构及角色。"
 
 
 def valid_account_scope(org_code: str | None, role: str) -> bool:
     return bool(org_code) and (
-        role == "USER" or (role == "SYSTEM_ADMIN" and org_code == HEAD_OFFICE)
+        role in ("USER", "ADMIN") or (role == "SYSTEM_ADMIN" and org_code == HEAD_OFFICE)
     )
 
 

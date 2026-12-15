@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { AssistantMessage, AssistantMessageEvent } from "@earendil-works/pi-ai";
 import { Hono } from "hono";
+import { hasModule } from "./moduleAccess.js";
 import { streamSSE } from "hono/streaming";
 import { BackendApiError, BackendClient, type BackendUser } from "./backendClient.js";
 import type { AgentServiceConfig } from "./config.js";
@@ -148,8 +149,8 @@ export function createModelDiagnosticRoutes(config: AgentServiceConfig) {
   });
   router.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
-    if (c.get("user")?.role_code !== "SYSTEM_ADMIN")
-      return c.json({ code: "DIAGNOSTIC_ADMIN_REQUIRED", detail: "需要系统管理员权限" }, 403);
+    if (!hasModule(c.get("user"), "llm"))
+      return c.json({ code: "DIAGNOSTIC_ADMIN_REQUIRED", detail: "未获得智能配置权限" }, 403);
     await next();
   });
   router.get("/", async (c) => {

@@ -12,13 +12,13 @@ import ConfirmDialog from "@/components/ui/ConfirmDialog.vue"
 import { useKnowledgeEditorState } from "@/composables/useKnowledgeEditorState"
 import BaseSwitch from "@/components/ui/BaseSwitch.vue"
 import type { BusinessKnowledgeForm } from "@/lib/businessKnowledge"
-import type { BusinessKnowledgeItem, MetricItem } from "@/types/api"
+import type { BusinessKnowledgeItem, MetricItem, MetricOption } from "@/types/api"
 
 const props = withDefaults(
   defineProps<{
     open: boolean
     modelValue: BusinessKnowledgeForm
-    metrics: MetricItem[]
+    metrics: MetricOption[]
     entries?: BusinessKnowledgeItem[]
     editingId?: string | null
     editing?: boolean

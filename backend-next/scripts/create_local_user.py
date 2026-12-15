@@ -18,6 +18,7 @@ from ask_metric.domain.organization_access import (  # noqa: E402
 )
 from ask_metric.infrastructure.db.models import AppUser, OrgTerm  # noqa: E402
 from ask_metric.infrastructure.db.session import get_app_session_factory  # noqa: E402
+from ask_metric.infrastructure.db.user_modules import UserModuleRepository  # noqa: E402
 
 
 def main() -> None:
@@ -25,7 +26,7 @@ def main() -> None:
     parser.add_argument("--username", required=True)
     parser.add_argument("--display-name", required=True)
     parser.add_argument("--org-code", required=True)
-    parser.add_argument("--role-code", choices=["USER", "SYSTEM_ADMIN"], default="USER")
+    parser.add_argument("--role-code", choices=["USER", "ADMIN", "SYSTEM_ADMIN"], default="USER")
     parser.add_argument("--config", type=Path, help="Load runtime environment from this file")
     parser.add_argument(
         "--password", help="Prefer interactive input; this may remain in shell history"
@@ -65,7 +66,10 @@ def main() -> None:
         user.password_hash = hash_password(password)
         user.display_name = args.display_name
         user.org_code = args.org_code
+        reset_modules = action == "updated" and user.role_code != args.role_code
         user.role_code = args.role_code
+        if reset_modules:
+            UserModuleRepository(session).save(user, None, actor="create_local_user")
         user.enabled = True
         user.session_version += 1
         session.commit()
