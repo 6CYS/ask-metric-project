@@ -212,6 +212,56 @@ describe("问数日志组合查询仅投影已授权来源", () => {
       ],
       "op",
     );
+  const report = {
+    kind: "business_report",
+    status: "succeeded",
+    public_answer: "已格式化的正文",
+    report: { summary: "原文", presentation: { layout: ["summary"] } },
+  };
+  it.each([
+    [{}, "查询状态未确认 · 交付完整性未确认"],
+    [{ narrative_repaired: true }, "正文已恢复"],
+    [{ partial_analysis: true, result_completeness: "complete" }, "部分交付"],
+    [{ partial_analysis: false, result_completeness: "partial" }, "部分交付"],
+    [{ query_execution: { status: "partial" } }, "查询部分完成 · 交付完整性未确认"],
+    [{ query_execution: { status: "failed" } }, "查询失败"],
+    [{ query_execution: { status: "not_executed" } }, "未执行查询"],
+    [{ result_completeness: "unknown" }, "交付完整性未确认"],
+    [{ result_completeness: "empty", narrative_repaired: true }, "缺数说明"],
+    [{ partial_analysis: true, narrative_repaired: true }, "部分交付"],
+    [{ value_presentations: { amount: { unit: "亿元" } } }, "交付完整性未确认"],
+  ] as const)("按正式交付状态记录报告，保留旧回执兼容 %j", (fields, expected) => {
+    const details = { ...report, ...fields };
+    const label = trace(details)?.delivery;
+    expect(label).toContain(expected);
+    expect(label).toContain("解读核对状态未记录");
+    expect(label).not.toContain("已核验");
+    expect(label?.includes("正文已恢复")).toBe(
+      "narrative_repaired" in fields &&
+        !("result_completeness" in fields && fields.result_completeness === "empty"),
+    );
+    expect(trace(details, true)?.delivery).toBeUndefined();
+  });
+  it.each([
+    ["model_checked", "模型已核对解读与数值的对应关系"],
+    ["conflict", "解读与数值存在冲突"],
+    ["pending", "解读待模型核对"],
+    ["unconfirmed", "解读与数值的对应关系未确认"],
+    ["业务通过", "解读核对状态未记录"],
+  ])("解读核对 %s 与查询、交付和人工复核独立", (verification, interpretation) => {
+    const evidence = {
+      ...report,
+      query_execution: { status: "completed" },
+      result_completeness: verification === "model_checked" ? "complete" : "partial",
+      interpretation_verification: verification,
+    };
+    const receipt = { protocol_version: 2, state: { evidence } };
+    const delivery = verification === "model_checked" ? "完整交付" : "部分交付";
+    expect(trace(receipt)?.report_labels).toEqual({ query: "查询完成", delivery, interpretation });
+    expect(trace(receipt)?.delivery).toBe(["查询完成", delivery, interpretation].join(" · "));
+    expect(trace({ ...receipt, history_redacted: true })).toBeUndefined();
+    expect(trace({ ...evidence, kind: "analysis_report_preview" })?.report_labels).toBeUndefined();
+  });
   it("只把同一父链签发的回读记为继承，本轮声明优先于回读", () => {
     const snapshot = {
       ...target,

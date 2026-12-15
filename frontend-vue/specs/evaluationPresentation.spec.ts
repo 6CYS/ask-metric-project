@@ -57,10 +57,34 @@ describe("测评正文与业务复核展示", () => {
         busy: false,
       }),
     )
+    expect(html).not.toContain("报告回执")
     expect(html).toContain("人工期望")
     expect(html).toContain("业务确认")
     expect(html).toContain("实际正文")
     expect(html).not.toContain("<script>alert(1)</script>")
+  })
+  it("报告查询完成和模型核对数值后仍独立标出部分交付、人工待复核", async () => {
+    const html = await renderToString(
+      createSSRApp(EvaluationTurnDetail as Component, {
+        detail: {
+          turn: runFixture().turns[0],
+          messages: [],
+          report_labels: {
+            query: "查询完成",
+            delivery: "部分交付",
+            interpretation: "模型已核对解读与数值的对应关系",
+          },
+        },
+        loading: false,
+        error: "",
+        busy: false,
+      }),
+    )
+    expect(html).toContain("查询完成")
+    expect(html).toContain("部分交付")
+    expect(html).toContain("模型已核对解读与数值的对应关系")
+    expect(html).toContain("经营原因仍需人工复核")
+    expect(html).toContain("人工复核 · 待复核")
   })
   it("正式报告图表作为图形展示，不能只出现在原始JSON里", async () => {
     const html = await renderToString(

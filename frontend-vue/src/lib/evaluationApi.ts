@@ -257,7 +257,19 @@ function decodeDetail(value: unknown): EvaluationTurnDetail {
   const notes = Array.isArray(value.revision_notes) ? value.revision_notes.slice(0, 8).flatMap((row: unknown) =>
     isRecord(row) && typeof row.before === "string" && typeof row.after === "string" && typeof row.reason === "string"
       ? [{ before: row.before, after: row.after, reason: row.reason }] : []) : []
-  return { turn: decodeTurn(value.turn), messages, ...(notes.length ? {revision_notes: notes} : {}) }
+  const labels = value.report_labels
+  const report = isRecord(labels) &&
+    typeof labels.query === "string" &&
+    typeof labels.delivery === "string" &&
+    typeof labels.interpretation === "string"
+    ? { query: labels.query, delivery: labels.delivery, interpretation: labels.interpretation }
+    : undefined
+  return {
+    turn: decodeTurn(value.turn),
+    messages,
+    ...(notes.length ? { revision_notes: notes } : {}),
+    ...(report ? { report_labels: report } : {}),
+  }
 }
 async function request(path: string, init: RequestInit = {}): Promise<unknown> {
   const token = getAccessToken()

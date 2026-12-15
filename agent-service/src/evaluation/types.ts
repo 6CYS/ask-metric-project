@@ -108,6 +108,7 @@ export interface RunInput {
   data_label: string;
 }
 export interface EvaluationTurnDetail {
+  report_labels?: import("../queryLogTrace.js").ReportLabels;
   turn: EvaluationTurn;
   messages: ProjectedMessage[];
 }

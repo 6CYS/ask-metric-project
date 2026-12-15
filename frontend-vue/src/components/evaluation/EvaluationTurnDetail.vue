@@ -88,10 +88,9 @@ function save() {
     </div>
     <template v-else-if="detail">
       <div class="flex flex-wrap gap-3 border-b px-5 py-3 text-xs">
-        <EvaluationStatusBadge :status="detail.turn.status" /><span>{{
-          reviewLabel(detail.turn)
-        }}</span
-        ><span>实际耗时 {{ turnDuration(detail.turn) }}</span>
+        <EvaluationStatusBadge :status="detail.turn.status" />
+        <span>人工复核 · {{ reviewLabel(detail.turn) }}</span>
+        <span>实际耗时 {{ turnDuration(detail.turn) }}</span>
       </div>
       <div class="evaluation-detail-grid">
         <div class="space-y-5 border-r p-5">
@@ -106,6 +105,24 @@ function save() {
             <p class="mt-2 whitespace-pre-wrap break-words text-sm leading-7">
               {{ detail.turn.expected || "未填写人工期望，请依据业务目标和真实来源复核。" }}
             </p>
+          </section>
+          <section v-if="detail.report_labels">
+            <h3>报告回执</h3>
+            <dl class="evaluation-metadata mt-3">
+              <div>
+                <dt>查询执行</dt>
+                <dd>{{ detail.report_labels.query }}</dd>
+              </div>
+              <div>
+                <dt>回答交付</dt>
+                <dd>{{ detail.report_labels.delivery }}</dd>
+              </div>
+              <div>
+                <dt>解读核对</dt>
+                <dd>{{ detail.report_labels.interpretation }}</dd>
+              </div>
+            </dl>
+            <p class="evaluation-note mt-2">模型核对范围仅限数值关系，经营原因仍需人工复核。</p>
           </section>
           <section v-if="detail.turn.result?.error_message">
             <h3>执行说明</h3>

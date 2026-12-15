@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { BackendApiError, type BackendUser } from "../backendClient.js";
+import { queryLogTrace } from "../queryLogTrace.js";
 import type { AgentServiceConfig } from "../config.js";
 import {
   EvaluationError,
@@ -665,7 +666,11 @@ export class EvaluationService {
       turn.session_id && turn.result?.user_entry_id
         ? await this.client.readTurn(token, turn.session_id, turn.result.user_entry_id)
         : [];
-    return { turn, messages };
+    const labels =
+      turn.status === "completed" && turn.result?.operation_id
+        ? queryLogTrace(messages, turn.result.operation_id)?.report_labels
+        : undefined;
+    return { turn, messages, ...(labels ? { report_labels: labels } : {}) };
   }
 
   async reviewTurn(

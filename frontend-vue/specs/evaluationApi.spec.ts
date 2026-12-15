@@ -153,3 +153,19 @@ it("复核只展示可用的三项改写片段，明细缺记录时不推断", a
   expect((await evaluationApi.getTurn("run", "turn")).revision_notes).toEqual([note])
   expect((await evaluationApi.getTurn("run", "turn")).revision_notes).toBeUndefined()
 })
+
+it("报告回执独立解码，忽略历史空缺、不完整字段和额外自报的业务结论", async () => {
+  const turn = runFixture().turns[0]
+  const labels = { query: "查询完成", delivery: "部分交付", interpretation: "解读待模型核对" }
+  const details = (report_labels: unknown) => Response.json({ turn, messages: [], report_labels })
+  vi.stubGlobal(
+    "fetch",
+    vi.fn()
+      .mockResolvedValueOnce(details({ ...labels, review: "业务通过" }))
+      .mockResolvedValueOnce(details({ query: "查询完成" }))
+      .mockResolvedValueOnce(details(undefined)),
+  )
+  expect((await evaluationApi.getTurn("run", "turn")).report_labels).toEqual(labels)
+  expect((await evaluationApi.getTurn("run", "turn")).report_labels).toBeUndefined()
+  expect((await evaluationApi.getTurn("run", "turn")).report_labels).toBeUndefined()
+})

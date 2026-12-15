@@ -105,6 +105,10 @@ function session(): LogSession {
 describe("正式报告改写与回归题", () => {
   it("原生已授权终稿只投影三项，普通历史、旧会话、SSE 与其他请求不返回草稿", () => {
     expect(rounds(true)[0]?.trace?.revision_notes).toEqual([note]);
+    expect(rounds(true)[0]?.trace?.delivery).toBe(
+      "查询状态未确认 · 交付完整性未确认 · 解读核对状态未记录 · 正文已改写",
+    );
+    expect(rounds()[0]?.trace?.delivery).toBe("查询状态未确认 · 交付完整性未确认 · 解读核对状态未记录");
     expect(rounds()[0]?.trace?.revision_notes).toBeUndefined();
     expect(rounds(true, "different")[0]?.trace).toBeUndefined();
     const event = projectWatchEvent({

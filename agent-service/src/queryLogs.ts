@@ -365,11 +365,11 @@ export function projectLogRounds(
       MODEL_STREAM_IDLE_EXCEEDED,
     ].find((code) => modelError?.startsWith(code));
     const error = timeout ?? result?.error?.code ?? (publicError ? "MODEL_RESPONSE_FAILED" : null);
-    const trace = !receipt.restricted && operationId && request && user?.role === "user" &&
-      (!user.request_id || request.address.key === "request/" + user.request_id)
-      ? queryLogTrace(visible, operationId) : undefined;
-    const revisions=trace && includeRevisions && user?.role==="user" && user.request_id && status==="success"
-      ? deliveryRevisions(raw,visible) : [];
+    const canTrace = !receipt.restricted && operationId && request && user?.role === "user" &&
+      (!user.request_id || request.address.key === "request/" + user.request_id);
+    const revisions = canTrace && includeRevisions && user.request_id && status === "success"
+      ? deliveryRevisions(raw, visible) : [];
+    const trace = canTrace ? queryLogTrace(visible, operationId, revisions.length > 0) : undefined;
     return {
       ...(structured ? {structured_input:true} : {}),
       id: user?.entry_id ?? `legacy-${index}`,

@@ -1,3 +1,4 @@
+import { topicBindingGaps } from "./queryResultStatus.js";
 import { diagnosticTextSafe } from "./diagnosticEvidence.js";
 import { readInquiryTargetSnapshot } from "./inquiry/target.js";
 import type { ProjectedMessage } from "./sessionProjection.js";
@@ -27,8 +28,45 @@ function receipts(data: Record<string, unknown>): Record<string, unknown>[] {
   return [data];
 }
 
+const queryLabels = new Map([
+  ["completed", "查询完成"],
+  ["partial", "查询部分完成"],
+  ["failed", "查询失败"],
+  ["not_executed", "未执行查询"],
+]);
+const interpretationLabels = new Map([
+  ["model_checked", "模型已核对解读与数值的对应关系"],
+  ["unconfirmed", "解读与数值的对应关系未确认"],
+  ["conflict", "解读与数值存在冲突"],
+  ["pending", "解读待模型核对"],
+]);
+
+export interface ReportLabels {
+  query: string;
+  delivery: string;
+  interpretation: string;
+}
+
+// 报告工具执行成功不代表查询完整。模型核对范围限于数值关系，业务结论由人工单独复核。
+function reportDelivery(data: Record<string, unknown>): ReportLabels {
+  const execution = record(data.query_execution) ? data.query_execution.status : undefined;
+  const verification = data.interpretation_verification;
+  let delivery = "交付完整性未确认";
+  if (data.result_completeness === "empty") delivery = "缺数说明";
+  else if (data.partial_analysis === true || data.result_completeness === "partial")
+    delivery = "部分交付";
+  else if (data.result_completeness === "complete") delivery = "完整交付";
+  return {
+    query: queryLabels.get(typeof execution === "string" ? execution : "") ?? "查询状态未确认",
+    delivery,
+    interpretation:
+      interpretationLabels.get(typeof verification === "string" ? verification : "") ??
+      "解读核对状态未记录",
+  };
+}
+
 /** 只投影当前已复核的工具回执。旧目标、引用或基期缺失时不从自然语言猜测。 */
-export function queryLogTrace(messages: ProjectedMessage[], operation: string) {
+export function queryLogTrace(messages: ProjectedMessage[], operation: string, hasRevisions = false) {
   const conditions = new Set<string>();
   const bases = new Set<string>();
   const plans = new Set<string>();
@@ -37,6 +75,7 @@ export function queryLogTrace(messages: ProjectedMessage[], operation: string) {
   let goal: string | undefined;
   let parent: string | undefined;
   let delivery: string | undefined;
+  let reportLabels: ReportLabels | undefined;
   for (const message of messages) {
     if (message.role !== "tool" || !record(message.details)) continue;
     const parts = receipts(message.details);
@@ -135,7 +174,7 @@ export function queryLogTrace(messages: ProjectedMessage[], operation: string) {
         }
       }
       const plan = data.topic_execution;
-      if (record(plan) && plan.completed === true)
+      if (record(plan))
         plans.add(
           [
             text(plan.topic_name),
@@ -144,12 +183,24 @@ export function queryLogTrace(messages: ProjectedMessage[], operation: string) {
             text(plan.requested_date),
             text(plan.selected_date),
             strings(plan.completed_metric_codes).join("、"),
+            topicBindingGaps(data).length ? "必答未绑定 " + strings(topicBindingGaps(data)).join("、") : "",
+            strings(plan.pending_metric_codes).length ? "尚未完成 " + strings(plan.pending_metric_codes).join("、") : "",
           ]
             .filter(Boolean)
             .join(" · "),
         );
-      if (data.status === "succeeded" && record(data.report) && data.public_answer) {
-        delivery = data.narrative_repaired ? "核验后恢复的报告" : "已核验报告";
+      if (
+        data.kind === "business_report" &&
+        data.status === "succeeded" &&
+        record(data.report) &&
+        data.public_answer
+      ) {
+        reportLabels = reportDelivery(data);
+        const labels = [reportLabels.query, reportLabels.delivery, reportLabels.interpretation];
+        if (hasRevisions) labels.push("正文已改写");
+        else if (data.narrative_repaired === true && data.result_completeness !== "empty")
+          labels.push("正文已恢复");
+        delivery = labels.join(" · ");
         sources.clear();
         for (const ref of strings(data.run_refs)) sources.add(ref);
         for (const section of rows(data.report.body_evidence)) {
@@ -158,6 +209,7 @@ export function queryLogTrace(messages: ProjectedMessage[], operation: string) {
             sources.add("第 " + section.paragraph + " 段 · " + refs.join("、"));
         }
       } else if (data.kind === "conversation_reply" && data.status === "answered") {
+        reportLabels = undefined;
         delivery = data.reply_type === "clarification" ? "澄清答复" : "会话答复";
       }
     }
@@ -170,6 +222,7 @@ export function queryLogTrace(messages: ProjectedMessage[], operation: string) {
     plans: [...plans],
     checks: [...checks],
     delivery,
+    ...(reportLabels ? { report_labels: reportLabels } : {}),
     sources: [...sources],
   };
 }

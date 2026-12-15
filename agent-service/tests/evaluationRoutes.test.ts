@@ -438,7 +438,15 @@ describe("evaluation routes", () => {
         tool: "analysis_report_present",
         tool_call_id: "call",
         is_error: false,
-        details: { kind: "business_report" },
+        details: {
+          kind: "business_report",
+          status: "succeeded",
+          public_answer: "回答",
+          report: { summary: "回答" },
+          query_execution: { status: "completed" },
+          result_completeness: "partial",
+          interpretation_verification: "model_checked",
+        },
       },
     ];
     authorizedLog = {
@@ -471,7 +479,7 @@ describe("evaluation routes", () => {
           trace: {
             goal: undefined,
             parent: undefined,
-            delivery: "已核验报告",
+            delivery: "查询完成 · 部分交付 · 模型已核对解读与数值的对应关系",
             conditions: [],
             bases: [],
             plans: [],
@@ -490,7 +498,15 @@ describe("evaluation routes", () => {
         string,
         unknown
       >;
-    expect((await get("user")).revision_notes).toBeUndefined();
+    const detail = await get("user");
+    expect(detail.revision_notes).toBeUndefined();
+    expect(detail.report_labels).toEqual({
+      query: "查询完成",
+      delivery: "部分交付",
+      interpretation: "模型已核对解读与数值的对应关系",
+    });
+    expect(detail.turn).toMatchObject({ status: "completed", review: null });
+    expect(JSON.stringify(await service.getRun(actor.id, run.id))).not.toContain("report_labels");
     expect((await get("admin")).revision_notes).toEqual(notes);
     const round = authorizedLog.rounds[0]!;
     round.request_id = "unrelated";
