@@ -196,19 +196,21 @@ export function diagnosticExplanation(
     const event = record.events.find((e) => e.event_id === issue.event_id);
     const model = issue.model_call_id ? labels.get(issue.model_call_id) : null;
     const index = event ? record.events.indexOf(event) : -1;
-    const retry = issue.model_call_id
+    // 工具与模型共用调用标识时，模型重试成功不能证明工具或后端已经恢复。
+    const step = event?.event_type.startsWith("model.") && issue.model_call_id
+      ? record.events.slice(0, index + 1).find(s =>
+          s.event_type === "model.call.start" && s.execution_segment_id === event.execution_segment_id &&
+          s.fields.model_call_id === issue.model_call_id)?.fields.step
+      : null;
+    const retry = typeof step === "number"
       ? record.events
           .slice(index + 1)
           .find(
             (e) =>
               e.event_type === "retry.end" &&
               e.outcome === "success" &&
-              e.fields.step ===
-                record.events.find(
-                  (s) =>
-                    s.event_type === "model.call.start" &&
-                    s.fields.model_call_id === issue.model_call_id,
-                )?.fields.step,
+              e.execution_segment_id === event?.execution_segment_id &&
+              e.fields.step === step,
           )
       : undefined;
     const constraint = issue.code === "QUERY_DATE_RANGE_TOO_WIDE";

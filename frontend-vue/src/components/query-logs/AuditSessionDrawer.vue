@@ -343,11 +343,7 @@ async function download(ids?: string[]) {
         <div class="audit-meta">
           <span class="am-badge" :class="'is-' + status">{{ logStatusText[status] }}</span>
           <span v-if="hasIssue(current)" class="audit-count"
-            ><TriangleAlert />{{
-              current.record && diagnosticStatus(current.record) === "success"
-                ? "异常已恢复"
-                : "过程异常"
-            }}</span
+            ><TriangleAlert />过程异常</span
           >
           <span v-if="current.log?.retry_count">重试 {{ current.log.retry_count }} 次</span>
           <span>{{ logDate(current.started) }}</span>

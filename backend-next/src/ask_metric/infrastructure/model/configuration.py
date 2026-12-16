@@ -10,6 +10,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from ask_metric.infrastructure.config_file_errors import config_file_errors
+
 _MAX_EXTRA_BODY_BYTES = 32_768
 _MAX_EXTRA_BODY_DEPTH = 8
 _SENSITIVE_BODY_FIELDS = {"accesskey", "access_key", "api_key", "apikey", "authorization"}
@@ -252,13 +254,16 @@ class PromptConfigRepository:
         self.store = store
 
     def load(self) -> PromptRuntimeConfig:
-        data = (
-            self.store.read_json("sznsznws_backend_prompts.json")
-            if self.store
-            else _read_json(self.path)
-        )
+        if self.store:
+            return self._parse(self.store.read_json("sznsznws_backend_prompts.json"))
+        with config_file_errors("PROMPT", "提示词"):
+            return self._parse(_read_json(self.path))
+
+    @staticmethod
+    def _parse(data: Any) -> PromptRuntimeConfig:
         # 持久配置可来自旧版本；退役提示词不再加载或暴露，保留磁盘文件供回退。
-        data.get("prompts", {}).pop("intent_routing", None)
+        if isinstance(data, dict) and isinstance(data.get("prompts"), dict):
+            data["prompts"].pop("intent_routing", None)
         return PromptRuntimeConfig.model_validate(data)
 
     def save(self, config: PromptRuntimeConfig) -> None:

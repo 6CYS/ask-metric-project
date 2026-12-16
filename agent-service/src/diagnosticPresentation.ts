@@ -4,10 +4,29 @@ import { diagnosticExecutionStatus, executionDisplayLabel } from "./executionPre
 const reasons: Record<string, string> = {
   QUERY_DATE_RANGE_TOO_WIDE: "查询日期跨度超过执行上限",
   QUERY_PLAN_CONSTRAINT: "查询计划未通过约束校验",
+  QUERY_SOURCE_POOL_TIMEOUT: "等待数据源连接超时",
+  QUERY_SOURCE_DISCONNECTED: "数据源连接已失效",
+  QUERY_SOURCE_TIMEOUT: "访问数据源超时",
+  QUERY_SOURCE_CONNECTION_FAILED: "与数据源的连接失败",
+  QUERY_STATEMENT_REJECTED: "数据库未能执行查询语句",
+  QUERY_SOURCE_FAILED: "数据源取数失败",
+  QUERY_RESULT_PUBLICATION_FAILED: "查询结果处理或保存失败",
   QUERY_PLAN_INVALID: "查询计划未通过校验，旧记录未保存具体约束",
   MODEL_FIRST_RESPONSE_TIMEOUT: "模型在阈值内未产生有效输出",
   MODEL_STREAM_IDLE_EXCEEDED: "模型有效输出中途停顿超时",
   BACKEND_TIMEOUT: "后端请求超过等待时间",
+  BACKEND_CONNECTION_FAILED: "无法连接后端服务",
+  BACKEND_RESPONSE_INVALID: "后端响应格式不正确",
+  SEMANTIC_CONFIG_MISSING: "指标语义配置文件不存在",
+  SEMANTIC_CONFIG_UNREADABLE: "指标语义配置文件无法读取",
+  SEMANTIC_CONFIG_INVALID: "指标语义配置格式不正确",
+  PROMPT_CONFIG_MISSING: "提示词配置文件不存在",
+  PROMPT_CONFIG_UNREADABLE: "提示词配置文件无法读取",
+  PROMPT_CONFIG_INVALID: "提示词配置格式不正确",
+  INTERNAL_SERVER_ERROR: "后端内部错误，具体原因需核对服务日志",
+  ANALYSIS_CATALOG_UNAVAILABLE: "指标检索服务不可用",
+  ANALYSIS_CALCULATION_UNIT_UNCONFIRMED: "指标单位或百分比口径未确认，无法计算",
+  ARGUMENT_ERROR: "工具参数不符合要求",
   TOOL_SCHEMA_VALIDATION: "工具参数结构未通过校验",
   INQUIRY_FORBIDDEN: "当前账号无权查询本轮所需的数据",
 };
@@ -58,6 +77,7 @@ export function importantDiagnosticEvents(events: readonly DiagnosticEvent[]): D
       "request.start",
       "request.resume",
       "query.task.failed",
+      "backend.failed",
       "tool.finished",
       "tool.exception",
       "tool.blocked",
@@ -81,23 +101,20 @@ export function diagnosticAssessment(record: InquiryDiagnostic) {
     model_call_id: string | null;
     task_id: string | null;
   }> = [];
-  const seen = new Set<string>();
+  const seen = new Map<string, (typeof issues)[number]>();
   for (const event of importantDiagnosticEvents(record.events)) {
     if (!["failed", "warning"].includes(event.outcome) || event.event_type === "retry.start" || dataCompletenessOnly(event))
       continue;
     const f = event.fields;
-    const code = String(f.reason_code ?? f.error_code ?? event.event_type);
-    const key = `${event.event_type}:${code}:${String(f.model_call_id ?? f.tool_call_id ?? f.task_id ?? "")}`;
-    const existing = issues.find(
-      (issue) => issue.stage === event.event_type && issue.code === code &&
-        issue.model_call_id === (f.model_call_id ?? null) && issue.tool_call_id === (f.tool_call_id ?? null) && issue.task_id === (f.task_id ?? null),
-    );
+    const code = String(f.reason_code ?? f.error_code ??
+      (f.result_status === "ARGUMENT_ERROR" ? f.result_status : event.event_type));
+    const key = JSON.stringify([event.event_type, code, f.model_call_id, f.tool_call_id, f.task_id,
+      f.route, f.method, f.http_status, event.execution_segment_id]);
+    const existing = seen.get(key);
     if (existing) {
       existing.count++;
       continue;
     }
-    if (seen.has(key)) continue;
-    seen.add(key);
     const evidence: string[] = [];
     if (typeof f.actual_days === "number" && typeof f.max_days === "number")
       evidence.push(`实际跨度 ${f.actual_days} 天，上限 ${f.max_days} 天`);
@@ -131,13 +148,13 @@ export function diagnosticAssessment(record: InquiryDiagnostic) {
         evidence.push(`收到有效输出 ${f.effective_events} 次`);
     }
     const explanation =
-      reasons[code] ??
+      (Object.hasOwn(reasons, code) ? reasons[code] : undefined) ??
       (event.event_type === "delivery.result"
         ? f.delivery_result === "no_answer"
           ? "本轮未生成可核验的业务结果"
           : "已生成部分结果，仍有缺口"
         : "执行异常，具体证据见关联事件");
-    issues.push({
+    const issue = {
       stage: event.event_type,
       code,
       explanation,
@@ -147,7 +164,9 @@ export function diagnosticAssessment(record: InquiryDiagnostic) {
       tool_call_id: typeof f.tool_call_id === "string" ? f.tool_call_id : null,
       model_call_id: typeof call === "string" ? call : null,
       task_id: typeof f.task_id === "string" ? f.task_id : null,
-    });
+    };
+    issues.push(issue);
+    seen.set(key, issue);
   }
   return {
     execution_status: diagnosticExecutionStatus(record),

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AgentHarnessTool } from "@earendil-works/pi-agent-core";
 import type { AskMetricRequestContext } from "./requestContext.js";
-import {errorFields, technicalCode, type DiagnosticFields} from "./inquiryDiagnostics.js";
+import {errorFields, technicalCode, withDiagnosticTool, type DiagnosticFields} from "./inquiryDiagnostics.js";
 import {businessEvidences} from "./answerEvidence.js";
 import { diagnosticSafeValue } from "./diagnosticEvidence.js";
 import { queryResultStatus } from "./queryResultStatus.js";
@@ -139,7 +139,7 @@ export function withToolExecutionAudit(tool: AgentHarnessTool<AskMetricRequestCo
     let outcome: "returned" | "threw" = "returned";
     let diagnostic: {result_status?: string; error_code?: string; refs?: DiagnosticFields} = {};
     try {
-      const result = await tool.execute(...args);
+      const result = await withDiagnosticTool(args[0], () => tool.execute(...args));
       const counts = recordToolResult(args[3], tool.name, args[0], result.details);
       const details = result.details as {status?: unknown; code?: unknown; error_code?: unknown; partial_analysis?: unknown} | undefined;
       const status = details?.status, code = details?.error_code ?? details?.code;

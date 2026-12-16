@@ -7,7 +7,7 @@
  * 不使用随机键；AbortSignal.any 合并调用方取消与 HTTP 超时。
  */
 
-import { activeDiagnostic, errorCode, errorFields } from "./inquiryDiagnostics.js";
+import { activeDiagnostic, activeDiagnosticTool, errorCode, errorFields } from "./inquiryDiagnostics.js";
 
 export interface BackendUser {
   id: string;
@@ -295,8 +295,9 @@ export class BackendClient {
     const diagnostic = activeDiagnostic();
     const started = performance.now();
     let httpStatus: number | null = null;
-    const fields = () => ({method:init.method??"GET",route:path.split("?")[0]?.split("/").slice(0,5).join("/")??null,
-      request_id:options.requestId??null,trace_id:this.traceId??null,http_status:httpStatus,duration_ms:Math.round(performance.now()-started)});
+    let requestId = options.requestId ?? null;
+    const fields = () => ({tool_call_id:activeDiagnosticTool()??null,method:init.method??"GET",route:path.split("?")[0]?.split("/").slice(0,5).join("/")??null,
+      request_id:requestId,trace_id:this.traceId??null,http_status:httpStatus,duration_ms:Math.round(performance.now()-started)});
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     // 合并调用方取消与本地超时；区分取消与超时由调用方按 signal 来源判断
@@ -314,6 +315,10 @@ export class BackendClient {
       if (options.idempotencyKey) headers["Idempotency-Key"] = options.idempotencyKey;
       const response = await fetch(`${this.baseUrl}${path}`, { ...init, signal, headers });
       httpStatus = response.status;
+      const responseId = response.headers?.get("X-Request-ID");
+      // 未传幂等请求号时只补录后端自动分配的 UUID，不透传其他响应头。
+      if (!requestId && responseId && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(responseId))
+        requestId = responseId;
       if (!response.ok) {
         let message = `HTTP ${response.status}`;
         let code: string | undefined;
@@ -338,14 +343,18 @@ export class BackendClient {
       diagnostic?.record("backend.response",fields(),"success");
       return result;
     } catch (cause) {
-      const code = controller.signal.aborted ? "BACKEND_TIMEOUT" : errorCode(cause) ?? "BACKEND_REQUEST_FAILED";
+      const connectionFailed = cause instanceof TypeError && cause.cause instanceof Error && "code" in cause.cause;
+      const code = controller.signal.aborted ? "BACKEND_TIMEOUT"
+        : connectionFailed ? "BACKEND_CONNECTION_FAILED"
+        : cause instanceof SyntaxError && httpStatus !== null ? "BACKEND_RESPONSE_INVALID"
+        : errorCode(cause) ?? "BACKEND_REQUEST_FAILED";
       diagnostic?.record("backend.failed",{...fields(),...errorFields(cause),error_code:code},
         options.signal?.aborted?"info":"failed",!options.signal?.aborted);
       // 用户取消沿用原信号；连接或响应超时与后端返回的服务错误走同一恢复协议。
       if (options.signal?.aborted || cause instanceof BackendApiError) throw cause;
       if (controller.signal.aborted)
         throw new BackendApiError(504, "后端请求超时。", "BACKEND_TIMEOUT");
-      if (cause instanceof TypeError && cause.cause instanceof Error && "code" in cause.cause)
+      if (connectionFailed)
         throw new BackendApiError(503, "后端连接暂不可用。", "BACKEND_CONNECTION_FAILED");
       throw cause;
     } finally {

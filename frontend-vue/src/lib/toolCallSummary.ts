@@ -98,6 +98,10 @@ const calculationFailureNotes = new Map([
   ["ANALYSIS_CALCULATION_SCOPE_MISMATCH", "机构和日期同时变化，需先对齐比较范围"],
 ])
 
+export function toolFailureNote(code: string) {
+  return calculationFailureNotes.get(code) ?? queryFailureNotes.get(code)
+}
+
 type Details = {
   kind?: unknown
   status?: unknown

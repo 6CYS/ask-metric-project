@@ -151,6 +151,12 @@ export class DiagnosticBudget {
 }
 const budget = new DiagnosticBudget();
 const scope = new AsyncLocalStorage<RoundDiagnostics>();
+// 同一轮可并发执行多个工具，后端事件必须关联实际调用，不能取最近出现的工具。
+const toolScope = new AsyncLocalStorage<string>();
+export const activeDiagnosticTool = () => toolScope.getStore();
+export function withDiagnosticTool<T>(id: string, action: () => T): T {
+  return toolScope.run(id, action);
+}
 export const activeDiagnostic = () => scope.getStore();
 export function withDiagnostic<T>(diagnostic: RoundDiagnostics | undefined, action: () => T): T {
   return diagnostic ? scope.run(diagnostic, action) : action();

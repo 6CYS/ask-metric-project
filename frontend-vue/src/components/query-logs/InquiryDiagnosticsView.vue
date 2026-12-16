@@ -1,18 +1,17 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch, nextTick, toRef } from "vue"
+import { computed, onBeforeUnmount, ref, watch, toRef } from "vue"
 import { ChevronRight } from "@lucide/vue"
 import { TabsRoot, TabsList, TabsTrigger, TabsContent } from "reka-ui"
+import DiagnosticIssues from "./DiagnosticIssues.vue"
+import { diagnosticReason, diagnosticStage } from "@/lib/diagnosticReasons"
+import { isDiagnosticFailure } from "@/lib/diagnosticIssues"
 import ReportRevisions from "./ReportRevisions.vue"
 import KnowledgeHits from "./KnowledgeHits.vue"
 import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseSelect from "@/components/ui/BaseSelect.vue"
 import BaseAlert from "@/components/ui/BaseAlert.vue"
-import {
-  diagnosticMethodUsage,
-  diagnosticStatus,
-  diagnosticDeliveryLabel,
-} from "@/lib/diagnosticPresentation"
+import { diagnosticMethodUsage, diagnosticDeliveryLabel } from "@/lib/diagnosticPresentation"
 import { AgentApiError, getDiagnosticRound } from "@/lib/agentApi"
 import { logDate, logDuration } from "@/lib/queryLogPresentation"
 import type { DiagnosticDetail } from "@/types/inquiryDiagnostics"
@@ -50,7 +49,7 @@ const events = computed(
         eventFilter.value === "all" ||
         (eventFilter.value === "key" && keyEventIds.value.has(event.event_id)) ||
         (eventFilter.value === "failure"
-          ? ["failed", "warning"].includes(event.outcome)
+          ? isDiagnosticFailure(event)
           : event.event_type.startsWith(eventFilter.value + ".")),
     ) ?? [],
 )
@@ -62,6 +61,7 @@ const keyEventIds = computed(() => {
       .filter(
         (event) =>
           issues.has(event.event_id) ||
+          isDiagnosticFailure(event) ||
           [
             "request.start",
             "request.resume",
@@ -88,8 +88,6 @@ const modelCalls = computed(
 )
 const failureEvidence = computed(() => {
   const record = detail.value
-  const issue = record?.assessment?.issues[0]
-  if (issue) return [issue.explanation, issue.evidence].filter(Boolean).join("。")
   const failure = record?.events.find(
     (event) => event.event_type === "model.stream.end" && event.outcome === "failed",
   )
@@ -135,6 +133,9 @@ const fieldTitle: Record<string, string> = {
   output_tokens: "输出 Token",
   total_tokens: "总 Token",
   error_code: "错误码",
+  trace_id: "追踪编号",
+  fields: "未通过校验的字段",
+  result_status: "工具返回状态",
   failure_stage: "失败阶段",
   provider_request_ids: "上游请求编号",
   duration_ms: "耗时 (ms)",
@@ -235,15 +236,37 @@ function openTimeline() {
   tab.value = "timeline"
   eventFilter.value = "all"
 }
-async function locateEvent(id: string) {
-  eventFilter.value = "all"
-  tab.value = "timeline"
+let pendingEvent = ""
+function locateEvent(id: string) {
+  pendingEvent = id
+  openTimeline()
   expanded.value = new Set([...expanded.value, "event:" + id])
-  await nextTick()
-  const node = document.getElementById("diagnostic-event-" + id) as HTMLDetailsElement | null
-  if (!node) return
-  node.scrollIntoView({ block: "center", behavior: "smooth" })
-  node.querySelector("summary")?.focus()
+}
+// 时间线由标签页按需挂载，切换后的第一个 tick 不一定已经存在目标节点。
+function focusEvidence(id: string, node: unknown) {
+  if (pendingEvent !== id || !(node instanceof HTMLDetailsElement)) return
+  pendingEvent = ""
+  requestAnimationFrame(() => {
+    if (!node.isConnected || tab.value !== "timeline") return
+    const summary = node.querySelector("summary")
+    summary?.focus({ preventScroll: true })
+    summary?.scrollIntoView({ block: "center" })
+  })
+}
+const stepStatuses = new Map([
+  ["succeeded", "成功"],
+  ["failed", "失败"],
+  ["error", "执行失败"],
+  ["partial", "部分结果"],
+  ["complete", "已完成"],
+  ["no_answer", "未生成回答"],
+  ["no_data", "无可用数据"],
+  ["ARGUMENT_ERROR", "参数不符合要求"],
+])
+function stepStatus(id: string, status: string | null) {
+  const event = detail.value?.events.find((item) => item.event_id === id)
+  if (event && isDiagnosticFailure(event)) return diagnosticReason(event)
+  return status ? (stepStatuses.get(status) ?? status) : "状态未采集"
 }
 const message = (cause: unknown) => (cause instanceof Error ? cause.message : "运行诊断暂不可用")
 async function loadRound() {
@@ -344,27 +367,8 @@ defineExpose({ refresh: loadRound, detailBusy })
           ><TabsTrigger value="request" class="am-detail-tab">请求信息</TabsTrigger></TabsList
         >
         <TabsContent value="explanation" class="diagnostic-explanation">
+          <DiagnosticIssues :detail="detail" @locate="locateEvent" />
           <template v-if="detail.explanation">
-            <section v-for="issue in detail.explanation.issues" :key="issue.event_id">
-              <h4>{{ issue.location }}</h4>
-              <p><b>已确认事实：</b>{{ issue.confirmed_fact }}</p>
-              <p><b>预期：</b>{{ issue.expected }}</p>
-              <p><b>恢复过程：</b>{{ issue.recovery }}</p>
-              <p>
-                <b
-                  >{{
-                    issue.cause_status === "confirmed_constraint" ? "已确认约束" : "待核查原因"
-                  }}：</b
-                >{{ issue.cause }}
-              </p>
-              <BaseButton variant="ghost" size="sm" @click="locateEvent(issue.event_id)"
-                >查看对应证据</BaseButton
-              >
-              <details>
-                <summary>技术标识与错误码</summary>
-                <p>{{ issue.code }} · {{ issue.event_id }}</p>
-              </details>
-            </section>
             <section>
               <h4>执行步骤</h4>
               <p v-if="!detail.explanation.steps.length">未记录详细步骤</p>
@@ -381,7 +385,7 @@ defineExpose({ refresh: loadRound, detailBusy })
                   </div>
                   <p v-if="step.input">{{ step.input_summary }}</p>
                   <p>
-                    {{ step.output.status || "状态未采集"
+                    {{ stepStatus(step.event_id, step.output.status)
                     }}<template v-if="step.output.rows !== null">
                       · {{ step.output.rows }} 条数据</template
                     >
@@ -415,16 +419,6 @@ defineExpose({ refresh: loadRound, detailBusy })
               </details>
             </BaseDisclosure>
           </template>
-          <template v-else
-            ><section v-for="issue in detail.assessment?.issues" :key="issue.event_id">
-              <h4>{{ issue.explanation }}</h4>
-              <p>已观察：{{ issue.evidence || "旧记录未采集具体输入输出" }}</p>
-              <p>待核查原因：现有证据不足以判定根因。</p>
-              <BaseButton variant="ghost" size="sm" @click="locateEvent(issue.event_id)"
-                >查看对应证据</BaseButton
-              >
-            </section></template
-          >
           <BaseDisclosure class="diagnostic-group" trigger-class="w-full" content-class="py-2"
             ><template #trigger>查询目标</template>
             <p
@@ -558,24 +552,39 @@ defineExpose({ refresh: loadRound, detailBusy })
           <details
             v-for="event in events"
             :key="event.event_id"
+            :ref="(node) => focusEvidence(event.event_id, node)"
             :id="'diagnostic-event-' + event.event_id"
             class="diagnostic-event"
-            :class="diagnosticStatus(detail) === 'success' ? 'info' : event.outcome"
+            :class="event.outcome"
             :open="expanded.has('event:' + event.event_id)"
             @toggle="setExpanded('event:' + event.event_id, $event)"
           >
             <summary>
               <span
                 ><small>{{ eventTime(event.occurred_at) }} · {{ event.node_id }}</small
-                ><strong>{{
+                ><strong v-if="isDiagnosticFailure(event)"
+                  >{{ diagnosticStage(event) }} · {{ diagnosticReason(event) }}</strong
+                >
+                <strong v-else>{{
                   eventTitle[event.event_type] ??
                   (event.event_type.startsWith("harness.") ? "Harness 执行事件" : event.event_type)
-                }}</strong
-                ><small v-if="event.fields.error_code">{{ event.fields.error_code }}</small></span
+                }}</strong></span
               ><ChevronRight />
             </summary>
-            <small>{{ event.event_type }}</small>
+            <small
+              >{{ eventTitle[event.event_type] }} · {{ event.event_type }} ·
+              {{ event.event_id }}</small
+            >
             <small> · 原始状态：{{ event.outcome }}</small>
+            <template v-for="issue in detail.explanation?.issues" :key="issue.event_id">
+              <div v-if="issue.event_id === event.event_id" class="diagnostic-observation">
+                <p>{{ issue.location }}</p>
+                <p>{{ issue.confirmed_fact }}</p>
+                <p>{{ issue.expected }}</p>
+                <p>{{ issue.recovery }}</p>
+                <p>{{ issue.cause }}</p>
+              </div>
+            </template>
             <dl class="diagnostic-fields">
               <template v-for="(value, key) in event.fields" :key="key"
                 ><dt>{{ fieldTitle[key] ?? key }}</dt>
@@ -616,7 +625,11 @@ defineExpose({ refresh: loadRound, detailBusy })
               ><ChevronRight />
             </summary>
             <div v-for="event in call.events" :key="event.event_id" class="diagnostic-call">
-              <small>{{ eventTitle[event.event_type] ?? event.event_type }}</small>
+              <small>{{
+                isDiagnosticFailure(event)
+                  ? diagnosticReason(event)
+                  : (eventTitle[event.event_type] ?? event.event_type)
+              }}</small>
               <dl class="diagnostic-fields">
                 <template v-for="(value, key) in event.fields" :key="key"
                   ><dt>{{ fieldTitle[key] ?? key }}</dt>

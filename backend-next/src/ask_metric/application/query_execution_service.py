@@ -7,6 +7,8 @@ from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
+from sqlalchemy import exc as db_errors
+
 from ask_metric.application.calculation_service import build_calculation_facts
 from ask_metric.application.commands import ExecuteQueryCommand
 from ask_metric.application.organization_query_scope import resolve_query_scope
@@ -136,6 +138,7 @@ class QueryExecutionApplicationService:
         # 元数据事务已提交 RUNNING 状态并释放连接，再访问独立的业务查询数据库。
         sql_started = perf_counter()
         scope_gap = plan.dsl.get("options", {}).get("_scope_gap")
+        fetching = False
         try:
             org_codes = set(plan.parameters.get("org_codes", []))
             if plan.dialect == "inceptor" and (
@@ -144,7 +147,9 @@ class QueryExecutionApplicationService:
                 raise ApplicationError(
                     "PERMISSION_DENIED", "缺少本次取数的授权机构范围。", status_code=403,
                 )
+            fetching = True
             execution = self.data_source.execute_readonly(sql=sql, parameters=plan.parameters)
+            fetching = False
             timings_ms["sql_execution_ms"] = _elapsed_ms(sql_started)
             fetched_rows = list(execution.rows)
             # 排名元数据和覆盖汇总可以无机构码，其余有机构码的行须属于本次授权条件。
@@ -272,6 +277,8 @@ class QueryExecutionApplicationService:
             return result
         except Exception as exc:
             public_message = "查询执行失败，请稍后重试。"
+            # 只在取数边界识别数据源错误，后续校验或格式化异常不能归为 SQL 失败。
+            reason = _source_failure_reason(exc) if fetching else None
             logger.error(
                 "query_execution_failed task_id=%s run_id=%s exception_type=%s",
                 command.task_id,
@@ -298,6 +305,7 @@ class QueryExecutionApplicationService:
                         code="QUERY_EXECUTION_FAILED",
                         stage=QueryTaskStage.EXECUTION.value,
                         node="sql_execution",
+                        reason_code=reason,
                     ),
                     "query": {
                         "template": plan.template.value,
@@ -490,6 +498,7 @@ class QueryExecutionApplicationService:
                     code="QUERY_EXECUTION_FAILED",
                     stage=QueryTaskStage.EXECUTION.value,
                     node="result_publication",
+                    reason_code="QUERY_RESULT_PUBLICATION_FAILED",
                 ),
                 "query": {"template": plan.template.value},
             },
@@ -1619,15 +1628,35 @@ def _format_result_date(value: date) -> str:
     return f"{value.year}年{value.month:02d}月{value.day:02d}日"
 
 
+def _source_failure_reason(exc: Exception) -> str:
+    # 不解析异常正文，不将驱动消息、SQL 或连接信息带入查询回执。
+    if isinstance(exc, db_errors.TimeoutError):
+        return "QUERY_SOURCE_POOL_TIMEOUT"
+    if isinstance(exc, db_errors.DBAPIError):
+        if exc.connection_invalidated:
+            return "QUERY_SOURCE_DISCONNECTED"
+        if isinstance(exc.orig, (ConnectionError, TimeoutError)):
+            exc = exc.orig
+    if isinstance(exc, TimeoutError):
+        return "QUERY_SOURCE_TIMEOUT"
+    if isinstance(exc, ConnectionError):
+        return "QUERY_SOURCE_CONNECTION_FAILED"
+    if isinstance(exc, db_errors.ProgrammingError):
+        return "QUERY_STATEMENT_REJECTED"
+    return "QUERY_SOURCE_FAILED"
+
+
 def _error_debug(
     *,
     code: str,
     stage: str,
     node: str,
     retryable: bool = True,
+    reason_code: str | None = None,
 ) -> dict[str, Any]:
     return {
         "code": code,
+        **({"reason_code": reason_code} if reason_code else {}),
         "stage": stage,
         "node": node,
         "retryable": retryable,

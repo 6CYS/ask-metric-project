@@ -4,6 +4,8 @@ from string import Formatter
 
 from pydantic import BaseModel, Field, model_validator
 
+from ask_metric.infrastructure.config_file_errors import config_file_errors
+
 
 class MetricMatchingConfig(BaseModel):
     max_candidates: int = Field(default=3, gt=0, le=100)
@@ -72,5 +74,5 @@ class SemanticConfigRepository:
             return SemanticConfig.model_validate(
                 self.store.read_json("sznsznws_backend_semantic.json")
             )
-        with self.path.open("r", encoding="utf-8") as file:
+        with config_file_errors("SEMANTIC", "指标语义"), self.path.open(encoding="utf-8") as file:
             return SemanticConfig.model_validate(json.load(file))
