@@ -29,6 +29,22 @@ async function render(summary: string, changes?: unknown, section?: string, pend
 }
 
 describe("回答正文已核实的变化幅度", () => {
+  it("流式补齐星号后保持加粗，终稿保留紧邻标记的涨跌", async () => {
+    const head = "本期**存款（含定期）"
+    const change = "增长2万元"
+    const text = head + "**" + change
+    const marked = [{ start: text.indexOf(change), text: change, direction: "up" }]
+    expect(await render(head + "*", undefined, undefined, true)).toContain(head + "*")
+    for (const tail of ["", "增长", change]) {
+      expect(await render(head + "**" + tail, undefined, undefined, true)).toContain(
+        "本期<strong>存款（含定期）</strong>" + tail,
+      )
+    }
+    const final = await render(text, marked)
+    expect(final).toContain('本期<strong>存款（含定期）</strong><span class="report-change report-change--up">')
+    expect(final).toContain("增长2万元</span>")
+  })
+
   it.each([
     ["snapshot", "answer"],
     ["diagnostic", undefined],

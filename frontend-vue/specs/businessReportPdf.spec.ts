@@ -10,6 +10,13 @@ const markdownPart = (source: string): AnswerPdfPart => ({
 })
 
 describe("聊天回答 PDF", () => {
+  it("导出中文括号内外的完整粗体，不残留星号", () => {
+    const doc = buildAnswerPdfDefinition([markdownPart("看**乙行（总行）**的余额")], "对比")
+    const runs = (doc.content as { text: unknown[] }[])[0]!.text
+    expect(runs).toContainEqual({ text: "乙行（总行）", bold: true })
+    expect(JSON.stringify(runs)).not.toContain("**")
+  })
+
   it("保留聊天正文的嵌套强调、链接、代码和已确认的涨跌标记", () => {
     const source = "**收入增长 8%，费用下降 2%**，见 [依据](https://example.org)。\n\n*margin* 与 `金额`。"
     const tokens = parseAssistantMarkdown(source)

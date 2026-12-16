@@ -1,13 +1,82 @@
 import { describe, expect, it } from "vitest"
+import MarkdownIt from "markdown-it"
 import { createSSRApp, type Component } from "vue"
 import { renderToString } from "vue/server-renderer"
 
 import ChatMarkdown from "../src/components/chat/ChatMarkdown.vue"
+import { blocksToMarkdown } from "../src/lib/assistantMarkdown"
 
 async function render(source: string) {
   const html = await renderToString(createSSRApp(ChatMarkdown as Component, { source }))
   return html.replace(/<!--[\s\S]*?-->/g, "")
 }
+
+describe("中文标点旁的加粗", () => {
+  it("普通正文与历史结构化回答保留机构全称，不给连接词加粗或插入空格", async () => {
+    const source = "将**甲行**与**乙行（全省汇总）**的贷款质量指标对比如下："
+    const blocks = blocksToMarkdown([
+      {
+        type: "paragraph",
+        segments: [
+          { text: "将", bold: false },
+          { text: "甲行", bold: true },
+          { text: "与", bold: false },
+          { text: "乙行（全省汇总）", bold: true },
+          { text: "的贷款质量指标对比如下：", bold: false },
+        ],
+      },
+    ])
+    expect(blocks).toBe(source)
+    expect(await render(blocks)).toContain(
+      "<p>将<strong>甲行</strong>与<strong>乙行（全省汇总）</strong>的贷款质量指标对比如下：</p>",
+    )
+  })
+
+  it.each(["“贷款质量”", "‘同比’", "《贷款办法》", "【风险提示】", "余额（万元）"])(
+    "两侧紧邻汉字时保留完整的 %s",
+    async (text) => {
+      expect(await render(`请看**${text}**的说明`)).toContain(`请看<strong>${text}</strong>的说明`)
+    },
+  )
+
+  it("连续两项、同段其他格式及表格互不干扰", async () => {
+    const html = await render(
+      "*对比* **甲行（总行）**与**乙行（分行）**的**余额**，2 ** 3\n\n| 口径 |\n| --- |\n| 见**《办法》**中 |",
+    )
+    expect(html).toContain(
+      "<em>对比</em> <strong>甲行（总行）</strong>与<strong>乙行（分行）</strong>的<strong>余额</strong>，2 ** 3",
+    )
+    expect(html).toContain("<td>见<strong>《办法》</strong>中</td>")
+  })
+
+  it.each([
+    "**外层 **内（注）**的文本**",
+    "我们**有（未配对））**的示例",
+    "**余额（万元） **的",
+    "甲行（总行）**同比**增长",
+    "***原有强调***",
+    "2 ** 3",
+    "**余额（万元）",
+  ])("歧义或普通格式沿用标准行为 %s", async (source) => {
+    expect(await render(source)).toContain(new MarkdownIt().render(source).trim())
+  })
+
+  it("代码、转义和链接保留原始星号", async () => {
+    const literal = "**余额（万元）**的"
+    const html = await render(
+      [
+        "`" + literal + "`",
+        "\\*\\*余额（万元）\\*\\*的",
+        "~~~\n" + literal + "\n~~~",
+        "[查看](https://example.org/a**b**c)",
+      ].join("\n\n"),
+    )
+    expect(html).toContain(`<code>${literal}</code>`)
+    expect(html).toContain(`<p>${literal}</p>`)
+    expect(html).toContain(`<pre><code>${literal}\n</code></pre>`)
+    expect(html).toContain('href="https://example.org/a**b**c"')
+  })
+})
 
 describe("聊天 Markdown 的统一链接提示", () => {
   it("带说明的链接使用统一提示触发器，保留文字、地址和外链保护", async () => {

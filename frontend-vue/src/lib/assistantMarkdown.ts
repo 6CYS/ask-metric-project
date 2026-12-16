@@ -1,5 +1,5 @@
 /**
- * 助手回答的渲染入口：保留标准 Markdown，仅规范异常段落换行和过长的标题、加粗。
+ * 助手回答的渲染入口：兼容中文加粗边界，规范异常段落换行和过长的标题、加粗。
  * html:false 保留原始 HTML 为文本，markdown-it 校验链接协议；组件负责安全节点与统一提示。
  * 数据正确性由后端证据链与回答核验负责，渲染层不改写事实或补写结论。
  */
@@ -7,6 +7,46 @@ import MarkdownIt from "markdown-it"
 import type { AssistantBlock, AssistantParagraph, AssistantTableAlign } from "./assistantText"
 
 const md = new MarkdownIt({ html: false, linkify: true, breaks: true })
+
+const openingMarks = new Map([
+  ["）", "（"],
+  ["”", "“"],
+  ["’", "‘"],
+  ["》", "《"],
+  ["】", "【"],
+])
+
+// 中文的「**乙行（总行）**的」会被当成两个起始标记。只放宽成对标点旁的边界，
+// 仍由原解析器配对和生成 strong，避免改写原文、涨跌标注位置或链接内的内容。
+md.inline.ruler2.before("balance_pairs", "assistant_chinese_strong", ({ delimiters, tokens }) => {
+  // 每个星号各占一个分隔符。只取正文中恰好两个星号的组，忽略转义、代码及两侧留空的运算符。
+  let pending: number | undefined
+  for (let i = 0; i < delimiters.length; i++) {
+    const end = delimiters[i]!
+    if (end.marker !== 42 || end.length !== 2) continue
+    const current = i++
+    if (!end.open && !end.close) continue
+    if (pending === undefined) {
+      pending = current
+      continue
+    }
+    // 已配对或含嵌套的范围交还原解析器，不把上一段的结束标记当成下一段的开头。
+    const first = pending
+    pending = undefined
+    const start = delimiters[first]!
+    if (start.open && end.close) continue
+    const body = tokens[start.token + 2]
+    if (end.token !== start.token + 3 || body?.type !== "text") continue
+    const text = body.content
+    const closing = text.slice(-1)
+    const opening = openingMarks.get(closing)
+    if (!opening || !/\p{Script=Han}/u.test(text)) continue
+    if (text.lastIndexOf(opening) <= text.slice(0, -1).lastIndexOf(closing)) continue
+    if (!start.open && !text.startsWith(opening)) continue
+    start.open = delimiters[first + 1]!.open = true
+    end.close = delimiters[current + 1]!.close = true
+  }
+})
 
 // 历史消息也可能包含重复转义的段落；保护代码，避免全局反转义破坏路径和示例。
 export function normalizeAssistantParagraphs(source: string): string {
