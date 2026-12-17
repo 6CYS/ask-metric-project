@@ -74,29 +74,34 @@ def test_adjacent_cited_amount_matches_the_verified_display_or_exact_source_yuan
     draft = "同比减少" + literal + "{{" + ref + "|cite}}。"
     options = dict(source=source, explicit_comparison_values=True)
     summary = report(draft, **options)["report"]["summary"]
-    assert "减少14,703.5万元" in summary
+    assert summary == f"同比减少{literal}。"
     assert report(draft, preview=True, **options)["preview_text"] == summary
 
 
-@pytest.mark.parametrize("literal", ["14,703.51万元", "14703.50元", "147035010.392102万元", "14,703.5%"])
+@pytest.mark.parametrize("literal", [
+    "14,703.51万元", "14703.50元", "147035010.392102万元", "14,703.5%",
+    "+147035010.392102元", "999万亿元",
+])
 def test_citation_does_not_authorize_a_different_amount_or_unit(literal):
     source, ref = amount_source("-147035010.3921020000", "较同期")
-    summary = report("同比减少" + literal + "{{" + ref + "|cite}}。",
-                     source=source, explicit_comparison_values=True)["report"]["summary"]
-    assert summary.endswith("较同期减少。") and literal not in summary
+    with pytest.raises(ApplicationError) as caught:
+        report("同比减少" + literal + "{{" + ref + "|cite}}。",
+               source=source, explicit_comparison_values=True)
+    assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
 
 
-def test_comparison_citation_without_a_quantity_or_confirmed_base_remains_direction_only():
+def test_comparison_citation_keeps_wording_but_cannot_supply_an_unconfirmed_amount():
     source, ref = amount_source("-147035010.3921020000", "较同期")
     token = "{{" + ref + "|cite}}"
     options = dict(source=source, explicit_comparison_values=True)
     result = report("同比减少" + token + "。", **options)
-    assert result["report"]["summary"].endswith("较同期减少。")
+    assert result["report"]["summary"] == "同比减少。"
     assert ref not in result.get("value_presentations", {})
     source["metric_descriptors"][1]["unit"] = None
     next(a for a in source["evidence_items"] if a["ref"] == ref)["unit"] = None
-    unknown = report("同比减少14,703.50万元" + token + "。", **options)
-    assert unknown["report"]["summary"].endswith("较同期减少。")
+    with pytest.raises(ApplicationError) as caught:
+        report("同比减少14,703.50万元" + token + "。", **options)
+    assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
 
 
 def test_signed_noncomparative_fact_retains_its_source_display_without_a_format():

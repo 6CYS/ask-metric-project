@@ -122,7 +122,7 @@ def report_source(kind="composition"):
     source["plan"]["steps"][0]["metric_refs"] = [m["binding_ref"] for m in descriptors]
     service = SimpleNamespace(
         authorized_evidence=lambda actor, source_ref: source,
-        semantics=lambda actor: semantics,
+        semantics=lambda actor, **_: semantics,
         tasks=SimpleNamespace(uow_factory=lambda: nullcontext(SimpleNamespace(
             organization_catalog=SimpleNamespace(list_enabled=lambda: []),
         ))),
@@ -133,6 +133,54 @@ def report_source(kind="composition"):
         presentation=PresentationRequest(profile="diagnostic"),
     )
     return source, service, request
+
+
+@pytest.mark.parametrize("kind", ["classification", "composition"])
+def test_diagnosis_keeps_the_draft_and_only_supplements_verified_contributions(kind):
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    _, service, request = report_source(kind)
+    request.explicit_comparison_values = True
+    request.attribution_refs = [request.lineage_ref]
+    request.summary = (
+        "存款环比{{total-mom:2026-08-31|change}}。"
+        "个人存款{{retail-mom:2026-08-31|change}}，"
+        "对公存款{{company-mom:2026-08-31|change}}，建议核查大额到期情况。"
+    )
+    preview = compose_analysis_report(service, object(), request.model_copy(update={
+        "preview": True, "attribution_refs": [], "lineage_ref": None,
+    }))["preview_text"]
+    report = compose_analysis_report(service, object(), request)["report"]
+    assert report["summary"].startswith(preview)
+    assert "建议核查大额到期情况。" in preview
+    assert report["lineage"]["parent"]["metric_code"] == "total"
+    assert any(
+        b.get("attribution_parent_ref") == request.lineage_ref for b in report["body_evidence"]
+    )
+    if kind == "classification":
+        assert report["summary"] == preview
+    else:
+        assert "-50.00%" in report["summary"] and "150.00%" in report["summary"]
+
+
+def test_diagnosis_links_separate_paragraphs_to_their_parent_without_repeating_values():
+    from ask_metric.application.analysis_report import compose_analysis_report
+
+    _, service, request = report_source("classification")
+    request.explicit_comparison_values = True
+    request.attribution_refs = [request.lineage_ref]
+    request.summary = (
+        "存款环比{{total-mom:2026-08-31|change}}。\n\n"
+        "个人存款{{retail-mom:2026-08-31|change}}，对公存款{{company-mom:2026-08-31|change}}。"
+    )
+    report = compose_analysis_report(service, object(), request)["report"]
+    parent, = [
+        b for b in report["body_evidence"] if b.get("attribution_parent_ref") == request.lineage_ref
+    ]
+    assert set(parent["evidence_refs"]) == {
+        request.lineage_ref, "retail-mom:2026-08-31", "company-mom:2026-08-31",
+    }
+    assert len(report["presentation"]["changes"]) == 3
 
 
 @pytest.mark.parametrize("case", ["valid", "uncited", "absent", "snapshot"])

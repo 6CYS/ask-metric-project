@@ -156,6 +156,37 @@ def deposit_change_source(difference, personal_day="2026-07-31"):
     return source
 
 
+@pytest.mark.parametrize("diagnostic", [False, True])
+@pytest.mark.parametrize(("mode", "expected"), [("direction", "减少"), ("change", "减少3万元")])
+def test_comparison_keeps_the_analysis_and_next_step_in_preview_and_final(
+    mode, expected, diagnostic,
+):
+    draft = "存款较上月{{total_mom|" + mode + "}}，建议先核查到期续存情况。"
+    options = dict(
+        source=deposit_change_source("-30000"), explicit_comparison_values=True,
+        presentation={"profile": "diagnostic"} if diagnostic else None,
+    )
+    preview = report(draft, preview=True, **options)["preview_text"]
+    final = report(draft, **options)["report"]
+    assert preview == f"存款较上月{expected}，建议先核查到期续存情况。"
+    assert final["summary"].startswith(preview)
+    assert final["body_evidence"][0]["evidence_refs"] == ["total_mom"]
+    if mode == "direction":
+        assert final["body_evidence"][0]["chart_refs"] == []
+        assert "3万元" not in final["summary"]
+
+
+def test_format_only_the_referenced_fact_and_keep_literal_thresholds_exact():
+    draft = "存款为{{total}}。下限为1元，分组线为5亿元。"
+    options = dict(
+        source=deposit_change_source("30000"), explicit_comparison_values=True,
+        value_formats=[{"ref": "total", "kind": "money"}],
+    )
+    expected = "存款为100万元。下限为1元，分组线为5亿元。"
+    assert report(draft, preview=True, **options)["preview_text"] == expected
+    assert report(draft, **options)["report"]["summary"] == expected
+
+
 @pytest.mark.parametrize(("difference", "direction"), [("30000", "增加"), ("-30000", "减少")])
 @pytest.mark.parametrize("explicit_change", [False, True])
 def test_current_balance_and_change_share_one_scope_in_preview_and_final(
@@ -170,6 +201,10 @@ def test_current_balance_and_change_share_one_scope_in_preview_and_final(
         source=deposit_change_source(difference), explicit_comparison_values=True,
         value_formats=[{"ref": ref, "kind": "money"} for ref in ("total", "total_mom", "personal")],
     )
+    if not explicit_change and difference.startswith("-"):
+        with pytest.raises(ApplicationError, match=r"\|change"):
+            report(draft, **options)
+        return
     result = report(draft, **options)["report"]
     sentences = result["summary"].split("。")
     assert any("100万元" in s and "较上月" in s and direction + "3万元" in s for s in sentences)
@@ -180,7 +215,7 @@ def test_current_balance_and_change_share_one_scope_in_preview_and_final(
     assert report(draft, preview=True, **options)["preview_text"] == result["summary"]
 
 
-def test_adjacent_balance_paragraphs_share_scope_until_a_new_heading():
+def test_adjacent_balance_paragraphs_keep_the_original_headings_and_scope():
     total = "各项存款余额为{{total}}，较上月增加{{total_mom}}。"
     personal = "个人存款余额为{{personal}}，较上月增加{{personal_mom}}。"
     body = "\n\n".join([total, personal, "**分项回顾**", personal])
@@ -193,7 +228,7 @@ def test_adjacent_balance_paragraphs_share_scope_until_a_new_heading():
     summary = report(body, **options)["report"]["summary"]
     before_heading, after_heading = summary.split("**分项回顾**")
     for scope in ("2026-08-27", "测试机构"):
-        assert before_heading.count(scope) == after_heading.count(scope) == 1
+        assert scope not in before_heading and scope not in after_heading
     assert "各项存款余额" in before_heading and "个人存款余额" in before_heading
     assert "100万元" in before_heading and "60万元" in before_heading and "60万元" in after_heading
     assert report(body, preview=True, **options)["preview_text"] == summary
@@ -215,7 +250,7 @@ def test_change_with_a_different_scope_or_source_keeps_its_own_subject(different
         metric = next(m for m in source["metric_descriptors"] if m["code"] == "total_mom")
         metric.update(source_metric_code="other_source", source_amount_base_code="other_source")
     result = report(
-        "各项存款余额为{{total}}，较上月增加{{total_mom}}。", source=source,
+        "各项存款余额为{{total}}，另看" + qualifier + "较上月{{total_mom|change}}。", source=source,
         explicit_comparison_values=True,
         value_formats=[{"ref": ref, "kind": "money"} for ref in ("total", "total_mom")],
     )
@@ -272,13 +307,13 @@ def test_negative_comparison_keeps_valid_absolute_amount_expression(body, value)
 @pytest.mark.parametrize(
     "body,expected",
     [
-        ("较上月减少约{{total_mom}}。", "较上月减少约3元。"),
-        ("较上月减少约 **{{total_mom}}**。", "较上月减少约 **3元**。"),
-        ("较上月减少约为{{total_mom}}。", "较上月减少约为3元。"),
-        ("较上月减少了{{total_mom}}。", "较上月减少了3元。"),
+        ("较上月减少约{{total_mom}}。", "较上月减少约-3元。"),
+        ("较上月减少约 **{{total_mom}}**。", "较上月减少约 **-3元**。"),
+        ("较上月减少约为{{total_mom}}。", "较上月减少约为-3元。"),
+        ("较上月减少了{{total_mom}}。", "较上月减少了-3元。"),
     ],
 )
-def test_negative_comparison_connectors_render_absolute_amount(body, expected):
+def test_legacy_reference_keeps_its_sign_regardless_of_connectors(body, expected):
     result = report(body, source=evidence(comparison="-3"))
     assert result["report"]["summary"] == expected
 
@@ -396,10 +431,10 @@ def test_fallback_does_not_choose_between_conflicting_facts_with_same_identity()
     assert caught.value.code == "ANALYSIS_REPORT_REFERENCE"
 
 
-@pytest.mark.parametrize("direction", ["降", "减"])
-def test_existing_short_direction_words_keep_correct_negative_comparison(direction):
+@pytest.mark.parametrize("direction", ["降", "减", "下滑"])
+def test_direction_words_do_not_change_the_source_sign(direction):
     result = report(f"各项存款较上月{direction}" + "{{total_mom}}。", source=evidence("-3"))
-    assert f"较上月{direction}3元" in result["public_answer"]
+    assert f"较上月{direction}-3元" in result["public_answer"]
 
 
 def test_verified_literal_and_reference_have_same_coverage_and_completion():
@@ -552,7 +587,7 @@ def test_natural_narrative_still_rejects_unknown_references(body):
 def test_cited_comparison_judgment_and_displayed_balance_retain_their_evidence():
     finding = evidence()["verified_findings"]["items"][0]["ref"]
     result = report("存款较上月有所增长{{" + finding + "|cite}}，当前余额为{{total}}。")
-    assert "各项存款余额较上月增加" in result["report"]["summary"]
+    assert "存款较上月有所增长" in result["report"]["summary"]
     assert "100元" in result["report"]["summary"] and "3元" not in result["report"]["summary"]
     assert set(result["report"]["body_evidence"][0]["evidence_refs"]) >= {
         finding, "total_mom", "total",
