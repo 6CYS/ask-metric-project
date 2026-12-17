@@ -159,7 +159,8 @@ class QueryTaskApplicationService:
                 )
 
             scope = command.request.channel_context.get("calculation_context")
-            if command.basic_query is not None and scope:
+            # 问数已在执行前核验本批指标绑定，补查指标的短别名可能包含在主指标全名中。
+            if command.basic_query is not None and scope and not command.inquiry:
                 conflicts = conflicting_metric_references(
                     CalculationScope.model_validate(scope).user_question,
                     command.basic_query.metric_codes,

@@ -75,10 +75,10 @@ export const inquiryTargetChangeSchema = Type.Object(
     })),
     attribution_refs: Type.Optional(Type.Array(Type.String({minLength: 1}), {
       maxItems: 12, uniqueItems: true,
-      description: "解释上轮变化时，从上轮 comparison_conclusions 选择所指变化的 ref，可多选；新分析无需沿用上轮结论时用空数组。宿主按选中证据的机构、实际日期和比较期间取数。",
+      description: "可选。沿用上轮变化时选 comparison_conclusions 的 ref，绑定其机构、实际日期和期间。自行选择指标分析可省略。",
     })),
     attribution_selection: Type.Optional(Type.Union([Type.Literal("selected"), Type.Literal("inherit")], {
-      description: "同指标同机构同日有多项同向变化，而 attribution_refs 仅含其中部分时，按本轮所指选择：selected 只解释所选比较，inherit 沿用这些变化涉及的全部同向期间。已选全或没有同向歧义时可省略。",
+      description: "默认只解释已选结论。inherit 同时沿用相同指标、机构、统计日的其他同向期间。",
     })),
     topic: Type.Optional(Type.String({
       minLength: 1, maxLength: 500,
@@ -335,7 +335,7 @@ function collectExactDayFacts(
   byDay.set(day, observed);
 }
 
-function coversTargetPeriod(requested: QueryDate, executed: Partial<QueryDate>, referenceOnly: boolean): boolean {
+export function coversTargetPeriod(requested: QueryDate, executed: Partial<QueryDate>, referenceOnly: boolean): boolean {
   if (executed.start !== requested.start || executed.end !== requested.end) return false;
   if (executed.date_selection !== requested.date_selection) {
     // 单日区间只有一个候选日，正式查询按当天精确取数即可完成该期间的查询。
@@ -718,6 +718,7 @@ export async function resolveInquiryTarget(
   const analysisQuestion = base && (!change.topic || change.topic === base.topic)
     ? base.analysisQuestion ?? base.sourceQuestion
     : undefined;
+  const parentRef = base?.operationId === context.operationId ? base.parentRef : base?.ref;
   return {
     version: 1,
     ref: `target:${context.operationId}`,
@@ -728,6 +729,6 @@ export async function resolveInquiryTarget(
     organizations,
     time,
     ...(timeRequest !== undefined ? { time_request: structuredClone(timeRequest) } : {}),
-    ...(base ? { parentRef: base.ref } : {}),
+    ...(parentRef ? { parentRef } : {}),
   };
 }

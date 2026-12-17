@@ -11,6 +11,7 @@ from ask_metric.api.routes import analysis
 from ask_metric.application.analysis_execution import AnalysisRequest, GeneralAnalysisService
 from ask_metric.application.metric_semantics import MetricSemantics
 from ask_metric.application.requests import ActorContext
+from ask_metric.application.task_service import QueryTaskApplicationService
 from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.query_execution import QueryExecutionResult
 from ask_metric.domain.semantics import MetricCatalogItem
@@ -65,6 +66,50 @@ def test_planned_default_still_requires_all_explicit_metrics():
         service.execute(AnalysisRequest.model_validate(payload), actor, "one")
     assert error.value.code == "ANALYSIS_EXPLICIT_METRIC_MISSING"
     service._claim.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["inquiry", "planned"])
+def test_supplementary_metric_alias_inside_explicit_name(mode):
+    service, _, actor = setup_service()
+    metrics = [
+        MetricCatalogItem(code="m1", name="个人存款余额"),
+        MetricCatalogItem(code="m2", name="各项存款余额", aliases=["存款余额"]),
+    ]
+    semantics = MetricSemantics(metrics, secret="test", actor_id=actor.user_id)
+    service.semantics.return_value = semantics
+    uow = Mock()
+    uow.conversations.get.return_value = None
+    uow.tasks.find_by_idempotency_key.return_value = None
+    uow.organization_catalog.list_enabled.return_value = [SimpleNamespace(code="A", name="甲行")]
+    uow.metric_catalog.list_enabled.return_value = metrics
+    service.tasks = QueryTaskApplicationService(lambda: nullcontext(uow))
+    service._claim.return_value = ("analysis:alias", "lease", {
+        "completed_steps": {}, "query_results": {}, "query_count": 0,
+    })
+    service._save = Mock()
+    service.execution.planner = SimpleNamespace(max_limit=100)
+    service.execution.execute = Mock(side_effect=lambda command: QueryExecutionResult(
+        task_id=command.task_id, status="succeeded", query_shape="basic_query",
+    ))
+    question = "个人存款余额是多少，占总量多少？"
+    payload = request(
+        semantics, execution_mode=mode, date_selection="exact",
+        start="2026-07-31", end="2026-07-31",
+        calculation_context={"scope_id": "turn", "user_question": question},
+    )
+    payload.plan.requirements[0].question = question
+    payload.plan.steps[0].metric_refs.append(semantics.search("m2")["items"][0]["binding_ref"])
+
+    if mode == "planned":
+        with pytest.raises(ApplicationError) as error:
+            service.execute(payload, actor, "alias")
+        assert error.value.code == "QUERY_METRIC_REFERENCE_CONFLICT"
+        return
+    evidence = service.execute(payload, actor, "alias")
+    assert [task["request"]["metric_codes"] for task in evidence["tasks"]] == [["m1"], ["m2"]]
+    questions = [call.args[0].original_question for call in uow.tasks.add.call_args_list]
+    assert questions == [question, question]
+    uow.metric_catalog.list_enabled.assert_not_called()
 
 
 @pytest.mark.parametrize("change", ["unknown", "different_actor", "organization"])

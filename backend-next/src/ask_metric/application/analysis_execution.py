@@ -229,19 +229,20 @@ class GeneralAnalysisService:
                 unavailable[ref] = error
         if unavailable and not bindings:
             raise next(iter(unavailable.values()))
-        explicit = explicit_catalog_references(
-            question,
-            metrics=list(semantics.items.values()),
-            organizations=[],
-            organization_aliases={},
-        )["metrics"]
-        selected = {item["code"] for item in bindings.values()}
-        if require_all_explicit and explicit - selected:
-            raise ApplicationError(
-                "ANALYSIS_EXPLICIT_METRIC_MISSING",
-                "计划遗漏了原文明示的正式指标，请补齐后再执行。",
-                status_code=422,
-            )
+        if require_all_explicit:
+            explicit = explicit_catalog_references(
+                question,
+                metrics=list(semantics.items.values()),
+                organizations=[],
+                organization_aliases={},
+            )["metrics"]
+            selected = {item["code"] for item in bindings.values()}
+            if explicit - selected:
+                raise ApplicationError(
+                    "ANALYSIS_EXPLICIT_METRIC_MISSING",
+                    "计划遗漏了原文明示的正式指标，请补齐后再执行。",
+                    status_code=422,
+                )
         for step in plan.steps:
             if gaps is not None:
                 for index, ref in enumerate(step.metric_refs, 1):
@@ -640,6 +641,7 @@ class GeneralAnalysisService:
                 actor=context["actor"],
                 idempotency_key=step_key,
                 basic_query=spec,
+                inquiry=context["payload"].execution_mode == "inquiry",
             )
         )
         query = self.execution.execute(

@@ -13,12 +13,12 @@ const rows = (value: unknown): Row[] =>
     ? value.filter((row): row is Row => row !== null && typeof row === "object")
     : [];
 
-/** 引用只覆盖部分同向比较时，由本轮语义选择是否继承其余期间。 */
+/** 默认只解释明确选中的结论；仅在要求继承时扩展到其他同向期间。 */
 export function selectAttributionConclusions(
   prior: readonly ComparisonConclusion[],
   refs: readonly string[],
   selection: "selected" | "inherit" | undefined,
-): ComparisonConclusion[] | { selected: ComparisonConclusion[]; inherit: ComparisonConclusion[] } | undefined {
+): ComparisonConclusion[] | undefined {
   const referenced = prior.filter((item) => refs.includes(item.ref));
   if (referenced.length !== refs.length) return undefined;
   // 分项仍参与总项的取数和解释；仅在单独追问分项时把该分项作为下一层主项。
@@ -27,7 +27,7 @@ export function selectAttributionConclusions(
     return items.filter(item => !item.supporting_for?.some(parent => selectedRefs.has(parent)));
   }
   const chosen = roots(referenced);
-  if (selection === "selected") return chosen;
+  if (selection !== "inherit") return chosen;
   const expanded = prior.filter((item) =>
     chosen.some(
       (anchor) =>
@@ -41,24 +41,16 @@ export function selectAttributionConclusions(
           (!item.base_code || !anchor.base_code || item.base_code === anchor.base_code)),
     ),
   );
-  const inherited = roots(expanded);
-  if (selection === "inherit") return inherited;
-  if (inherited.length === chosen.length && chosen.every(item => inherited.includes(item))) return chosen;
-  return { selected: chosen, inherit: inherited };
+  return roots(expanded);
 }
 
-export interface AttributionMetricScope {
-  bases: string[];
-  differences: string[];
-}
-
-/** 按已发布结论的正式差额及同期间直接下级取数，指标编号始终来自已授权目录。 */
+/** 直接分项按正式关系补齐，其他已绑定指标只提供分析依据。 */
 export async function attributionMetricCodes(
   request: AskMetricRequestContext,
   selected: readonly ComparisonConclusion[],
   requested: readonly string[],
   signal?: AbortSignal,
-): Promise<{ codes: string[]; scope: AttributionMetricScope } | { error: "unbound" | "limit" }> {
+): Promise<{ codes: string[] } | { error: "unbound" | "limit" }> {
   const registry = catalogBindingState(request);
   if (
     requested.some(
@@ -77,11 +69,8 @@ export async function attributionMetricCodes(
       .filter((metric) => requestedBindings.has(registry[metric.binding_ref]))
       .map((metric) => metric.code),
   );
-  const recognized = new Set(selected.flatMap((item) => [item.metric_code, item.base_code]));
   const parents = new Map<string, ComparisonConclusion[]>();
-  const codes = new Set(selected.map((item) => item.metric_code));
-  const supplementalBases = new Set<string>();
-  const supplementalDifferences = new Set(codes);
+  const codes = new Set([...selected.map((item) => item.metric_code), ...requestedCodes]);
   const unboundParents = selected.filter(
     (item) => registry[`code:${item.metric_code}`] !== item.binding_ref,
   );
@@ -116,7 +105,6 @@ export async function attributionMetricCodes(
     );
     const baseCode = item.base_code ?? match?.base_metric_code;
     if (typeof baseCode !== "string" || !baseCode) continue;
-    recognized.add(baseCode);
     const group = parents.get(baseCode) ?? [];
     group.push(item);
     parents.set(baseCode, group);
@@ -141,7 +129,7 @@ export async function attributionMetricCodes(
       includeComparisons: true,
     });
     const comparisons = rows(bindings.comparison_items);
-    // 重新核对差额所属基础指标与期间；只有对应的正式分项差额才能进入本次查询。
+    // 仅自动补齐与主项期间对应的正式分项差额。
     const periods = new Set(
       group
         .filter((item) =>
@@ -154,11 +142,6 @@ export async function attributionMetricCodes(
         )
         .map((item) => String(item.period)),
     );
-    for (const code of children) recognized.add(code);
-    for (const row of comparisons) {
-      if (children.has(String(row.base_metric_code)) || row.base_metric_code === parent)
-        recognized.add(String(row.code));
-    }
     const explicitlySelected = new Set(
       [...children].filter(
         (code) =>
@@ -176,17 +159,9 @@ export async function attributionMetricCodes(
         typeof row.code === "string" &&
         typeof row.binding_ref === "string",
     );
-    if (periods.size) {
-      supplementalBases.add(parent);
-      for (const code of children) supplementalBases.add(code);
-    }
-    for (const change of directChanges) supplementalDifferences.add(String(change.code));
     const changes = directChanges.filter(row => members.has(String(row.base_metric_code)));
     catalogBindingView(request, changes);
     for (const change of changes) codes.add(String(change.code));
   }
-  if ([...requestedCodes].some((code) => !recognized.has(code))) return { error: "unbound" };
-  return codes.size > MAX_QUERY_METRICS ? { error: "limit" } : {
-    codes: [...codes], scope:{bases:[...supplementalBases], differences:[...supplementalDifferences]},
-  };
+  return codes.size > MAX_QUERY_METRICS ? { error: "limit" } : { codes: [...codes] };
 }
