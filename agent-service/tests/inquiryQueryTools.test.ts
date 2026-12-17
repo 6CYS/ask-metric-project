@@ -88,6 +88,7 @@ function fixture(initial: AgentMessage[] = []) {
     analysisCatalog: vi
       .fn<BackendClient["analysisCatalog"]>()
       .mockResolvedValue({ items: [descriptor], total: 1, page: 1, page_size: 12 }),
+    analysisBindMetrics: vi.fn<BackendClient["analysisBindMetrics"]>().mockResolvedValue({ items: [], term_matches: [] }),
     analysisMethods: vi.fn(() => Promise.resolve({ methods: [] })),
     analysisExecute: vi
       .fn<
@@ -181,6 +182,95 @@ const query = {
   org_names: ["3200"],
   method: "observe",
 };
+
+describe("普通取值直接使用正式指标名称", () => {
+  const initialQuery = {
+    method: "observe", purpose: "读取余额",
+    target_change: {
+      mode: "new", topic: "测试余额", time: null, selection: "latest",
+      organizations: { mode: "replace", scope: "named", names: ["3200"] },
+    },
+  };
+
+  it.each(["测试余额", "余额正式别名", "M1"])("目录唯一确认 %s 后使用签发引用执行，不要求先搜索", async term => {
+    const f = fixture();
+    f.request.inquiryTargetContext = { version: 1, time_contract: 3 };
+    f.resolveDate.mockResolvedValue({ status: "resolved", value: { preset: "latest" } });
+    f.backend.analysisBindMetrics.mockResolvedValue({
+      term_matches: [{ term, code: "M1" }], items: [descriptor],
+    });
+    const result = await f.call("metric_query", { ...initialQuery, metric_refs: [term] });
+    expect(result.details).toMatchObject({ status: "succeeded", binding_map: { "code:M1": "signed:M1" } });
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({
+      org_codes: ["3200"], plan: { steps: [expect.objectContaining({ metric_refs: ["signed:M1"] })] },
+    });
+    expect(f.backend.analysisCatalog).not.toHaveBeenCalled();
+    expect(f.backend.analysisBindMetrics).toHaveBeenCalledWith([term], expect.objectContaining({ resolveTerms: true }));
+    expect(result.content[0].text).not.toContain("signed:M1");
+  });
+
+  it("口径有歧义时列出正式候选，不能只执行同批无歧义的项", async () => {
+    const f = fixture();
+    const candidates = [{ code: "P1", name: "测试利润总额" }, { code: "P2", name: "测试营业利润" }];
+    f.backend.analysisBindMetrics.mockResolvedValue({
+      term_matches: [{ term: "测试余额", code: "M1" }, { term: "利润", total: 2, candidates }],
+      items: [descriptor],
+    });
+    const result = await f.call("metric_query", { ...query, metric_refs: ["测试余额", "利润"] });
+    expect(result.details).toMatchObject({ code: "ANALYSIS_BINDING_INVALID", resolution: {
+      unresolved: [{ term: "利润", candidates }],
+    } });
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { code: "M2" }, { binding_ref: "" }, { match_type: "semantic" }, { match_type: "contains" },
+  ])("不执行与解析结果不符或未正式签发的候选 %o", async invalid => {
+    const f = fixture();
+    f.backend.analysisBindMetrics.mockResolvedValue({
+      term_matches: [{ term: "测试余额", code: "M1" }], items: [{ ...descriptor, ...invalid }],
+    });
+    const result = await f.call("metric_query", { ...query, metric_refs: ["测试余额"] });
+    expect(result.details.code).toBe("ANALYSIS_BINDING_INVALID");
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+  });
+
+  it("同一指标通过不同名称重复提交时仍按签名去重校验", async () => {
+    const f = fixture();
+    f.backend.analysisBindMetrics.mockResolvedValue({
+      term_matches: [{ term: "测试余额", code: "M1" }, { term: "余额正式别名", code: "M1" }], items: [descriptor],
+    });
+    const result = await f.call("metric_query", { ...query, metric_refs: ["测试余额", "余额正式别名"] });
+    expect(result.details).toMatchObject({ code: "ANALYSIS_BINDING_INVALID", validation_stage: "binding_duplicates" });
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+  });
+
+  it("同批未签发的短引用不能借名称解析取得绑定", async () => {
+    const f = fixture();
+    const result = await f.call("metric_query", { ...query, metric_refs: ["测试余额", "k1"] });
+    expect(result.details.code).toBe("ANALYSIS_BINDING_INVALID");
+    expect(f.backend.analysisBindMetrics).not.toHaveBeenCalled();
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+  });
+
+  it("已签发的引用直接复用，不增加目录请求", async () => {
+    const f = fixture();
+    await f.call("metric_search", { keywords: ["测试余额"] });
+    const result = await f.call("metric_query", query);
+    expect(result.details.status).toBe("succeeded");
+    expect(f.backend.analysisBindMetrics).not.toHaveBeenCalled();
+  });
+
+  it("目录服务失败保留可重试状态，不按无匹配或查空处理", async () => {
+    const f = fixture();
+    f.request.inquiryTargetContext = { version: 1, time_contract: 3 };
+    f.resolveDate.mockResolvedValue({ status: "resolved", value: { preset: "latest" } });
+    f.backend.analysisBindMetrics.mockRejectedValue(new BackendApiError(503, "目录暂不可用", "CATALOG_DOWN"));
+    const result = await f.call("metric_query", { ...initialQuery, metric_refs: ["测试余额"] });
+    expect(result.details).toMatchObject({ code: "CATALOG_DOWN", resolution: { http_status: 503, retryable: true } });
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+  });
+});
 
 describe("归因时读取正式变动额", () => {
   const base = { ...descriptor, source_metric_code: "D", base_name: "测试余额", value_basis: "当日数" };

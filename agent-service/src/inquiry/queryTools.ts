@@ -195,6 +195,42 @@ function currentDrillScope(messages: readonly AgentMessage[], operationId: strin
   return undefined;
 }
 
+/** 普通取值允许直接提交目录全名或别名。整批确认后再注册引用，避免只查到部分指标。 */
+async function resolveObservationTerms(input: QueryInput, request: AskMetricRequestContext, signal?: AbortSignal) {
+  const bindings = catalogBindingState(request);
+  const terms = input.metric_refs.filter(ref => !Object.hasOwn(bindings, ref) && !Object.hasOwn(bindings, `code:${ref}`));
+  // 未签发的短引用仍由原绑定校验拒绝，不能在同批解析名称时恰好为它分配一个指标。
+  if (!terms.length || terms.some(term => /^k\d+$/.test(term) || !term.trim() || term.length > 200)) return input;
+
+  const batch = await request.backend.analysisBindMetrics(terms, { signal, resolveTerms: true });
+  const matches = records(batch.term_matches);
+  const items = records(batch.items);
+  const resolved = new Map<string, string>();
+  const unresolved = [];
+  for (const term of terms) {
+    const options = matches.filter(row => row.term === term);
+    const match = options.length === 1 ? options[0] : undefined;
+    const code = match?.code;
+    const descriptors = items.filter(item => item.code === code);
+    const item = descriptors.length === 1 ? descriptors[0] : undefined;
+    if (typeof code === "string" && code.trim() && !match?.candidates && item &&
+        typeof item.name === "string" && item.name.trim() && typeof item.binding_ref === "string" &&
+        item.binding_ref.trim() && (item.match_type === undefined || item.match_type === "exact")) {
+      resolved.set(term, code);
+    } else {
+      const candidates = records(match?.candidates).map(({ code, name, unit, value_basis }) => ({ code, name, unit, value_basis }));
+      unresolved.push({ term, candidates });
+    }
+  }
+  if (unresolved.length) {
+    return error("ANALYSIS_BINDING_INVALID", "本批尚未取数。请核对候选口径，缺少候选时用metric_search检索。",
+      { unresolved }, ["metric_refs"], { validation_stage: "binding_resolution" });
+  }
+  const codes = new Set(resolved.values());
+  catalogBindingView(request, items.filter(item => typeof item.code === "string" && codes.has(item.code)));
+  return { ...input, metric_refs: input.metric_refs.map(ref => resolved.get(ref) ?? ref) };
+}
+
 /** 正式比较指标本身就是两期比较结果，按本轮的期间选择取数，无须再次计算差额。 */
 function selectReportedComparisons(input: QueryInput, request: AskMetricRequestContext) {
   const catalog = analysisCandidates(request);
@@ -1649,7 +1685,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
     label: "查询指标数据",
     parameters: queryParameters,
     description:
-      "使用metric_search或linked_catalog返回的正式引用，按业务目的批量查询；缺少适用引用时先检索，不自行拼接指标编码。每批回执提供实际证据和可补查候选，按尚缺证据决定后续行动。已接纳目标由target_ref绑定；其他主目标之外的参考机构用independent=true且不携带target_change。旧协议返回date_groups时按对应分组执行。",
+      "优先使用metric_search或linked_catalog的正式引用。普通observe取值无引用时，metric_refs可填正式全名、目录别名或已知编码，唯一匹配才执行。口径不清或其他方法缺少引用时先检索，不猜编码。每批回执提供实际证据和可补查候选，按尚缺证据决定后续行动。已接纳目标由target_ref绑定；其他主目标之外的参考机构用independent=true且不携带target_change。旧协议返回date_groups时按对应分组执行。",
     execute: async (_id, input, _update, request, _invocation, context) => {
       const change = input.target_change;
       const attribution = inquiryAttributionSource(change?.attribution_request, request.originalMessage);
@@ -1692,18 +1728,24 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
       const messages = (await request.turnMessages?.()) ?? [];
       const inheritedDrill = !change && !input.independent ? currentDrillScope(messages, request.operationId) : undefined;
       let drillScope: AttributionMetricScope | undefined;
-      if (input.method === "observe" && !attribution && !inheritedDrill && !request.inquiryAdmission &&
-          (input.comparisons || request.inquiryTargetContext?.baseline && !input.independent)) {
-        const comparisonQuery = selectReportedComparisons(input, request);
-        if ("isError" in comparisonQuery) return comparisonQuery;
-        input = comparisonQuery;
-      }
       const result = await executeWithInquiryTarget(
         input,
         request,
         context.abortSignal,
         async (queryConditions, selectedTimeAlternative) => {
           const receipts = await laneEvidence(request, messages);
+          if (input.method === "observe" && !attribution && !inheritedDrill && !request.inquiryAdmission) {
+            if (!input.comparisons && !input.independent && !input.target_ref) {
+              const observation = await resolveObservationTerms(input, request, context.abortSignal);
+              if ("isError" in observation) return observation;
+              input = observation;
+            }
+            if (input.comparisons || request.inquiryTargetContext?.baseline && !input.independent) {
+              const comparisonQuery = selectReportedComparisons(input, request);
+              if ("isError" in comparisonQuery) return comparisonQuery;
+              input = comparisonQuery;
+            }
+          }
           if (first) {
             if (queryConditions?.organizations.codes.length !== 1 || queryConditions.organizations.codes[0] !== first.org_code ||
                 queryConditions.time.start !== first.date || queryConditions.time.end !== first.date)
@@ -1813,7 +1855,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           }
           const bindings = catalogBindingState(request);
           const resolvedRefs = input.metric_refs.map(
-            (ref) => bindings[ref] ?? bindings[`code:${ref}`],
+            (ref) => Object.hasOwn(bindings, ref) ? bindings[ref] : bindings[`code:${ref}`],
           );
           const refs = resolvedRefs.filter((ref): ref is string => !!ref);
           if (refs.length !== resolvedRefs.length)

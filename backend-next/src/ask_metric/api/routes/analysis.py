@@ -118,6 +118,7 @@ class CatalogBindingRequest(BaseModel):
         min_length=1, max_length=100
     )
     include_comparisons: bool = False
+    resolve_terms: bool = False
 
 
 @router.post("/catalog/bind")
@@ -126,9 +127,12 @@ def bind_catalog_metrics(
     actor: Annotated[ActorContext, Depends(require_actor)],
     service: Annotated[GeneralAnalysisService, Depends(get_analysis_service)],
 ):
-    """主题配置只提供编码；正式描述和用户绑定仍由当前目录签发，不调用模型检索。"""
+    """默认按编码绑定，显式开启后也接受唯一完整名称或别名。"""
     semantics = service.semantics(actor)
     codes = list(dict.fromkeys(payload.metric_codes))
+    matches = semantics.resolve_terms(codes) if payload.resolve_terms else None
+    if matches is not None:
+        codes = list(dict.fromkeys(match["code"] for match in matches if "code" in match))
     descriptors = [semantics.descriptor(code) for code in codes if code in semantics.items]
     result = {
         "items": [
@@ -137,6 +141,8 @@ def bind_catalog_metrics(
         ],
         "missing_codes": [code for code in codes if code not in semantics.items],
     }
+    if matches is not None:
+        result["term_matches"] = matches
     if payload.include_comparisons:
         # 只查差额的历史回执也可反查基础指标。先核对唯一当日数，再沿正式关系验证回来。
         parent_by_change = {}

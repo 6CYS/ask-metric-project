@@ -4,6 +4,21 @@ import { createInquiryQueryTools } from "../src/inquiry/queryTools.js";
 import { createTopicQueryTool } from "../src/inquiry/topics/tool.js";
 import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
 afterEach(() => vi.unstubAllGlobals());
+it("名称解析仅对显式开启的目录请求生效，原编码请求保持兼容", async () => {
+  const requests: unknown[] = [];
+  vi.stubGlobal("fetch", (_url: string, init: RequestInit) => {
+    if (typeof init.body !== "string") throw new Error("目录绑定请求应为 JSON 字符串");
+    requests.push(JSON.parse(init.body));
+    return Promise.resolve(Response.json({ items: [] }));
+  });
+  const client = new BackendClient("http://offline.invalid", "unit-test", 100);
+  await client.analysisBindMetrics(["测试余额"], { resolveTerms: true });
+  await client.analysisBindMetrics(["M1"], { includeComparisons: true });
+  expect(requests).toEqual([
+    { metric_codes: ["测试余额"], resolve_terms: true },
+    { metric_codes: ["M1"], include_comparisons: true },
+  ]);
+});
 function waitingForAbort() {
   vi.stubGlobal(
     "fetch",

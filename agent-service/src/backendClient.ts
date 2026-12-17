@@ -406,9 +406,10 @@ export class BackendClient {
   analysisMethods(options?: CallOptions): Promise<Record<string, unknown>> {
     return this.request("/api/v1/analysis/methods", {}, options);
   }
-  analysisBindMetrics(metricCodes: readonly string[], options?: CallOptions & { includeComparisons?: boolean }): Promise<Record<string, unknown>> {
+  analysisBindMetrics(metricCodes: readonly string[], options?: CallOptions & { includeComparisons?: boolean; resolveTerms?: boolean }): Promise<Record<string, unknown>> {
     return this.request("/api/v1/analysis/catalog/bind", {
       method: "POST", body: JSON.stringify({metric_codes: metricCodes,
+        ...(options?.resolveTerms ? {resolve_terms: true} : {}),
         ...(options?.includeComparisons ? {include_comparisons: true} : {})}),
     }, options);
   }

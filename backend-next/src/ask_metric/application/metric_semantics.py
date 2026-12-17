@@ -13,9 +13,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from ask_metric.application.business_overview import bind_metrics
 from ask_metric.application.catalog_search import search_metrics
+from ask_metric.application.metric_candidates import metric_candidate_index
 from ask_metric.application.metric_relationships import project_topic_relationships
 from ask_metric.core.errors import ApplicationError
 from ask_metric.core.runtime_resources import runtime_config_dir
+from ask_metric.domain.metric_matching import normalize_semantic_text
 from ask_metric.domain.metric_relationships import MetricRelation
 from ask_metric.domain.metric_value_semantics import (
     AMOUNT_DIFFERENCE_PERIODS,
@@ -320,6 +322,27 @@ class MetricSemantics:
         return hmac.new(
             self.secret, f"analysis-binding-v1:{self.actor_id}:{body}".encode(), hashlib.sha256
         ).hexdigest()
+
+    def resolve_terms(self, terms: list[str]) -> list[dict]:
+        """编码优先，名称和别名只查完整词条，不纠错或补默认口径。"""
+        index = None
+        matches: list[dict] = []
+        for term in terms:
+            if term in self.items:
+                matches.append({"term": term, "code": term})
+                continue
+            if index is None:
+                index = metric_candidate_index(list(self.items.values()))
+            codes = sorted(index.full_terms.get(normalize_semantic_text(term), ()))
+            if len(codes) == 1:
+                matches.append({"term": term, "code": codes[0]})
+                continue
+            candidates = [
+                self.items[code].model_dump(include={"code", "name", "unit", "value_basis"})
+                for code in codes[:5]
+            ]
+            matches.append({"term": term, "total": len(codes), "candidates": candidates})
+        return matches
 
     def bind_comparisons(
         self, codes: list[str], *, allow_raw_observations: bool = False,

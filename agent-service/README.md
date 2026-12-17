@@ -15,7 +15,8 @@ pi 是唯一的 Agent 运行与对话控制核心：会话、模型上下文、�
 Agent 的业务取数只调用 FastAPI 后端受治理接口并透传用户 Bearer，目录校验、权限裁剪、
 SQL builder 生成和执行与受控计算全部保留在后端；Agent 仅在共享会话模式下执行自身持久化 SQL，不执行业务取数 SQL；Frame 仅保留字段、结果引用和摘要，结果快照按需读取。
 
-`develop-ws` 的普通文本问数使用直接工具循环：`metric_search` 找正式指标，`metric_query` 查询，
+普通文本问数优先用已有正式引用调用 `metric_query`。普通 `observe` 取值还可在 `metric_refs` 中提交指标全名、目录别名或已知编码。
+Agent 通过后端 `POST /api/v1/analysis/catalog/bind` 的可选参数 `resolve_terms=true` 核对当前授权目录。只有整批指标都能唯一绑定时才取数。重名时核对候选，缺少候选时用 `metric_search` 查找。更新时先升级后端，旧调用默认仍按编码绑定。
 模型根据真实差异决定是否补查，用 `analysis_calculate` 比较已取到的同指标事实，
 用 `analysis_chart` 选择已有来源配图，再直接撰写正文。
 宿主通过内部 `analysis_answer` 校验正文与图表。它不再经过
