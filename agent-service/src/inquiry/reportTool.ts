@@ -44,18 +44,15 @@ const lineageChartSchema = Type.Object({
 const parameters = Type.Object(
   {
     document_kind: Type.Optional(Type.Literal("report", {
-      description: "用户要求专题报告时设置。正文用body，归因报告用diagnosis；首行写# 加纯文本标题，空行后填写报告内容并引用真实依据。",
+      description: "用户要求专题报告时设置。body首行写# 加纯文本标题，空行后填写报告内容并引用真实依据。",
     })),
-    diagnosis: Type.Optional(Type.String({
-      minLength: 1, maxLength: 24000,
-      description: "用户要求说明变化的原因或贡献时，在此填写归因分析正文。引用格式同 body，指出已证实的同期间线索与仍缺少的依据。普通取值和比较用 body。",
-    })),
+    diagnosis: Type.Optional(Type.String({minLength: 1, maxLength: 24000})),
     body: Type.Optional(
       Type.String({
         minLength: 1,
         maxLength: 24000,
         description:
-          "自然回答原问题。数值用{{e1.v1}}，单位和换算由服务端根据正式指标定义确定。用户要求原值、原单位或需引用受限指标的原始记录时，使用{{e1.v1|format=raw}}。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。{{e1.v1|change}}会展开成“增加…万元”或“减少…万元”。写“同比{{e1.v1|change}}”即可，提前写增减词会显示成“减少减少”。只问升降用{{e1.v1|direction}}，带符号差额用{{e1.v1|signed}}。{{e1.v1|cite}}关联与回执展示一致的数值。排名计数用{{e1.j1|higher_count}}、{{e1.j1|lower_count}}、{{e1.j1|equal_count}}（相同值家数含该机构）；直接引用已核验筛选结论{{e1.j1}}。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
+          "自然回答原问题。数值用{{e1.v1}}，单位和换算由服务端根据正式指标定义确定。用户要求原值、原单位或需引用受限指标的原始记录时，使用{{e1.v1|format=raw}}。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。“同比{{e1.v1|change}}”由服务端完整展示变动方向和幅度。只问升降用{{e1.v1|direction}}，带符号差额用{{e1.v1|signed}}。{{e1.v1|cite}}关联与回执展示一致的数值。排名计数用{{e1.j1|higher_count}}、{{e1.j1|lower_count}}、{{e1.j1|equal_count}}（相同值家数含该机构）；筛选可引用已核验结论{{e1.j1}}，名单和家数由程序生成，正文按需提供分析和建议。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
       }),
     ),
     chart: Type.Optional(reportChartSchema),
@@ -185,7 +182,7 @@ export function createInquiryReportTool(): AgentHarnessTool<
     label: "回答业务问题",
     parameters,
     description:
-      "完成必要调查后依据真实结果交付自然正文。结合原问题、适用方案的说明和已取得的数据，用body回答，需解释原因或贡献时用diagnosis。按本轮问题和方案说明决定配图：需要比较时用 charts 选择图形和真实引用，仅需文字或表格时传空数组。来源自动采用本轮成功查询或已鉴权读取的结果；历史结果须先analysis_read。校验错误按所指问题修正，已有数据不重复查询，确实缺少依据时可定向补查。图表只引用现有结果，不提交手写数值。",
+      "完成必要调查后用一份body回答原问题。解释原因或贡献时，区分已证实的同期间线索与仍缺少的依据。按本轮问题和方案说明决定配图，需要比较时用 charts 选择图形和真实引用，仅需文字或表格时传空数组。来源自动采用本轮成功查询或已鉴权读取的结果，历史结果须先analysis_read。校验错误按所指问题修正，已有数据不重复查询，确实缺少依据时可定向补查。图表只引用现有结果，不提交手写数值。",
     prepareArguments: (args) => {
       if (!args || typeof args !== "object" || Array.isArray(args))
         throw new Error("回答参数必须是对象。");
@@ -233,7 +230,10 @@ async function prepareInquiryReport(
 ) {
   const { fallback = false, preview = false, preserveValidConclusions = false } = options;
   const topicalReport = input.document_kind === "report";
-  if (!input.diagnosis?.trim() && !input.body?.trim())
+  if (input.body !== undefined && input.diagnosis !== undefined && input.body !== input.diagnosis)
+    throw new NarrativeReferenceError("两份正文不同，请用body重新提交一份完整回答。");
+  const body = input.body ?? input.diagnosis;
+  if (!body?.trim())
     throw new BackendApiError(422, "请提交完整回答正文。", "ANALYSIS_REPORT_SUMMARY");
   if (input.chart && input.charts !== undefined)
     throw new BackendApiError(
@@ -247,11 +247,6 @@ async function prepareInquiryReport(
     ? ((await request.turnMessages?.()) ?? []) : [];
   const target = needsTargetCoverage ? currentInquiryTarget(messages, request.operationId) : undefined;
   const {attributionRequest, chartPreference} = currentInquiryAnswerIntent(messages, request.operationId);
-  const overlappingBodies = input.diagnosis !== undefined && input.body !== undefined;
-  if (overlappingBodies && (!target && !attributionRequest || topicalReport))
-    throw new NarrativeReferenceError("请根据问题选择普通正文或归因分析，只提交一种。");
-  // 模型偶尔用两种正文重复回答。按本轮已接纳目标保留一份，仍由原证据链核验。
-  const body = (overlappingBodies && !attributionRequest ? input.body : input.diagnosis ?? input.body) ?? "";
   const targetCoverage = target ? inquiryTargetCoverage(messages, target) : undefined;
   const commonRun = targetCoverage?.common_run_ref;
   const commonRefs = targetCoverage?.common_run_refs ?? (commonRun ? [commonRun] : undefined);
@@ -463,7 +458,7 @@ async function prepareInquiryReport(
     return !fallback && requested === "ranking" && atom && "judgment_kind" in atom && atom.judgment_kind === "ranking"
       ? [{ref, kind: "ranking"}] : [];
   });
-  const diagnostic = Boolean(attributionRequest) || input.diagnosis !== undefined && (!target || topicalReport);
+  const diagnostic = Boolean(attributionRequest) || input.body === undefined && (!target || topicalReport);
   const attributed = Boolean(attributionRequest) && diagnostic && !fallback && !topicalReport;
   const parentRefs = attributed ? attributionParentRefs(messages, usable, request.operationId) : [];
   const wantsLineage = !explicitSelections || lineageRefs.size > 0;

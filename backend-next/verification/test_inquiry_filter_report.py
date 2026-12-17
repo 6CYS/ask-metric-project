@@ -111,6 +111,18 @@ def test_timeout_summary_distinguishes_filter_outcomes(outcome):
         assert "展开数据明细" not in summary
 
 
+def test_filter_explanation_does_not_expand_members_or_chart_to_all_candidates():
+    draft = "{{matched}}\n\n可对照未入选机构的余额{{B}}进一步分析。"
+    options = dict(source=filtered_source(), explicit_comparison_values=True)
+    preview = report(draft, preview=True, **options)
+    final = report(draft, **options)
+    assert preview["body_evidence"][0]["chart_refs"] == []
+    assert final["report"]["body_evidence"][0]["chart_refs"] == []
+    assert {row["org_name"] for row in final["rows"]} == {"甲行"}
+    assert "可对照未入选机构的余额" in final["report"]["summary"]
+    assert final["report"]["body_evidence"][1]["evidence_refs"] == ["B"]
+
+
 @pytest.mark.parametrize("preview", [False, True])
 @pytest.mark.parametrize("multiple_conditions", [False, True])
 def test_filter_table_keeps_its_sources_and_only_skips_redundant_auto_charts(
@@ -408,7 +420,10 @@ def test_signed_filter_renders_with_frozen_source_unit_or_legacy_yuan(unit, expe
     ("ranking", "ranking", "本次有数据的机构集合内前序第1位：甲行，取值20元。"),
     ("compare", "comparison", "甲行存款较上月末增加12元。"),
 ])
-def test_filter_judgment_and_separate_signed_method_survive_together(method, kind, text):
+@pytest.mark.parametrize("with_analysis", [False, True])
+def test_filter_judgment_and_separate_signed_method_survive_together(
+    method, kind, text, with_analysis,
+):
     source = filtered_source()
     source["plan"]["requirements"].append({"id": "q2", "question": "请另外给出比较结果"})
     step = {**source["plan"]["steps"][0], "method": method, "id": "s2", "answers": ["q2"]}
@@ -433,7 +448,23 @@ def test_filter_judgment_and_separate_signed_method_survive_together(method, kin
     for atom in source["evidence_items"][:2]:
         if atom["ref"] in src["fact_refs"]:
             atom["step_ids"].append("s2")
-    result = report("没有一家达标。{{B|cite}}", source=source)
+    draft = (
+        "{{matched}}\n\n建议核查甲行的客户集中度。{{other|cite}}"
+        if with_analysis else "没有一家达标。{{B|cite}}"
+    )
+    result = report(draft, source=source, explicit_comparison_values=with_analysis)
     assert "没有一家" not in result["public_answer"] and "1家满足" in result["public_answer"]
     assert text in result["public_answer"]
     assert all(r["status"] == "covered" for r in result["report"]["requirement_coverage"])
+    if with_analysis:
+        summary = result["report"]["summary"]
+        assert summary.count(source["observations"][0]["text"]) == 1
+        assert summary.count(text) == 1
+        assert "| 甲行 |" in summary and "| 乙行 |" not in summary
+        assert summary.count("建议核查甲行的客户集中度。") == 1
+        paragraphs = summary.split("\n\n")
+        assert any(
+            "other" in item["evidence_refs"]
+            and "建议核查甲行" in paragraphs[item["paragraph"] - 1]
+            for item in result["report"]["body_evidence"]
+        )

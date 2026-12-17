@@ -6,6 +6,7 @@ import { createInquiryQueryTools } from "../src/inquiry/queryTools.js";
 import { createTopicQueryTool } from "../src/inquiry/topics/tool.js";
 import { testLoanPlan, testPlanMetrics } from "./topicPlanFixture.js";
 import {
+  createInquiryAnswerTool,
   inquiryAnswerAttempts,
   inquiryBudgetExhausted,
   inquiryPayload,
@@ -28,15 +29,19 @@ describe("正文交付通道提示", () => {
     const prompt = inquirySystemPrompt("2026-10-28");
     expect(prompt).toBe(inquirySystemPrompt("2026-10-28", false, false));
     expect(prompt).toContain("普通取值和比较直接写正常assistant正文");
-    expect(prompt).toContain("要求解释原因或贡献时用diagnosis");
+    expect(prompt).toContain("analysis_answer只提交一份body");
+    expect(prompt).not.toContain("diagnosis");
   });
 
   it.each([false, true])(
-    "流式开启后按任务选择正文字段，目标协议开关仍独立：%s",
+    "流式开启后统一使用一份正文，目标协议开关仍独立：%s",
     (targetContext) => {
       const prompt = inquirySystemPrompt("2026-10-28", targetContext, true);
       expect(prompt).toContain("普通取值和比较用body");
-      expect(prompt).toContain("要求解释原因或贡献时用diagnosis");
+      expect(prompt).toContain("analysis_answer只提交一份body");
+      expect(prompt).not.toContain("diagnosis");
+      expect(prompt.includes("attribution_request=true")).toBe(targetContext);
+      expect(prompt).toContain("筛选名单和家数由程序");
       expect(prompt).not.toContain("report_layout");
       expect(prompt).toContain("charts");
       expect(prompt).not.toContain("不把全文封装成工具参数");
@@ -51,6 +56,20 @@ describe("正文交付通道提示", () => {
 });
 
 describe("流式正文的模型输出协议", () => {
+  it("只发送必填的 body，原工具仍可校验旧正文", () => {
+    const {name, parameters} = createInquiryAnswerTool();
+    const evidence: AgentMessage = {
+      role: "toolResult", toolCallId: "query", toolName: "metric_query", content: [], timestamp: 0,
+      isError: false, details: {kind: "analysis_evidence", status: "succeeded"},
+    };
+    const tools = [{function: {name, parameters}}, {name, input_schema: parameters}, {name, parameters}];
+    const visible = inquiryPayload({tools}, [evidence]).tools;
+    const schema = {required: ["body"], properties: {body: parameters.properties.body}};
+    expect(visible).toMatchObject([{function: {parameters: schema}}, {input_schema: schema}, {parameters: schema}]);
+    expect(JSON.stringify(visible)).not.toContain("diagnosis");
+    expect(parameters.properties).toHaveProperty("diagnosis");
+  });
+
   it.each([false, true])("SSE=%s 保持可用动作不变，只约束输出通道", (streaming) => {
     const tools = [
       ...["metric_query", "analysis_chart", "analysis_answer", CONVERSATION_REPLY].map((name) => ({

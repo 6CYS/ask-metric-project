@@ -690,7 +690,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
 
     value_refs = list(dict.fromkeys(request.value_refs))
     diagnostic = bool(request.presentation and request.presentation.profile == "diagnostic")
-    # 已查科目再多也不能改变任务。只有明确的诊断任务使用观察值重建归因边界。
+    # 取值清单只用于普通观测的数值格式与引用核对。
     direct_observation = not (request.sections or request.calculation_refs or filter_sources) and all(
         not source.get("topic_execution") and not source["plan"].get("inquiry")
         and source["plan"]["steps"] and all(step["method"] == "observe" for step in source["plan"]["steps"])
@@ -919,10 +919,13 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             atom = atoms[parent]
             metric = metrics.get(atom.get("metric_code"), {})
             comparison = comparison_fact(parent)
-            if (parent in unconfirmed_refs or presentations.get(parent, {}).get("encoding_unconfirmed")
-                    or comparison and atom.get("value_policy", metric.get("value_policy")) == "source_raw_v1"
-                    and (metric.get("quantity_kind") == "ratio" or comparison[1] == "rate")
-                    and metric.get("source_value_encoding") not in {"ratio", "percent"}):
+            if parent in unconfirmed_refs or presentations.get(parent, {}).get(
+                "encoding_unconfirmed"
+            ):
+                return False
+            raw = atom.get("value_policy", metric.get("value_policy")) == "source_raw_v1"
+            ratio = metric.get("quantity_kind") == "ratio" or comparison and comparison[1] == "rate"
+            if raw and ratio and metric.get("source_value_encoding") not in {"ratio", "percent"}:
                 return False
         return True
 
@@ -1004,7 +1007,11 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     def body_record(index, evidence, text):
         record: BodyEvidence = {"paragraph": index, "evidence_refs": sorted(evidence)}
         displays, _ = reference_displays(text)
-        if any(mode in {"cite", "direction", "finding"} for mode in displays.values()):
+        # 筛选判断的输入包含未入选机构，绘图只取本段展示值和程序名单中的命中行。
+        if any(
+            mode in {"cite", "direction", "finding"} or atoms[ref].get("judgment_kind") == "filter"
+            for ref, mode in displays.items()
+        ):
             values = {ref for ref, mode in displays.items() if mode not in {"cite", "direction", "finding"}
                       and atoms[ref]["type"] in {"fact", "calculation"} and atoms[ref].get("value") is not None}
             if values != set(evidence):
@@ -1251,6 +1258,13 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
 
         def display_reference(match):
             mode = match[2]
+            ref = match[1]
+            # 沿用事实投影对方向依据的限制，未确认倍率的增幅不能借判断或隐藏引用绕过。
+            if validate_draft and (diagnostic or value_refs) and (
+                atoms[ref].get("judgment_kind") in direction_kinds
+                or mode == "|cite" and comparison_fact(ref)
+            ) and not known_direction(ref):
+                reject_number("该引用缺少可核验方向的正式比较口径")
             if mode == "|cite":
                 # 正文不再重写，紧贴比较引用的金额仍需对应原始值或已核实的展示值。
                 bound = CITED_QUANTITY.search(value_text, 0, match.start())
@@ -1392,7 +1406,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         and any(source.get("execution_mode") == "inquiry" for source in sources)
         and not any(atom.get("type") in {"fact", "calculation"} for atom in atoms.values())
     )
-    filter_views = None
+    filter_views: list[dict] | None = None
     companion_gaps: list[str] = []
     delivery_recovery_incomplete = False
     topic_report = (request.presentation is not None
@@ -1419,8 +1433,13 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     summary_refs.update(used)
                     body_evidence.append(body_record(len(body), used, paragraph))
 
+    # 正常问数统一按段核验原稿。取数方法、机构和日期不决定正文是否保留。
+    keep_narrative = bool(
+        user_display and not request.fallback and not empty_inquiry and request.summary.strip()
+    )
     observations_only = bool(
-        diagnostic and not (request.sections or request.calculation_refs or filter_sources or value_refs)
+        diagnostic and not keep_narrative
+        and not (request.sections or request.calculation_refs or filter_sources or value_refs)
         and any(atoms[ref]["type"] == "fact" or atoms[ref].get("judgment_kind") in direction_kinds
                 for ref in chosen)
         and all(atoms[ref]["type"] == "gap" or atoms[ref].get("judgment_kind") in direction_kinds
@@ -1496,18 +1515,13 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     # 没有可用事实且存在冲突或取数异常时，按原始任务区分已查空和未完成。
     has_compound_filter_table = False
     attributed_graphs = {}
-    # 同一机构、同一统计日的正式比较沿用模型分析。分属不同对象的观测仍分开陈述。
-    render_diagnosis = (
-        observation_diagnosis and request.explicit_comparison_values and not request.fallback
-        and any(comparison_fact(ref) for ref in value_refs)
-        and len({(atoms[ref].get("org_code"), atoms[ref].get("date")) for ref in value_refs}) == 1
-    )
+    render_diagnosis = diagnostic and keep_narrative
 
     def append_attribution(paragraphs):
         # 从本轮签发事实恢复追问选中的总项；每个统计日和基期各自匹配直接分项。
         covered_changes: set[str] = set()
         followup_metrics: dict[str, str] = {}
-        if observation_diagnosis and request.attribution_refs and not (
+        if (render_diagnosis or observation_diagnosis) and request.attribution_refs and not (
             (request.fallback and not selective_recovery) or request.preview
         ):
             inquiries = [s for s in current if s.get("execution_mode") == "inquiry"]
@@ -1579,6 +1593,83 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     covered_changes.add(ref)
         return covered_changes, followup_metrics
 
+    def append_filter_results(paragraphs: list[str]) -> None:
+        nonlocal filter_views, has_compound_filter_table
+        # 只将已经展开的正式判断视为已展示，佐证引用不会代替名单或名次。
+        displayed = {
+            ref for ref, mode in REFERENCE_TOKEN.findall(request.summary) if not mode
+        } if keep_narrative else set()
+        filter_views = []
+        included_filter_coordinates: set[tuple[str, str, str]] = set()
+        ranking_filter_refs: set[str] = set()
+        for source in filter_sources:
+            detail, rows = filter_narrative(source, presentations)
+            filter_views.append({**source, "rows": rows})
+            scope_steps = ranking_filter_steps(source)
+            ranking_filter_refs.update(a["ref"] for a in source["evidence_items"]
+                                       if scope_steps.intersection(a.get("step_ids", [])))
+            included_filter_coordinates.update(
+                (row["metric_code"], row["org_code"], row["stat_date"]) for row in rows
+            )
+            for item in detail:
+                # 超时摘要保留筛选结论和依据，逐行名单由同一批明细呈现。
+                if compact_fallback and any(report_table_rows(item["text"])):
+                    continue
+                if len(item["evidence_refs"]) == 1 and item["evidence_refs"][0] in displayed:
+                    continue
+                paragraphs.append(item["text"])
+                summary_refs.update(item["evidence_refs"])
+                paragraph_evidence: BodyEvidence = {
+                    "paragraph": len(paragraphs), "evidence_refs": item["evidence_refs"],
+                }
+                if "chart_refs" in item:
+                    paragraph_evidence["chart_refs"] = item["chart_refs"]
+                    has_compound_filter_table = True
+                body_evidence.append(paragraph_evidence)
+        # 子问共享事实时分别交付其计算和判断；名单之外的数值只按独立取数范围展示。
+        selected = set(atoms) - original_refs
+        filter_refs = set(request.focus_refs).union(draft_refs)
+        # 已渲染的对照值留在正文，不能把未命中机构并入筛选明细。旧稿重建仍展示所选值。
+        if not keep_narrative:
+            for text in [request.summary, *(s.text for s in request.sections)]:
+                for ref in re.findall(r"\{\{([^{}|]+)\}\}", text):
+                    atom = atoms[ref]
+                    # 比较集合和阈值核验都包含未入选者；另有取值子问时由独立步骤交付。
+                    if atom["type"] == "fact" and ref not in ranking_filter_refs and (
+                        atom["metric_code"], atom["org_code"], atom["date"]
+                    ) not in included_filter_coordinates:
+                        selected.add(ref)
+        for source in sources:
+            if source["run_ref"] in context_refs:
+                selected.update(
+                    a["ref"] for a in source["evidence_items"] if a["ref"] in filter_refs
+                )
+                continue
+            step_refs, judgments, gaps_for_steps = companion_refs(source)
+            selected.update(step_refs)
+            companion_gaps.extend(gaps_for_steps)
+            for ref in sorted(judgments - displayed):
+                if ref in unconfirmed_refs:
+                    continue
+                used: set[str] = set()
+                paragraphs.append(render("{{" + ref + "}}", used_refs=used))
+                summary_refs.update(used)
+                body_evidence.append({"paragraph": len(paragraphs), "evidence_refs": sorted(used)})
+        if selected:
+            views = focused_sources(sources, list(selected))
+            filter_views.extend(views)
+            if keep_narrative and selected <= displayed:
+                return
+            for view in views:
+                # 排名只允许上面已签发的判断。部分取值在这里以事实展示，不能重算排名。
+                view["plan"] = {**view["plan"], "steps": [
+                    step for step in view["plan"]["steps"] if step["method"] != "ranking"
+                ]}
+            supplemental = fact_narrative(views)["paragraphs"]
+            if supplemental:
+                supplemental[0]["text"] = "补充取值\n" + supplemental[0]["text"]
+            append_factual_paragraphs(paragraphs, supplemental)
+
     if selective_recovery and strict_reference and not request.summary and not request.sections:
         summary = "当前数据无法满足同日比较条件，暂不形成比较结论；已核实结果保留在下方数据明细中。"
         sections = []
@@ -1597,77 +1688,12 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         sections = []
         body_evidence = [{"paragraph": 1, "evidence_refs": []}]
         delivery_recovery_incomplete = True
-    elif filter_sources and not (empty_inquiry and (has_fact_conflicts or execution_uncertain)):
+    elif filter_sources and not keep_narrative and not (
+        empty_inquiry and (has_fact_conflicts or execution_uncertain)
+    ):
         paragraphs = projected_opening("指标筛选")
         sections = []
-        filter_views = []
-        included_filter_coordinates = set()
-        ranking_filter_refs = set()
-        for source in filter_sources:
-            detail, rows = filter_narrative(source, presentations)
-            filter_views.append({**source, "rows": rows})
-            scope_steps = ranking_filter_steps(source)
-            ranking_filter_refs.update(a["ref"] for a in source["evidence_items"]
-                                       if scope_steps.intersection(a.get("step_ids", [])))
-            included_filter_coordinates.update(
-                (row["metric_code"], row["org_code"], row["stat_date"]) for row in rows
-            )
-            for item in detail:
-                # 超时摘要保留筛选结论和依据，逐行名单由同一批明细呈现。
-                if compact_fallback and any(report_table_rows(item["text"])):
-                    continue
-                paragraphs.append(item["text"])
-                summary_refs.update(item["evidence_refs"])
-                paragraph_evidence: BodyEvidence = {
-                    "paragraph": len(paragraphs), "evidence_refs": item["evidence_refs"],
-                }
-                if "chart_refs" in item:
-                    paragraph_evidence["chart_refs"] = item["chart_refs"]
-                    has_compound_filter_table = True
-                body_evidence.append(paragraph_evidence)
-        # 子问共享事实时分别交付其计算和判断；名单之外的数值只按独立取数范围展示。
-        selected = set(atoms) - original_refs
-        draft_refs = set(request.focus_refs) | set(prose_refs(request.summary))
-        for section in request.sections:
-            draft_refs.update(section.evidence_refs)
-            draft_refs.update(prose_refs(section.text))
-        # 同一筛选回执也能回答取值子问。只重建草稿显式展示的值，引用佐证不扩展取值范围。
-        for text in [request.summary, *(s.text for s in request.sections)]:
-            for ref in re.findall(r"\{\{([^{}|]+)\}\}", text):
-                atom = atoms[ref]
-                # 比较集合和阈值核验都包含未入选者；另有取值子问时由独立步骤交付。
-                if atom["type"] == "fact" and ref not in ranking_filter_refs and (
-                    atom["metric_code"], atom["org_code"], atom["date"]
-                ) not in included_filter_coordinates:
-                    selected.add(ref)
-        for source in sources:
-            if source["run_ref"] in context_refs:
-                selected.update(
-                    a["ref"] for a in source["evidence_items"] if a["ref"] in draft_refs
-                )
-                continue
-            step_refs, judgments, gaps_for_steps = companion_refs(source)
-            selected.update(step_refs)
-            companion_gaps.extend(gaps_for_steps)
-            for ref in sorted(judgments):
-                if ref in unconfirmed_refs:
-                    continue
-                used: set[str] = set()
-                paragraphs.append(render("{{" + ref + "}}", used_refs=used))
-                summary_refs.update(used)
-                body_evidence.append({"paragraph": len(paragraphs), "evidence_refs": sorted(used)})
-        if selected:
-            views = focused_sources(sources, list(selected))
-            filter_views.extend(views)
-            for view in views:
-                # 排名只允许上面已签发的判断。部分取值在这里以事实展示，不能重算排名。
-                view["plan"] = {**view["plan"], "steps": [
-                    step for step in view["plan"]["steps"] if step["method"] != "ranking"
-                ]}
-            supplemental = fact_narrative(views)["paragraphs"]
-            if supplemental:
-                supplemental[0]["text"] = "补充取值\n" + supplemental[0]["text"]
-            append_factual_paragraphs(paragraphs, supplemental)
+        append_filter_results(paragraphs)
         summary = "\n\n".join(paragraphs)
     elif observations_only and not empty_inquiry and not selective_recovery:
         # 已签发的方向判断只说明相对某一基期的变化。其他类型的归因或计算保留原有交付。
@@ -1683,8 +1709,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             else:
                 append_diagnosis_note(paragraphs, diagnosis_limit, refs)
         summary, sections = "\n\n".join(paragraphs), []
-    elif value_refs and not (empty_inquiry or selective_recovery) and (
-        observation_diagnosis and not render_diagnosis
+    elif value_refs and not (empty_inquiry or selective_recovery or keep_narrative) and (
+        observation_diagnosis
         or any(
             presentations.get(ref, {}).get("kind") == "raw"
             or presentations.get(ref, {}).get("encoding_unconfirmed")
@@ -1885,11 +1911,14 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 "ANALYSIS_REPORT_SUMMARY", "请根据目标与事实提交核心判断。", status_code=422
             )
         failures = []
-        unscaled_draft_refs = [] if selective_recovery else [
-            ref for ref in sorted(expanded_refs(draft_refs))
-            if (comparison := comparison_fact(ref)) and comparison[1] == "difference"
-            and not magnitude_encoding_confirmed(ref)
-        ]
+
+        def unscaled_facts(refs):
+            return [
+                ref for ref in sorted(expanded_refs(refs))
+                if atoms[ref]["type"] == "fact" and not magnitude_encoding_confirmed(ref)
+            ]
+
+        unscaled_draft_refs = [] if selective_recovery else unscaled_facts(draft_refs)
         dropped_claims = 0
 
         def validate_render(
@@ -1897,14 +1926,9 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             recover_table=False, change_target=None,
         ):
             try:
-                claim_unscaled_refs = unscaled_draft_refs
-                if selective_recovery:
-                    claim_refs = expanded_refs([*prose_refs(text), *(references or [])])
-                    claim_unscaled_refs = [
-                        ref for ref in sorted(claim_refs)
-                        if (comparison := comparison_fact(ref)) and comparison[1] == "difference"
-                        and not magnitude_encoding_confirmed(ref)
-                    ]
+                # 各段沿用自己的数值口径。单独成段的换算没有引用时才回看原稿。
+                claim_refs = [*prose_refs(text), *(references or [])]
+                claim_unscaled_refs = unscaled_facts(claim_refs) if claim_refs else unscaled_draft_refs
                 if claim_unscaled_refs:
                     # 数字须由本段引用的已知展示值支持，不能借用其他段落的方向判断赋予它单位。
                     for match in re.finditer(QUANTITY_PATTERN, text):
@@ -1915,7 +1939,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                         if any(
                             atoms[ref]["type"] in {"fact", "calculation"} and magnitude_encoding_confirmed(ref)
                             and matches_fact_quantity(literal, atoms[ref], presentations.get(ref) or atoms[ref])
-                            for ref in [*prose_refs(text), *(references or [])]
+                            for ref in claim_refs
                         ):
                             continue
                         pending = "、".join(f"{metrics[atoms[ref]['metric_code']]['name']}（原值{atoms[ref]['value']}）"
@@ -1977,11 +2001,11 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     paragraph_refs.update(expanded_refs(prose_refs(paragraph)))
                 summary_refs.update(paragraph_refs)
                 body_evidence.append(body_record(len(paragraphs), paragraph_refs, paragraph))
+        if filter_sources and not failures and not request.preview:
+            append_filter_results(paragraphs)
         if render_diagnosis and not failures and not request.preview:
             # 分项依据和贡献由已核实的下钻提供，只补充到分析之后。
-            covered, _ = append_attribution(paragraphs)
-            if not covered:
-                append_diagnosis_note(paragraphs, diagnosis_limit, value_refs)
+            append_attribution(paragraphs)
         summary = "\n\n".join(paragraphs)
         # 只有另有可独立交付的事实正文时，才略去完全无引用的附表。表格本身仍须逐格核验。
         if omitted_tables and not any(
@@ -2069,7 +2093,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             "kind": "analysis_report_preview",
             "status": "succeeded",
             "preview_text": summary,
-            **({"requires_full_summary": True} if observation_diagnosis else {}),
+            **({"requires_full_summary": True} if diagnostic else {}),
             "body_evidence": body_evidence,
             **({"value_presentations": presentations} if presentations else {}),
         }
@@ -2318,6 +2342,21 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         # 无数值的问数由已核验正文解释，覆盖计数留在回执中；部分有值的缺口仍照常披露。
         visible_gaps = [gap for gap in visible_gaps if gap in request.planning_gaps]
     missing_gaps = [gap for gap in dict.fromkeys(visible_gaps) if gap not in visible_body]
+    if keep_narrative and not (execution_uncertain or has_fact_conflicts) and len(missing_gaps) > 1:
+        # 正文合并同轮缺数，逐项记录仍在“数据范围与说明”。任务失败和口径限制单独披露。
+        data_gaps = {
+            public_analysis_gap(gap, metric_names)
+            for source in coverage_sources
+            if not source["complete"]
+            and source.get("data_availability", {}).get("status") in (
+                EMPTY_DATA_STATUSES | {"partial"}
+            )
+            for gap in source["gaps"]
+        }
+        omitted = data_gaps.intersection(missing_gaps).difference(request.planning_gaps)
+        if len(omitted) > 1:
+            missing_gaps = [gap for gap in missing_gaps if gap not in omitted]
+            missing_gaps.append("部分指标或期间缺少有效数据，具体范围见“数据范围与说明”。")
     if missing_gaps and compact_fallback:
         scope_note = "数据范围与说明：" + "；".join(missing_gaps[:6])
         if len(missing_gaps) > 6:

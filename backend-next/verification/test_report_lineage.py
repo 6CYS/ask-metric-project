@@ -136,10 +136,13 @@ def report_source(kind="composition"):
 
 
 @pytest.mark.parametrize("kind", ["classification", "composition"])
-def test_diagnosis_keeps_the_draft_and_only_supplements_verified_contributions(kind):
+@pytest.mark.parametrize("compare_balances", [False, True])
+def test_diagnosis_keeps_the_draft_and_only_supplements_verified_contributions(
+    kind, compare_balances,
+):
     from ask_metric.application.analysis_report import compose_analysis_report
 
-    _, service, request = report_source(kind)
+    source, service, request = report_source(kind)
     request.explicit_comparison_values = True
     request.attribution_refs = [request.lineage_ref]
     request.summary = (
@@ -147,12 +150,28 @@ def test_diagnosis_keeps_the_draft_and_only_supplements_verified_contributions(k
         "个人存款{{retail-mom:2026-08-31|change}}，"
         "对公存款{{company-mom:2026-08-31|change}}，建议核查大额到期情况。"
     )
+    if compare_balances:
+        # 两期余额来自比较步骤，正式差额来自独立取值步骤。
+        step = source["plan"]["steps"][0]
+        balances = [
+            m["binding_ref"]
+            for m in source["metric_descriptors"]
+            if m["value_basis"] == "当日数"
+        ]
+        step["metric_refs"] = [ref for ref in step["metric_refs"] if ref not in balances]
+        source["plan"]["steps"].append(
+            {**step, "id": "s2", "method": "compare", "metric_refs": balances}
+        )
+        request.summary = "本期余额为{{total:2026-08-31}}。\n\n" + request.summary
     preview = compose_analysis_report(service, object(), request.model_copy(update={
         "preview": True, "attribution_refs": [], "lineage_ref": None,
     }))["preview_text"]
     report = compose_analysis_report(service, object(), request)["report"]
     assert report["summary"].startswith(preview)
     assert "建议核查大额到期情况。" in preview
+    if compare_balances:
+        assert preview.startswith("本期余额为")
+        assert report["body_evidence"][0]["evidence_refs"] == ["total:2026-08-31"]
     assert report["lineage"]["parent"]["metric_code"] == "total"
     assert any(
         b.get("attribution_parent_ref") == request.lineage_ref for b in report["body_evidence"]

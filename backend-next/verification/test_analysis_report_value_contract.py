@@ -290,6 +290,23 @@ def test_catalog_source_unit_requested_in_report_retains_exact_amount(unit, raw)
     assert result["report"]["summary"] == "原值为" + raw + unit + "。"
 
 
+def test_raw_value_list_preserves_report_title_analysis_and_source_precision():
+    source = evidence()
+    source["execution_mode"] = "inquiry"
+    source["metric_descriptors"][0]["unit"] = "元"
+    source["evidence_items"][0]["unit"] = "元"
+    body = "# 存款结构分析\n\n余额原值为{{total}}，建议核查负债结构。"
+    options = dict(
+        source=source, explicit_comparison_values=True, value_refs=["total"],
+        value_formats=[{"ref": "total", "kind": "raw"}],
+        presentation={"document_kind": "report"},
+    )
+    final = report(body, **options)["report"]
+    assert final["presentation"]["document_title"] == "存款结构分析"
+    assert final["summary"] == body.replace("{{total}}", "100元")
+    assert report(body, preview=True, **options)["preview_text"] == final["summary"]
+
+
 def test_unconfirmed_catalog_percentage_shows_exact_source_only_on_signed_reference():
     source = ratio_evidence()
     metric = source["metric_descriptors"][-1]
@@ -425,7 +442,7 @@ def test_unknown_growth_encoding_keeps_verified_comparisons_together_within_the_
 
 @pytest.mark.parametrize("with_formats", [False, True])
 @pytest.mark.parametrize("fallback", [False, True])
-def test_diagnostic_cannot_claim_a_cause_from_only_observed_amounts(with_formats, fallback):
+def test_diagnostic_keeps_separate_dates_and_only_projects_missing_drafts(with_formats, fallback):
     source = evidence("-147035000", "-188791200")
     source["actual_dates"].append("2026-07-31")
     facts = {atom["ref"]: atom for atom in source["evidence_items"] if atom["type"] == "fact"}
@@ -443,21 +460,33 @@ def test_diagnostic_cannot_claim_a_cause_from_only_observed_amounts(with_formats
     refs = ["total", "total_mom", "personal_mom"]
     options = dict(source=source, explicit_comparison_values=True, fallback=fallback,
                    value_formats=[{"ref": ref, "kind": "money"} for ref in refs] if with_formats else [])
-    body = ("净收入为{{total}}，同比减少{{total_mom|signed}}。"
-            "主因是投资收益同比减少{{personal_mom|signed}}。")
+    body = (
+        "2026-08-27，净收入为{{total}}，较同期{{total_mom|change}}。\n\n"
+        "2026-07-31，投资收益较同期{{personal_mom|change}}，建议先核查同期明细。"
+    )
     result = report("" if fallback else body, **options, value_refs=refs, focus_refs=refs if fallback else [],
                     presentation={"profile": "diagnostic"})
     answer = result["public_answer"]
-    assert "主因是" not in answer and "减少-" not in answer and "同向变化" not in answer
+    assert "减少-" not in answer and "同向变化" not in answer
     assert "较同期减少14,703.5万元" in answer and "2026-07-31" in answer
-    assert "无法确认具体原因" in answer
-    if not fallback and with_formats:
-        diagnosis = {"profile": "diagnostic"}
+    if fallback:
+        assert "无法确认具体原因" in answer
+        return
+    diagnosis = {"profile": "diagnostic"}
+    preview = report(body, **options, preview=True, presentation=diagnosis)
+    assert preview["requires_full_summary"]
+    assert result["report"]["summary"] == preview["preview_text"]
+    assert "建议先核查同期明细。" in answer and "无法确认具体原因" not in answer
+    assert [item["evidence_refs"] for item in result["report"]["body_evidence"]] == [
+        ["total", "total_mom"], ["personal_mom"],
+    ]
+    unsigned = body.replace("personal_mom|change", "personal_mom")
+    with pytest.raises(ApplicationError, match=r"\|change"):
+        report(unsigned, **options, presentation=diagnosis)
+    if with_formats:
         with pytest.raises(ApplicationError) as missing:
             report("主因是投资收益减少。", source=source, preview=True, presentation=diagnosis)
         assert missing.value.details["reason"] == "missing_body_reference"
-        preview = report(body, **options, preview=True, presentation=diagnosis)
-        assert preview["requires_full_summary"] and "主因是" not in preview["preview_text"]
         money = [{"ref": "total", "kind": "money"}]
         balance = "先看本行净收入金额{{total}}。"
         single = report(balance, source=source, value_formats=money)["report"]["summary"]
@@ -481,6 +510,30 @@ def test_diagnostic_cannot_claim_a_cause_from_only_observed_amounts(with_formats
         final_delta = report(delta, source=source, value_formats=delta_format)["report"]["summary"]
         assert final_delta == "同比变化减少14,703.5万元。"
         assert report(delta, source=source, value_formats=delta_format, preview=True)["preview_text"] == final_delta
+
+
+@pytest.mark.parametrize("other_org", [False, True])
+def test_diagnostic_keeps_balance_analysis_without_assuming_a_change(other_org):
+    source = evidence()
+    source["execution_mode"] = "inquiry"
+    body = "各项存款余额为{{total}}，建议核查客户结构。"
+    if other_org:
+        source["org_codes"].append("O2")
+        source["org_names"].append("另一机构")
+        personal = next(a for a in source["evidence_items"] if a["ref"] == "personal")
+        personal.update(org_code="O2", org_name="另一机构")
+        body += "\n\n另一机构的个人存款余额为{{personal}}，两家机构分别列示。"
+    options = dict(
+        source=source, explicit_comparison_values=True, presentation={"profile": "diagnostic"},
+    )
+    preview = report(body, preview=True, **options)["preview_text"]
+    final = report(body, **options)["report"]
+    assert final["summary"] == preview
+    assert "建议核查客户结构。" in preview and "无法确认具体原因" not in preview
+    assert final["body_evidence"][0]["evidence_refs"] == ["total"]
+    if other_org:
+        assert "两家机构分别列示。" in preview
+        assert final["body_evidence"][1]["evidence_refs"] == ["personal"]
 
 
 def test_single_observation_date_is_displayed_consistently_in_preview_and_final():
@@ -766,6 +819,24 @@ def test_unknown_ratio_encoding_without_a_formal_difference_rejects_direction(ro
     with pytest.raises(ApplicationError) as error:
         report("同比{{total_mom|direction}}。", source=source)
     assert error.value.code == "ANALYSIS_REPORT_NUMBER"
+    if role == "rate":
+        source["execution_mode"] = "inquiry"
+        with pytest.raises(ApplicationError) as unscaled:
+            report(
+                "增幅原值为{{total_mom|signed}}。\n\n换算后下降3.1%。", source=source,
+                explicit_comparison_values=True, value_refs=["total_mom"],
+                value_formats=[{"ref": "total_mom", "kind": "ratio"}],
+            )
+        assert unscaled.value.code == "ANALYSIS_REPORT_NUMBER"
+        # 引用已生成的方向判断也不能绕过底层增幅的编码校验。
+        source["evidence_items"] = [a for a in source["evidence_items"] if a["type"] == "fact"]
+        finding = attach_analysis_findings(source)["verified_findings"]["items"][0]
+        with pytest.raises(ApplicationError) as error:
+            report(
+                "{{" + finding["ref"] + "}}", source=source, explicit_comparison_values=True,
+                presentation={"profile": "diagnostic"},
+            )
+        assert error.value.code == "ANALYSIS_REPORT_NUMBER"
 
 
 def test_recovery_of_cited_extent_shows_only_the_bound_magnitude_and_verified_direction():

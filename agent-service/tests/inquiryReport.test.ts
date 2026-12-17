@@ -404,7 +404,7 @@ describe("报告收尾复用主目标实际执行覆盖", () => {
   it.each([false, true])("只要文字时，单一或重复正文均无图并保留归因回答 %s", async duplicate => {
     const reason = "为什么下降？";
     const test = lineageInquiry("两家利润为什么下降？只要文字。", reason);
-    const previous = {diagnosis, ...(duplicate ? {body: "甲行{{e1.v1}}。"} : {}), charts: [], lineage_ref: "e1.v1"};
+    const previous = {diagnosis, ...(duplicate ? {body: diagnosis} : {}), charts: [], lineage_ref: "e1.v1"};
     const tool = createInquiryReportTool();
     const result = await runTool(tool, tool.prepareArguments?.(previous), test.request);
     const payload = test.analysisReport.mock.calls[0]?.[0];
@@ -424,18 +424,29 @@ describe("报告收尾复用主目标实际执行覆盖", () => {
     expect(tool.prepareArguments?.({diagnosis, charts: [bar], lineage_ref: "e1.v1"})).toEqual({diagnosis, charts: [bar]});
   });
 
-  it("双正文按本轮目标选定后，图仍须引用选中那份正文", async () => {
-    const reason = "为什么下降？";
-    const test = lineageInquiry("两家利润为什么下降？", reason);
+  it.each([undefined, "为什么下降？"])("两份不同正文要求原地纠正，归因声明不能替模型挑选正文 %s", async reason => {
+    const test = lineageInquiry("两家利润同比如何？", reason);
     const body = "乙行{{e1.v2}}。";
-    await executeInquiryReport({body, diagnosis, charts: [lineage]}, test.request);
+    const conflict = await executeInquiryReport({body, diagnosis, charts: [lineage]}, test.request);
+    expect(conflict.details).toMatchObject({
+      status: "ARGUMENT_ERROR", error_code: "ANALYSIS_REPORT_FORMAT", retryable: true,
+    });
+    expect(test.analysisReport).not.toHaveBeenCalled();
+    expect(test.analysisExecute).not.toHaveBeenCalled();
+  });
+
+  it("相同正文只交付一次，归因和图表仍按本轮声明与正文引用处理", async () => {
+    const test = lineageInquiry("两家利润为什么下降？", "为什么下降？");
+    await executeInquiryReport({body: diagnosis, diagnosis, charts: [lineage]}, test.request);
     expect(test.analysisReport.mock.calls[0]?.[0]).toHaveProperty("lineage_ref", "run-A-B-2026-08-27.f1");
-    await executeInquiryReport({body, diagnosis, charts: [{...lineage, evidence_refs: ["e1.v2"]}]}, test.request);
+    await executeInquiryReport({body: diagnosis, diagnosis, charts: [{...lineage, evidence_refs: ["e1.v2"]}]}, test.request);
     expect(test.analysisReport.mock.calls[1]?.[0]).not.toHaveProperty("lineage_ref");
 
     const ordinary = lineageInquiry("两家利润变动额是多少？");
-    await executeInquiryReport({body, diagnosis, charts: [lineage]}, ordinary.request);
+    const body = "乙行{{e1.v2}}。";
+    await executeInquiryReport({body, diagnosis: body, charts: [lineage]}, ordinary.request);
     expect(ordinary.analysisReport.mock.calls[0]?.[0]).toHaveProperty("summary", "乙行{{run-A-B-2026-08-27.f2}}。");
+    expect(ordinary.analysisReport.mock.calls[0]?.[0]).not.toHaveProperty("presentation");
     expect(ordinary.analysisReport.mock.calls[0]?.[0]).not.toHaveProperty("lineage_ref");
   });
 
