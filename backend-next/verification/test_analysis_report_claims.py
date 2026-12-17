@@ -96,7 +96,7 @@ def report(
     body, *, source=None, sections=None, fallback=False, fallback_summary=False, organizations=(), bindings=None,
     explicit_comparison_values=False, value_formats=(), value_refs=(), focus_refs=(), presentation=None, preview=False,
     concise_incomplete=False, requested_org_codes=(), interpretations=None,
-    required_observations=(),
+    required_observations=(), preserve_valid_conclusions=False,
 ):
     source = source or evidence()
     semantics = SimpleNamespace(
@@ -123,6 +123,7 @@ def report(
             fact_bindings=bindings or [],
             sections=sections or [],
             fallback=fallback,
+            preserve_valid_conclusions=preserve_valid_conclusions,
             fallback_summary=fallback_summary,
             concise_incomplete=concise_incomplete,
             requested_org_codes=list(requested_org_codes),
@@ -999,6 +1000,11 @@ def test_comparison_scope_cannot_be_met_by_current_value_or_other_period():
     partial = report(mom, **options)
     assert partial["partial_analysis"] and "同期" in str(partial["gaps"])
     assert not report(mom + yoy, **options)["partial_analysis"]
+    required.update(metric_code="total_yoy", comparisons=["yoy"])
+    assert not report(yoy, **options)["partial_analysis"]
+    assert report(mom, **options)["partial_analysis"]
+    required["comparisons"].append("mom")
+    assert report(mom + yoy, **options)["partial_analysis"]
 
 
 def test_ranking_scope_does_not_display_all_underlying_members():

@@ -190,6 +190,11 @@ def _search_terms(text: str) -> set[str]:
     return terms
 
 
+def _plan_version(entry: dict) -> str:
+    serialized = json.dumps(entry, sort_keys=True, ensure_ascii=False).encode()
+    return hashlib.sha256(serialized).hexdigest()
+
+
 class BusinessKnowledgeStore:
     _edit_lock: AbstractContextManager = _LOCK
 
@@ -250,10 +255,27 @@ class BusinessKnowledgeStore:
             return any(unicodedata.normalize("NFKC", code).casefold() in explicit_terms
                        for code in entry["metric_codes"])
 
-        # 正式编码命中优先召回；关联只提供相关性，未绑定知识仍按正文参与检索。
-        ranked = sorted(zip(snapshot["items"], documents, strict=True),
-                        key=lambda item: (has_metric_match(item[0]), score(item[1])),
-                        reverse=True)
+        # 原问明确编码优先，再按宿主给出的核心结果、辅助结果顺序。同级仍按内容相关性排序。
+        priorities = {
+            unicodedata.normalize("NFKC", term).strip().partition(" ")[0].casefold(): len(
+                context_terms
+            )
+            - i
+            for i, term in reversed(list(enumerate(context_terms)))
+        }
+
+        def priority(entry):
+            codes = [
+                unicodedata.normalize("NFKC", code).casefold() for code in entry["metric_codes"]
+            ]
+            return max((len(context_terms) + 1 if code in question else priorities.get(code, 0)
+                        for code in codes), default=0)
+
+        ranked = sorted(
+            zip(snapshot["items"], documents, strict=True),
+            key=lambda item: (has_metric_match(item[0]), priority(item[0]), score(item[1])),
+            reverse=True,
+        )
         entries, remaining = [], 8000
         matches = []
         batch_selected = False
@@ -271,6 +293,8 @@ class BusinessKnowledgeStore:
                 "id", "title", "text", "role", "metric_codes",
                 "batch_query_enabled",
             )}
+            if entry["batch_query_enabled"]:
+                selected["plan_version"] = _plan_version(entry)
             entries.append(selected)
             # 仅返回真实参与召回的依据类别，不复制用户检索词或分数。
             reasons = ["metric"] if has_metric_match(entry) else []
@@ -297,9 +321,7 @@ class BusinessKnowledgeStore:
                 "该知识未启用批量取数，请使用自主查询能力。", status_code=404,
             )
         # 按条目内容计算版本，其他知识的编辑不使本方案的查询复用失效。
-        serialized = json.dumps(entry, sort_keys=True, ensure_ascii=False).encode()
-        version = hashlib.sha256(serialized).hexdigest()
-        return {"entry": entry, "version": version}
+        return {"entry": entry, "version": _plan_version(entry)}
 
     def _persist(self, document: KnowledgeDocument, expected_revision: str) -> str:
         data = (json.dumps(document.model_dump(mode="json"), ensure_ascii=False, indent=2)

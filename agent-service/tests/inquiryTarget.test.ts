@@ -10,6 +10,7 @@ import { createPartialAnalysisTool } from "../src/tools/partialAnalysis.js";
 import { currentTurnEvidence } from "../src/answerEvidence.js";
 import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
 import {
+  inquiryDeliveryScope,
   inquiryTargetCoverage,
   resolveInquiryTarget,
   readInquiryTargetSnapshot,
@@ -134,6 +135,23 @@ describe("普通问数目标变更", () => {
     expect(different.analysisQuestion).toBeUndefined();
   });
 
+  it.each(["matched", "searched"] as const)("沿用原筛选范围 %s 时新获权的机构不能进入，失权不能少查", async filter_scope => {
+    const prior: InquiryTargetSnapshot = {...baseline, organizations: {codes:["A","B"], names:["甲","乙"],
+      scope:{kind:"authorized_cohort", cohort:"rural_commercial_banks"}}};
+    const {context, resolveOrganizations} = fixture(prior);
+    const options = {...context, previousFilter:{targetRef:prior.ref, codes:["A"]}};
+    const change = {mode:"continue" as const,base_ref:prior.ref, filter_scope};
+    resolveOrganizations.mockImplementation((scope, names) => {
+      const codes = scope === "all_banks" ? ["A", "B", "C"] : names ?? [];
+      return Promise.resolve({codes, names:codes});
+    });
+    const snapshot = await resolveInquiryTarget(change, options);
+    expect(snapshot.organizations.codes).toEqual(filter_scope === "searched" ? ["A","B"] : ["A"]);
+    expect(snapshot.organizations.scope).toBeUndefined();
+    resolveOrganizations.mockResolvedValue({codes:["B"],names:["乙"]});
+    await expect(resolveInquiryTarget(change, options)).rejects.toMatchObject({code:"INQUIRY_TARGET_SCOPE_CHANGED"});
+  });
+
   it("浏览器历史读取要核验目标和实际回执中点名排除的机构", () => {
     const cohort = {kind: "authorized_cohort", cohort: "rural_commercial_banks"};
     const sources = historySources([{
@@ -194,7 +212,8 @@ describe("普通问数目标变更", () => {
     expect(first).not.toContain("相似项");
     expect(catalogBindingState(request)["code:D"]).toBe("signed-D");
     expect(catalogBindingState(request)["code:D_YOY"]).toBe("signed-D-YOY");
-    expect(catalogBindingState(request).k1).toBe("signed-other");
+    // 孤立 binding_map 没有对应的目录候选，不能借回读授权给 k1。
+    expect(catalogBindingState(request).k1).toBeUndefined();
     expect(await inquiryTargetReference(request, messages)).toBe(first);
     expect(matchMetricQuestion).toHaveBeenCalledTimes(2);
     expect(analysisBindMetrics).toHaveBeenCalledExactlyOnceWith(["D"],
@@ -258,6 +277,26 @@ describe("普通问数目标变更", () => {
     }, { ...context, timeContract: 2 });
     expect(next.time).toEqual({ date_selection: "latest_snapshot", anchor_date: "2026-11-04" });
     expect(readInquiryTargetSnapshot(next)?.time_request).toBeNull();
+  });
+  it("跨轮显式改查全局最新解析本轮业务日。未要求改期、同轮重试和显式期间不变", async () => {
+    const prior = {...baseline, time_request:{expression:"上一次指定日"}};
+    const { context, resolveTime } = fixture(prior);
+    const latest = {date_selection:"latest_snapshot", anchor_date:"2026-11-04"};
+    resolveTime.mockResolvedValue(latest);
+    const update = {mode:"update" as const, base_ref:baseline.ref};
+    const current = {...context, timeContract:3 as const};
+    expect((await resolveInquiryTarget({...update, topic:"新指标"}, current)).time).toEqual(baseline.time);
+    expect(resolveTime).not.toHaveBeenCalled();
+    const result = await resolveInquiryTarget({...update, selection:"latest"}, current);
+    expect(result.time).toEqual(latest);
+    expect(result.time_request).toBeNull();
+    expect(result.organizations.codes).toEqual(baseline.organizations.codes);
+    expect(resolveTime.mock.calls).toEqual([["latest"]]);
+    await expect(resolveInquiryTarget({...update, selection:"latest"},
+      {...current, operationId:prior.operationId})).rejects.toMatchObject({validationStage:"target_time_selection"});
+    resolveTime.mockResolvedValue({...prior.time});
+    await expect(resolveInquiryTarget({...update, time:{expression:"原来那天"}, selection:"latest"},
+      current)).rejects.toMatchObject({validationStage:"target_time_selection"});
   });
   it("明确期间不能被全局最新策略覆盖", async () => {
     const { context, resolveTime } = fixture();
@@ -381,6 +420,107 @@ describe("普通问数目标变更", () => {
     expect(comparison.organizations.codes).toEqual(["A", "B"]);
     expect(comparison.time).toEqual(baseline.time);
   });
+
+  it("只给操作与名单即可追加，逐项覆盖仍按已核验机构绑定", async () => {
+    const {context} = fixture();
+    const change = {mode: "update" as const, base_ref: baseline.ref,
+      organizations: {mode: "add" as const, names: ["B"]},
+      required_metrics: [{metric_code: "P", org_names: ["B"]}, {metric_code: "Q", org_names: ["A"]}]};
+    const added = await resolveInquiryTarget(change, context);
+    expect(added.organizations.codes).toEqual(["A", "B"]);
+    expect(added.required_metrics).toEqual([{metric_code: "P", org_codes: ["B"]}, {metric_code: "Q", org_codes: ["A"]}]);
+    await expect(resolveInquiryTarget({...change, required_metrics: change.required_metrics.slice(1)}, context))
+      .rejects.toMatchObject({validationStage: "target_required_metrics"});
+    await expect(resolveInquiryTarget({...change, organizations: {mode: "replace", names: ["B"]}}, context))
+      .rejects.toMatchObject({validationStage: "target_required_metrics"});
+    await expect(resolveInquiryTarget({...change, organizations: {mode: "add"}}, context))
+      .rejects.toMatchObject({code: "INQUIRY_TARGET_INVALID"});
+  });
+
+  it.each(["replace", "add"] as const)("单机构历史显式限定自己和省略范围时，%s 继承相同的要求", async mode => {
+    const goal = {metric_code: "P", comparisons: ["yoy" as const], comparison_role: "rate" as const};
+    const change = {mode: "update" as const, base_ref: baseline.ref, organizations: {mode, names: ["B"]}};
+    for (const previous of [goal, {...goal, org_codes: ["A"]}]) {
+      const {context} = fixture({...baseline, required_metrics: [previous]});
+      const result = await resolveInquiryTarget(change, context);
+      expect(result.required_metrics).toEqual([goal]);
+      expect(result.organizations.codes).toEqual(mode === "replace" ? ["B"] : ["A", "B"]);
+      expect(result.time).toEqual(baseline.time);
+    }
+    const paired = fixture({...baseline, organizations: {codes: ["A", "C"], names: ["甲", "丙"]},
+      required_metrics: [{...goal, org_codes: ["A"]}, {metric_code: "Q", org_codes: ["C"]}]}).context;
+    await expect(resolveInquiryTarget(change, paired)).rejects.toMatchObject({validationStage: "target_required_metrics"});
+  });
+
+  it("两家比较追加机构时沿用同日同指标，之后还能单独看一家", async () => {
+    const order = {metric_code: "P", relation: "order" as const};
+    const {context} = fixture({...baseline, organizations: {codes: ["A", "B"], names: ["甲", "乙"]},
+      required_metrics: [order]});
+    const change = {mode: "update" as const, base_ref: baseline.ref, organizations: {mode: "add" as const, names: ["C"]}};
+    // 由两家变为整组后，模型须根据本轮要求区分继续比较和只列数，不能代替用户选。
+    await expect(resolveInquiryTarget(change, context)).rejects.toThrow(/required_metrics.*relation/u);
+    await expect(resolveInquiryTarget({...change, organizations: {mode: "replace", names: ["B", "A", "C"]}}, context))
+      .rejects.toMatchObject({validationStage: "target_required_metrics"});
+    const expanded = await resolveInquiryTarget({...change, required_metrics: [order]}, context);
+    expect(readInquiryTargetSnapshot(expanded)).toMatchObject({
+      organizations: {codes: ["A", "B", "C"]}, time: baseline.time,
+    });
+    const coverage = inquiryTargetCoverage([], expanded);
+    expect(coverage.required_observations).toEqual([{...order, org_codes: ["A", "B", "C"], dates: ["2026-08-27"]}]);
+    expect(coverage.missing_queries).toContainEqual(expect.objectContaining({org_code: "C", metric_codes: ["P"]}));
+    expect(coverage.complete).toBe(false);
+    const next = await resolveInquiryTarget({
+      mode: "update", base_ref: expanded.ref, organizations: {mode: "replace", names: ["B"]},
+    }, {...context, baseline: expanded, operationId: "next"});
+    expect(next.required_metrics).toEqual([{metric_code: "P"}]);
+    expect(next.organizations.codes).toEqual(["B"]);
+    expect(next.time).toEqual(baseline.time);
+    expect(context.baseline.required_metrics).toEqual([order]);
+    const two = await resolveInquiryTarget({...change, organizations: {mode: "replace", names: ["B", "C"]}}, context);
+    expect(two.required_metrics).toEqual([order]);
+    const values = await resolveInquiryTarget({...change, required_metrics: [{metric_code: "P"}]}, context);
+    expect(values.required_metrics).toEqual([{metric_code: "P"}]);
+    expect(inquiryDeliveryScope(inquiryTargetCoverage([], values)).required_observations).toEqual([
+      {metric_code: "P", org_codes: ["A", "B", "C"], dates: [baseline.time.start]},
+    ]);
+
+    // 不能将其他指标或指定的三家当成一对。
+    await expect(resolveInquiryTarget({...change, required_metrics: [{...order, metric_code: "Q"}]}, context))
+      .rejects.toMatchObject({validationStage: "target_required_metrics"});
+    await expect(resolveInquiryTarget({...change, required_metrics: [{...order, org_names: ["A", "B", "C"]}]}, context))
+      .rejects.toMatchObject({validationStage: "target_required_metrics"});
+    const result = await resolveInquiryTarget({...change, required_metrics: [
+      {...order, org_names: ["A", "C"]}, {...order, org_names: ["B", "C"]},
+    ]}, context);
+    expect(result.required_metrics).toEqual([{...order, org_codes: ["A", "C"]}, {...order, org_codes: ["B", "C"]}]);
+  });
+
+  it.each(["add", "replace"] as const)("上次名单还有未确认机构时，%s 也要区分继续比较和只列数", async mode => {
+    const {context} = fixture({...baseline,
+      organizations: {codes: ["A", "B"], names: ["甲", "乙"], unresolved_names: ["待核对"]},
+      required_metrics: [{metric_code: "P", relation: "order"}]});
+    const change = {mode: "update" as const, base_ref: baseline.ref,
+      organizations: {mode, names: mode === "add" ? ["C"] : ["A", "B", "C"]}};
+    await expect(resolveInquiryTarget(change, context)).rejects.toThrow(/required_metrics.*relation/u);
+    const values = await resolveInquiryTarget({...change, required_metrics: [{metric_code: "P"}]}, context);
+    expect(values.required_metrics).toEqual([{metric_code: "P"}]);
+    expect(values.organizations.codes).toEqual(["A", "B", "C"]);
+    expect(values.organizations.unresolved_names).toEqual(mode === "add" ? ["待核对"] : undefined);
+  });
+
+  it("追加机构不改写显式配对，只扩展面向全体的指标", async () => {
+    const pair = {metric_code: "P", relation: "order" as const, org_codes: ["A", "B"]};
+    const {context} = fixture({...baseline, organizations: {codes: ["A", "B"], names: ["甲", "乙"]},
+      required_metrics: [pair, {metric_code: "Q"}]});
+    const expanded = await resolveInquiryTarget({
+      mode: "update", base_ref: baseline.ref, organizations: {mode: "add", names: ["C"]},
+    }, context);
+    expect(inquiryTargetCoverage([], expanded).required_observations).toEqual([
+      {...pair, dates: [baseline.time.start]},
+      {metric_code: "Q", org_codes: ["A", "B", "C"], dates: [baseline.time.start]},
+    ]);
+  });
+
   it("明确双机构目标后改日期仍保留双机构", async () => {
     const { context } = fixture({
       ...baseline,
@@ -555,6 +695,62 @@ describe("明确日期集合按机构累计查询覆盖", () => {
   }
   const day = (value: string) => ({ date_selection: "exact", start: value, end: value });
 
+  it("比较后追加机构必须覆盖新增机构的同日指标，原两家查齐仍有缺口", async () => {
+    const {context} = fixture({...baseline, organizations: target.organizations, required_metrics: [
+      {metric_code: "P", relation: "order"},
+    ]});
+    const expanded = await resolveInquiryTarget({
+      mode: "update", base_ref: baseline.ref, organizations: {mode: "add", names: ["C"]},
+      required_metrics: [{metric_code: "P", relation: "order"}],
+    }, context);
+    const query = (codes: string[], code: string) => {
+      const result = receipt(codes, baseline.time, "succeeded", expanded);
+      result.details = {...result.details as object, metric_descriptors: [{code}]};
+      return result;
+    };
+    const messages = [query(["A", "B"], "P"), query(["C"], "Q")];
+    expect(inquiryTargetCoverage(messages, expanded)).toMatchObject({
+      complete: false, missing_queries: [{org_code: "C", metric_codes: ["P"]}],
+      required_observations: [{metric_code: "P", relation: "order", org_codes: ["A", "B", "C"], dates: [baseline.time.start]}],
+    });
+    expect(inquiryTargetCoverage([...messages, query(["C"], "P")], expanded)).toMatchObject({
+      complete: true, missing_queries: [],
+    });
+  });
+
+  it("追加后按本轮同一批原值选相邻比较，历史不固化配对，缺数时不漏第三家", async () => {
+    const order = {metric_code: "P", relation: "order" as const};
+    const {context} = fixture({...baseline, organizations: target.organizations, required_metrics: [order]});
+    const expanded = await resolveInquiryTarget({
+      mode: "update", base_ref: baseline.ref, organizations: {mode: "add", names: ["C"]}, required_metrics: [order],
+    }, context);
+    const codes = ["A", "B", "C"];
+    const query = (values: string[], extra: object = {}) => {
+      const result = receipt(codes, baseline.time, "succeeded", expanded);
+      result.details = {...result.details as object, org_codes: codes, metric_descriptors: [{code: "P"}],
+        evidence_items: values.map((value, i) => ({ref: "f" + i, type: "fact", date: baseline.time.start,
+          metric_code: "P", value, org_code: codes[i]})), ...extra};
+      return result;
+    };
+    const scope = (...messages: ReturnType<typeof query>[]) =>
+      inquiryDeliveryScope(inquiryTargetCoverage(messages, expanded), undefined, context, messages);
+    const pair = (...org_codes: string[]) => ({...order, org_codes, dates: [baseline.time.start]});
+    const inputs = ["9007199254740992.1", "-1", "9007199254740992.2"];
+    expect(scope(query(inputs))).toEqual({required_observations: [pair("C", "A"), pair("A", "B")]});
+    expect(scope(query(["-2", "0", "0"]))).toEqual({required_observations: [pair("B", "C"), pair("C", "A")]});
+    expect(expanded.required_metrics).toEqual([order]);
+    const gap = {required_observations: [pair("A", "B"), pair("B", "C")], planning_gaps: [expect.any(String)]};
+    expect(scope(query(inputs.slice(0, 2)))).toMatchObject(gap);
+    expect(scope(query(["-1", "非法值", "5"]))).toMatchObject(gap);
+    for (const invalid of [
+      {execution_turn_id: "previous"}, {execution_turn_id: undefined, scope_id: context.operationId},
+      {scope_id: "previous"}, {inquiry_scope_role: "reference"}, {tasks: [{status: "failed"}]},
+      {withdrawn_refs: ["f0"]}, {metric_descriptors: [{code: "Q"}]},
+      {inquiry_scope: {codes: ["A", "B"]}}, {inquiry_date: day("2026-08-26")},
+    ]) expect(scope(query(inputs, invalid))).toMatchObject(gap);
+    expect(scope(query(inputs.slice(0, 2)), query(inputs, {withdrawn_refs: ["f0", "f1"]}))).toMatchObject(gap);
+  });
+
   const monthEnd = "2026-07-31";
   const monthEndTarget = {
     ...baseline,
@@ -655,6 +851,33 @@ describe("明确日期集合按机构累计查询覆盖", () => {
     const formal = (period: string) => query("observe", {code: "P." + period, base_metric_code: "P", comparison_period: period});
     expect(inquiryTargetCoverage([formal("mom")], scope).complete).toBe(false);
     expect(inquiryTargetCoverage([formal("mom"), formal("yoy")], scope).complete).toBe(true);
+  });
+  it("追问点名正式增量时，分开核验当期值、已发布的增量与增量的二次比较", async () => {
+    const scope = await resolveInquiryTarget({
+      mode: "update", base_ref: baseline.ref,
+      required_metrics: [{metric_code: "P"}, {metric_code: "D"}],
+    }, fixture().context);
+    const query = (code: string, extra: Record<string, unknown> = {}) => {
+      const result = receipt(["A"], scope.time, "succeeded", scope);
+      result.details = {...result.details as object, tasks: [{status: "succeeded"}],
+        plan: {steps: [{method: "observe", metric_refs: [code]}]},
+        metric_descriptors: [{code, binding_ref: code, ...(code === "D" ? {
+          base_metric_code: "P", comparison_period: "yoy", value_basis: "较同期",
+        } : {})}], ...extra};
+      return result;
+    };
+    const current = query("P"), change = query("D");
+    expect(inquiryTargetCoverage([change], scope).missing_queries).toMatchObject([{metric_codes: ["P"]}]);
+    for (const extra of [{tasks: [{status: "failed"}]}, {inquiry_scope_role: "reference"}]) {
+      expect(inquiryTargetCoverage([current, query("D", extra)], scope).missing_queries)
+        .toMatchObject([{metric_codes: ["D"]}]);
+    }
+    expect(inquiryTargetCoverage([current, change], {
+      ...scope, required_metrics: [{metric_code: "D", comparison_basis: "period_values", comparisons: ["yoy"]}],
+    }).complete).toBe(false);
+    const required = scope.required_metrics?.map(item => ({...item, org_codes: ["A"], dates: ["2026-08-27"]}));
+    expect(inquiryTargetCoverage([current, query("D", {data_availability: {status: "no_records"}})], scope))
+      .toMatchObject({complete: true, required_observations: required});
   });
   it("专题的必答项沿用到后续缩小机构的提问，目录缺项补查后核销", async () => {
     const scope = {...target, required_metrics: [{metric_code: "P"}, {metric_code: "Q"}]};

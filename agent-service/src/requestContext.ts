@@ -81,8 +81,7 @@ export interface HistoryBridge {
 
 /** 单次用户请求的可信绑定，由宿主在接纳前装配，模型与工具参数不得改写 */
 export interface AskMetricRequestContext {
-  /** 只在本轮模型授权内，独立核对已签发数值与文字，不能执行工具。 */
-  checkNumericClaims?: (proof: string, signal: AbortSignal) => Promise<string>;
+  contextFailure?: "CONTEXT_ACCESS_CHANGED" | "HISTORY_SCOPE_UNAVAILABLE" | "HISTORY_AUTHORIZATION_UNAVAILABLE";
   execution?: import("./roundExecution.js").RoundExecution;
   reportExecution?: (snapshot: import("./roundExecution.js").RoundExecutionSnapshot) => void;
   diagnostics?: RoundDiagnostics;
@@ -105,7 +104,7 @@ export interface AskMetricRequestContext {
   /** 仅本轮复用权限检查，下一轮必须重新校验，不能成为会话授权票。 */
   semanticScopeChecks?: Map<string, Promise<boolean>>;
   /** 本轮历史任务复核得到的正式结果 ID，包含进行中的复核。 */
-  historyTaskChecks?: Map<string, Promise<string | undefined>>;
+  historyTaskChecks?: Map<string, Promise<import("./backendClient.js").TaskCommandResult["result"]>>;
   /** 本次模型实际看到的正式历史来源；普通回答复述也随回执保存权限来源。 */
   replyHistorySources?: HistoryReadSources;
   /** after_response 为本轮生成的分流纠正或收尾，执行后消耗。模型参数不能创建。 */

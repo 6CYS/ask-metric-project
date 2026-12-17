@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import date
+from decimal import Decimal
+from itertools import pairwise
 from typing import TYPE_CHECKING, Literal, NoReturn
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -17,7 +19,13 @@ from ask_metric.application.analysis_lineage import formal_comparison_baseline
 from ask_metric.application.data_availability import AvailabilityRequest, execute_availability
 from ask_metric.application.ports import PermissionDeniedError
 from ask_metric.application.query_result_status import is_null_value_row
-from ask_metric.application.verified_findings import PERIODS, analysis_comparison
+from ask_metric.application.verified_findings import (
+    PERIODS,
+    analysis_comparison,
+    baseline_refs,
+    comparison_relation,
+    published_base_code,
+)
 from ask_metric.core.errors import ApplicationError
 
 if TYPE_CHECKING:
@@ -36,6 +44,9 @@ class RequiredObservation(BaseModel):
     aggregate: bool = False
     ranking: bool = False
     dates: list[date] = Field(default_factory=list, max_length=100)
+    relation: Literal["order", "direction", "trend"] | None = None
+    comparison_basis: Literal["published", "period_values"] | None = None
+    comparison_role: Literal["difference", "rate"] | None = None
     comparisons: list[Literal["mom", "yoy", "ytd"]] = Field(default_factory=list, max_length=3)
 
 
@@ -44,39 +55,192 @@ def _measure_keys(code: str, metric: dict, atom: dict):
     if atom.get("type") != "calculation":
         yield code, None
     if comparison := analysis_comparison(atom, metric):
-        base = metric.get("source_amount_base_code") or metric.get("base_metric_code")
-        yield base or code, comparison[0]
+        # 对增量本身再次比较时，计算结果只归属实际操作数，不能回写到原基础指标。
+        if atom.get("type") == "calculation":
+            yield code, comparison[0]
+            return
+        if comparison[1] == "rate":
+            encoding = (
+                metric.get("source_value_encoding")
+                if metric.get("value_policy") == "source_raw_v1"
+                else metric.get("value_encoding")
+            )
+            if encoding not in {"ratio", "percent"}:
+                return
+        if base := published_base_code(code, metric):
+            yield base, comparison[0]
+
+
+def requested_change(
+    goals: list[RequiredObservation], atom: dict, metrics: dict, *, ranking: bool = False,
+) -> bool:
+    """从已选取值中保留目标指定的正式变化。最终覆盖另按实际展示和比较依据核对。"""
+    code = atom["metric_code"]
+    metric = metrics[code]
+    keys = set(_measure_keys(code, metric, atom))
+    comparison = analysis_comparison(atom, metric)
+    return any(
+        atom["org_code"] in goal.org_codes
+        and (not goal.dates or any(str(day) == atom["date"] for day in goal.dates))
+        and (any((goal.metric_code, p) in keys for p in goal.comparisons)
+             if goal.comparisons else (goal.metric_code, None) in keys)
+        and (not goal.comparison_role or comparison and goal.comparison_role == comparison[1])
+        and goal.comparison_basis != "period_values" and goal.ranking == ranking
+        for goal in goals
+    )
+
+
+def missing_trend_edges(
+    goals: list[RequiredObservation],
+    sources: list[dict],
+    atoms: dict[str, dict],
+    delivered: set[frozenset[str]],
+) -> set[tuple[str, str, str, str]]:
+    """按目标合并各批的时间轴。跳期关系、重复来源和额外基期都不补足断开的相邻段。"""
+    axes: dict[tuple[str, str], set[str]] = {
+        (goal.metric_code, org): set() for goal in goals for org in goal.org_codes
+    }
+    if not axes:
+        return set()
+    bases: set[str] = set()
+    for source in sources:
+        bases.update(baseline_refs(source))
+        for point in source["evidence_items"]:
+            if point["type"] != "fact" or point["ref"] in bases:
+                continue
+            series = point["metric_code"], point["org_code"]
+            if series in axes:
+                axes[series].add(point["date"])
+        for task in source.get("tasks", []):
+            for gap in task.get("data_availability", {}).get("missing", []):
+                if not gap.get("date"):
+                    continue
+                requested = task.get("request", {})
+                for series, days in axes.items():
+                    code, org = series
+                    if ((gap.get("metric_code") == code or not gap.get("metric_code")
+                         and code in requested.get("metric_codes", []))
+                            and (gap.get("org_code") == org or not gap.get("org_code")
+                                 and org in requested.get("org_codes", []))):
+                        days.add(gap["date"])
+    required = set()
+    for goal in goals:
+        declared = sorted({str(day) for day in goal.dates})
+        for org in goal.org_codes:
+            observed = axes[goal.metric_code, org]
+            ordered = sorted(set(declared) | {
+                day for day in observed if not declared or declared[0] <= day <= declared[-1]
+            })
+            if len(ordered) < 2:
+                required.add((goal.metric_code, org, "", ""))
+            required.update((goal.metric_code, org, a, b) for a, b in pairwise(ordered))
+    for edge in delivered:
+        if len(edge) != 2:
+            continue
+        a, b = (atoms[ref] for ref in edge)
+        if (a["type"] == b["type"] == "fact"
+                and a["metric_code"] == b["metric_code"] and a["org_code"] == b["org_code"]
+                and not edge.intersection(bases)):
+            start, end = sorted((a["date"], b["date"]))
+            required.discard((a["metric_code"], a["org_code"], start, end))
+    return required
+
+
+def requested_orders(goals: list[RequiredObservation], points: dict) -> set[frozenset[str]]:
+    """从目标确定需核验的两个坐标，不依赖作者是否在解读中声明比较。"""
+    edges: set[frozenset[str]] = set()
+    for goal in goals:
+        days = {str(day) for day in goal.dates}
+        by_day: dict[str, list[str]] = {}
+        for ref, point in points.items():
+            if (point["metric_code"] == goal.metric_code and point["org_code"] in goal.org_codes
+                    and point.get("role") != "base" and (not days or point["date"] in days)):
+                by_day.setdefault("" if days else point["date"], []).append(ref)
+        edges.update(frozenset(group) for group in by_day.values()
+                     if len(group) == 2 and covers_order(goal, [points[r] for r in group]))
+    return edges
+
+
+def order_claim(left: dict, right: dict, measure: Literal["value", "rate"]) -> dict:
+    """只消费已经核实可比的一对原值，反馈和最终交付共用同一量纲与顺序。"""
+    return {
+        "input_refs": [left["ref"], right["ref"]],
+        "relation": comparison_relation(Decimal(left["value"]), Decimal(right["value"])),
+        **({"measure": "rate"} if measure == "rate" else {}),
+    }
+
+
+def repairable_comparisons(
+    atoms: dict, pair_measures: dict[frozenset[str], Literal["value", "rate"]],
+    orders: list[RequiredObservation],
+    missing: set[frozenset[str]], trends: set[tuple[str, str, str, str]],
+) -> list[dict]:
+    """仅给出已核实可比的漏答项。拼不出一对操作数时，改写正文不能补足证据。"""
+    result = []
+    def sequence(edge):
+        return sorted((atoms[r]["metric_code"], atoms[r]["date"], atoms[r]["org_code"], r)
+                      for r in edge)
+
+    for edge in sorted(pair_measures, key=sequence):
+        left, right = sorted((atoms[ref] for ref in edge),
+                             key=lambda p: (p["date"], p["org_code"]))
+        key = left["metric_code"], left["org_code"], left["date"], right["date"]
+        same_series = (left["org_code"] == right["org_code"]
+                       and left["metric_code"] == right["metric_code"])
+        if (edge in missing or same_series and key in trends
+                or any(covers_order(goal, [left, right]) for goal in orders)):
+            result.append(order_claim(left, right, pair_measures[edge]))
+        if len(result) == 8:
+            break
+    return result
+
+
+def covers_order(goal: RequiredObservation, operands: list[dict]) -> bool:
+    """只核对已发布的可比原值对，不能借用同向、绝对值或另一个指标的比较。"""
+    if len(operands) != 2 or any(
+        f.get("metric_code") != goal.metric_code or f.get("type") != "fact"
+        or f.get("role") == "base" for f in operands
+    ):
+        return False
+    orgs = {f["org_code"] for f in operands}
+    days = {f["date"] for f in operands}
+    return (len(orgs) * len(days) == 2 and orgs == set(goal.org_codes)
+            and (days == {str(day) for day in goal.dates} if goal.dates else len(days) == 1))
 
 
 def missing_observations(
     required: list[RequiredObservation], displayed: set[str],
     metrics: dict, org_names: dict, sources: list[dict], ranked_facts: dict,
+    direction_only: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, set[str]]:
     """仅用已展示的取值或正式比较核对必答坐标。不可从已查到的行反推必答集合。"""
     if not required:
         return {}
     # 比较与排名的依赖证明计算可复核，不能把基期或参与计算的每家机构都记成已展示。
     active = {}
-    ranking_codes: set[str] = set()
     # 参与排序的机构只是计算范围。榜单应交付原始回执签发的名次，不能从正文焦点倒推。
     leaderboards: dict[tuple, set[str]] = {}
     filtered: set[tuple] = set()
+
+    def aggregate_keys(scope, code, day, atom):
+        metric = metrics.get(code, {})
+        for measure, period in _measure_keys(code, metric, atom):
+            relation = analysis_comparison(atom, metric) if period else None
+            for role in (None, relation[1]) if relation else (None,):
+                for basis in (None, "published"):
+                    for date_key in (day, None):
+                        yield scope, measure, date_key, period, role, basis
+
     for source in sources:
         steps = {step["id"]: step for step in source["plan"]["steps"]}
         auxiliary_ranks = ranking_filter_steps(source)
-        ranking_refs = {
-            ref for step in steps.values()
-            if step["method"] == "ranking" and step["id"] not in auxiliary_ranks
-            for ref in step["metric_refs"]
-        }
         scope = frozenset(source["org_codes"])
         for row in source["observations"]:
             if row["type"] != "ranking" or row["step_id"] in auxiliary_ranks:
                 continue
             code = row["metric"]
-            for measure, period in _measure_keys(code, metrics.get(code, {}), row):
-                for day in (row["date"], None):
-                    leaderboards.setdefault((scope, measure, day, period), set()).add(row["ref"])
+            for rank_key in aggregate_keys(scope, code, row["date"], row):
+                leaderboards.setdefault(rank_key, set()).add(row["ref"])
         # 已展示的筛选判断对应已核实的名单。空名单也能回答筛选，不要求公开落选者取值。
         for item in source["observations"]:
             if item["type"] != "filter" or item["ref"] not in displayed:
@@ -86,25 +250,16 @@ def missing_observations(
             if step.get("ranking_scope_step") in auxiliary_ranks:
                 references.update(steps[step["ranking_scope_step"]]["metric_refs"])
             for metric in source["metric_descriptors"]:
-                if metric["binding_ref"] in references:
-                    for org in item.get("covered_org_codes", []):
-                        filtered.add((org, metric["code"], item["date"]))
-                        filtered.add((org, metric["code"], None))
-        ranking_codes.update(
-            metric["code"] for metric in source["metric_descriptors"]
-            if metric["binding_ref"] in ranking_refs
-        )
-        # 旧快照只在行上记录了角色，须按本次来源内的机构、指标、日期精确还原。
-        baseline = {
-            (row.get("org_code"), row.get("metric_code"), row.get("stat_date"))
-            for row in source.get("rows", []) if row.get("value_role") == "比较基期"
-        }
+                if metric["binding_ref"] in references and item.get("covered_org_codes"):
+                    # 只覆盖同一参筛集合的正式口径。成员取值、其他期间和两期推算须单独交付。
+                    filtered.update(aggregate_keys(scope, metric["code"], item["date"], item))
+        bases = baseline_refs(source)
         for atom in source["evidence_items"]:
-            coord = atom.get("org_code"), atom.get("metric_code"), atom.get("date")
-            if atom.get("role") == "base" or atom.get("role") is None and coord in baseline:
+            if atom["ref"] in bases:
                 continue
             active[atom["ref"]] = atom
     shown: set[tuple] = set()
+    shown_directions: set[tuple] = set()
     shown_ranks = set()
     for ref in displayed:
         fact = ranked_facts.get(ref)
@@ -121,41 +276,72 @@ def missing_observations(
         if fact:
             shown_ranks.add(ref)
         for measure, period in _measure_keys(code, metrics[code], atom):
-            shown.add((org, measure, str(day), period, bool(fact)))
-            shown.add((org, measure, None, period, bool(fact)))
+            comparison = analysis_comparison(atom, metrics[code]) if period else None
+            basis = "period_values" if atom["type"] == "calculation" else "published"
+            for role in (None, comparison[1]) if comparison else (None,):
+                # 只声明变化额或变化率时，普通原值运算不构成获准的推算依据。
+                for origin in ((basis,) if role and basis == "period_values" else (None, basis)):
+                    for date_key in (str(day), None):
+                        key = org, measure, date_key, period, bool(fact), role, origin
+                        if ref not in direction_only:
+                            shown.add(key)
+                        if analysis_comparison(atom, metrics[code]):
+                            shown_directions.add(key)
     missing: dict[str, set[str]] = {}
     for item in required:
         code = item.metric_code
         name = metrics.get(code, {}).get("name") or "指定指标"
-        rank = item.ranking or code in ranking_codes and not item.aggregate
+        rank = item.ranking
+        available = shown_directions if item.relation == "direction" else shown
         scope = frozenset(item.org_codes)
         periods: tuple[str | None, ...] = tuple(item.comparisons) or (None,)
         days: tuple[date | None, ...] = tuple(item.dates) or (None,)
         # 点名查一家或比较集合中的几家，只核对所问名次；指定整个比较集合则按榜单核对。
-        board = rank and (item.aggregate or len(scope) > 1 and any(
-            (scope, code, None, period) in leaderboards for period in periods
-        ))
+        board = rank and (
+            item.aggregate
+            or len(scope) > 1
+            and any(
+                (scope, code, None, period, item.comparison_role, item.comparison_basis)
+                in leaderboards
+                for period in periods
+            )
+        )
         groups = [item.org_codes] if item.aggregate or board else [[org] for org in item.org_codes]
         for group in groups:
             for day in days:
                 for period in periods:
                     date_key = str(day) if day else None
-                    if item.aggregate and not rank and not period and any(
-                        (org, code, date_key) in filtered for org in group
-                    ):
+                    result_key = (scope, code, date_key, period,
+                                  item.comparison_role, item.comparison_basis)
+                    if item.aggregate and not rank and result_key in filtered:
                         continue
                     if board:
-                        refs = leaderboards.get((scope, code, date_key, period))
+                        refs = leaderboards.get(result_key)
                         if refs and refs <= shown_ranks:
                             continue
-                    elif any((org, code, date_key, period, ranked) in shown
-                             for org in group for ranked in ([True] if rank else [False, True])):
+                    elif any(
+                        (
+                            org,
+                            code,
+                            date_key,
+                            period,
+                            rank,
+                            item.comparison_role,
+                            item.comparison_basis,
+                        )
+                        in available
+                        for org in group
+                    ):
                         continue
                     # 不回显请求里未获授权或未在本轮查询核验的编码。
                     label = ("目标机构集合" if item.aggregate or board
                              else org_names.get(group[0]) or "目标机构")
                     time = f"{day}的" if day else ""
-                    basis = (PERIODS.get(period, "") if period else "") + ("名次" if rank else "")
+                    basis = PERIODS.get(period, "") if period else ""
+                    if basis and published_base_code(code, metrics.get(code, {})):
+                        basis = f"（该指标自身{basis}）"
+                    if rank:
+                        basis += "名次"
                     missing.setdefault(code, set()).add(f"{label}的{time}{name}{basis}")
                     if sum(map(len, missing.values())) >= 12:
                         return missing
@@ -274,6 +460,16 @@ def empty_inquiry_narrative(
         )
 
     paragraphs, read_tasks = [], set()
+    # 只合并核实过的同一组机构、期间与缺数原因。指标按编码计数，保留原回执供逐项核对。
+    missing: dict[tuple, dict[str, str]] = {}
+
+    def label_group(titles: list[str]) -> str:
+        return ("、".join(titles) if len(titles) <= 6
+                else "、".join(titles[:3]) + f"等{len(titles)}项指标")
+
+    def collect(orgs, span, reason, labels):
+        missing.setdefault((tuple(sorted(orgs.items())), span, reason), {}).update(labels)
+
     for source in sources:
         empty_coverages = source.get("empty_coverages", [])
         has_issues = bool(source.get("inquiry_issues"))
@@ -315,7 +511,7 @@ def empty_inquiry_narrative(
                 or set(spec.org_codes) != organizations.keys()
             ):
                 reject()
-            names = "、".join(metrics[code] for code in spec.metric_codes)
+            names = label_group([metrics[code] for code in spec.metric_codes])
             scope = (
                 "、".join(organizations.values())
                 if len(organizations) <= 5
@@ -333,7 +529,8 @@ def empty_inquiry_narrative(
                 else:
                     paragraphs.append(f"{scope}的{names}{period}没有查到各项均有记录的共同统计日。")
             else:
-                paragraphs.append(f"{scope}的{names}{period}未查到可用数据（没有查到记录）。")
+                collect(organizations, period, "没有查到记录",
+                        {code: metrics[code] for code in spec.metric_codes})
         for task in source["tasks"]:
             if task["status"] != "succeeded":
                 if has_issues:
@@ -372,27 +569,38 @@ def empty_inquiry_narrative(
             if not days and not (start and end):
                 reject()
             dates = "、".join(days) if days else start if start == end else f"{start}至{end}"
-            names = "、".join(metrics[code] for code in codes)
-            scope = (
-                "、".join(organizations[code] for code in orgs)
-                if len(orgs) <= 5
-                else f"所查{len(orgs)}家机构"
+            collect(
+                {code: organizations[code] for code in orgs}, f"在{dates}",
+                "返回的记录中指标字段为空，未取得可用数值" if null_values else "未取得可用数值",
+                {code: metrics[code] for code in codes},
             )
-            result_note = (
-                "返回的记录中指标字段为空，未取得可用数值" if null_values else "未取得可用数值"
-            )
-            paragraphs.append(f"{scope}的{names}在{dates}{result_note}。")
             read_tasks.add(task["task_id"])
         if has_issues and not source["gaps"]:
             paragraphs.append("部分取数未完成，对应范围是否有记录尚未核实。")
+    for (members, period, reason), labels in missing.items():
+        scope = ("、".join(name for _, name in members) if len(members) <= 5
+                 else f"所查{len(members)}家机构")
+        names = label_group(list(labels.values()))
+        paragraphs.append(f"{scope}的{names}{period}{reason}。")
     # 同一范围的全期唯一日期已包含各子区间内完全相同的说明。不同机构、
     # 指标、交并方式或非唯一日期仍保留各自边界，不能仅按日期去重。
     unique_dates: set[tuple] = set()
+    no_history = False
     for coverage in sorted(coverages, key=lambda item: bool(item["request"].get("start"))):
         spec = coverage["request"]
         for group in coverage["groups"]:
             latest = group.get("latest")
             if not latest:
+                # 共同日或部分交集为空不能推导单项无记录。只陈述已重新鉴权的日期探查范围。
+                if (spec["match"] == "any" and group.get("scope") == "any"
+                        and group.get("date_count") == 0 and not group.get("dates")
+                        and not group.get("earliest") and not group.get("has_more")):
+                    names = label_group(coverage["metric_names"])
+                    scope = "、".join(coverage["org_names"])
+                    window = (f'{spec["start"]}至{spec["end"]}' if spec.get("start")
+                              else "全部日期")
+                    no_history |= not spec.get("start") and not spec.get("end")
+                    paragraphs.append(f"另查{scope}的{names}，{window}均未找到记录。")
                 continue
             if group["date_count"] == 1 and group["earliest"] == latest:
                 key = (tuple(sorted(spec["org_codes"])), tuple(sorted(spec["metric_codes"])),
@@ -402,6 +610,13 @@ def empty_inquiry_narrative(
                 if not spec.get("start"):
                     unique_dates.add(key)
             paragraphs.append(_coverage_reference(coverage, group))
+    if missing and not any(source.get("inquiry_issues") or source.get("has_fact_conflicts")
+                           for source in sources):
+        if no_history and not any(g.get("latest") for c in coverages for g in c["groups"]):
+            paragraphs.append("缺少可用数值，无法据此评价表现，也不能按零计算。"
+                              "请先核对机构全称和报送范围，确认有数据的报表后再查。")
+        elif not coverages:
+            paragraphs.append("缺数不能按零计算。可以核对报表日，或另查有记录的日期作为参考。")
     return "\n\n".join(dict.fromkeys(paragraphs))
 
 
@@ -436,8 +651,16 @@ def comparison_gaps(sources: list[dict], displayed: set[str]) -> list[str]:
                     day, period[0], bool(metric.get("analysis_hint"))
                 )
                 if prior is not None and prior == comparison_day_for(day, period[0]):
-                    changes.add((atom["org_code"], atom["date"], metric["source_metric_code"],
-                                 metric.get("base_name"), period[0]))
+                    changes.add(
+                        (
+                            atom["org_code"],
+                            atom["date"],
+                            metric["source_metric_code"],
+                            metric.get("base_name"),
+                            period[0],
+                            metric.get("base_metric_code") or metric.get("source_amount_base_code"),
+                        )
+                    )
     output = []
     baselines: dict[tuple, list[str]] = {}
     for source in sources:
@@ -461,7 +684,7 @@ def comparison_gaps(sources: list[dict], displayed: set[str]) -> list[str]:
                     periods = {}
                     for period in step.get("comparisons", []):
                         key = (atom["org_code"], atom["date"], metric.get("source_metric_code"),
-                               metric["base_name"], period)
+                               metric["base_name"], period, metric["code"])
                         if key not in changes:
                             continue
                         prior = comparison_day_for(day, period)
@@ -519,7 +742,10 @@ def _missing_method(source: dict, metric: dict, day: str, absent: set[str]) -> s
     return None
 
 
-def grouped_report_gaps(sources: list[dict], gaps: list[str]) -> list[str]:
+def grouped_report_gaps(
+    sources: list[dict], gaps: list[str], *, filter_count_only: bool = False,
+    ranking_focus: str | None = None,
+) -> list[str]:
     """只归并能回到同一查询的明细和范围提示。旧回执缺少关联时保留原文。"""
     if not gaps:
         return []
@@ -543,6 +769,7 @@ def grouped_report_gaps(sources: list[dict], gaps: list[str]) -> list[str]:
                 task_notes.setdefault(task_id, set()).add(atom["display"])
         eligible = {note for note in source.get("gaps", []) if owners[note] == 1}
         unavailable: dict[str, dict[str, str]] = {}
+        excluded: dict[tuple[str, frozenset[str]], list[str]] = {}
         for query in (source.get("data_availability") or {}).get("queries") or []:
             task_id = query.get("task_id")
             task = tasks.get(task_id)
@@ -585,12 +812,28 @@ def grouped_report_gaps(sources: list[dict], gaps: list[str]) -> list[str]:
                 continue
             for note in notes:
                 del remaining[note]
+            if filter_count_only and method == "filter" and any(
+                item.get("type") == "filter" and item.get("date") == day
+                and absent <= set(item.get("missing_org_codes", []))
+                for item in source.get("observations", [])
+            ):
+                # 已在同日计数中披露未判定家数，不再逐条件重列缺数名单。
+                continue
+            if method == "ranking" and ranking_focus in orgs and ranking_focus not in absent:
+                # 只问单个对象的位置时保留参评范围，逐家缺数仍可从原始回执查看。
+                excluded.setdefault((day, frozenset(absent)), []).append(metric["name"])
+                continue
             suffix = {
                 "ranking": "，未纳入相应排名。",
                 "filter": "，未纳入筛选判断。",
             }.get(method, "。")
             remaining[
                 f"{day}，{'、'.join(names)}共{len(names)}家未取得{metric['name']}的有效值{suffix}"
+            ] = None
+        # 同批机构、同日且未参评成员完全相同才合并，不能只比较缺失家数。
+        for (day, members), indicators in excluded.items():
+            remaining[
+                f"{day}，{len(orgs)}家中有{len(members)}家未取得{'、'.join(indicators)}的有效值，未纳入相应排名。"
             ] = None
         for day, labels in unavailable.items():
             if len(labels) > 1:

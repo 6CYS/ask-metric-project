@@ -102,8 +102,19 @@ def test_opposite_leaders_are_compared_by_metric_not_by_organization(gap):
     assert "999万元" not in text and "降幅都更大" not in text
     assert result["invalid_interpretations"] == [1, 2]
     assert result["partial_analysis"] and "减少7万元" in text and "减少4万元" in text
-    # 无效判断不触发整批补写。两段取值的证据和顺序保持不变。
-    assert len(result["report"]["body_evidence"]) == 2
+    # 无效判断不触发整批补写。保留两段取值的原顺序，单独核验仍成立的个人存款比较。
+    comparison, total, personal = result["report"]["body_evidence"]
+    assert comparison["interpretation_index"] == 2
+    assert comparison["evidence_refs"] == ["personal_mom", "second_personal_mom"]
+    assert result["comparison_feedback"]["2"] == {"1": ["gt"]}
+    first = text.split("\n\n")[0]
+    assert "两项减少额都更大" not in text
+    assert "绝对值" in first and first.index("2万元") < first.index("低于") < first.index("4万元")
+    for record, code in zip([total, personal], ["total", "personal"], strict=True):
+        assert "interpretation_index" not in record
+        assert set(record["evidence_refs"]) == {
+            code, "second_" + code, code + "_mom", "second_" + code + "_mom",
+        }
     cited = {r for part in result["report"]["body_evidence"] for r in part["evidence_refs"]}
     assert cited == {a["ref"] for a in source["evidence_items"] if "corporate" not in a["ref"]}
 

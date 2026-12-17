@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { loadBusinessSkills, projectBusinessSkillContext } from "../src/businessSkills.js";
+import { inquirySkillContext, loadBusinessSkills } from "../src/businessSkills.js";
 import { BusinessSkillStore } from "../src/businessSkillStore.js";
 import type { Skill } from "@earendil-works/pi-agent-core";
 
@@ -28,6 +28,15 @@ describe("Skill 人工配置与运行快照", () => {
       "尚未接入",
     );
     expect(() => store.update("../../outside", "invalid", "正文", "admin")).toThrow("不存在");
+  });
+
+  it("默认方法首次规划即涵盖参照选择和归因边界，无须先读操作手册", () => {
+    const snapshot = store.snapshot();
+    const method = snapshot.find((item) => item.name === "inquiry-analysis");
+    if (!method) throw new Error("未找到默认分析方法");
+    const { reference, supplied } = inquirySkillContext([], snapshot);
+    expect(supplied.has(method.name)).toBe(true);
+    expect(reference).toContain(JSON.stringify(method.content));
   });
 
   it("修改独立持久化，重建存储恢复人工内容，部署默认正文保持原样", () => {
@@ -65,7 +74,7 @@ describe("Skill 人工配置与运行快照", () => {
   it("换版后历史读取的旧正文失效，不能继续作为当前已读方法", () => {
     const current = store.list().find((item) => item.name === "inquiry-analysis")!;
     store.update(current.name, current.revision, "新版方法", "admin");
-    const result = projectBusinessSkillContext(
+    const result = inquirySkillContext(
       [
         {
           role: "toolResult",
@@ -78,7 +87,6 @@ describe("Skill 人工配置与运行快照", () => {
         },
       ],
       store.snapshot(),
-      "tool",
     );
     const message = result.messages[0];
     if (message?.role !== "toolResult") throw new Error("缺少工具回执");

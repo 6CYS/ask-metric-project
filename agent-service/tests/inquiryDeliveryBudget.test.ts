@@ -179,7 +179,7 @@ async function replayDelivery(
             scope_id: request.operationId,
             execution_turn_id: request.operationId,
             org_codes: [TEST_ACTOR.org_code],
-            tasks: [],
+            tasks: [{ task_id: "task", result_id: "result", status: "succeeded" }],
             evidence_items: [
               {
                 ref: `${runRef}.f1`,
@@ -227,6 +227,8 @@ async function replayDelivery(
     createConversationReplyTool(),
   ];
   const backend = {
+    resolveBusinessField: () => Promise.resolve({status: "resolved", value: {codes: [TEST_ACTOR.org_code]}}),
+    getTask: (task_id: string) => Promise.resolve({task_id, conversation_id: "isolated-conversation", version: 1, status: "SUCCEEDED", result: {result_id: "result"}}),
     analysisReport: (payload: Record<string, unknown>) => {
       reportCalls++;
       reportPayloads.push(payload);

@@ -79,7 +79,7 @@ describe("自动知识在主题查询和追问中的实际交付", () => {
         const args =
           calls === 1
             ? {
-                topic_id: "loan_quality",
+                topic_id: "loan_quality", plan_version: "a".repeat(64),
                 scope: "named",
                 org_names: [TEST_ACTOR.org_name],
                 date: "2026-08-27",
@@ -154,6 +154,7 @@ describe("自动知识在主题查询和追问中的实际交付", () => {
               : {}),
           });
         },
+        getTask: (task_id: string) => Promise.resolve({task_id, conversation_id: "isolated-conversation", version: 1, status: "SUCCEEDED", result: {result_id: "r"}}),
         analysisBindMetrics: () => Promise.resolve({ items: [metric] }),
         analysisMethods: () => Promise.resolve({ methods: [] }),
         createAgentQueryContext: () =>
@@ -201,7 +202,7 @@ describe("自动知识在主题查询和追问中的实际交付", () => {
               },
             ],
             rows: [],
-            tasks: [],
+            tasks: [{task_id: "t", status: "succeeded", result_id: "r"}],
             observations: [],
             gaps: [],
             plan: payload.plan,

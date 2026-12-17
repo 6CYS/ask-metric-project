@@ -28,6 +28,7 @@ export function queryResultStatus(input: unknown) {
     Array.isArray(source.unavailable_target_metric_codes)
       ? source.unavailable_target_metric_codes.length
       : 0,
+    Array.isArray(source.unresolved_metrics) ? source.unresolved_metrics.length : 0,
     Array.isArray(source.unavailable_target_metrics) ? source.unavailable_target_metrics.length : 0,
     list(source.coverage_checks).filter(
       (check) => Array.isArray(check.gaps) && check.gaps.length > 0,

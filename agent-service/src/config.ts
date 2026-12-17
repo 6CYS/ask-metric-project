@@ -14,6 +14,7 @@ export interface AgentServiceConfig {
   /** FastAPI 后端内网地址，agent 工具调用经由此处并透传用户 Bearer */
   backendBaseUrl: string;
   backendTimeoutMs: number;
+  roundTimeoutMs?: number;
   diagnosticsEnabled?: boolean;
   diagnosticsRetentionDays?: number;
   diagnosticsCleanupEnabled?: boolean;
@@ -147,6 +148,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentServiceCo
     host: (env.AGENT_SERVICE_HOST ?? "127.0.0.1").trim() || "127.0.0.1",
     port: parsePositiveInt(env.AGENT_SERVICE_PORT, 8020, "AGENT_SERVICE_PORT"),
     backendBaseUrl: (env.BACKEND_BASE_URL ?? "http://127.0.0.1:8010").replace(/\/+$/, ""),
+    roundTimeoutMs: parsePositiveInt(env.AGENT_ROUND_TIMEOUT_MS, 120_000, "AGENT_ROUND_TIMEOUT_MS"),
     backendTimeoutMs: parsePositiveInt(env.BACKEND_TIMEOUT_MS, 120_000, "BACKEND_TIMEOUT_MS"),
     diagnosticsEnabled: parseBoolean(env.AGENT_DIAGNOSTICS_ENABLED, true, "AGENT_DIAGNOSTICS_ENABLED"),
     diagnosticsRetentionDays: parsePositiveInt(env.AGENT_DIAGNOSTICS_RETENTION_DAYS, 30, "AGENT_DIAGNOSTICS_RETENTION_DAYS"),

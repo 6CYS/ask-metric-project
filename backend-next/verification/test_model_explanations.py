@@ -348,9 +348,11 @@ def test_two_dates_of_the_same_metric_still_require_an_explicit_comparison():
         explicit_comparison_values=True,
         interpretations=[trend_claim],
     )
-    # 引用时点本身不能签发趋势结论，未声明比较的文字必须交给模型独立核对。
+    # 引用时点不能签发趋势结论，缺少相邻比较时仍只交付已核实的观察值。
     assert result["missing_comparison_count"] == 2
-    assert result["interpretation_verification"] == "pending"
+    assert trend_claim["text"] not in result["public_answer"]
+    assert result["invalid_interpretations"] == [1]
+    assert "interpretation_verification" not in result
     assert result["partial_analysis"] and result["result_completeness"] == "partial"
     assert result["report"]["requirement_coverage"][0]["status"] != "covered"
 

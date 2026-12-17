@@ -47,7 +47,7 @@ interface TopicResult {
 }
 
 async function run(setup: ReturnType<typeof fixture>, input: object = args) {
-  return (await runTool(setup.tool, input, setup.request)) as TopicResult;
+  return (await runTool(setup.tool, {plan_version: setup.plan.version, ...input}, setup.request)) as TopicResult;
 }
 
 function fixture(
@@ -413,7 +413,7 @@ describe("主题报告方案执行快照", () => {
     expect(f.backend.analysisBindMetrics).toHaveBeenCalledWith(["P"], expect.anything());
   });
 
-  it("跨行结果超限时仍展示全范围正式排名和有效家数，含重点机构以外的指标", async () => {
+  it.each([true, false])("跨行结果保留已签发的有效样本范围，不推断全体排名（压缩=%s）", async bounded => {
     const f = fixture();
     const orgs = Array.from({length: 24}, (_, i) => `org-${i}`);
     const items = ["P", "N"].map(code => ({...metric, code, name: code, binding_ref: `signed:${code}`}));
@@ -426,7 +426,7 @@ describe("主题报告方案执行快照", () => {
     const available = orgs.slice(0, -1), subject = available.at(-1)!;
     const facts = items.flatMap(item => available.map((org, i) => ({
       ...f.source.evidence_items[0], ref: `${item.code}-${org}`, metric_code: item.code, org_code: org,
-      value: String(item.code === "N" ? -i : i), display: "明细".repeat(1400),
+      value: String(item.code === "N" ? -i : i), display: bounded ? "明细".repeat(1400) : String(i),
     })));
     f.execute.mockResolvedValue({content: [], details: {...f.source, org_codes: orgs, org_names: orgs,
       metric_descriptors: items, evidence_items: [...facts, {type: "observation", judgment_kind: "ranking",
@@ -434,13 +434,18 @@ describe("主题报告方案执行快照", () => {
         display: "同日23家有数机构中后序第1位", input_refs: available.map(org => `N-${org}`)}],
     }});
     const result = await run(f);
-    const body = JSON.parse(result.content[0].text);
-    expect(body.notice).toContain("模型展示超过预算");
+    const body: unknown = JSON.parse(result.content[0].text);
+    if (!body || typeof body !== "object" || !("projection" in body) || !("distribution" in body) ||
+        !("first_ranks" in body)) throw new Error("缺少榜单摘要");
+    if (bounded) expect(body).toHaveProperty("notice", expect.stringContaining("模型展示超过预算"));
+    else expect(body).toHaveProperty("rankings", []);
     expect(body.projection).toMatchObject({queried_orgs: 24, displayed_orgs: 5});
     expect(body.distribution).toEqual(expect.arrayContaining([expect.objectContaining({
       metric_code: "N", date: "2026-07-31", valid_orgs: 23,
     })]));
-    expect(body.first_ranks).toEqual([expect.objectContaining({metric_code: "N", org_code: subject, position: "bottom", ref: expect.any(String)})]);
+    expect(body.first_ranks).toMatchObject([{metric_code: "N", org_code: subject,
+      position: "bottom", valid_orgs: 23, queried_orgs: 24}]);
+    expect(body.first_ranks).toHaveProperty("0.ref", expect.any(String));
     expect(Buffer.byteLength(result.content[0].text)).toBeLessThan(64_000);
   });
 
@@ -495,6 +500,22 @@ describe("主题报告方案执行快照", () => {
     const reused = await run(f);
     expect(reused.details.kind).toBe("inquiry_query_reuse");
     expect(reused.details.topic_execution).toEqual(first.details.topic_execution);
+    expect(f.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["breakdown", "contribution"])("复用主题的取数不改变已选的问法 %s", async goal => {
+    const f = fixture({layout: false});
+    f.request.originalMessage = "继续看这次的分项";
+    f.request.inquiryTargetContext = {version: 1};
+    const target = {...previous, operationId: f.request.operationId, sourceQuestion: f.request.originalMessage};
+    f.execute.mockResolvedValueOnce({content: [], details: {...f.source, inquiry_target_snapshot: target}});
+    const first = await run(f, {...args, attribution_request: {goal}});
+    expect(f.execute.mock.calls[0]?.[1]).toMatchObject({target_change: {attribution_request: {goal}}});
+    f.messages.push(message(first.details));
+    const repeated = await run(f, {...args, attribution_request: {goal}});
+    expect(repeated.details).toMatchObject({
+      kind: "inquiry_query_reuse", inquiry_attribution_goal: goal, inquiry_target_snapshot: target,
+    });
     expect(f.execute).toHaveBeenCalledTimes(1);
   });
 
@@ -557,14 +578,22 @@ describe("运行中的查询方案", () => {
     expect(f.execute.mock.calls[0]?.[1]).toMatchObject({date: "latest"});
     const other = {...entry, id: "other-id", query_policy: policy};
     f.backend.knowledgeAnalysisPlan.mockResolvedValue({version: "b".repeat(64), entry: other});
-    const invalid = await run(f, {...args, topic_id: other.id, date: "latest"});
+    const invalid = await run(f, {...args, topic_id: other.id, plan_version: "b".repeat(64), date: "latest"});
     expect(invalid.details.code).toBe("TOPIC_BINDING_UNAVAILABLE");
     expect(availability).not.toHaveBeenCalled();
     expect(f.execute).toHaveBeenCalledTimes(1);
     f.backend.analysisBindMetrics.mockResolvedValue({items: [metric, {...metric, code: "N", binding_ref: "signed:N"}]});
-    await run(f, {...args, topic_id: other.id, date: "latest"});
+    await run(f, {...args, topic_id: other.id, plan_version: "b".repeat(64), date: "latest"});
     expect(availability.mock.calls[0]?.[0]).toMatchObject({metric_codes: ["N"], org_codes: ["A", "B"]});
     expect(f.execute.mock.calls[1]?.[1]).toMatchObject({date: "2026-07-31"});
+  });
+
+  it("保留已读方案版本，恢复时不执行变化后的方案", async () => {
+    const f = fixture();
+    const result = await run(f, {...args, plan_version: "b".repeat(64)});
+    expect(result.details.code).toBe("TOPIC_VERSION_CHANGED");
+    expect(f.execute).not.toHaveBeenCalled();
+    expect(f.backend.analysisBindMetrics).not.toHaveBeenCalled();
   });
 
   it("改动方案重点指标和比较组后，查询得到的展示机构和比较随之变化", async () => {
@@ -574,11 +603,15 @@ describe("运行中的查询方案", () => {
     f.backend.analysisBindMetrics.mockResolvedValue({items});
     f.execute.mockResolvedValue({content: [], details: {
       ...f.source, org_codes: orgs, org_names: orgs, metric_descriptors: items,
-      evidence_items: items.flatMap(item => orgs.map((org, index) => {
+      evidence_items: items.flatMap(item => [...orgs.map((org, index) => {
         const value = String(item.code === "P" ? index : orgs.length - index);
         return {...f.source.evidence_items[0], ref: `${item.code}-${org}`, metric_code: item.code, org_code: org,
           unit: "元", value, display: value + "元"};
-      })),
+      }), ...orgs.map((org, index) => ({
+        type: "observation", judgment_kind: "ranking", position: "bottom", ref: "rank-" + item.code + org,
+        rank: item.code === "P" ? orgs.length - index : index + 1,
+        org_code: org, date: "2026-07-31", input_refs: orgs.map(id => item.code + "-" + id),
+      }))]),
     }});
     for (const ranked of codes) {
       const selectedPairs = ranked === "N" ? [["P", "N"]] : [];
@@ -590,7 +623,7 @@ describe("运行中的查询方案", () => {
       const body = JSON.parse(result.content[0].text) as {
         profiles: {org_code: string}[]; rankings: {metric_code: string}[]; comparisons: unknown[];
       };
-      const expectedOrgs = ranked === "P" ? orgs.slice(0, 5) : orgs.slice(-5).reverse();
+      const expectedOrgs = ranked === "N" ? orgs.slice(0, 5) : orgs.slice(-5).reverse();
       expect(body.profiles.map(profile => profile.org_code)).toEqual(expectedOrgs);
       expect(body.rankings.map(ranking => ranking.metric_code)).toEqual([ranked]);
       expect(body.comparisons).toHaveLength(selectedPairs.length * 5);

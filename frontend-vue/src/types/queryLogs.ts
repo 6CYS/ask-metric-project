@@ -38,7 +38,7 @@ export interface LogRound {
   error_code: string | null
   task_ids: string[]
   steps: LogStep[]
-  query_started: boolean
+  query_started: boolean | null
   access_restricted: boolean
   context: { organizations: string[]; dates: string[]; metrics: string[] }
 }

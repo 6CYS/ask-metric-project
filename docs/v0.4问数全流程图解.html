@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>一次问数是怎样完成的？ · Ask Metric v0.4 开发手册</title>
+<style>
+:root{--ink:#152d37;--muted:#4e6670;--teal:#006b61;--line:#cadad7;--paper:#fcfdfb;--pale:#eef5f2;--mono:"SFMono-Regular",Consolas,monospace;--sans:"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif}
+*{box-sizing:border-box}
+html{scroll-padding-top:82px}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.75 var(--sans)}
+a{color:var(--teal);text-underline-offset:.21em;text-decoration-thickness:1px}
+a:hover{color:#003c39}
+:focus-visible{outline:3px solid #e89122;outline-offset:4px}
+code,.mono,.step-no,.flow-num{font-family:var(--mono);font-size:.87em}
+code{background:#ebf1ee;border-radius:4px;padding:.1em .3em;overflow-wrap:anywhere}
+h1,h2,h3,h4,p,dl,dd,figure,blockquote{margin:0}
+h1,h2,h3,h4{line-height:1.35}
+p+p{margin-top:.62em}
+.wrap{width:min(1180px,calc(100% - 80px));margin-inline:auto}
+.skip{position:absolute;top:-80px;left:10px;z-index:8;background:white;padding:7px}.skip:focus{top:10px}
+.top{border-bottom:1px solid var(--line)}
+.top-inner{display:flex;align-items:center;justify-content:space-between;min-height:66px;gap:1em}
+.brand{display:flex;align-items:center;gap:11px;color:var(--ink);text-decoration:none}
+.brand strong{font-size:20px;letter-spacing:-.75px;font-family:Inter,Arial,sans-serif}
+.brand .mark{background:var(--teal);width:30px;height:30px;display:flex;align-items:center;justify-content:center;gap:2px;border-radius:8px}
+.mark i{display:block;width:3px;background:#e6fbf6;border-radius:2px}.mark i:nth-child(1){height:7px}.mark i:nth-child(2){height:15px}.mark i:nth-child(3){height:11px}
+.divider{height:19px;width:1px;background:var(--line);margin:0 3px}
+.brand-label,.meta{font-size:13px;color:var(--muted)}.top-link{font-size:13px}
+.hero{display:grid;grid-template-columns:1.15fr .85fr;gap:50px;align-items:center;padding-block:47px 42px}
+.version{color:var(--teal);font:600 12px/1.6 var(--mono);margin-bottom:13px}
+h1{font-size:clamp(33px,3.6vw,53px);font-weight:760;letter-spacing:-.055em}
+.hero .lead{max-width:610px;margin-top:13px;color:var(--muted);line-height:1.83}
+.sample{padding:18px 21px;background:#edf3ef;border:1px solid #d7e4dd;border-radius:10px}
+.sample-label{color:var(--teal);font-weight:670;font-size:12px;letter-spacing:.07em}
+.sample blockquote{font-size:17px;font-weight:630;line-height:1.6;margin:7px 0 10px}
+.chips{display:flex;gap:6px;flex-wrap:wrap}.chips span{font-size:12px;padding:2px 7px;border:1px solid #cadcd2;background:#f9fbf8;border-radius:4px}
+.chapter-bar{position:sticky;top:0;z-index:3;background:rgba(252,253,251,.96);border-bottom:1px solid var(--line);border-top:1px solid var(--line)}
+.chapter-bar nav{display:flex;gap:clamp(18px,3.8vw,64px);align-items:stretch}
+.chapter-bar a{display:block;text-decoration:none;color:var(--muted);padding:13px 1px 10px;border-bottom:3px solid transparent;font-size:14px;font-weight:590}
+.chapter-bar a[aria-current]{border-color:var(--teal);color:var(--teal)}
+.chapter{padding:42px 0 34px;border-bottom:1px solid var(--line);scroll-margin-top:0}
+.chapter-head{margin-bottom:21px}.chapter-head h2{font-size:30px;letter-spacing:-.045em}
+.chapter-head p{color:var(--muted);margin-top:6px}
+.diagram{--grid:rgba(198,238,223,.052);background-color:#153533;background-image:linear-gradient(var(--grid) 1px,transparent 1px),linear-gradient(90deg,var(--grid) 1px,transparent 1px);background-size:22px 22px;color:#effaf5;padding:24px 28px 19px;border-radius:13px}
+.diagram-caption{display:flex;align-items:baseline;justify-content:space-between;gap:15px;margin-bottom:18px}.diagram-caption b{font-size:16px}.diagram-caption span{color:#c1d8d1;font-size:12px}
+.graph{display:grid;grid-template-columns:minmax(0,1fr) 88px minmax(0,1fr) 88px minmax(0,1fr);align-items:stretch}
+.node{border:1px solid #71958a;border-radius:8px;background:#1e413e;padding:14px 16px;position:relative}
+.node .tech{color:#bad9ce;font:11px/1.5 var(--mono);display:block;margin:0 0 5px}
+.node b{display:block;font-size:20px}.node p{color:#d3e6de;font-size:14px;line-height:1.6;margin-top:5px}
+.node.central{background:#204c45;border-color:#91d7ae}.central .tech{color:#bce9c8}
+.wire{align-self:center;color:#c3ded3;text-align:center;line-height:1.45;font:11px/1.7 var(--mono)}.wire i{position:relative;display:block;height:1px;margin:5px 3px 0;background:#85ac9c}.wire i::after,.wire i::before{position:absolute;top:-3px;content:"";width:6px;height:6px;border:solid #85ac9c;border-width:1px 1px 0 0;transform:rotate(45deg);right:0}.wire i::before{right:auto;left:0;transform:rotate(-135deg)}
+.support{position:relative;align-self:start;margin:18px 0 0;padding:8px 10px;line-height:1.5;text-align:center;color:#d6e7de;border:1px dashed #6b9184;border-radius:6px;font-size:13px}
+.support::before{content:"";position:absolute;width:1px;height:18px;top:-19px;left:50%;background:#88a899}.model{grid-column:3}.store{grid-column:5}
+.fig-note{line-height:1.7;color:#c3d8ce;font-size:13px;margin-top:18px}
+.managed{display:flex;align-items:start;gap:12px;margin:16px 2px 0;font-size:14px;color:var(--muted)}
+.managed strong{flex-shrink:0;color:var(--ink)}
+.step{border:1px solid var(--line);border-radius:8px;background:#fff;margin-block:8px;overflow:clip}
+.step[open]{border-color:#94b9ab}
+.step summary{cursor:pointer;display:flex;align-items:center;gap:13px;padding:13px 16px;font-weight:650;list-style:none;line-height:1.55}
+.step summary::-webkit-details-marker{display:none}
+.step summary::after{content:"+";font:20px/1 var(--mono);margin-left:3px;color:var(--teal)}.step[open] summary::after{content:"−"}
+.step summary small{margin-left:auto;font-size:12px;color:var(--muted);font-weight:450}.step-no,.flow-num{font-size:12px;font-weight:700;color:var(--teal);border-radius:4px;background:#e5f1eb;padding:3px 7px}
+.step[open] summary{background:#f2f7f3}
+.step summary:focus-visible{outline-offset:-3px}
+.step-body{padding:13px 21px 17px 58px}.step-body dl{display:grid;grid-template-columns:3em 1fr;align-items:baseline;gap:5px 10px;margin:12px 0}.step-body dt{font-weight:640;color:var(--teal);font-size:13px}.step-body dd{font-size:14px;color:var(--muted)}
+.source{font-size:13px;color:var(--muted);margin-top:10px;overflow-wrap:anywhere}
+.section-line{display:flex;gap:14px;justify-content:space-between;align-items:end}.section-line .chapter-head{margin-bottom:0}.section-line{margin-bottom:18px}
+button{font:inherit;cursor:pointer;color:var(--teal);background:white;border:1px solid var(--line);border-radius:5px;padding:5px 11px;font-size:13px;font-weight:620}
+button:hover{background:#edf5ee}
+.message-stack,.recall-flow{border:1px solid var(--line);border-radius:10px;overflow:hidden;background:white}
+.message,.recall-row{display:grid;gap:20px;padding:20px 23px;align-items:start}
+.message{grid-template-columns:92px 1fr}.recall-row{grid-template-columns:32px 1fr}
+.message+ .message,.recall-row+ .recall-row{border-top:1px solid var(--line)}
+.message-label{border-radius:4px;background:#eaf2ec;color:var(--teal);text-align:center;padding:3px 5px}.message-label code{background:transparent}
+.message h3,.recall-row h3,.branches h3{font-size:19px;letter-spacing:-.025em}.message h3+p,.recall-row h3+p,.fork h4+p{margin-top:6px}
+.message p,.recall-row p{max-width:96ch}
+.callout{padding:17px 20px;border-left:3px solid #468d77;background:#f0f6ef;margin-top:15px;border-radius:0 6px 6px 0;font-size:14px}
+.callout strong{display:block;font-size:16px;margin-bottom:5px}.callout p{color:#405c56}.flow-num{justify-self:start;margin-top:1px}
+.fork{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:12px}.fork>div{background:#f3f6f2;border-radius:6px;padding:12px 14px}.fork h4{font-size:15px}.fork p{font-size:14px;color:#425a56}
+.branches{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.branches article{border:1px solid var(--line);background:white;border-radius:8px;padding:18px 20px}
+.branches p{margin-top:8px;font-size:15px}.branches code{color:#325852}
+.read-table{width:100%;border-collapse:collapse;background:white;border-top:2px solid #6a9586;margin-top:16px;font-size:14px}.read-table td,.read-table th{padding:10px 14px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}.read-table th{background:#f0f4ef}.read-table td:first-child{font-weight:620}
+footer .wrap{display:flex;flex-wrap:wrap;justify-content:space-between;gap:14px;padding-block:20px 40px;font-size:13px;color:var(--muted)}
+@media(max-width:900px){.wrap{width:calc(100% - 40px)}.hero{gap:24px}.graph{grid-template-columns:minmax(0,1fr) 50px minmax(0,1fr) 50px minmax(0,1fr)}.diagram{padding:20px}.node{padding:12px}.fork{grid-template-columns:1fr}}
+@media(max-width:650px){.hero{grid-template-columns:1fr}.hero,.chapter{padding-block:26px}.chapter-bar nav{gap:12px;flex-wrap:wrap}.chapter-bar a{font-size:12px}.graph{grid-template-columns:1fr}.wire{padding:5px}.wire i,.support::before{display:none}.model,.store{grid-column:1}.support{margin-top:8px}.branches{grid-template-columns:1fr}.message{grid-template-columns:1fr;gap:8px}.message-label{justify-self:start}.step summary small{display:none}.step summary::after{margin-left:auto}.step-body{padding-left:18px}.read-table td,.read-table th{padding:7px}.brand-label,.divider{display:none}}
+@media print{.top-link,.chapter-bar,.toggle,.skip{display:none!important}.wrap{width:100%}.hero{padding:12px 0}.chapter{padding:16px 0}.diagram{print-color-adjust:exact;-webkit-print-color-adjust:exact}.step,.message,.recall-row,.branches article{break-inside:avoid}body{font-size:11pt}a{color:inherit}}
+</style>
+</head>
+<body>
+<a class="skip" href="#architecture">跳到正文</a>
+<header class="top" id="top"><div class="wrap top-inner"><a href="#top" class="brand"><span aria-hidden="true" class="mark"><i></i><i></i><i></i></span><strong>Ask Metric</strong><span class="divider" aria-hidden="true"></span><span class="brand-label">开发手册</span></a><a class="top-link" href="v0.4代码结构与问数流程.md">源码阅读指南 ↗</a></div></header>
+<main>
+<div class="wrap hero">
+<div><div class="version">v0.4-inquiry-enhanced · 021d8e8</div><h1>一次问数是怎样完成的？</h1><p class="lead">跟着一个余额问题读懂三个服务。沿途看清模型收到哪些资料、谁去数据库查数，以及页面上那句话的依据从哪里来。</p></div>
+<aside class="sample" aria-label="贯穿本页的示例问题"><div class="sample-label">本页跟读的问题</div><blockquote>“2026 年 9 月 30 日，紫金农商行的各项存款余额是多少？”</blockquote><div class="chips"><span>一家机构</span><span>一个统计日</span><span>一个余额指标</span></div></aside>
+</div>
+<div class="chapter-bar"><nav class="wrap" aria-label="章节"><a href="#architecture" aria-current="location">系统架构</a><a href="#journey">问数七步</a><a href="#prompts">提示词装配</a><a href="#recall">业务召回</a><a href="#evidence">结果与分支</a><a href="#reading">源码跟读</a></nav></div>
+<div class="wrap">
+<section class="chapter" id="architecture"><div class="chapter-head"><h2>先认清三个服务</h2><p>浏览器负责交互，Agent 负责组织一轮问答，Python 后端负责受权限约束的取数与事实核验。</p></div>
+<figure class="diagram" aria-label="三个服务之间的调用关系"><div class="diagram-caption"><b>余额查询的服务调用图</b><span>双向连线表示请求与返回</span></div>
+<div class="graph">
+<div class="node"><span class="tech">frontend-vue / Vue</span><b>浏览器</b><p>提交原问，接收进度和回答；刷新时恢复原会话。</p></div>
+<div class="wire">HTTP / SSE<i></i></div>
+<div class="node central"><span class="tech">agent-service / Node.js</span><b>问数 Agent</b><p>准备模型输入，按工具请求检索与取数，组织有依据的回答。</p></div>
+<div class="wire">HTTP / JSON<i></i></div>
+<div class="node"><span class="tech">backend-next / FastAPI</span><b>业务后端</b><p>认证、查目录、生成只读 SQL，保存结果并核验正文。</p></div>
+<div class="support model">对话模型 · 理解原问，选择工具，组织草稿</div>
+<div class="support store">应用库 · 任务、配置与证据<br>只读查询库 · 业务指标事实</div>
+</div>
+<figcaption class="fig-note">开发环境的会话请求经 /agent-api 转给 Agent。登录、管理和结果明细等请求也可从浏览器经 /api 直接访问 Python 后端。</figcaption></figure>
+<p class="managed"><strong>谁有决定权？</strong><span>模型可以提出“查这家行、这个指标、这一天”。正式机构、可访问范围、实际统计日和金额要由工具与后端核对，SQL 由查询构建器生成。</span></p>
+</section>
+<section class="chapter" id="journey"><div class="section-line"><div class="chapter-head"><h2>跟着一个问题走七步</h2><p>点开步骤查看输入、输出和源码。示例只说明执行路径，金额取决于实际回执。</p></div><button class="toggle" id="toggle-steps" type="button" hidden>展开全部</button></div>
+<details class="step" open>
+  <summary><span class="step-no">01</span><span>点击发送，把问题交给当前会话</span><small>Vue 前端</small></summary>
+  <div class="step-body">
+    <p>用户在问数页输入“2026年9月30日紫金农商行各项存款余额是多少？”。点击发送后，页面为这次提交生成一个 <code>request_id</code>，显示用户的问题，并留出接收回答的位置。第一次提问会先创建服务端会话，继续追问时则沿用当前会话。</p>
+    <dl><dt>输入</dt><dd>输入框里的问题、当前选中的会话。</dd><dt>输出</dt><dd>向 <code>POST /sessions/:id/prompt</code> 发送问题和请求编号。路径里的 <code>:id</code> 标识整段对话，<code>request_id</code> 标识其中这一轮。</dd></dl>
+    <p class="source"><a href="../frontend-vue/src/components/chat/BackendNextChatPanel.vue">BackendNextChatPanel.vue · handleSubmit、runQuestion、ensureServerSession</a> · <a href="../frontend-vue/src/lib/agentApi.ts">agentApi.ts · promptAgentSession</a></p>
+  </div>
+</details>
+<details class="step">
+  <summary><span class="step-no">02</span><span>确认用户能打开会话，接下这一轮</span><small>Agent 服务</small></summary>
+  <div class="step-body">
+    <p>Agent 用已登录用户的身份打开会话，检查协议版本和输入，再让会话接收这次请求。如果同一会话已有另一轮在运行，服务端可以返回“会话忙”。接收成功后，浏览器开始从这次请求的响应中读取服务端事件（SSE），其中的 <code>accepted</code> 带有当时的会话快照。</p>
+    <dl><dt>输入</dt><dd>登录身份、会话 ID、请求编号和问题原文。</dd><dt>输出</dt><dd>本次执行的 <code>operation_id</code>。后续的进度和消息带有对应标识，页面可以把它们放进正确的对话轮次。</dd></dl>
+    <p class="source"><a href="../agent-service/src/routes.ts">routes.ts · POST /sessions/:id/prompt</a> · <a href="../agent-service/src/harnessHost.ts">harnessHost.ts · admitPrompt</a></p>
+  </div>
+</details>
+<details class="step">
+  <summary><span class="step-no">03</span><span>准备模型能看到的原问和参考资料</span><small>Agent 服务、Python 后端</small></summary>
+  <div class="step-body">
+    <p>模型第一次处理问题前，Agent 先整理用户仍有权查看的历史，再并行读取机构目录和与原问有关的业务知识。匹配到的知识可能附带正式指标候选，帮助模型理解“各项存款余额”。资料讲的是名称和口径，此时还没有查出该行在指定日期的余额。</p>
+    <dl><dt>输入</dt><dd>这轮问题、账号机构和可用的历史消息。首次知识检索使用本轮原问，后续若已实际取数，可用本轮取得的指标信息补充检索。</dd><dt>输出</dt><dd>发给模型的上下文包含原问、可用机构资料、命中的参考知识及可选工具。没有命中知识时，仍可走正式指标检索。</dd></dl>
+    <p class="source"><a href="../agent-service/src/harnessHost.ts">harnessHost.ts · transform_context 钩子</a> · <a href="../agent-service/src/businessKnowledgeContext.ts">businessKnowledgeContext.ts · loadTurnBusinessKnowledge</a></p>
+  </div>
+</details>
+<details class="step">
+  <summary><span class="step-no">04</span><span>确认正式指标、目标机构和统计日</span><small>Agent 工具、Python 后端</small></summary>
+  <div class="step-body">
+    <p>如果已有口径合适的正式指标候选，模型可以直接调用 <code>metric_query</code>。候选不足时先调用 <code>metric_search</code> 看名称和定义。取数时，工具把“紫金农商行”交给机构解析，并保留明确的统计日。若名称有歧义，需先解决歧义；用账号默认机构或最近有数日替代，都会改变例题。</p>
+    <dl><dt>输入</dt><dd>原问中的“各项存款余额”“紫金农商行”“2026年9月30日”，以及已取得的正式候选。</dd><dt>输出</dt><dd>条件能确认时，得到正式指标绑定、机构编码和单日查询范围。这里只问一个余额，通常无需读取 Skill 正文或批量执行专题方案。</dd></dl>
+    <p class="source"><a href="../agent-service/src/inquiry/queryTools.ts">queryTools.ts · createInquiryQueryTools、executeWithInquiryTarget</a> · <a href="../agent-service/src/inquiry/target.ts">target.ts · resolveInquiryTarget</a></p>
+  </div>
+</details>
+<details class="step">
+  <summary><span class="step-no">05</span><span>用已确认的条件查数据，保存结果依据</span><small>Python 后端</small></summary>
+  <div class="step-body">
+    <p>Agent 把正式指标、机构编码和日期发送到 <code>/api/v1/analysis/execute</code>。Python 后端校验查询计划、指标绑定和机构访问权限，用规划器和 SQL 构建器生成绑定参数的 SQL，交只读数据源执行，并把本次运行及其结果保存下来。机构权限不足时会拒绝访问。即使执行成功，仍要看结果回执才能判断当天是否有可用数值。</p>
+    <dl><dt>输入</dt><dd>用户身份、正式指标引用、目标机构、指定日期及这次分析的查询计划。</dd><dt>输出</dt><dd>成功执行后返回运行引用 <code>run_ref</code> 和证据明细 <code>evidence_items</code>。命中事实时，后续回答可以引用包含指标、机构、实际日期及数值的记录。</dd></dl>
+    <p class="source"><a href="../agent-service/src/backendClient.ts">backendClient.ts · analysisExecute</a> · <a href="../backend-next/src/ask_metric/application/analysis_execution.py">analysis_execution.py · GeneralAnalysisService.execute、_query</a></p>
+  </div>
+</details>
+<details class="step">
+  <summary><span class="step-no">06</span><span>写出回答，核对每个数的来源</span><small>模型、Agent 服务、Python 后端</small></summary>
+  <div class="step-body">
+    <p>有可用证据后，模型依据真实回执组织草稿。启用正文流式时会调用 <code>analysis_answer</code>，普通取值也可以先生成文本，再由宿主转交同一报告工具。Agent 将模型看到的短引用还原成真实来源；Python 后端按当前用户重新读取运行证据，核对来源范围和正文中的数值表达。例题中能写出的金额及单位要取自该行、该指标和该统计日对应的记录。</p>
+    <dl><dt>输入</dt><dd>拟交付的正文、用到的事实引用，以及提供这些事实的运行记录。</dd><dt>输出</dt><dd>通过核验的回答，或能定位的引用、格式等问题，供 Agent 按原因修正。缺少余额依据时，应说明缺了哪项数据。</dd></dl>
+    <p class="source"><a href="../agent-service/src/inquiry/reportTool.ts">reportTool.ts · prepareInquiryReport、executeInquiryReport</a> · <a href="../backend-next/src/ask_metric/application/analysis_report.py">analysis_report.py · compose_analysis_report</a></p>
+  </div>
+</details>
+<details class="step">
+  <summary><span class="step-no">07</span><span>在原气泡接收结果，断线后接着看</span><small>Agent 服务、Vue 前端</small></summary>
+  <div class="step-body">
+    <p>SSE 在前面受理时就已建立。工具执行期间，页面接收实际进度；启用正文流式输出时，同一条回答也会逐步显示已通过预览检查的内容。收到终态后，页面用最终快照收束这一轮。若中途刷新，页面会读取原会话详情；后台仍在执行时，用 <code>GET /sessions/:id/stream</code> 继续观察，避免再次提交同一个问题。</p>
+    <dl><dt>输入</dt><dd>与原执行对应的事件、会话详情和快照。断线只说明浏览器暂时收不到更新，后台任务可能仍在运行。</dd><dt>输出</dt><dd>当前会话展示服务端确认的进度、回答或失败说明。排查重复气泡、丢字或刷新后状态变化，可用同一组会话、请求和执行编号对照实时事件与恢复快照。</dd></dl>
+    <p class="source"><a href="../frontend-vue/src/components/chat/BackendNextChatPanel.vue">BackendNextChatPanel.vue · handleStreamEvent、applyAgentSnapshot、reconnectConversation</a> · <a href="../agent-service/src/routes.ts">routes.ts · GET /sessions/:id/stream</a></p>
+  </div>
+</details>
+</section>
+<section class="chapter" id="prompts"><div class="chapter-head"><h2>模型一次会收到什么？</h2><p>阅读入口是 Agent 的系统指令和上下文装配函数。下面按普通问数的一次模型调用拆开看。</p></div>
+<div class="message-stack">
+  <div class="message">
+    <div class="message-label"><code>system</code></div>
+    <div>
+      <h3>这次问数按什么规则回答？</h3>
+      <p>宿主生成系统指令，告诉模型怎样选择机构和期间、什么时候需要补查、怎样引用正式数据。例如用户问“紫金农商行 9 月 30 日的各项存款余额是多少”，这里只提供回答规则和上海当天日期，实际统计日要看取数回执。开启流式回答时，系统指令还会要求模型通过回答工具提交正文。</p>
+      <p class="source"><a href="../agent-service/src/inquiry/runtime.ts">runtime.ts · inquirySystemPrompt</a></p>
+    </div>
+  </div>
+  <div class="message">
+    <div class="message-label"><code>messages</code></div>
+    <div>
+      <h3>用户问了什么？哪些上下文可以使用？</h3>
+      <p>宿主先复核历史来源权限，整理最近最多三个历史轮次及当前轮消息，再在最后一条用户消息中放入账号机构、可访问机构目录和命中的业务知识等资料，接上单独标记的用户原文与配置的后缀。例句点名了紫金农商行，模型应保留这个目标，由工具核对授权。如果原问写的是“我行”，才需要结合账号机构来理解它。</p>
+      <p class="source"><a href="../agent-service/src/harnessHost.ts">harnessHost.ts · registerHooks 中的 transform_context</a> · <a href="../agent-service/src/inquiry/history.ts">history.ts · prepareInquiryHistory</a></p>
+    </div>
+  </div>
+  <div class="message">
+    <div class="message-label"><code>tools</code></div>
+    <div>
+      <h3>模型这一步能调用哪些工具？</h3>
+      <p>请求还带有可用工具的名称、说明和参数格式。例句已有合适的正式指标候选时，可以选择 <code>metric_query</code>；缺少候选时可先用 <code>metric_search</code>。发送前，宿主会依据本轮已有证据和剩余调查预算筛选工具，并决定是否要求模型选用工具。</p>
+      <p class="source"><a href="../agent-service/src/tools/index.ts">tools/index.ts · createAskMetricTools</a> · <a href="../agent-service/src/inquiry/runtime.ts">runtime.ts · inquiryPayload</a></p>
+    </div>
+  </div>
+  <div class="message">
+    <div class="message-label"><code>tool</code></div>
+    <div>
+      <h3>工具执行之后，模型才拿到本次取数依据</h3>
+      <p>如果模型选择了查余额，Agent 会带着当前身份向后端取数。下一次模型调用可看到本轮工具回执的投影视图，其中包含实际取得的事实或缺数信息。成功取得余额后，模型用回执给出的证据引用组织答案；查询没有记录时，应按该机构和统计期说明缺口。</p>
+      <p class="source"><a href="../agent-service/src/inquiry/queryTools.ts">queryTools.ts · metric_query</a> · <a href="../agent-service/src/inquiry/view.ts">view.ts · projectInquiryMessages</a></p>
+    </div>
+  </div>
+</div>
+<div class="callout">
+  <strong>改提示词前，先确定要改哪一层</strong>
+  <p>上图用例句说明装配过程。每次普通模型调用都会按当时可见的消息和回执重新组装请求，历史、知识、工具清单可能变化；图中没有使用真实会话的逐字报文。</p>
+  <p>普通问数的系统指令在 Agent 端由 <a href="../agent-service/src/inquiry/runtime.ts">inquirySystemPrompt</a> 装配。首次规划直接提供已启用的 <code>inquiry-analysis</code> 方法。长文先提供短导言或简要说明，只有需要细节时才用 <code>business_skill_read</code> 补读，全文已在上下文中时隐藏该入口。文件模式可查看<a href="../agent-service/skills/inquiry-analysis/SKILL.md">默认业务方法</a>，数据库模式要核对本轮绑定的发布版本。Python 后端的 <a href="../backend-next/config/prompts.json">prompts.json</a> 另含管理端测试聊天模型连接用的澄清模板。</p>
+</div>
+</section>
+<section class="chapter" id="recall"><div class="chapter-head"><h2>业务知识和正式指标怎么找？</h2><p>“召回”指从一批资料里先挑出与问题相关的候选。知识给出口径和方法，指标目录给出可查的正式对象，事实查询给出数值。</p></div>
+<div class="recall-flow">
+  <div class="recall-row">
+    <span class="flow-num">01</span>
+    <div>
+      <h3>原问中的哪些字用来找知识？</h3>
+      <p>以“2026 年 9 月 30 日，紫金农商行的各项存款余额是多少？”为例。Agent 准备本轮模型输入时会自动查一次业务知识。后端把连续中文拆成相邻双字，所以“存款余额”产生 <code>存款</code>、<code>款余</code>、<code>余额</code> 三个词项。“款余”也会参与匹配，它只是两个相邻的字。英文和数字按另一条规则提取。</p>
+      <p>第一轮检索从原问出发。本轮已经成功取过数时，Agent 还可以带上回执里的指标编码、名称或主题重新检索。模型发现资料不足时，也能主动调用 <code>business_knowledge_search</code> 补搜。</p>
+      <p class="source"><a href="../agent-service/src/businessKnowledgeContext.ts">上下文取哪些词</a> · <a href="../backend-next/src/ask_metric/application/business_knowledge.py">_search_terms 怎样拆词</a></p>
+    </div>
+  </div>
+  <div class="recall-row">
+    <span class="flow-num">02</span>
+    <div>
+      <h3>同样写了“余额”，哪条知识排在前面？</h3>
+      <p>只检索已启用条目。若原问或上下文含有某条知识关联的正式指标编码，这条知识优先。每组内部再算文字得分：命中标题、正文、角色分别按 3、1、2 加权；只出现在上下文里的词按原问词的四分之一计分。越少条目用到的词，命中时贡献越大。</p>
+      <p>每次最多选三条，正文合计最多 8,000 个字符，且最多一条可批量取数的方案。入选知识列出的指标编码还要回正式目录核对，启用且存在的指标才会带可查询引用。示例中实际排第几、返回哪条，取决于当时生效的知识与目录。</p>
+      <p class="source"><a href="../backend-next/src/ask_metric/application/business_knowledge.py">BusinessKnowledgeStore.search 的排序与上限</a> · <a href="../backend-next/src/ask_metric/api/routes/business_overview.py">search_knowledge 如何补齐正式目录</a></p>
+    </div>
+  </div>
+  <div class="recall-row">
+    <span class="flow-num">03</span>
+    <div>
+      <h3>拿到候选后，怎么选下一步？</h3>
+      <div class="fork">
+        <div><h4>知识已关联适用指标</h4><p>核对 <code>linked_catalog</code> 中的正式名称、定义和口径。与所问余额一致时，用该项的 <code>binding_ref</code> 调 <code>metric_query</code>。</p></div>
+        <div><h4>没有适用的关联指标</h4><p>用 <code>metric_search</code> 搜正式目录。编码、名称和别名参与匹配，名称和别名还参与字符相似度排序。若多个余额口径会给出不同结果，保留实际候选，向用户确认。</p></div>
+        <div><h4>命中适用的查询方案</h4><p>如果问题需要这套批量调查方法，模型可以用方案 ID 调 <code>topic_query</code>。工具会重读条目，核对启用状态和方案版本，再绑定正式指标。仅在检索结果里看到方案时，还没有取数。</p></div>
+      </div>
+      <p class="source"><a href="../agent-service/src/inquiry/queryTools.ts">metric_search 与 metric_query</a> · <a href="../backend-next/src/ask_metric/application/catalog_search.py">正式目录怎样评分</a> · <a href="../agent-service/src/inquiry/topics/tool.ts">topic_query 怎样读取方案</a></p>
+    </div>
+  </div>
+  <div class="recall-row">
+    <span class="flow-num">04</span>
+    <div>
+      <h3>怎样确认回答的是紫金农商行那一天的余额？</h3>
+      <p>对于示例中的单日查询，要用授权目录里的正式名称或别名解析“紫金农商行”，并将 9 月 30 日作为单日查询范围。沿 <code>metric_query</code> → <code>/api/v1/analysis/execute</code> → <code>GeneralAnalysisService._query</code>，核对取数请求中的正式指标编码、机构编码和日期，再查返回事实的统计日、数值与单位。</p>
+      <p>读回执时分别看执行状态和数据情况：取到 0 可以回答零；源字段为 NULL、未取得可用数值、查询失败各有不同证据。这个例子只演示查证路径，没有查询任何机构的实际余额。</p>
+      <p class="source"><a href="../backend-next/src/ask_metric/api/routes/business_context.py">机构与日期解析入口</a> · <a href="../backend-next/src/ask_metric/application/analysis_execution.py">基础取数与回执</a> · <a href="../backend-next/verification/test_inquiry_empty_delivery.py">零值、空值和缺项的回归用例</a></p>
+    </div>
+  </div>
+</div>
+<div class="callout"><strong>知识明明在库里，为什么这轮没看到？</strong><p>依次核对目标应用库中 <code>business-knowledge</code> 的当前版本、条目启用状态、关联指标编码和这轮检索用词。自动召回在准备上下文时执行，只有模型主动补搜才会留下名为 <code>business_knowledge_search</code> 的工具回执。<a href="../backend-next/src/ask_metric/application/database_business_knowledge.py">查看版本与条目读取</a></p></div>
+</section>
+<section class="chapter" id="evidence"><div class="chapter-head"><h2>同一个问题，哪些结果会改变回答？</h2><p>先看查询是否成功，再看返回了什么事实。最后核对这些事实是否覆盖原问的机构、指标和期间。</p></div>
+<div class="branches">
+<article><h3>取到有效值，包括 0</h3><p>工具回执能把事实对应到所问的机构、指标、日期和单位。模型草稿可以写“该日余额为 <code>{{e1.v1}}</code>”。这是示意引用，实际引用由本轮回执分配。后端用对应事实渲染可见数值。</p><p class="source"><a href="../backend-next/src/ask_metric/application/analysis_report.py">核验与渲染 · compose_analysis_report</a></p></article>
+<article><h3>查到空值，或没有取到值</h3><p>源记录的 <code>metric_value</code> 为 NULL，说明该字段为空。只返回零行，通常只能说明这次未取到可用值。要说明所选范围没有记录，还需相应的覆盖证据。另一天有数据时要标明那个日期。</p><p class="source"><a href="../backend-next/src/ask_metric/application/query_result_status.py">缺数判定 · query_data_status</a></p></article>
+<article><h3>机构超出当前授权范围</h3><p>身份确认与机构授权分别发生。账号能登录仍需核对是否可查该行。拒绝访问后停止这部分取数，保留原题所指的机构，不能改用账号默认行再以原行名作答。</p><p class="source"><a href="../backend-next/src/ask_metric/application/query_execution_service.py">执行范围 · _authorize_query</a></p></article>
+<article><h3>刷新页面，或正文引用出错</h3><p>刷新后，浏览器读取原会话快照，对仍在运行的操作重新订阅。如果是草稿某一段引用错误，Agent 可按反馈有限修正，后端重新核验可交付的段落。需要区分传输中断和事实核验失败。</p><p class="source"><a href="../agent-service/tests/routesAnswerStream.test.ts">重连用例</a> · <a href="../backend-next/verification/test_analysis_report_recovery.py">局部核验用例</a></p></article>
+</div></section>
+<section class="chapter" id="reading"><div class="chapter-head"><h2>拿着源码定位一条回答</h2><p>打开链接后，在编辑器里搜表中给出的函数或标识。对照同一轮记录，沿着原问、查询条件、事实回执和最终展示依次检查。</p></div>
+<table class="read-table"><thead><tr><th scope="col">想确认的事</th><th scope="col">先找什么</th><th scope="col">源码入口</th></tr></thead><tbody>
+<tr><td>前端发出了哪句话？</td><td><code>session_id</code> 找对话，<code>request_id</code> 找这次提交</td><td><a href="../frontend-vue/src/components/chat/BackendNextChatPanel.vue">handleSubmit → runQuestion</a></td></tr>
+<tr><td>本轮实际用了哪些资料？</td><td><code>operation_id</code> 找执行轮次，核对资料准备与工具回执</td><td><a href="../agent-service/src/harnessHost.ts">transform_context</a> · <a href="../agent-service/src/inquiry/runtime.ts">inquiryPayload</a></td></tr>
+<tr><td>是否查对了对象？</td><td>实际指标编码、机构编码、统计期和底层 <code>task_id</code></td><td><a href="../agent-service/src/inquiry/queryTools.ts">metric_query</a> · <a href="../backend-next/src/ask_metric/application/analysis_execution.py">GeneralAnalysisService._query</a></td></tr>
+<tr><td>回答里的数从哪里来？</td><td><code>run_ref</code> 定位分析证据，核对正文所引用的事实与单位</td><td><a href="../agent-service/src/inquiry/reportTool.ts">executeInquiryReport</a> · <a href="../backend-next/src/ask_metric/application/analysis_report.py">compose_analysis_report</a></td></tr>
+<tr><td>刷新前后为什么不同？</td><td>对比同一操作的实时事件、终态快照和历史投影</td><td><a href="../frontend-vue/src/components/chat/BackendNextChatPanel.vue">applyAgentSnapshot</a> · <a href="../agent-service/src/sessionProjection.ts">会话投影</a></td></tr>
+</tbody></table>
+<div class="callout"><strong>跟读一个已有用例：确认过的机构会被模型改掉吗？</strong>
+<p>仓库里有一条隔离回归用例：用户在澄清卡里确认了“乙行 2026 年 8 月末存款余额”，测试里的模型随后故意写错机构、日期和指标。用例检查实际发给后端的查询仍使用已确认的乙行、8 月 31 日及正式指标，并且只取数一次。</p>
+<p>继续看用例末尾：模型正文使用 <code>{{e1.v1}}</code>，报告请求把它还原为 <code>{{structured-run.f1}}</code>，最后再断言会话里只展示一条回答。模型与后端回执均由测试提供。可以借它跟读“用户已确认的目标 → 实际执行参数 → 回答来源”，与本页的普通文本首问对照。<a href="../agent-service/tests/inquiryStructuredLifecycle.test.ts">打开结构化澄清到回答的用例</a></p></div>
+<p class="source"><a href="问数运行诊断.md">用问数日志和诊断定位一轮请求</a> · <a href="v0.4代码结构与问数流程.md">查看架构维护指南与补丁案例</a></p>
+</section>
+</div></main>
+<footer><div class="wrap"><span>Ask Metric · 代码核对版本 021d8e8 · 2026-12-11</span><a href="#top">回到开头 ↑</a></div></footer>
+<script>
+const steps = [...document.querySelectorAll("details.step")];
+const toggle = document.getElementById("toggle-steps");
+toggle.hidden = false;
+function updateToggle() {
+  toggle.textContent = steps.every(step => step.open) ? "收起全部" : "展开全部";
+}
+toggle.addEventListener("click", () => {
+  const next = !steps.every(step => step.open);
+  steps.forEach(step => { step.open = next; });
+  updateToggle();
+});
+steps.forEach(step => step.addEventListener("toggle", updateToggle));
+const chapters = [...document.querySelectorAll("section.chapter")];
+const links = [...document.querySelectorAll(".chapter-bar a")];
+function markChapter() {
+  const threshold = document.querySelector(".chapter-bar").offsetHeight + 36;
+  const atEnd = Math.ceil(window.innerHeight + window.scrollY) >= document.documentElement.scrollHeight;
+  const active = atEnd ? chapters.at(-1) : chapters.filter(section => section.getBoundingClientRect().top <= threshold).at(-1) || chapters[0];
+  links.forEach(link => {
+    if (link.hash === "#" + active.id) link.setAttribute("aria-current", "location");
+    else link.removeAttribute("aria-current");
+  });
+}
+let pending = false;
+function scheduleChapterUpdate() {
+  if (pending) return;
+  pending = true;
+  requestAnimationFrame(() => { pending = false; markChapter(); });
+}
+window.addEventListener("scroll", scheduleChapterUpdate, {passive:true});
+window.addEventListener("resize", scheduleChapterUpdate);
+markChapter();
+let previouslyOpen = [];
+window.addEventListener("beforeprint", () => {
+  previouslyOpen = steps.filter(step => step.open);
+  steps.forEach(step => { step.open = true; });
+});
+window.addEventListener("afterprint", () => {
+  steps.forEach(step => { step.open = previouslyOpen.includes(step); });
+});
+</script>
+</body>
+</html>

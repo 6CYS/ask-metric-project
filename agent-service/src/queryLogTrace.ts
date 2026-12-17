@@ -47,7 +47,7 @@ export interface ReportLabels {
   interpretation: string;
 }
 
-// 报告工具执行成功不代表查询完整。模型核对范围限于数值关系，业务结论由人工单独复核。
+// 历史待复核记录沿用原状态，不能用新报告的完整性替它签发结论。
 function reportDelivery(data: Record<string, unknown>): ReportLabels {
   const execution = record(data.query_execution) ? data.query_execution.status : undefined;
   const verification = data.interpretation_verification;
@@ -55,13 +55,13 @@ function reportDelivery(data: Record<string, unknown>): ReportLabels {
   if (data.result_completeness === "empty") delivery = "缺数说明";
   else if (data.partial_analysis === true || data.result_completeness === "partial")
     delivery = "部分交付";
-  else if (data.result_completeness === "complete") delivery = "完整交付";
+  else if (verification !== "pending" && data.result_completeness === "complete") delivery = "完整交付";
   return {
     query: queryLabels.get(typeof execution === "string" ? execution : "") ?? "查询状态未确认",
     delivery,
     interpretation:
       interpretationLabels.get(typeof verification === "string" ? verification : "") ??
-      "解读核对状态未记录",
+      (data.claim_verification === "bound_v1" ? "按事实引用与原值关系核验" : "解读核对状态未记录"),
   };
 }
 

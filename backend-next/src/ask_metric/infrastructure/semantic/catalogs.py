@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, defer, undefer_group
 from sqlalchemy.sql.elements import ColumnElement
 
 from ask_metric.application.org_aliases import derive_org_aliases
-from ask_metric.domain.metric_value_semantics import AMOUNT_DIFFERENCE_PERIODS
+from ask_metric.domain.metric_value_semantics import AMOUNT_DIFFERENCE_PERIODS, GROWTH_RATE_PERIODS
 from ask_metric.domain.semantics import MetricCatalogItem, OrganizationCatalogItem
 from ask_metric.infrastructure.db.models import (
     MetricSynonym,
@@ -134,10 +134,16 @@ class SqlAlchemyMetricCatalogRepository:
             # 双向复核需要同源全部基础口径和同期间竞争项，避免历史子集制造唯一关系。
             sources = select(MetricTerm.source_metric_code).where(
                 MetricTerm.enabled.is_(True), or_(*matches),
-                MetricTerm.value_basis.in_(AMOUNT_DIFFERENCE_PERIODS),
+                MetricTerm.value_basis.in_([*AMOUNT_DIFFERENCE_PERIODS, *GROWTH_RATE_PERIODS]),
             ).correlate(None)
-            matches.append(and_(MetricTerm.value_basis.in_(["当日数", *AMOUNT_DIFFERENCE_PERIODS]),
-                                MetricTerm.source_metric_code.in_(sources)))
+            matches.append(
+                and_(
+                    MetricTerm.value_basis.in_(
+                        ["当日数", *AMOUNT_DIFFERENCE_PERIODS, *GROWTH_RATE_PERIODS]
+                    ),
+                    MetricTerm.source_metric_code.in_(sources),
+                )
+            )
         return self._read_enabled(source_available, unit_available, matching=or_(*matches))
 
     def _read_enabled(

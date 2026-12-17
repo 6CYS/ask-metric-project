@@ -4,7 +4,7 @@ import type { BackendClient } from "../src/backendClient.js";
 import { executeInquiryReport } from "../src/inquiry/reportTool.js";
 import { MemoryCommandBridge, testRequestContext } from "../src/tools/testUtils.js";
 
-const recoveryNotice = "分组图无法直接比较，已按可比数据分别展示。";
+
 
 function fixture() {
   const evidence = {
@@ -80,7 +80,7 @@ function fixture() {
 
 describe("分组图交付局部恢复", () => {
   it.each(["date", "period"])(
-    "合法已鉴权指标的%s不同只恢复选中引用，不扩大机构或指标",
+    "%s不同的分组图不自动改成其他图，保留核验正文",
     async (mode) => {
       const test = fixture();
       if (mode === "date")
@@ -92,66 +92,22 @@ describe("分组图交付局部恢复", () => {
       else test.evidence.metric_descriptors[1]!.value_basis = "yoy";
       const result = await executeInquiryReport(test.input, test.request);
       expect(result).toHaveProperty("details.status", "succeeded");
-      expect(result).toHaveProperty("details.report.charts.length", 2);
-      expect(result).toMatchObject({
-        details: {
-          report: {
-            charts: [
-              {
-                type: "bar",
-                source_refs: ["M1.A", "M1.B"],
-                dates: [mode === "date" ? "2026-07-31" : "2026-08-31"],
-                points: [
-                  { name: "A", value: "1.2500" },
-                  { name: "B", value: "1.2500" },
-                ],
-                placement: { after_paragraph: 1 },
-              },
-              {
-                type: "bar",
-                source_refs: ["M2.A", "M2.B"],
-                dates: ["2026-08-31"],
-                points: [
-                  { name: "A", value: "1.2500" },
-                  { name: "B", value: "1.2500" },
-                ],
-                placement: { after_paragraph: 2 },
-              },
-            ],
-          },
-        },
-      });
-      expect(result).toHaveProperty(
-        "details.public_answer",
-        `${test.report.summary}\n\n${recoveryNotice}`,
-      );
+      expect(result).toMatchObject({details: {report: {charts: []}, partial_analysis: true}});
+      expect(result).toHaveProperty("details.public_answer", expect.stringContaining(test.report.summary));
+      expect(result).toHaveProperty("details.gaps", [expect.any(String)]);
       expect(test.analysisReport).toHaveBeenCalledOnce();
       expect(test.queryMetric).not.toHaveBeenCalled();
       expect(test.analysisExecute).not.toHaveBeenCalled();
     },
   );
 
-  it("缺一格只展示已有完整指标比较，不补零或借用第三机构", async () => {
+  it("缺一格不擅改选图，不补零或借用第三机构", async () => {
     const test = fixture();
     test.input.charts[0]!.evidence_refs.pop();
     const result = await executeInquiryReport(test.input, test.request);
-    expect(result).toHaveProperty("details.report.charts.length", 1);
-    expect(result).toMatchObject({
-      details: {
-        report: {
-          charts: [
-            {
-              type: "bar",
-              source_refs: ["M1.A", "M1.B"],
-              points: [
-                { name: "A", value: "1.2500" },
-                { name: "B", value: "1.2500" },
-              ],
-            },
-          ],
-        },
-      },
-    });
+    expect(result).toMatchObject({details: {report: {charts: []}, partial_analysis: true}});
+    expect(result).toHaveProperty("details.public_answer", expect.stringContaining(test.report.summary));
+    expect(result).toHaveProperty("details.gaps", [expect.any(String)]);
   });
 
   it.each(["foreign", "narrative", "source"])("%s不成立时不恢复分组图", async (mode) => {

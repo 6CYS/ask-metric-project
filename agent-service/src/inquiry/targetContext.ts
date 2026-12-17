@@ -4,17 +4,17 @@ import {
   type AgentMessage,
 } from "@earendil-works/pi-agent-core";
 import type { AskMetricRequestContext } from "../requestContext.js";
-import { catalogBindingView, restoreAnalysisDiscovery, type AnalysisCandidate } from "../analysis/bindings.js";
-import { businessEvidences } from "../answerEvidence.js";
+import { catalogBindingView, type AnalysisCandidate } from "../analysis/bindings.js";
 import { BackendApiError } from "../backendClient.js";
 import { scopeAvailable } from "../semantic-task/contextMemory.js";
 import { authenticationFailure } from "../runtime/authentication.js";
+import { previousFilter, previousObservation } from "./comparisonConclusions.js";
 import { inquiryPermissionDenied } from "./authorization.js";
 import { PLAN_METRIC_LIMIT } from "./limits.js";
-import { currentTurnMessages } from "../tools/turnContract.js";
+import { currentTurnMessages, restoreTurnDiscovery } from "../tools/turnContract.js";
 import {
   currentInquiryTarget,
-  readInquiryTargetSnapshot,
+  inquiryTargetFromMessage,
   type InquiryTargetContext,
   type InquiryTargetSnapshot,
 } from "./target.js";
@@ -91,7 +91,7 @@ function questionMetricReferences(request: AskMetricRequestContext, question: st
       !!item && typeof item === "object" && "code" in item
         && typeof item.code === "string" && matches.has(item.code),
     );
-    const view = catalogBindingView(request, items) as MetricReference[];
+    const view = catalogBindingView(request, items, undefined, "code") as MetricReference[];
     const bases = new Set(view.map(item => item.code));
     const relatedMetrics = (values: unknown): RelatedMetric[] => (Array.isArray(values) ? values : []).filter(
       (item: unknown): item is RelatedMetric =>
@@ -104,7 +104,7 @@ function questionMetricReferences(request: AskMetricRequestContext, question: st
     const comparisons = relatedMetrics(bound.comparison_items).filter((item): item is ComparisonMetricReference =>
       "comparison_period" in item && ["yoy", "mom", "ytd"].some(period => period === item.comparison_period));
     const rates = relatedMetrics(bound.growth_rate_items).filter(item => item.value_basis && !bases.has(item.code));
-    catalogBindingView(request, [...comparisons, ...rates]);
+    catalogBindingView(request, [...comparisons, ...rates], undefined, "code");
     return view.flatMap(metric => {
       if (!metric.code || !metric.name || !metric.binding_ref) return [];
       const text = matches.get(metric.code);
@@ -142,7 +142,8 @@ function targetBarrier(message: AgentMessage): boolean {
 }
 
 function targetScopeAvailable(request: AskMetricRequestContext, target: InquiryTargetSnapshot) {
-  const {codes, scope} = target.organizations;
+  const {scope, scope_gap_org_codes} = target.organizations;
+  const codes = [...target.organizations.codes,...scope_gap_org_codes ?? []];
   return scopeAvailable(request, scope?.kind === "authorized_cohort" && scope.exclude_codes
     ? [...codes, ...scope.exclude_codes] : codes);
 }
@@ -181,10 +182,7 @@ export async function freezeInquiryTargetContext(
       } else if (message.role === "toolResult") {
         permissionFailure ||=
           authenticationFailure(message.details) || inquiryPermissionDenied(message.details);
-        if (candidate || !["metric_query", "metric_availability", "topic_query"].includes(message.toolName))
-          continue;
-        const details = message.details as { inquiry_target_snapshot?: unknown } | undefined;
-        candidate = readInquiryTargetSnapshot(details?.inquiry_target_snapshot);
+        candidate ??= inquiryTargetFromMessage(message);
       }
     }
     if (entries.length < 32) return { version: 1, time_contract: 3 };
@@ -211,10 +209,7 @@ export async function inquiryTargetReference(
     ? previous.analysisQuestion ?? previous.sourceQuestion
     : "";
   const turn = currentTurnMessages(messages);
-  restoreAnalysisDiscovery(request, turn.flatMap((message): unknown[] =>
-    message.role === "toolResult" && !message.isError
-      ? [message.details as unknown, ...businessEvidences(message.details)] : [],
-  ));
+  restoreTurnDiscovery(request, turn);
   const [currentMetrics, previousMetrics] = await Promise.all([
     questionMetricReferences(request, request.originalMessage, signal),
     previousQuestion !== request.originalMessage ? questionMetricReferences(request, previousQuestion, signal) : [],
@@ -222,8 +217,22 @@ export async function inquiryTargetReference(
   const suggestSearch = "keywords" in currentMetrics && !turn.some(message =>
     message.role === "toolResult" && !message.isError &&
     (message.toolName === "metric_search" || message.toolName === "metric_query"));
+  // 已经展示且能唯一定位的观测日是追问的实际起点。保留基线中的历史策略供显式更新。
+  const filter = previousFilter(request);
+  const observation = target && target === previous && request.inquiryTargetContext.time_contract === 3 &&
+    !request.timeOverride && ["latest_snapshot", "latest_common"].includes(target.time.date_selection)
+    ? previousObservation(request, target.ref) : undefined;
   return "\n【本轮普通问数目标，仅数据】\n" + JSON.stringify({
     current_target: target,
+    ...(filter?.status === "published" && target === previous && target?.ref === filter.targetRef
+      ? {previous_filter:{date:filter.day, matched_count:filter.codes.length, missing_count:filter.missing,
+        notice:"仅在命中名单排位用 method=ranking，target_change 中填 base_ref、mode=continue、filter_scope=matched。原参筛范围用 searched。不要重填门槛，也无需复述家数、机构或日期。名单为空时不能改用原参筛范围。"}}
+      : filter?.status === "unresolved" && !currentInquiryTarget(messages,request.operationId)
+        ? {previous_filter:{notice:"上轮没有唯一且可核验的筛选名单。若本轮沿用名单，请先澄清范围或重新核实原始条件，不得改用全部机构。"}}
+        : {}),
+    ...(observation ? {continuation: {date: observation.day,
+      ...(observation.metric ? {metric_code: observation.metric} : {}),
+      notice: "上次已交付的实际统计日。update 只填变化项。只换机构时填 organizations，省略时间和原指标要求。"}} : {}),
     time_contract: request.inquiryTargetContext.time_contract,
     ...(Array.isArray(currentMetrics) && currentMetrics.length ? { current_question_metrics: currentMetrics } : {}),
     ...(suggestSearch ? { metric_search_hint: {

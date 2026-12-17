@@ -69,6 +69,7 @@ export class RoundExecution {
     previous?: RoundExecutionSnapshot,
     clock?: () => number,
     recovering = false,
+    private readonly budgetMs = 120_000,
   ) {
     const epoch = Date.now(),
       mono = performance.now();
@@ -100,6 +101,13 @@ export class RoundExecution {
           : "waiting"
         : null;
   }
+  /** 总时限从请求接纳起算。恢复、流式进展和重试均不得重置。 */
+  remainingMs(stage: "investigation" | "model" | "delivery" = "delivery"): number {
+    const reserve = Math.min(5000, Math.floor(this.budgetMs / 10));
+    const reserved = stage === "investigation" ? reserve * 2 : stage === "model" ? reserve : 0;
+    return Math.max(0, Math.floor(this.budgetMs - Math.max(0, this.clock() - this.start) - reserved));
+  }
+
   private changed() {
     this.onChange?.(this.snapshot());
   }
@@ -134,6 +142,16 @@ export class RoundExecution {
       this.timeouts.push({ id, code, occurred_at: Math.round(end), recovery: "unrecovered" });
     this.changed();
   }
+  /** 与 Pi 的指数退避一致；尚未等待时不虚增模型调用次数或耗时。 */
+  retryFits(baseDelayMs: number, attempt: number): boolean {
+    const delay = baseDelayMs * 2 ** Math.max(0, attempt - 1);
+    if (delay < this.remainingMs("model")) return true;
+    this.lastModelError = "MODEL_DEADLINE_EXCEEDED";
+    this.timeouts.push({id: randomUUID(), code: this.lastModelError, occurred_at: Math.round(this.clock()), recovery: "unrecovered"});
+    this.changed();
+    return false;
+  }
+
   retryScheduled(step: string, code?: string | null) {
     if (this.ended !== null || this.waits.has(step)) return;
     this.retrying = true;

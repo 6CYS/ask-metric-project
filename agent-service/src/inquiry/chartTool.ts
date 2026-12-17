@@ -5,7 +5,7 @@ import type {EvidenceReference} from "../answerEvidence.js";
 import type {AnalysisEvidence} from "../analysis/tools.js";
 import {analysisEvidenceAliases} from "../analysis/verifiedFindings.js";
 import {buildReportChart, reportChartSchema, reportChartTopic, reportChartCompositionSelections, type ReportChartSelection} from "../analysis/reportCharts.js";
-import {formalDifferencePeriod} from "./comparisonConclusions.js";
+import {formalDifferencePeriod} from "./comparisonIdentity.js";
 import {currentTurnMessages} from "../tools/turnContract.js";
 
 export interface InquiryChartSelection {

@@ -490,3 +490,76 @@ def test_filter_without_facts_rechecks_requested_period_snapshot(fallback):
     result = compose_analysis_report(service, object(), request)
     assert result["partial_analysis"] and result["row_count"] == 0
     assert "2026-07-31未取得可用数值" in result["report"]["summary"]
+
+
+@pytest.mark.parametrize("preview", [False, True])
+@pytest.mark.parametrize("missing", [False, True])
+def test_requested_filter_count_keeps_proof_and_scope_without_expanding_members(preview, missing):
+    source = filtered_source()
+    if missing:
+        source["org_codes"].append("C")
+        source["org_names"].append("丙行")
+        source["observations"][0]["missing_org_codes"] = ["C"]
+        source["complete"] = False
+    result = report("{{matched}}", source=source, preview=preview,
+                    presentation={"filter_output": "count"})
+    summary = result["preview_text"] if preview else result["report"]["summary"]
+    assert "1家" in summary and "2家" in summary and "10元" in summary
+    assert "甲行" not in summary and "乙行" not in summary and "| 机构 |" not in summary
+    if not preview:
+        assert "matched" in result["report"]["body_evidence"][0]["evidence_refs"]
+        assert [row["org_name"] for row in result["rows"]] == ["甲行"]
+    if missing:
+        assert "3家" in summary and "未" in summary
+
+
+def test_compact_filter_never_confuses_an_execution_gap_with_zero_hits():
+    result = report("{{A}}", source=filtered_source(with_result=False),
+                    presentation={"filter_output": "count"})
+    summary = result["report"]["summary"]
+    assert "0家" not in summary and "截断" in summary
+
+
+def test_preexisting_compact_presentation_does_not_remove_requested_filter_members():
+    result = report("{{matched}}", source=filtered_source(),
+                    presentation={"profile": "brief", "density": "compact"})
+    assert "| 甲行 |" in result["report"]["summary"]
+
+
+@pytest.mark.parametrize("preview", [False, True])
+@pytest.mark.parametrize("body", ["{{B}}", "{{matched}} {{B}}", "{{matched}} {{A}}"])
+def test_count_request_does_not_publish_selected_or_rejected_individual_values(preview, body):
+    result = report(
+body, source=filtered_source(), preview=preview, presentation={"filter_output": "count"}
+    )
+    text = result["preview_text"] if preview else result["report"]["summary"]
+    assert "1家" in text and "甲行" not in text and "乙行" not in text
+    assert "补充取值" not in text
+    if not preview:
+        assert {row["org_name"] for row in result["rows"]} == {"甲行"}
+
+
+@pytest.mark.parametrize("mode", ["general", "published", "wrong_role", "wrong_day", "wrong_scope",
+                                  "wrong_period", "wrong_method", "different_target", "individual"])
+def test_a_published_filter_counts_only_for_its_known_comparison_and_cohort(mode):
+    from ask_metric.application.analysis_report_coverage import (
+        RequiredObservation,
+        missing_observations,
+    )
+
+    source = filtered_source()
+    metric = source["metric_descriptors"][0]
+    metric.update(base_metric_code="BASE", value_basis="较上月", comparison_period="mom")
+    goal = RequiredObservation(
+        metric_code="OTHER" if mode == "different_target" else "BASE",
+        aggregate=mode != "individual", org_codes=["A"] if mode == "wrong_scope" else ["A", "B"],
+        comparisons=["yoy" if mode == "wrong_period" else "mom"],
+        comparison_basis="period_values" if mode == "wrong_method" else "published",
+        comparison_role=(None if mode == "general"
+                         else "rate" if mode == "wrong_role" else "difference"),
+        dates=["2026-08-26" if mode == "wrong_day" else "2026-08-27"],
+    )
+    missing = missing_observations(
+        [goal], {"matched"}, {metric["code"]: metric}, {"A": "甲行", "B": "乙行"}, [source], {},
+    )
+    assert bool(missing) == (mode not in {"general", "published"})

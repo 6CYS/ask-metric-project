@@ -242,3 +242,18 @@ def test_incomplete_or_ambiguous_direct_changes_are_not_suggested():
         semantics = drill_catalog(**options)
         parents = [semantics.descriptor("parent-a")]
         assert not semantics.child_comparison_candidates(parents, set(), 2), options
+
+
+def test_batch_resolution_is_exact_authorized_and_never_signs_ambiguous_names():
+    source = [
+        metric("base", "当日数", aliases=["支出期末", "共同名称"]),
+        metric("change", "较同期", aliases=["共同名称"]),
+    ]
+    semantics, bound = bind(source, ["支出期末", "共同名称", "没有此项", "change"], resolve_terms=True)
+    assert [semantics.resolve(row["binding_ref"])["code"] for row in bound["items"]] == ["base", "change"]
+    first, conflict, unknown, code = bound["term_matches"]
+    assert first["code"] == "base" and code["code"] == "change"
+    assert "code" not in conflict and [item["code"] for item in conflict["candidates"]] == ["base", "change"]
+    assert not any("binding_ref" in row for row in conflict["candidates"])
+    assert "code" not in unknown and not unknown.get("candidates")
+    assert not bind(source, ["支出期末"])[1]["items"]

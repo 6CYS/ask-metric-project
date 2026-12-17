@@ -19,6 +19,14 @@ const include = (excerpt: string, metric_name?: string) => ({
   source: { kind: "include" as const, excerpt, ...(metric_name ? { metric_name } : {}) },
 });
 describe("筛选条件的原文、目录和集合运算", () => {
+  it.each([["一百万亿元", "100000000000000"], ["0.15万亿元", "150000000000"]])(
+    "金额在同一量纲按十进制校验，不能错一位数量级 %s", (phrase, value) => {
+      const text = "存款超过" + phrase;
+      const threshold = {...deposit, unit:"元", value, ...include(text)};
+      expect(check(text,[threshold])).toBe(true);
+      expect(check(text,[{...threshold, value:value.slice(0,-1)}])).toBe(false);
+    },
+  );
   it.each([
     ["存款不能超过10亿元", "include", "lte", "lte"],
     ["存款不应超过10亿元", "include", "lte", "lte"],

@@ -5,7 +5,8 @@ import {publicTextProblem, receiptDelivery, readRuntimeDelivery} from "../runtim
 import {receiptRole} from "../runtime/control.js";
 import {missingCatalogDefinitionAnswer} from "../runtime/queryDefinitions.js";
 import {clarificationFields, periodClarification, periodQuestion, rejectedPeriodLimit} from "../inquiry/clarification.js";
-import {analysisCandidates} from "../analysis/bindings.js";
+import {analysisCandidates, restoreAnalysisDiscovery} from "../analysis/bindings.js";
+import {businessEvidences} from "../answerEvidence.js";
 
 export const CONVERSATION_REPLY = "respond_without_business_action";
 export const CONVERSATION_INCOMPLETE = "本次未能完成回答，请稍后重试。";
@@ -104,6 +105,30 @@ function businessReplySource(receipt: AgentMessage) {
   }
 }
 
+function catalogRead(receipt: AgentMessage) {
+  if (receipt.role !== "toolResult" || receipt.isError) return false;
+  const status = (receipt.details as {status?: string} | undefined)?.status;
+  return (receipt.toolName === "metric_search" && status === "succeeded") ||
+    (receipt.toolName === "business_knowledge_search" && status === "ok");
+}
+
+/** 自动召回的线索不等同于已查阅的资料。生成和交付共用本轮回执判定。 */
+export function availableReplies(turn: readonly AgentMessage[]) {
+  const explanation = turn.some(businessReplySource);
+  const gap = turn.some(catalogRead);
+  const types = replyParameters.properties.reply_type.anyOf
+    .map(item => item.const).filter(type => type !== "runtime_recovery" &&
+      (explanation || type !== "business_explanation") && (gap || type !== "catalog_gap"));
+  return {
+    explanation,
+    replyType: {type: "string", enum: types},
+    description: "整轮仅寒暄、致谢、询问能力或无关时只传reply_type。需要用户补充条件用clarification和missing。仅原样导出上一条回答为PDF时用export_previous_pdf。"
+      + (explanation ? "解释已读资料用business_explanation和answer，不得编造数字或报告未取的业务数据。"
+        : "只问定义、口径或业务概念时先用metric_search或business_knowledge_search读取资料，无需取数。")
+      + (gap ? "检索无适用资料时用catalog_gap。" : ""),
+  };
+}
+
 /** 原生历史已按当前账号复核，只允许引用紧邻的已交付回答。 */
 function previousAnswerRequestId(messages: AgentMessage[], currentRequestId: string): string | undefined {
   const ordered = [...messages].reverse();
@@ -185,9 +210,12 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
         if (recovery.reason === "clarification") {
           const fields = new Set(request.inquiryAdmission?.targets.flatMap(target =>
             target.pending.map(item => pendingClarificationFields[item.field])));
-          return delivery(fields.size ? `请确认本次查询的${[...fields].join("、")}。` : CONVERSATION_INCOMPLETE, request);
+          return fields.size ? delivery(`请确认本次查询的${[...fields].join("、")}。`, request)
+            : incompleteDelivery(request, CONVERSATION_INCOMPLETE);
         }
-        return delivery(recoveryReplies[recovery.reason], request);
+        const answer = recoveryReplies[recovery.reason];
+        return ["incomplete", "no_result", "catalog_unavailable"].includes(recovery.reason)
+          ? incompleteDelivery(request, answer) : delivery(answer, request);
       }
 
       const messages = await request.turnMessages?.() ?? [];
@@ -199,24 +227,33 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
         (receipt.details as {code?: unknown} | undefined)?.code === "ANALYSIS_CATALOG_UNAVAILABLE");
       if (type !== "business_explanation" && type !== "catalog_gap")
         return replyNeedsEvidence("请选择本轮实际需要的回复类型。");
-      if (catalogUnavailable) return delivery(recoveryReplies.catalog_unavailable, request);
+      if (catalogUnavailable) return incompleteDelivery(request, recoveryReplies.catalog_unavailable);
       if (type === "catalog_gap") {
-        if (turnReceipts.some(receipt => {
-          const status = (receipt.details as {status?: string} | undefined)?.status;
-          return !receipt.isError && (
-            (receipt.toolName === "metric_search" && status === "succeeded") ||
-            (receipt.toolName === "business_knowledge_search" && status === "ok")
-          );
-        }))
+        if (turnReceipts.some(catalogRead))
           return delivery(recoveryReplies.catalog_gap, request);
         return replyNeedsEvidence("请先检索正式指标或业务知识，再根据实际检索结果说明缺口。");
       }
       if (!turnReceipts.some(businessReplySource) || !params.answer?.trim())
-        return replyNeedsEvidence("业务说明需要本轮读取的正式资料。历史列表与原文仅供定位，请用analysis_read核验历史数值，条件变化后重新取数。缺少必要条件时可澄清。");
+        return replyNeedsEvidence("业务说明需要本轮读取的正式资料。解释概念先用metric_search或business_knowledge_search读取口径，再用answer说明。历史数值另用analysis_read核验。");
       const answer = missingCatalogDefinitionAnswer(turnReceipts, params.answer) ?? params.answer.trim();
       const problem = publicTextProblem(answer);
       if (problem) return replyNeedsEvidence(`${problem}。请根据正式资料说明，业务目标使用对应工具执行。`);
       return delivery(answer, request);
+    },
+  };
+}
+
+/** 在宿主已确认失败的出口签发未完成回执。保留原提示，旁路审计和历史回放无需判断文案。 */
+export function incompleteDelivery(request: AskMetricRequestContext, answer: string, errorCode?: string) {
+  return {
+    content: [{type: "text" as const, text: answer}],
+    terminate: true,
+    details: {
+      kind: "runtime_delivery", version: 1, operation_id: request.operationId,
+      status: "delivered", outcome: "incomplete",
+      source_call_ids: [], public_answer: answer, answer,
+      ...(errorCode ? {error_code: errorCode} : {}),
+      history_sources: {tasks: [], organizationScopes: []},
     },
   };
 }
@@ -231,6 +268,13 @@ export function currentTurnMessages(messages: readonly AgentMessage[]): AgentMes
   let start = messages.length - 1;
   while (start >= 0 && messages[start]?.role !== "user") start -= 1;
   return messages.slice(start + 1);
+}
+
+/** k 短引用只在当轮有效。读取历史来源不恢复其目录，重开同轮复用本轮工具登记。 */
+export function restoreTurnDiscovery(request: AskMetricRequestContext, messages: readonly AgentMessage[]) {
+  restoreAnalysisDiscovery(request, currentTurnMessages(messages).flatMap((message): unknown[] =>
+    message.role === "toolResult" && !message.isError
+      ? [message.details as unknown, ...businessEvidences(message.details)] : []));
 }
 
 export function hasTurnAction(messages: AgentMessage[]): boolean {

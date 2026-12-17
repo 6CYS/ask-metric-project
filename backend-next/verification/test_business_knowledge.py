@@ -664,3 +664,17 @@ def test_invalid_query_policy_does_not_publish_a_new_version(metric_catalog, cha
     })
     assert response.status_code == 422
     assert path.read_bytes() == before
+
+
+def test_search_preserves_priority_of_metric_codes_with_display_names(monkeypatch, tmp_path):
+    from ask_metric.application.business_knowledge import BusinessKnowledgeStore
+
+    store = BusinessKnowledgeStore(tmp_path / "unused")
+    entries = [dict(id=code, title="统一说明", role="分析", text="说明", metric_codes=[code],
+                    batch_query_enabled=False) for code in ["AUX1", "AUX2", "AUX3", "CORE"]]
+    monkeypatch.setattr(store, "read", lambda **_: {"items": entries, "revision": "local"})
+    terms = ["CORE 主指标", "AUX1 辅助", "AUX2 辅助", "AUX3 辅助"]
+    for order in [terms, terms[::-1]]:
+        assert [item["id"] for item in store.search("", order)["entries"]] == [
+            item.split()[0] for item in order[:3]
+        ]

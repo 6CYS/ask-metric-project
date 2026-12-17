@@ -27,6 +27,9 @@ describe("知识先于取数的原生调用链", () => {
     const skills = await loadBusinessSkills();
     const analysis = skills.find(skill => skill.name === "inquiry-analysis");
     if (!analysis) throw new Error("缺少已部署的分析方法");
+    const methodLead = "比较时确认同一组可比机构和相同的业务期间。";
+    // 模拟已发布的长文与短文，实际宿主按操作版本获取，不能退回文件默认版。
+    const published = { ...analysis, content: `# 调查方法\n\n${methodLead}\n\n## 说明\n${"更详细的调查过程。".repeat(350)}` };
     const log = vi.spyOn(console, "info").mockImplementation(() => {});
     let calls = 0, second = false, queries = 0;
     const contexts: string[] = [];
@@ -38,14 +41,21 @@ describe("知识先于取数的原生调用链", () => {
       resolveBusinessField: vi.fn(() => Promise.resolve({status: "resolved", value: {codes: [TEST_ACTOR.org_code]}})),
     };
     const stream: ProviderStreams["streamSimple"] = (_model, context) => {
-      if (++calls > 8) throw new Error("unexpected retry");
-      const step = (calls - 1) % 4;
+      if (++calls > 7) throw new Error("unexpected retry");
+      const step = second ? calls - 4 : calls - 1;
       expect(context.systemPrompt).toContain(second ? "次轮风格" : "首轮风格");
       expect(context.systemPrompt).not.toContain("{calendar_date}");
       expect(context.systemPrompt).toContain("正式目录");
-      expect(context.systemPrompt?.includes(analysis.description)).toBe(step === 0);
+      expect(context.systemPrompt).not.toContain(methodLead);
       const serialized = JSON.stringify(context.messages);
       contexts.push(serialized);
+      if (second) {
+        expect(serialized).not.toContain(methodLead);
+        expect(serialized).toContain("新版本短方法");
+      } else {
+        expect(serialized).toContain(methodLead);
+        expect(serialized.includes("更详细的调查过程")).toBe(step > 0);
+      }
       if (step <= 1) {
         expect(context.tools?.some(tool => tool.name === "business_knowledge_search")).toBe(true);
         expect(serialized).not.toContain("旧版方法原文");
@@ -54,8 +64,8 @@ describe("知识先于取数的原生调用链", () => {
         expect(serialized.includes("更新后的分析依据")).toBe(second && !disabled);
       }
       const method = context.messages.find(message => message.role === "toolResult" && message.toolName === "business_skill_read");
-      if (step === 0) expect(method).toBeUndefined();
-      else expect(method?.content).toEqual([{type: "text", text: analysis.content}]);
+      if (step === 0 || second) expect(method).toBeUndefined();
+      else expect(method?.content).toEqual([{type: "text", text: published.content}]);
       const name = step === 0 ? "business_skill_read" : step === 1 ? "business_knowledge_search" : step === 2 ? "metric_query" : "analysis_answer";
       const message: AssistantMessage = {role: "assistant", content: [{type: "toolCall", id: `call-${calls}`, name,
         arguments: step === 0 ? {name: "inquiry-analysis"} : step === 1 ? {query: keyword} : step === 2 ? {} : {body: "按可比口径继续分析。"}}],
@@ -94,7 +104,11 @@ describe("知识先于取数的原生调用链", () => {
         },
       });
     });
-    const host = new HarnessHost(config, () => ({models, model}), store, tools, {skills, getRuntimeSnapshot: snapshot});
+    const host = new HarnessHost(config, () => ({models, model}), store, tools, {skills, getRuntimeSnapshot: snapshot,
+      getSkillSnapshot: (_backend, version) => {
+        const versionId = version ?? (second ? "method-latest" : "method");
+        return Promise.resolve({ version_id: versionId, skills: versionId === "method" ? [published] : [{...analysis, content: "新版本短方法"}] });
+      }});
     try {
       const session = await host.createSession(TEST_ACTOR), dependencies = {actor: TEST_ACTOR, backend: backend as unknown as BackendClient};
       expect(await host.runPrompt(session, {protocol_version: 3, request_id: "first", message: "盈利情况怎么样"}, dependencies))
@@ -113,7 +127,7 @@ describe("知识先于取数的原生调用链", () => {
       expect(batch).toMatchObject({ok: true, request: {inquiryPrompt: {version_id: "first"}}});
       expect(snapshot.mock.calls.slice(2).map(call => call[2])).toEqual(["first", "first"]);
       await session.lane.abort(BACKGROUND_CONTEXT);
-      expect(calls).toBe(8); expect(queries).toBe(2);
+      expect(calls).toBe(7); expect(queries).toBe(2);
       expect(backend.searchBusinessKnowledge.mock.calls.map(call => call[0]))
         .toEqual(["盈利情况怎么样", keyword, "对比另一家呢？", keyword]);
       expect(contexts[4]).not.toContain("旧版方法原文");

@@ -12,6 +12,7 @@ const scales = new Map([
   ["元", 0],
   ["万元", 4],
   ["亿元", 8],
+  ["万亿元", 12],
   ["%", -2],
   ["比值", 0],
 ]);
@@ -20,7 +21,7 @@ const countScales = new Map<string, number>(
   [...countUnits].flatMap((unit) => [[`万${unit}`, 4] as const, [`亿${unit}`, 8] as const]),
 );
 const dimension = (unit: string): string =>
-  ["元", "万元", "亿元"].includes(unit)
+  ["元", "万元", "亿元", "万亿元"].includes(unit)
     ? "金额"
     : ["%", "比值"].includes(unit)
       ? "比率"
@@ -115,6 +116,7 @@ interface Quantity {
 // 只解析原文中可逐字核实的数值记法。开闭、方向及集合排除由工具调用方一次表达。
 function quantities(text: string, criteria: AnalysisCriterion[]) {
   const units = new Set([
+    "万亿元",
     "亿元",
     "万元",
     "元",

@@ -17,7 +17,7 @@ export function createInquiryKnowledgeTool(): AgentHarnessTool<AskMetricRequestC
     execute: async (_id, input, _update, request, _invocation, context) => {
       const query = input.query.trim();
       // 与自动前置资料共用读取和验证；显式检索不覆盖按实际指标生成的自动快照。
-      const result = await searchBusinessKnowledge(request, query, [], context.abortSignal);
+      const result = await searchBusinessKnowledge(request, query, [], context.abortSignal, "alias");
       // 每次仍核验权限与知识版本；相同内容不是新的调查进展，避免原样正文反复诱发同一检索。
       const messages = currentTurnMessages(await request.turnMessages?.() ?? []);
       const repeated = result.status === "ok" && messages.some(message => {

@@ -21,6 +21,7 @@ from ask_metric.api.query_readiness import require_query_ready
 from ask_metric.application.analysis_calculation import (
     AnalysisCalculationRequest,
     calculate_analysis_results,
+    verified_query_evidence,
 )
 from ask_metric.application.analysis_execution import AnalysisRequest, GeneralAnalysisService
 from ask_metric.application.analysis_report import AnalysisReportRequest, compose_analysis_report
@@ -117,6 +118,7 @@ class CatalogBindingRequest(BaseModel):
         min_length=1, max_length=100
     )
     include_comparisons: bool = False
+    resolve_terms: bool = False
 
 
 @router.post("/catalog/bind")
@@ -129,6 +131,9 @@ def bind_catalog_metrics(
     """主题配置只提供编码；正式描述和用户绑定仍由当前目录签发，不调用模型检索。"""
     semantics = service.semantics(actor)
     codes = list(dict.fromkeys(payload.metric_codes))
+    matches = semantics.resolve_terms(codes) if payload.resolve_terms else []
+    if payload.resolve_terms:
+        codes = list(dict.fromkeys(m["code"] for m in matches if "code" in m))
     descriptors = [semantics.descriptor(code) for code in codes if code in semantics.items]
     result = {
         "items": [
@@ -136,6 +141,7 @@ def bind_catalog_metrics(
             for item in descriptors
         ],
         "missing_codes": [code for code in codes if code not in semantics.items],
+        **({"term_matches": matches} if matches else {}),
     }
     if payload.include_comparisons:
         result["comparison_items"], parents = semantics.comparison_links(descriptors)
@@ -208,7 +214,10 @@ def read_analysis_run(
     actor: Annotated[ActorContext, Depends(require_actor)],
     service: Annotated[GeneralAnalysisService, Depends(get_analysis_service)],
 ):
-    return service.run_status(actor, key, conversation_id)
+    result = service.run_status(actor, key, conversation_id)
+    if result.get("status") == "succeeded" and result.get("evidence"):
+        return {**result, "evidence": _current_evidence(result["evidence"], actor, service)}
+    return result
 
 
 @router.get("/evidence/{run_ref}")
@@ -223,4 +232,15 @@ def read_analysis_evidence(
         raise ApplicationError(
             "ANALYSIS_RUN_NOT_FOUND", "分析运行不存在或无权读取。", status_code=404
         )
+    return _current_evidence(evidence, actor, service)
+
+
+def _current_evidence(evidence, actor, service):
+    evidence, _ = verified_query_evidence(evidence)
+    if evidence.get("followup_metrics"):
+        # 补查入口不是历史事实。重新读取当前关系，只向模型交付仍能按原版本绑定的交集。
+        semantics = service.semantics(actor)
+        anchors = [semantics.resolve(m["binding_ref"]) for m in evidence["metric_descriptors"]]
+        offered = semantics.current_followups(anchors, evidence["followup_metrics"])
+        return {**evidence, "followup_metrics": offered}
     return evidence

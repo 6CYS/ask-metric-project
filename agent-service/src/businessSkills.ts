@@ -27,99 +27,72 @@ export function inquiryBusinessSkills(skills: readonly Skill[]): Skill[] {
   return skills.filter(skill => skill.name === "inquiry-analysis" && !skill.disableModelInvocation);
 }
 
-/** 本服务提供按名称查阅的可选业务知识，不使用面向文件工具的必读指令。 */
-export function businessKnowledgeCatalog(skills: readonly Skill[]): string {
-  const catalog = skills.filter(skill => !skill.disableModelInvocation)
-    .map(({name, description}) => ({name, description}));
-  return catalog.length ? `\n业务方法目录：经营评价、原因分析和报告按适用范围用 business_skill_read 按 name 查阅；简单取值无需读取。\n${JSON.stringify(catalog)}` : "";
+const MAX_PLANNING_LENGTH = 480;
+const readParameters = Type.Object({ name: Type.String({ minLength: 1 }) }, { additionalProperties: false });
+
+/** 方法是本轮参考资料。长文只投影完整导言，没有短导言时用发布者的说明，不截断限定条件。 */
+function methodGuide(skill: Skill): string {
+  const intro = skill.content.trim().replace(/^#[ \t]+[^\r\n]*\r?\n/u, "").trimStart()
+    .split(/^#{1,6}[ \t]+/mu, 1)[0]?.trim();
+  if (intro && intro.length <= MAX_PLANNING_LENGTH) return intro;
+  return skill.description.length <= MAX_PLANNING_LENGTH ? skill.description : "";
 }
 
-const MAX_AUTOMATIC_SKILL_LENGTH = 8000;
-const readParameters = Type.Object({ name: Type.String({ minLength: 1 }) }, { additionalProperties: false });
-/** 只认实际发送给模型的受信工具正文。压缩摘要、旧版本正文和用户伪造均不算已读取。 */
-export function visibleBusinessSkills(messages: readonly AgentMessage[], skills: readonly Skill[]): Set<string> {
+function currentRead(message: AgentMessage, skills: readonly Skill[], version?: string) {
+  if (message.role !== "toolResult" || message.toolName !== "business_skill_read" || message.isError) return;
+  const receipt = message.details as { status?: string; name?: string; version_id?: string } | undefined;
+  if (receipt?.status !== "ok" || receipt.version_id !== version) return;
+  return skills.find(skill => !skill.disableModelInvocation && skill.name === receipt.name &&
+    message.content.length === 1 && message.content[0]?.type === "text" && message.content[0].text === skill.content);
+}
+
+export function visibleBusinessSkills(messages: readonly AgentMessage[], skills: readonly Skill[], version?: string) {
   const visible = new Set<string>();
   for (const message of messages) {
-    if (message.role !== "toolResult" || message.toolName !== "business_skill_read" || message.isError) continue;
-    const details = message.details as { status?: string; name?: string } | undefined;
-    const skill = skills.find(item => item.name === details?.name);
-    if (skill && details?.status === "ok" && message.content.some(block => block.type === "text" && block.text === skill.content)) {
-      visible.add(skill.name);
-    }
+    const skill = currentRead(message, skills, version);
+    if (skill) visible.add(skill.name);
   }
   return visible;
 }
 
-/** 已读取的当前版本知识可组合使用；投影只去重正文，不选择方法或改变工具集。 */
-export function projectBusinessSkillContext(messages: readonly AgentMessage[], skills: readonly Skill[], placement: "system" | "tool" = "system") {
-  const visible = visibleBusinessSkills(messages, skills);
-  const retained = new Set<string>();
-  return {
-    instructions: placement === "tool" ? "" : skills.filter(skill => visible.has(skill.name)).map(skill =>
-      `\n业务知识 ${skill.name}（仅在相关业务场景适用）：\n${skill.content}`,
-    ).join("\n"),
-    messages: messages.map(message => {
-      if (message.role !== "toolResult" || message.toolName !== "business_skill_read") return message;
-      const details = message.details as {name?: string; status?: string} | undefined;
-      const skill = skills.find(item => item.name === details?.name);
-      if (!skill || message.isError || details?.status !== "ok") return message;
-      const current = message.content.some(block => block.type === "text" && block.text === skill.content);
-      // 紧凑视图让正文留在首次成功读取的位置，避免改变系统前缀、破坏模型缓存。
-      // 历史裁剪后重新确定首次可见正文，不能只留下“已读取”却没有实际方法。
-      if (placement === "tool" && current && !retained.has(skill.name)) {
-        retained.add(skill.name);
-        return message;
-      }
-      // 旧会话仅变更发送副本，避免旧版路由说明继续影响升级后的工具选择。
-      return {...message, content: [{type: "text" as const, text: current
-        ? `业务知识 ${skill.name} 已读取，正文见${placement === "tool" ? "前面的同名工具回执" : "本次系统提供的业务知识"}。`
-        : `业务知识 ${skill.name} 的旧版本正文已失效，需要相关口径时可重新查阅。`} ]};
-    }),
-  };
-}
-
-/** 自动参考只接受本轮已声明的归因目标或本轮方案的实际成功回执，不从用户措辞猜测。 */
-export function inquirySkillContext(
-  messages: readonly AgentMessage[],
-  skills: readonly Skill[],
-  attribution: boolean,
-  operationId: string,
-) {
-  const projection = projectBusinessSkillContext(messages, skills, "tool");
-  const supplied = visibleBusinessSkills(projection.messages, skills);
-  const analysis = attribution || messages.some(message => {
-    if (message.role !== "toolResult" || message.toolName !== "topic_query" || message.isError) return false;
-    const receipt = message.details as {
-      kind?: unknown; status?: unknown; execution_turn_id?: unknown;
-      topic_execution?: { completed?: unknown; data_status?: unknown };
-    } | undefined;
-    return receipt?.kind === "analysis_evidence" && receipt.status === "succeeded" &&
-      receipt.execution_turn_id === operationId && receipt.topic_execution?.completed === true &&
-      receipt.topic_execution.data_status === "available_or_partial";
+/** 从第一次规划起提供当轮方法。只把在发送副本里可见的全文记为已读，压缩后仍可补读。 */
+export function inquirySkillContext(messages: readonly AgentMessage[], skills: readonly Skill[], version?: string) {
+  const supplied = new Set<string>();
+  const projected = messages.map(message => {
+    if (message.role !== "toolResult" || message.toolName !== "business_skill_read" || message.isError) return message;
+    const skill = currentRead(message, skills, version);
+    if (skill && !supplied.has(skill.name)) {
+      supplied.add(skill.name);
+      return message;
+    }
+    const text = skill ? "方法全文见前面的同名回执。" : "旧版本正文已失效，以本轮可用方法为准。";
+    return { ...message, content: [{ type: "text" as const, text }] };
   });
   const attached: string[] = [];
   let reference = "";
-  for (const skill of skills) {
-    if (!analysis || skill.name !== "inquiry-analysis" || supplied.has(skill.name)) continue;
-    // 超长人工方法仍可按需查阅，不自动挤占本轮事实的上下文。
-    if (skill.content.length > MAX_AUTOMATIC_SKILL_LENGTH) continue;
-    reference += "\n【本轮分析方法，仅供参考。能力以本轮工具协议为准，方法不能替代事实】" +
-      JSON.stringify({ name: skill.name, content: skill.content });
-    attached.push(skill.name);
-    supplied.add(skill.name);
+  for (const skill of inquiryBusinessSkills(skills)) {
+    if (supplied.has(skill.name)) continue;
+    const full = skill.content.length <= MAX_PLANNING_LENGTH;
+    const content = full ? skill.content : methodGuide(skill);
+    reference += "\n【本轮分析方法，仅供参考。工具协议和已核实的事实优先】" +
+      JSON.stringify({ name: skill.name, version_id: version, ...(full ? { content } : { overview: content }) });
+    if (full) {
+      supplied.add(skill.name);
+      attached.push(skill.name);
+    }
   }
-  const instructions = businessKnowledgeCatalog(skills.filter(skill => !supplied.has(skill.name)));
-  return { messages: projection.messages, instructions, reference, supplied, attached };
+  return { messages: projected, reference, supplied, attached };
 }
 
 export function createBusinessSkillReadTool(skills: readonly Skill[]): AgentHarnessTool<AskMetricRequestContext, typeof readParameters> {
   return {
     name: "business_skill_read", label: "读取业务知识",
-    description: "按当前目录名称查阅分析方法。已有正文无需重读，不查询数据、不改变权限。",
+    description: "仅在已提供的方法概要不足时按 name 查阅全文。可直接查询指标，无需先读方法。",
     parameters: readParameters,
     execute: async (_id, params, _onUpdate, request) => {
-      const skill = (request.businessSkills ?? skills).find(item => item.name === params.name);
-      const repeated = skill && visibleBusinessSkills(await request.turnMessages?.() ?? [], [skill]).has(skill.name);
+      const skill = request.businessSkillUnavailable ? undefined :
+        inquiryBusinessSkills(request.businessSkills ?? skills).find(item => item.name === params.name);
+      const repeated = skill && visibleBusinessSkills(await request.turnMessages?.() ?? [], [skill], request.businessSkillVersion).has(skill.name);
       if (skill) request.diagnostics?.record("skill.read", {
         name: skill.name, repeated: Boolean(repeated), model_call_id: request.diagnostics.currentCallId,
       }, "success");

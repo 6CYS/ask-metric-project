@@ -1,7 +1,7 @@
 import type {AgentMessage} from "@earendil-works/pi-agent-core";
 import type {AskMetricRequestContext} from "../requestContext.js";
 import {BackendApiError} from "../backendClient.js";
-import {historySources, resolveHistoryOrganizationScopes} from "../historySources.js";
+import {historySources, resolveHistoryOrganizationScopes, verifyReceiptIdentity} from "../historySources.js";
 import type {HistoryTarget} from "./store.js";
 
 /** 请求前保守估算只用于预算；验收仍使用 provider usage，不能把字符数当实测 token。 */
@@ -33,9 +33,9 @@ export function workingMessages(messages: readonly AgentMessage[], budget = 4000
   return [...retained.flat(), ...current];
 }
 
-export async function scopeAvailable(request: AskMetricRequestContext, codes: string[]): Promise<boolean> {
+export async function scopeAvailable(request: AskMetricRequestContext, codes: string[], batch?: string): Promise<boolean> {
   if (!codes.length) return true;
-  const unique = [...new Set(codes)].sort(), key = JSON.stringify(unique);
+  const unique = [...new Set(codes)].sort(), key = JSON.stringify([batch, unique]);
   const cache = request.semanticScopeChecks ??= new Map();
   if (!cache.has(key)) cache.set(key, (async () => {
     try {
@@ -56,21 +56,72 @@ export async function availableReferences(request: AskMetricRequestContext, rows
   return rows.filter((_, index) => decisions[index]);
 }
 
-function checkedTaskResult(request: AskMetricRequestContext, taskId: string): Promise<string | undefined> {
+function checkedTaskResult(request: AskMetricRequestContext, taskId: string, conversation?: string) {
   const checks = request.historyTaskChecks ??= new Map();
-  const existing = checks.get(taskId);
+  const key = JSON.stringify([conversation, taskId]);
+  const existing = checks.get(key);
   if (existing) return existing;
   const check = request.backend.getTask(taskId).then(task => {
-    if (task.task_id !== taskId || !["SUCCEEDED", "succeeded"].includes(task.status)) {
+    if (conversation && task.conversation_id !== conversation ||
+        task.task_id !== taskId || task.result?.task_id && task.result.task_id !== taskId || !["SUCCEEDED", "succeeded"].includes(task.status)) {
       throw new Error("HISTORY_SCOPE_UNAVAILABLE");
     }
-    return task.result?.result_id;
+    return task.result;
   }).catch(error => {
-    checks.delete(taskId);
+    checks.delete(key);
+    if (error instanceof BackendApiError && error.status === 404) throw new Error("HISTORY_SCOPE_UNAVAILABLE");
     throw error;
   });
-  checks.set(taskId, check);
+  checks.set(key, check);
   return check;
+}
+
+/** 已落盘的本轮回执同样是不可信输入，在投影和提取知识词之前校验。 */
+export async function verifyTurnSources(request: AskMetricRequestContext, turn: readonly AgentMessage[], operationId?: string) {
+  const unavailable = (): never => { throw new Error("HISTORY_SCOPE_UNAVAILABLE"); };
+  const conversation = turn.some(message => message.role === "toolResult")
+    ? await request.commands.getConversationId() : undefined;
+  const values = turn.flatMap(message => {
+    if (message.role !== "toolResult") return [];
+    verifyReceiptIdentity(message.toolName, message.details, operationId, unavailable, conversation ?? undefined);
+    const details: unknown = message.details;
+    return [details];
+  });
+  const sources = historySources(values, unavailable);
+  if ([...sources.failedTasks.values()].includes("unverifiable")) unavailable();
+  // 实时发送器可能先于模型上下文看到授权。两处分别核验，防止期间撤权或操作切换。
+  // 同一组任务共用迭代器，不预先派发整批请求。失败后不再领取剩余任务。
+  const pending = sources.tasks.entries();
+  let stopped = false;
+  async function verifyTask(taskId: string, resultId?: string) {
+    if (sources.failedTasks.get(taskId) === "status_only") {
+      const task = await request.backend.getTask(taskId);
+      if (task.task_id !== taskId || task.result !== null || task.status !== "FAILED" ||
+          conversation && task.conversation_id !== conversation) unavailable();
+      return;
+    }
+    const checked = await checkedTaskResult(request, taskId, conversation ?? undefined);
+    if (sources.evidenceTasks.has(taskId) && !checked?.result_id || resultId && checked?.result_id !== resultId ||
+        sources.sampleTasks.has(taskId) && checked?.truncated ||
+        checked?.row_count !== undefined && checked.row_count < (sources.requiredRows.get(taskId) ?? 0)) unavailable();
+  }
+  async function verifyNext() {
+    try {
+      while (!stopped) {
+        const item = pending.next();
+        if (item.done) return;
+        await verifyTask(...item.value);
+      }
+    } catch (error) {
+      stopped = true;
+      throw error;
+    }
+  }
+  await Promise.all(Array.from({length: Math.min(4, sources.tasks.size)}, verifyNext));
+  const scopes = await resolveHistoryOrganizationScopes(sources, request.semanticTasks, unavailable);
+  // 旧历史的授权只属于原有范围。新增任务可能同时包含尚无成功结果的机构。
+  const batch = operationId ? JSON.stringify([operationId, conversation, [...sources.tasks]]) : undefined;
+  for (const codes of scopes) if (!await scopeAvailable(request, codes, batch)) unavailable();
 }
 
 /** 历史投影先查当前权限；未选用的失权旧结果只屏蔽该回合，不阻断无关新问题。 */
@@ -83,14 +134,7 @@ export async function safeWorkingHistory(request: AskMetricRequestContext, messa
   const current = turns.pop() ?? [];
   const checked = await Promise.all(turns.map(async turn => {
     try {
-      const sources = historySources(turn.flatMap(message => message.role === "toolResult" ? [message.details] : []), () => {throw new Error("HISTORY_SCOPE_UNAVAILABLE");});
-      for (const [taskId, resultId] of sources.tasks) {
-        const checkedResultId = await checkedTaskResult(request, taskId);
-        // 复用查询结果，仍核对每份历史回执自己的结果身份。
-        if (resultId && checkedResultId !== resultId) throw new Error("HISTORY_SCOPE_UNAVAILABLE");
-      }
-      const scopes = await resolveHistoryOrganizationScopes(sources, request.semanticTasks, () => {throw new Error("HISTORY_SCOPE_UNAVAILABLE");});
-      for (const codes of scopes) if (!await scopeAvailable(request, codes)) throw new Error("HISTORY_SCOPE_UNAVAILABLE");
+      await verifyTurnSources(request, turn);
       return turn;
     } catch (error) {
       if (error instanceof BackendApiError && ![403,404,409,422].includes(error.status)) throw error;

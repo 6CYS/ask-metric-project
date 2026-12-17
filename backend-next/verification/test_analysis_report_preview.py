@@ -50,7 +50,6 @@ def test_preview_returns_rendered_body_and_verified_mapping_without_mutating_sou
 
     assert result == {
         "kind": "analysis_report_preview",
-        "requires_text_check": True,
         "status": "succeeded",
         "preview_text": "余额为100元。\n\n个人存款60元。",
         "body_evidence": [
@@ -364,8 +363,8 @@ def test_preview_http_reuses_saved_calculation_without_committing_or_changing_st
     assert response.status_code == 200
     assert response.json() == {
         "kind": "analysis_report_preview",
-        "requires_text_check": True,
         "status": "succeeded",
+        "requires_full_summary": True,
         "preview_text": "两期差额为2.50个百分点。",
         "body_evidence": [
             {"paragraph": 1, "evidence_refs": sorted([atom["ref"], *atom["input_refs"]])}

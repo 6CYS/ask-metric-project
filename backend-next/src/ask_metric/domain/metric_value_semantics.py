@@ -5,6 +5,9 @@ from collections.abc import Collection
 from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
 
 COMPARISON_PERIODS = {"较同期": "yoy", "较上月": "mom", "较年初": "ytd"}
+GROWTH_RATE_PERIODS = {
+    f"{basis}增幅": period for basis, period in {**COMPARISON_PERIODS, "较上季": "qoq"}.items()
+}
 # 正式金额差额还包括季度口径；通用分析步骤支持的比较方法仍按其既有契约。
 AMOUNT_DIFFERENCE_PERIODS = {**COMPARISON_PERIODS, "较上季": "qoq"}
 
@@ -58,6 +61,11 @@ def is_ordinal_metric(metric: dict) -> bool:
         return (metric.get("value_basis") == "排名" or (metric.get("base_name") or "").endswith("排名")
                 or not metric.get("value_basis") and metric.get("name", "").endswith("排名"))
     return metric.get("unit") == "名"
+
+
+def ranking_descending(metric: dict, position: str) -> bool:
+    """执行、回读和展示共用数值排序。正式名次的数值越小越靠前。"""
+    return (position == "top") != is_ordinal_metric(metric)
 
 
 def comparison_encoding_confirmed(metric: dict) -> bool:

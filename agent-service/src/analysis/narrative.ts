@@ -66,13 +66,13 @@ export function parseNarrativeReference(value: string) {
   if (!ref) throw new NarrativeReferenceError("引用缺少事实编号。");
   const coordinates: Record<string, string> = {};
   let citation = false;
-  let comparison: "change" | "direction" | "signed" | "higher_count" | "lower_count" | "equal_count" | "mean" | "difference_from_mean" | "median" | "difference_from_median" | undefined;
+  let comparison: "change" | "direction" | "signed" | "sample_count" | "higher_count" | "lower_count" | "equal_count" | "mean" | "difference_from_mean" | "median" | "difference_from_median" | undefined;
   let format: "money" | "count" | "ranking" | "ratio" | "number" | "raw" | undefined;
   let unit: "元" | "万元" | "亿元" | "个" | "户" | "人" | "笔" | "家" | "张" | "台" | "次" | "天" | undefined;
   for (const field of fields) {
-    if (field === "higher_count" || field === "lower_count" || field === "equal_count"
+    if (field === "sample_count" || field === "higher_count" || field === "lower_count" || field === "equal_count"
       || field === "mean" || field === "difference_from_mean" || field === "median" || field === "difference_from_median") {
-      if (fields.length !== 1) throw new NarrativeReferenceError("排名组统计须单独引用，已含单位。");
+      if (fields.length !== 1) throw new NarrativeReferenceError("机构数或排名组统计须单独引用，已含单位。");
       comparison = field;
       continue;
     }
@@ -126,13 +126,14 @@ export function parseNarrativeReference(value: string) {
   };
 }
 
-export function narrativeEvidenceRefs(text: string) {
+export function narrativeEvidenceRefs(text: string, selection?: "display") {
   const remaining = text.replace(/\{\{([^{}]+)\}\}/gu, "");
   if (remaining.includes("{{") || remaining.includes("}}"))
     throw new NarrativeReferenceError("事实引用必须完整闭合且非空，请检查 {{...}} 格式。");
-  return [...text.matchAll(/\{\{([^{}]+)\}\}/gu)].map(
-    (match) => parseNarrativeReference(match[1]!).ref,
-  );
+  return [...text.matchAll(/\{\{([^{}]+)\}\}/gu)].flatMap(match => {
+    const {ref, citation} = parseNarrativeReference(match[1] ?? "");
+    return selection === "display" && citation ? [] : [ref];
+  });
 }
 
 export function narrativeParagraphEvidence(text: string) {
@@ -146,6 +147,22 @@ export function narrativeParagraphEvidence(text: string) {
     .filter((paragraph) => paragraph.evidence_refs.length);
 }
 
+function paragraphRefs(paragraph: unknown, selection?: "chart_refs" | "displayed_refs"): string[] {
+  if (!paragraph || typeof paragraph !== "object" || !("evidence_refs" in paragraph)
+      || !Array.isArray(paragraph.evidence_refs)) return [];
+  const verified = paragraph.evidence_refs.filter(
+    (ref: unknown): ref is string => typeof ref === "string" && !!ref,
+  );
+  if (!selection || !(selection in paragraph)) return verified;
+  const selected: unknown = Reflect.get(paragraph, selection);
+  return Array.isArray(selected) ? verified.filter(ref => selected.includes(ref)) : [];
+}
+
+/** 样本统计的输入不能冒充已展示原值。仅有方向的变动可展示，但不一定能绘图。 */
+export function displayedNarrativeRefs(paragraph: unknown) {
+  return paragraphRefs(paragraph, "displayed_refs");
+}
+
 /** 配图只使用最终正文已核验的依据；原文引用仅用于保留叙述顺序。 */
 export function verifiedNarrativeRefs(
   report: unknown,
@@ -154,21 +171,45 @@ export function verifiedNarrativeRefs(
 ): string[] | undefined {
   if (!report || typeof report !== "object" || !("body_evidence" in report)) return;
   if (!Array.isArray(report.body_evidence)) return [];
-  const refs = report.body_evidence.flatMap((paragraph: unknown) => {
-    if (
-      !paragraph ||
-      typeof paragraph !== "object" ||
-      !("evidence_refs" in paragraph) ||
-      !Array.isArray(paragraph.evidence_refs)
-    )
-      return [];
-    const verified = paragraph.evidence_refs.filter(
-      (ref: unknown): ref is string => typeof ref === "string" && !!ref,
-    );
-    if (!useChartRefs || !("chart_refs" in paragraph)) return verified;
-    const selected = paragraph.chart_refs;
-    return Array.isArray(selected) ? verified.filter(ref => selected.includes(ref)) : [];
-  });
+  const refs = report.body_evidence.flatMap((paragraph: unknown) =>
+    paragraphRefs(paragraph, useChartRefs ? "chart_refs" : undefined),
+  );
   const verified = new Set(refs);
   return [...new Set([...originalRefs.filter((ref) => verified.has(ref)), ...refs])];
+}
+
+
+/** 主模型纠错用的候选关系和引用不属于交付，也不作为下一轮的证据。 */
+export const reportFeedbackKeys = [
+  "paragraph_feedback", "followup_feedback", "comparison_feedback", "comparison_repairs",
+  "unbound_paragraphs", "invalid_interpretations", "interpretation_issues",
+] as const;
+
+/** 调查只能依附已展示的正文事实。纠错、页面和历史共用同一份起点。 */
+export function investigationAnchors(report: unknown): Set<string> {
+  if (!report || typeof report !== "object" || !("body_evidence" in report)
+      || !Array.isArray(report.body_evidence)) return new Set();
+  const base = report.body_evidence.filter((p: unknown) =>
+    p && typeof p === "object" && !("interpretation_index" in p));
+  return new Set(base.flatMap(displayedNarrativeRefs));
+}
+
+export function reportInvestigations(report?: Record<string, unknown>) {
+  if (!Array.isArray(report?.investigations)) return [];
+  const anchors = investigationAnchors(report);
+  return report.investigations.slice(0, 8).flatMap((value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+    const {status, purpose, scope, evidence_refs, question, approach, decision, condition, rationale} = value as Record<string, unknown>;
+    if (status !== "unverified" || purpose !== "follow_up" && purpose !== "hypothesis"
+        || !Array.isArray(evidence_refs) || evidence_refs.length !== 1
+        || typeof evidence_refs[0] !== "string" || !anchors.has(evidence_refs[0])
+        || typeof scope !== "string" || !scope.trim()
+        || typeof question !== "string" || !question.trim() || Array.from(question).length > 300
+        || typeof approach !== "string" || !approach.trim() || Array.from(approach).length > 500) return [];
+    return [{status, purpose, scope, question, approach, evidence_refs: [evidence_refs[0]],
+      ...(typeof decision === "string" && decision.trim() && Array.from(decision).length <= 160 ? {decision} : {}),
+      ...(typeof condition === "string" && condition.trim() && Array.from(condition).length <= 160 &&
+        typeof rationale === "string" && rationale.trim() && Array.from(rationale).length <= 320
+        ? {condition, rationale} : {})}];
+  });
 }

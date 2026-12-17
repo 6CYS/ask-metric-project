@@ -1,3 +1,4 @@
+import { queryExecutionProgress } from "../../queryResultStatus.js";
 import { analysisEvidenceAliases } from "../../analysis/verifiedFindings.js";
 import { inquiryEvidenceView } from "../view.js";
 import { changeDirection, compareDecimal } from "./decimal.js";
@@ -58,9 +59,13 @@ export function topicEvidenceView(
   const queriedOrgs = [...new Set(strings(source.org_codes))],
     focus = new Set<string>();
   const large = queriedOrgs.length > maxFocusOrgs;
+  const progress = queryExecutionProgress(source, topic.metric_codes);
+  const complete = !progress.incomplete && source.has_fact_conflicts !== true &&
+    execution?.completed !== false && !strings(execution?.unbound_metric_codes).length;
   const rankings: Row[] = [],
     distribution: Row[] = [];
   const rankCodes = new Set(topic.rank_metric_codes);
+  const firstRanks: Row[] = [];
   for (const table of tables) {
     const rows = numericRows(table),
       code = string(table.metric_code);
@@ -72,27 +77,39 @@ export function topicEvidenceView(
       negative_orgs: rows.filter((row) => compareDecimal(values.get(row[0]!)!, "0") < 0).length,
       coverage: "仅本表同日有效值；不是评价阈值或总体经营评分",
     });
-    if (!large || !rankCodes.has(code)) continue;
-    const ordered = [...rows].sort(
-      (a, b) =>
-        compareDecimal(values.get(a[0]!)!, values.get(b[0]!)!) || a[1]!.localeCompare(b[1]!),
-    );
-    const entries = ordered.slice(0, rankSize).map((row) => {
-      focus.add(row[1]!);
-      const finding = records(view.findings).find(
-        (f) => f.metric_code === code && f.org_code === row[1] && f.date === table.date,
-      );
-      return {
-        org_code: row[1],
-        value_ref: row[0],
-        ...(finding ? { rank_ref: finding.ref, rank: finding.rank } : {}),
-      };
-    });
+    // 截断、同机构重复或缺项时只交付实际样本，无法签发全体位次。
+    const covered = new Set(rows.map(row => row[1]));
+    if (!large || table.reference_usage === "direction_only" || !complete || rows.length !== covered.size ||
+        !rows.every(row => queriedOrgs.includes(string(row[1])))) continue;
+    // 名次类指标与金额的排名方向可相反。只选择后端实际签发且能追溯至整组原值的后序名次。
+    const cohort = new Set(rows.map(row => aliases.get(string(row[0]))));
+    const entries = records(view.findings).flatMap(finding => {
+      if (finding.judgment_kind !== "ranking" || finding.position !== "bottom" ||
+          finding.metric_code !== code || finding.date !== table.date ||
+          typeof finding.rank !== "number" || !Number.isSafeInteger(finding.rank) ||
+          finding.rank < 1 || finding.rank > covered.size) return [];
+      const row = rows.find(item => item[1] === finding.org_code);
+      const inputs = strings(atomsByRef.get(aliases.get(string(finding.ref)) ?? "")?.input_refs);
+      if (!row || !strings(finding.input_refs).includes(string(row[0])) ||
+          new Set(inputs).size !== cohort.size || !inputs.every(ref => cohort.has(ref))) return [];
+      return [{org_code: string(row[1]), value_ref: row[0], rank_ref: finding.ref, rank: finding.rank}];
+    }).sort((a, b) => a.rank - b.rank || a.org_code.localeCompare(b.org_code));
+    if (!entries.length || new Set(entries.map(entry => entry.org_code)).size !== entries.length ||
+        new Set(entries.map(entry => entry.rank)).size !== entries.length) continue;
+    // 完整查询也可能存在正常缺数。有效样本榜须带样本范围，不可当作全体名次。
+    const first = entries[0];
+    if (first?.rank === 1) firstRanks.push({metric_code: code, date: table.date, position: "bottom",
+      org_code: first.org_code, ref: first.rank_ref, valid_orgs: covered.size, queried_orgs: queriedOrgs.length});
+    if (!rankCodes.has(code) || covered.size !== queriedOrgs.length) continue;
+    entries.splice(rankSize);
+    for (const entry of entries) focus.add(entry.org_code);
     rankings.push({
       metric_code: code,
       metric_name: table.metric_name,
       date: table.date,
       position: "bottom",
+      valid_orgs: covered.size,
+      scope: "仅显示同日全体有效值中已签发的后序排名，名次以 rank_ref 为准。",
       entries,
     });
   }
@@ -102,7 +119,7 @@ export function topicEvidenceView(
     for (const table of tables)
       numericRows(table)
         .slice(0, rankSize)
-        .forEach((row) => { if (focus.size < maxFocusOrgs) focus.add(row[1]!); });
+        .forEach((row) => { if (focus.size < rankSize) focus.add(row[1]!); });
   // 同一机构只计一次。同日的重复事实方向矛盾时，不计入可确认范围。
   const directionsByOrg = (table: Row) => {
     const result = new Map<string, number | null>();
@@ -161,6 +178,14 @@ export function topicEvidenceView(
   const compact = Object.fromEntries(
     Object.entries(view).filter(([key]) => !["plan", "followup_metrics"].includes(key)),
   );
+  // 仅保留本页确实展示了父项的导航。可读的短引用不代表分项已有数值。
+  const visible = new Set(projectedTables.map((table) => string(table.metric_code)));
+  const followups = records(view.followup_metrics).filter((item) =>
+    visible.has(string(item.navigation_parent_code ?? item.comparison_parent_code ?? item.base_metric_code)),
+  ).map(({code, name, binding_ref, navigation_parent_code, usage, comparison_parent_code,
+    base_metric_code, comparison_period, growth_period}) =>
+    ({code, name, binding_ref, navigation_parent_code, usage, comparison_parent_code,
+      base_metric_code, comparison_period, growth_period}));
   const profiles = [...focus].map((code) => {
     const periods = new Map<string, Row>();
     for (const table of projectedTables) {
@@ -236,6 +261,8 @@ export function topicEvidenceView(
           !!table.unit && other.unit === table.unit &&
           other.comparison_role === table.comparison_role &&
           other.reference_usage !== "direction_only" && table.reference_usage !== "direction_only" &&
+          other.value_policy === table.value_policy &&
+          other.source_value_encoding === table.source_value_encoding &&
           other.value_encoding === table.value_encoding &&
           other.basis === table.basis,
       );
@@ -248,6 +275,7 @@ export function topicEvidenceView(
   }
   const body = {
     ...compact,
+    ...(followups.length ? {followup_metrics: followups} : {}),
     // 固定机构、日期后再列同名事实，避免模型跨表错配机构或把别的费用当成管理费。
     tables: [],
     metric_dictionary: Object.fromEntries(
@@ -287,11 +315,12 @@ export function topicEvidenceView(
       queried_orgs: queriedOrgs.length,
       displayed_orgs: focus.size,
       omitted_orgs: queriedOrgs.length - focus.size,
-      full_source_available: true,
-      notice:
-        "先统计完整范围，大范围查询按方案指定的重点指标展示同日数值靠后的机构；未展示不表示无异常。仅省略明细可用analysis_read的focus指定机构编码和指标编码分页回读；已展示profiles直接引用，无focus读取不会得到新表体。",
+      full_source_available: complete,
+      notice: !complete ? "本次仅有部分可核实结果，不能据此推断全体名次或总体分布。" :
+        "仅按已签发的同日名次展示重点机构；未展示不表示无异常。仅省略明细可用analysis_read的focus指定机构编码和指标编码分页回读；已展示profiles直接引用，无focus读取不会得到新表体。",
     },
     rankings,
+    first_ranks: firstRanks,
     distribution,
     global_patterns: globalPatterns,
     interpretation:
@@ -312,12 +341,8 @@ export function topicEvidenceView(
     notice: "主题回执的模型展示超过预算；用analysis_read的focus按机构编码和至多4个指标编码分页读取该run_ref，不得重新查询。",
   };
   if (!large) return bounded;
-  const firstRanks = records(view.findings)
-    .filter(f => f.judgment_kind === "ranking" && f.rank === 1 && metricCodes.has(string(f.metric_code)))
-    .map(f => ({metric_code: f.metric_code, date: f.date, position: f.position, org_code: f.org_code,
-      equal_count: f.equal_count, ref: f.ref, display: f.display}));
   return {...bounded, projection: body.projection, distribution, first_ranks: firstRanks,
     global_patterns: globalPatterns,
-    notice: "主题查询已完成，模型展示超过预算。跨机构结论使用同日指标的正式排名和有效家数；仅已统计的组合条件可判断家数。展示的机构是部分明细。按排名中的机构编码，用analysis_read的focus回读所需指标。各项变化是解释线索，具体归因须有分项依据。",
+    notice: !complete ? "主题查询仅部分完成，模型展示超过预算。可回读已核实的明细，不能推断全体名次。" : "主题查询已完成，模型展示超过预算。跨机构结论使用同日指标的正式排名和有效家数；仅已统计的组合条件可判断家数。展示的机构是部分明细。按排名中的机构编码，用analysis_read的focus回读所需指标。各项变化是解释线索，具体归因须有分项依据。",
   };
 }

@@ -28,6 +28,8 @@ import {
   type PromptInput,
   type RequestAssociation,
 } from "../src/harnessHost.js";
+import { RoundExecution } from "../src/roundExecution.js";
+import { wrapStreamsWithAuthorization, MODEL_FIRST_RESPONSE_TIMEOUT } from "../src/models.js";
 import { NativeSessionStore } from "../src/nativeSessions.js";
 import { loadConfig } from "../src/config.js";
 import { BackendApiError, type BackendClient } from "../src/backendClient.js";
@@ -174,7 +176,7 @@ describe("普通问数目标的原生分支与恢复", () => {
             ...message,
             content: [],
             stopReason: "error",
-            errorMessage: "isolated model failure",
+            errorMessage: MODEL_FIRST_RESPONSE_TIMEOUT,
           };
           events.push({ type: "error", reason: "error", error: failed });
           events.end(failed);
@@ -188,6 +190,7 @@ describe("普通问数目标的原生分支与恢复", () => {
       });
       return events;
     };
+    let allowed = () => false;
     const models = createModels();
     models.setProvider(
       createProvider({
@@ -200,7 +203,7 @@ describe("普通问数目标的原生分支与恢复", () => {
             resolve: () => Promise.resolve({ auth: { apiKey: "unused" } }),
           },
         },
-        api: { stream, streamSimple: stream },
+        api: wrapStreamsWithAuthorization({ stream, streamSimple: stream }, () => allowed()),
       }),
     );
     const tools: AgentHarnessTool<AskMetricRequestContext>[] = [
@@ -248,7 +251,7 @@ describe("普通问数目标的原生分支与恢复", () => {
       AGENT_COMPACTION_ENABLED: "false",
       AGENT_MODEL_RETRY_ENABLED: "false",
     });
-    host = new HarnessHost(config, () => ({ models, model }), store, tools);
+    host = new HarnessHost(config, authorize => { allowed = authorize; return { models, model }; }, store, tools);
     session = await host.createSession(TEST_ACTOR);
   });
   afterEach(async () => {
@@ -517,6 +520,7 @@ describe("普通问数目标的原生分支与恢复", () => {
       sessionId: session.sessionId,
       executionFlow: "inquiry_v1",
     });
+    request.execution = new RoundExecution({request_id: request.requestId, operation_id: request.operationId}, Date.now());
     const context = withRequestContext(request, BACKGROUND_CONTEXT);
     const admitted = await session.lane.accept(
       {
@@ -561,8 +565,7 @@ describe("普通问数目标的原生分支与恢复", () => {
       tasks: [],
     });
     await host.runPrompt(session, input(), deps);
-    expect(host.isAuthorized(session.sessionId)).toBe(false);
-    expect(modelMessages[0]).toEqual([]);
+    expect(modelMessages).toEqual([]);
   });
 
   it("重开已落盘的压缩操作后，按原生操作关联恢复原问而非较早问题", async () => {
@@ -947,7 +950,7 @@ describe("普通问数目标的原生分支与恢复", () => {
     });
   });
 
-  it("本轮快照不可访问时模型收到空目标，不回退到冻结基线", async () => {
+  it("本轮快照不可访问时停止模型调用，不回退到冻结基线", async () => {
     await appendTurn(target("prior"));
     issueCurrentTarget = true;
     resolveScope.mockImplementation((_kind, codes) =>
@@ -958,7 +961,7 @@ describe("普通问数目标的原生分支与恢复", () => {
     );
     await host.runPrompt(session, input(), deps);
     expect(prompts[0]).toMatchObject({ current_target: { ref: "prior" } });
-    expect(prompts[1]).toEqual({ current_target: null, time_contract: 3 });
+    expect(prompts).toHaveLength(1);
   });
 
   it("重开后恢复冻结上下文而不重选基线", async () => {
@@ -1046,6 +1049,17 @@ describe("普通问数目标的原生分支与恢复", () => {
     expect(calls).toBe(1);
   });
 
+  it("本轮上下文拒绝时模型无调用，下轮通过新的权限检查才可发送", async () => {
+    const orgCatalog = vi.fn().mockRejectedValueOnce(new BackendApiError(403, "denied"))
+      .mockResolvedValue({items: []});
+    const service = Object.assign(Object.create(backend) as BackendClient, {orgCatalog});
+    await host.runPrompt(session, input("denied"), {actor: TEST_ACTOR, backend: service});
+    expect(calls).toBe(0);
+    await host.runPrompt(session, {...input("independent"), message: "查询新的机构"}, {actor: TEST_ACTOR, backend: service});
+    expect(orgCatalog).toHaveBeenCalledTimes(2);
+    expect(requests.map(request => request.requestId)).toEqual(["independent"]);
+  });
+
   it("模型失败结束后清理活动上下文，失败草稿不成为工具交付", async () => {
     failModel = true;
     const admitted = await admit();
@@ -1063,6 +1077,9 @@ describe("普通问数目标的原生分支与恢复", () => {
           entry.message.stopReason === "error",
       ),
     ).toBe(true);
+    failModel = false;
+    await host.runPrompt(session, input("after-timeout"), deps);
+    expect(requests.at(-1)?.requestId).toBe("after-timeout");
   });
 
   it("旧关联恢复时不自动接入自然目标", async () => {

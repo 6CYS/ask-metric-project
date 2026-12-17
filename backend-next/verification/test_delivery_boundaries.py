@@ -79,7 +79,10 @@ def test_columns_and_ranking_use_original_cell_identity(mode, swapped):
     cells = "|".join("{{" + r + "}}" for r in refs)
     text = "|" + "|".join(titles) + "|\n|---|---|\n|" + cells + "|"
     try:
-        result = report(text, source=source, value_formats=formats)
+        # 万元表头须与实际展示一致。历史原值协议及错标单位由跨版本对照单测覆盖。
+        result = report(
+            text, source=source, value_formats=formats, explicit_comparison_values=mode == "org_unit"
+        )
     except ApplicationError as error:
         assert swapped and error.code in ("ANALYSIS_REPORT_REFERENCE", "ANALYSIS_REPORT_NUMBER")
     else:
@@ -127,7 +130,13 @@ def test_axis_is_not_trimmed_by_the_conclusions_in_the_answer(notes):
         explicit_comparison_values=True, interpretations=notes, presentation={"profile": "trend"},
     )
     assert result["partial_analysis"] and result["missing_comparison_count"] == 2
-    assert [int(item["value"]) for item in result["comparison_path"]] == [1000000, 1500000, 1200000]
+    # 核实完整授权时间轴和最终文字。省略中间点不会使首尾比较变成持续上涨。
+    points = sorted(
+        (a["date"], int(a["value"])) for a in result["evidence_items"] if a["type"] == "fact"
+    )
+    assert [value for _, value in points] == [1000000, 1500000, 1200000]
+    assert "一路向上" not in result["public_answer"]
+    assert result["report"]["requirement_coverage"][0]["status"] != "covered"
 
 
 @pytest.mark.parametrize("reverse", [False, True])

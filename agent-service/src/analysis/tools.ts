@@ -21,6 +21,7 @@ export interface AnalysisEvidence extends BusinessEvidence {
     source_amount_base_code?: string | null; base_metric_code?: string; comparison_period?: "mom" | "yoy" | "ytd";
     analysis_hint?: {topic?: string; metric_id?: string; comparison?: string; comparison_role?: string} | null}>;
   verified_findings?: VerifiedFindings;
+  sample_counts?: Array<{ref:string; metric_code:string; date:string; input_refs:string[]; value:number; unit:"家"}>;
   evidence_items?: Array<{ref: string; type?: string; role?: string; metric_code?: string; metric_name?: string;
     org_code?: string; date?: string; value?: string; display?: string; value_policy?: string | null; judgment_kind?: string; input_refs?: string[]; step_ids?: string[]}>;
 }

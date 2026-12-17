@@ -124,6 +124,18 @@ const hasDataToolbar = computed(() => props.showDataDetails
   && Boolean(response.value.result?.table) && hasResultRows.value)
 // 版本化报告按语义区块展示；旧消息与普通查数仍沿用原来的正文路径。
 const analysisReport = computed(() => response.value.analysis_report)
+// 只读取正式回执中的模型意见，不从预览、事实表或图表推导业务判断。
+const advice = computed(() => analysisReport.value?.investigations?.flatMap((item, index) => {
+  if (item.status !== "unverified") return []
+  const decision = typeof item.decision === "string" && Array.from(item.decision).length <= 160
+    ? item.decision.trim() : ""
+  // 已交付过的条件和判断只有成对出现时才有意义，不从新问题推断旧假设。
+  const hypothesis = typeof item.condition === "string" && item.condition.trim()
+    && Array.from(item.condition).length <= 160 && typeof item.rationale === "string" && item.rationale.trim()
+    && Array.from(item.rationale).length <= 320
+    ? { condition: item.condition, rationale: item.rationale } : undefined
+  return decision || hypothesis ? [{ position: index + 1, scope: item.scope, decision, hypothesis }] : []
+}) ?? [])
 const canDownloadAnswer = computed(() => props.reportExportEnabled && !props.pending
   && showAnswer.value && Boolean(displayAnswer.value.trim() || analysisReport.value || response.value.result || response.value.download))
 const reportContent = computed(() => props.pending && props.provisionalText
@@ -359,6 +371,36 @@ async function copyAnswer() {
       </template>
       <BaseTooltip v-if="answerMarkdown && !copyInDataToolbar" :content="isAnswerCopied ? '已复制' : '复制回答'"><button type="button" class="absolute -top-1 right-0 flex size-7 items-center justify-center rounded-md text-muted-foreground opacity-40 transition-all hover:bg-muted hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30" :aria-label="isAnswerCopied ? '回答已复制' : '复制回答'" @click="copyAnswer"><Check v-if="isAnswerCopied" class="size-3.5 text-emerald-600" /><Copy v-else class="size-3.5" /></button></BaseTooltip>
     </div>
+    <aside v-if="showAnswer && !pending && advice.length" aria-label="分析建议" :style="reportBlockStyle('analysis')" class="space-y-3 border-l-2 border-primary/40 pl-3 leading-7 [overflow-wrap:anywhere]">
+      <div v-for="item in advice" :key="JSON.stringify([response.message_id, item.position])">
+        <p v-if="item.decision" class="text-xs text-muted-foreground">可继续核查 · 第 {{ item.position }} 项 · 尚未核实</p>
+        <p v-if="item.decision">{{ item.decision }}</p>
+        <template v-if="item.hypothesis">
+          <p class="text-xs text-muted-foreground">分析建议 · 第 {{ item.position }} 项 · 前提待核实</p>
+          <p><span class="mr-2 font-medium">待验证的假设</span>{{ item.hypothesis.condition }}</p>
+          <p><span class="mr-2 font-medium">若假设成立</span>{{ item.hypothesis.rationale }}</p>
+        </template>
+        <p class="text-xs text-muted-foreground">{{ item.scope }}</p>
+      </div>
+    </aside>
+    <BaseDisclosure v-if="showAnswer && analysisReport?.investigations?.length" :key="response.message_id"
+      :style="reportBlockStyle('analysis')" class="rounded-md border bg-muted/30 px-3 py-2 text-sm"
+      trigger-class="font-medium">
+      <template #trigger>
+        <span class="min-w-0 text-left [overflow-wrap:anywhere]">
+          调查设想（{{ analysisReport.investigations.length }} 项，尚未核实）
+          <span v-if="!advice.length && analysisReport.investigations.length === 1" class="block text-xs font-normal leading-5 text-muted-foreground">可继续核查 {{ analysisReport.investigations[0]?.scope }}</span>
+        </span>
+      </template>
+      <p class="mt-2 text-xs leading-5 text-muted-foreground">以下问题、查法及其前提尚未核实，不计入报告结论。可在对话中指定要继续核查的项目。</p>
+      <ol class="mt-2 list-decimal space-y-3 pl-5 leading-6 [overflow-wrap:anywhere]">
+        <li v-for="(idea, index) in analysisReport.investigations" :key="JSON.stringify([response.message_id, index, idea.scope, idea.purpose, idea.question, idea.approach, idea.condition, idea.rationale])">
+          <p class="text-xs text-muted-foreground">{{ idea.scope }}</p>
+          <p>{{ idea.question }}</p>
+          <p>{{ idea.approach }}</p>
+        </li>
+      </ol>
+    </BaseDisclosure>
     <p v-if="answerCopyError" class="text-xs text-[#78663E]">{{ answerCopyError }}</p>
     <div v-if="!pending && !hasDataToolbar && ($slots.actions || canDownloadAnswer)" class="order-last flex flex-wrap items-center gap-3 text-xs">
       <slot name="actions" />

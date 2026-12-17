@@ -101,6 +101,22 @@ it("同范围拆开补查只消除已确认的指标，保留原批次和未完�
   expect(inquiryBatchGaps([failed, batch("succeeded", "ab")], "turn")).toEqual([]);
 });
 
+it.each([
+  {requested:["B","D"], completed:["B","D"], gaps:0},
+  {requested:["B","C"], completed:["B","C"], gaps:1},
+  {requested:["B","C"], completed:["C"], gaps:1},
+  {requested:["B","D"], completed:["D"], gaps:1},
+])("复用和新查按整批选择消除歧义 $requested $completed", ({requested,completed,gaps}) => {
+  const base = batch("succeeded","start");
+  const scope = {binding_scope:"same", execution_turn_id:"turn", kind:"semantic_results"};
+  const first = {...base, details:{...scope, status:"partial", results:[base.details],
+    unresolved_metrics:[{term:"多口径",candidates:[{code:"B"},{code:"C"}]}]}};
+  const mixed = {...base, details:{...scope, status:"succeeded",
+    query_progress:{requested_metric_codes:requested,completed_metric_codes:completed},
+    results:[{...batch("succeeded","new").details,binding_scope:"same",metric_descriptors:[{code:requested[1]}]}]}};
+  expect(inquiryBatchGaps([first,mixed],"turn")).toHaveLength(gaps);
+});
+
 it("同一已接纳目标重新绑定成功后清除旧目录异常，其他目标和机构缺口仍披露", () => {
   const source = (ref: string, target: string, notice?: string, unavailable?: string[]) => ({
     ref, evidence: {kind: "analysis_evidence", status: "succeeded", execution_turn_id: "t1",

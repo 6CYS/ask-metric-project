@@ -30,6 +30,15 @@ it("自动召回仅记录可复核的修订和指纹，区分未命中与不可�
   expect(businessKnowledgeTrace({status: "unavailable", entries: []})).toEqual({knowledge_status: "unavailable"});
 });
 
+it("无可核实版本的旧方案保留参考内容，不能向模型声明可批量执行", async () => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({
+    revision, entries: [{...entry, batch_query_enabled: true}],
+  })));
+  expect(await loadTurnBusinessKnowledge(request(), [])).toMatchObject({
+    status: "ok", entries: [{...entry, batch_query_enabled: false}],
+  });
+});
+
 const user = (content: string): AgentMessage => ({role: "user", content, timestamp: 0});
 const source = (details: unknown, isError = false): AgentMessage => ({role: "toolResult", toolName: "metric_query",
   toolCallId: "query", content: [{type: "text", text: "查询回执"}], details, isError, timestamp: 0});
@@ -140,7 +149,7 @@ describe("每轮业务知识前置", () => {
     const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(() => Promise.resolve(response()));
     const current = request();
     const [first, same] = await Promise.all([
-      loadTurnBusinessKnowledge(current, ["利润", "收入"]), loadTurnBusinessKnowledge(current, [" 收入 ", "利润", "利润"]),
+      loadTurnBusinessKnowledge(current, ["利润", "收入"]), loadTurnBusinessKnowledge(current, [" 利润 ", "收入", "利润"]),
     ]);
     expect(first).toEqual(same);
     expect(fetcher).toHaveBeenCalledTimes(1);
@@ -164,7 +173,7 @@ describe("每轮业务知识前置", () => {
     history.push(source({...deposit, topic: "loan", metric_descriptors: [{code: "L1", name: "不良贷款余额"}]}));
     const refreshed = await loadTurnBusinessKnowledge(current, businessKnowledgeContextTerms(history));
     expect(refreshed).toMatchObject({status: "ok", entries: [loanEntry]});
-    expect(await loadTurnBusinessKnowledge(current, ["贷款", "L1 不良贷款余额"])).toEqual(refreshed);
+    expect(await loadTurnBusinessKnowledge(current, ["L1 不良贷款余额", "贷款"])).toEqual(refreshed);
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect(requestBody(fetcher.mock.calls[1]?.[1]?.body)).toMatchObject({
       query: "现在看贷款质量", context_terms: ["L1 不良贷款余额", "贷款"],

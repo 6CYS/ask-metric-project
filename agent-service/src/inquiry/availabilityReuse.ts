@@ -20,6 +20,15 @@ const sameSet = (left: unknown, right: string[] | undefined): boolean =>
   new Set(right).size === right.length &&
   [...left].sort().every((item, index) => item === [...right].sort()[index]);
 
+/** 日期工具会保存本地请求。替换前先核对后端实际返回的机构、指标和区间。 */
+export function sameDateRequest(returned: unknown, expected: AvailabilityRequest) {
+  const actual = record(returned);
+  return actual.dimension === "dates" && actual.match === expected.match &&
+    sameSet(actual.org_codes, expected.org_codes) && sameSet(actual.metric_codes, expected.metric_codes) &&
+    (actual.start ?? undefined) === expected.start && (actual.end ?? undefined) === expected.end &&
+    actual.page === expected.page && actual.page_size === expected.page_size;
+}
+
 /** 日期范围和分页不属于授权身份；正式绑定、实际机构与范围版本必须一致。 */
 export function availabilityScopeKey(
   request: AskMetricRequestContext,
@@ -61,23 +70,24 @@ function validInterval(request: Record<string, unknown>): boolean {
 }
 
 /** 日期并集的 latest 在服务端分页前计算。它只证明上界，不证明该日每个组合有有效值。 */
-export function isLatestRecordedDate(
-  availability: unknown, day: string, anchor: string, orgs: string[], metrics: string[],
-): boolean {
+export function latestRecordedDate(
+  availability: unknown, anchor: string, orgs: string[], metrics: string[],
+): string | undefined {
   const details = record(availability), source = record(details.request);
+  if (!Array.isArray(details.groups) || details.groups.length !== 1) return;
+  const group = record(details.groups[0]), day = group.latest;
+  if (group.scope !== "any" || typeof day !== "string") return;
   if (details.kind !== "data_availability" || details.status !== "succeeded" || details.reused ||
       details.mode !== "overview" || source.match !== "any" || source.dimension !== "dates" ||
       !orgs.length || !metrics.length || details.org_count !== orgs.length || details.metric_count !== metrics.length ||
       !sameSet(source.org_codes, orgs) || !sameSet(source.metric_codes, metrics) ||
       !isCalendarDate(day) || day > anchor || !validInterval(source) ||
       (typeof source.start === "string" && source.start > day) ||
-      (typeof source.end === "string" && source.end < anchor)) return false;
-  if (!Array.isArray(details.groups) || details.groups.length !== 1) return false;
-  const group = record(details.groups[0]);
-  return group.scope === "any" && group.latest === day;
+      (typeof source.end === "string" && source.end < anchor)) return;
+  return day;
 }
 
-function completeResult(details: Record<string, unknown>): AvailabilityResult | undefined {
+export function completeResult(details: Record<string, unknown>): AvailabilityResult | undefined {
   const source = record(details.request);
   if (
     details.status !== "succeeded" ||
@@ -228,7 +238,7 @@ export function reusableAvailability(
 }
 
 /** 仅完整并集能排除更早记录。日期覆盖不能替代原目标的正式取值或空结果。 */
-export function availabilityGuidance(result: AvailabilityResult, spec: AvailabilityRequest) {
+export function availabilityGuidance(result: AvailabilityResult, spec: AvailabilityRequest, datesOnly = false) {
   const [group] = result.groups;
   if (
     result.mode !== "overview" || spec.match !== "any" || !group ||
@@ -246,6 +256,8 @@ export function availabilityGuidance(result: AvailabilityResult, spec: Availabil
     next_action: (full
       ? "已取得全部记录日期，无需扩大范围。"
       : "仅确认本区间的记录日期。") +
-      "有记录仍须验证数值。没有符合条件的日期也用metric_query按主目标取正式回执，已有取数结果则直接回答并说明覆盖限制。",
+      (datesOnly
+        ? "若用户仅问记录日期且范围已完整，用 analysis_answer 的 record_dates 选择范围或日期清单。有记录不保证数值有效。"
+        : "用户要数值时仍需用metric_query按主目标取正式回执，已有取数结果则直接回答并说明覆盖限制。"),
   };
 }

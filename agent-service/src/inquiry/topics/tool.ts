@@ -15,6 +15,7 @@ import { hasInputEvidence } from "../../business-context/inputEvidence.js";
 import { currentTurnMessages } from "../../tools/turnContract.js";
 import {
   attributionRequestSchema,
+  type AttributionRequest,
   inquiryAttributionSource,
   currentInquiryTarget,
   inquiryDateCalendarSchema,
@@ -85,6 +86,7 @@ export function createTopicQueryTool(
 ): AgentHarnessTool<AskMetricRequestContext> {
   const parameters = Type.Object(
     {
+      plan_version: Type.String({pattern: "^[a-f0-9]{64}$", description: "已查阅方案随条目返回的 plan_version，恢复执行仍按原版本核对。"}),
       topic_id: Type.String({
         minLength: 1, maxLength: 128,
         description: "本轮业务知识中batch_query_enabled=true的条目ID；按标题和内容判断适用性，不编造ID。",
@@ -137,13 +139,14 @@ export function createTopicQueryTool(
         return declined("TOPIC_QUERY_DISABLED", "本轮主题批量查询未启用，请使用正式指标查询。");
       const input = raw as {
         topic_id: string;
+        plan_version: string;
         scope?: "named" | "all_banks" | "inherit";
         org_names?: string[];
         scope_source?: string;
         date: string;
         date_calendar?: DateModelValue;
         selection?: "latest_common";
-        attribution_request?: boolean | string;
+        attribution_request?: AttributionRequest;
       };
       if (request.inquiryAdmission)
         return declined(
@@ -195,6 +198,8 @@ export function createTopicQueryTool(
         topic = readKnowledgePlan(await request.backend.knowledgeAnalysisPlan(input.topic_id, {
           signal: context.abortSignal,
         }), input.topic_id);
+        if (input.plan_version !== topic.version)
+          return declined("TOPIC_VERSION_CHANGED", "方案自本轮查阅后已变化，请重新查阅并判断适用性，或按已确认目标单独取数。");
         binding = await request.backend.analysisBindMetrics(topic.metric_codes, { signal: context.abortSignal });
       } catch (cause) {
         if (!(cause instanceof BackendApiError) || (cause.status !== 404 && cause.status < 500)
@@ -319,10 +324,14 @@ export function createTopicQueryTool(
         const attribution = current && inquiryAttributionSource(input.attribution_request, request.originalMessage);
         return {
           content: [{ type: "text", text: JSON.stringify(body) }],
-          details: attribution ? {...body, inquiry_target_snapshot: current, inquiry_attribution_request: attribution} : body,
+          details: attribution ? {
+            ...body, inquiry_target_snapshot: current, inquiry_attribution_request: attribution,
+            inquiry_attribution_goal: typeof input.attribution_request === "object"
+              ? input.attribution_request.goal : "cause",
+          } : body,
         };
       }
-      catalogBindingView(request, { items: matched });
+      catalogBindingView(request, { items: matched }, undefined, "code");
       let selectedDate: string | undefined;
       let latest = input.date === "latest" && !input.date_calendar && !request.timeOverride;
       // 先保留原文的日历范围，再决定是否按无界最近一期查找共同日。

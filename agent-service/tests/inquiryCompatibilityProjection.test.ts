@@ -161,6 +161,68 @@ describe("inquiry 兼容输入的历史与刷新投影", () => {
     expect(JSON.stringify(projected)).not.toContain("此字段不是公开通知");
   });
 
+  it("旧回执只保留真实缺口，纠错专用关系不随回放进入公开消息", () => {
+    const status = {kind: "business_report", status: "succeeded", public_answer: "已交付独立事实。",
+      missing_comparison_count: 1, partial_analysis: true};
+    const details = {...status, comparison_repairs: [{input_refs: ["missed", "hidden"], relation: "lt"}],
+      comparison_feedback: {"1":{"1":["gt"]}}, paragraph_feedback: {"1":[]}, followup_feedback: {"1":[2]}};
+    const entries = [tool("old-report", details, "analysis_answer")];
+    const live = projectWatchEvent({type: "tool_end", toolName: "analysis_answer",
+      toolCallId: "old-report-call", result: {details}});
+    if (live?.type !== "tool_end") throw Error("tool_end");
+    expect(live.details).toEqual(status);
+    const history = projectSnapshot({transcript: entries, operation: null} as LaneSnapshot);
+    expect(history.messages.find(m => m.role === "tool")?.details).toEqual(status);
+    expect(details).toHaveProperty("comparison_feedback");
+  });
+
+  it("调查问题与查法在实时、刷新及回读只跟随各自的正文依据", () => {
+    const proposal = {status: "unverified", purpose: "hypothesis", scope: "测试范围",
+      evidence_refs: ["visible"], question: "期限是否集中", approach: "按月份核对"};
+    const report = {
+      summary: "已核实本期值。", sections: [], body_evidence: [
+        {paragraph: 1, evidence_refs: ["visible"]},
+        {paragraph: 2, evidence_refs: ["note"], interpretation_index: 1},
+      ],
+      investigations: [proposal, {...proposal, evidence_refs: ["note"]},
+        {...proposal, evidence_refs: ["foreign"]}, {...proposal, approach: undefined},
+        {...proposal, status: "confirmed"}, {text: "已确认全部由客户流失所致。"}],
+    };
+    const details = {kind: "business_report", status: "succeeded", public_answer: report.summary, report};
+    const entries = [tool("new-report", details, "analysis_answer")];
+    const expected = {...details, report: {...report, investigations: [proposal]}};
+    const live = projectWatchEvent({type: "tool_end", toolName: "analysis_answer",
+      toolCallId: "new-report-call", result: {details}});
+    expect(live).toMatchObject({type: "tool_end", details: expected});
+    const history = projectEntries(entries);
+    expect(history.find(m => m.role === "tool")).toMatchObject({details: expected});
+    expect(projectSnapshot({transcript: entries, operation: null} as LaneSnapshot).messages).toEqual(history);
+    expect(details.report.investigations).toHaveLength(6);
+  });
+
+  it("只在授权正文实际显示的依据上承接设想，字数与工具协议一致", () => {
+    const valid = {
+      status: "unverified", purpose: "follow_up", scope: "测试范围", evidence_refs: ["direction"],
+      question: "核".repeat(299) + "𠮷", approach: "𠮷".repeat(500), decision:"𠮷".repeat(160),
+    };
+    const excluded = {...valid, question: "未展示", approach: "核查"};
+    const report = {
+      summary: "已展示变动方向。", sections: [], body_evidence: [
+        {paragraph: 1, evidence_refs: ["direction", "hidden"], displayed_refs: ["direction", "foreign"], chart_refs: []},
+        {paragraph: 2, evidence_refs: ["sample"], displayed_refs: []},
+      ],
+      investigations: [valid, ...["hidden", "sample", "foreign"].map(ref => ({...excluded, evidence_refs: [ref]})),
+        {...valid, question: valid.question + "字"}, {...valid, approach: valid.approach + "字"}],
+    };
+    const details = {kind: "business_report", status: "succeeded", public_answer: report.summary, report};
+    const entries = [tool("new-report", details, "analysis_answer")];
+    const live = projectWatchEvent({type: "tool_end", toolName: "analysis_answer",
+      toolCallId: "new-report-call", result: {details}});
+    const expected = {details: {report: {investigations: [valid]}}};
+    expect(live).toMatchObject(expected);
+    expect(projectEntries(entries).find(m => m.role === "tool")).toMatchObject(expected);
+  });
+
   it("可信报告的时间备选在实时事件、历史和刷新中保持同一合同", () => {
     const details = {
       kind: "business_report",

@@ -124,6 +124,7 @@ describe("直接调查的原生会话链路", () => {
       {code: "320188000", name: "江苏紫金农村商业银行", aliases: ["紫金", "紫金农商行"]},
     ];
     const backend = {
+      resolveBusinessField: () => Promise.resolve({status: "resolved", value: {codes: [actor.org_code]}}),
       orgCatalog: vi.fn(async () => ({items: organizations})),
       searchBusinessKnowledge: vi.fn(async () => ({revision: "a".repeat(64), entries: [
         {id: "loan-quality", title: "贷款质量分析", text: "比较可比期间的不良率。", role: "分析参考"},

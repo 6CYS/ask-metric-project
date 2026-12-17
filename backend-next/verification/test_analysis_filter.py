@@ -328,7 +328,7 @@ def ranked_source(*, rank_status="succeeded", truncated=False, rank_limit=3, use
                                    "metadata_version": "v1"} for ref, metric in metrics.items()},
                "org_codes": ["D", "C", "B", "A"], "org_names": dict.fromkeys("ABCD", "同名行"),
                "today": DAY, "deadline": float("inf"), "run_id": "analysis:rank-filter",
-               "semantics": SimpleNamespace(comparison_candidates=lambda _: [])}
+               "semantics": SimpleNamespace(comparison_candidates=lambda _: [], comparison_links=lambda _: ([], {}))}
     calls = []
 
     def query(ctx, metric, days):
@@ -386,7 +386,9 @@ def test_rank_counts_use_raw_comparison_values_and_recheck_historical_tasks():
             item.pop(key, None)
     del service.authorized_evidence
     service._read_run = Mock(return_value={"status": "completed", "result": source})
-    service.semantics.return_value = SimpleNamespace(refresh_snapshot_descriptor=lambda m: m)
+    service.semantics.return_value = SimpleNamespace(
+        refresh_snapshot_descriptor=lambda m: m, comparison_links=lambda _: ([], {}),
+    )
     service.tasks.get_task = Mock()
     reread = service.authorized_evidence(actor, source["run_ref"])
     peer = next(o for o in reread["observations"]
@@ -517,3 +519,18 @@ def test_historical_counts_require_complete_untruncated_scope_and_all_comparison
             ]
         result = _with_ranking_counts(damaged)
         assert not any("higher_count" in o for o in result["observations"])
+
+
+@pytest.mark.parametrize(("unit", "expected"), [
+("元", "150000000000"), ("万元", "15000000"), ("亿元", "1500")
+])
+def test_filter_uses_explicit_trillion_threshold_without_changing_source_unit(unit, expected):
+    from decimal import Decimal
+
+    from ask_metric.application.analysis_filter import source_threshold
+    from ask_metric.domain.analysis_methods import FilterCriterion
+
+    criterion = FilterCriterion(metric_ref="cash", operator="gt", value="0.15", unit="万亿元")
+    assert source_threshold(criterion, {"unit": unit}) == Decimal(expected)
+    assert source_threshold(criterion, {"unit": unit, "quantity_kind": "ratio"}) is None
+    assert source_threshold(criterion, {"unit": "户"}) is None

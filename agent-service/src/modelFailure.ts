@@ -13,7 +13,9 @@ export function modelFailure(error: string): ModelFailure {
   const timeoutMessage = "响应超时，本轮未能生成完整回答。请稍后重试。";
   if (error.startsWith("MODEL_STREAM_IDLE_EXCEEDED"))
     return failure("MODEL_STREAM_IDLE_EXCEEDED", timeoutMessage, true, "模型输出暂时没有进展");
-  if (/^MODEL_(?:FIRST_RESPONSE_TIMEOUT|DEADLINE_EXCEEDED)/u.test(error) || status === 408 || status === 504)
+  if (error.startsWith("MODEL_DEADLINE_EXCEEDED"))
+    return failure("MODEL_DEADLINE_EXCEEDED", timeoutMessage, false, "本轮响应时间已用尽");
+  if (error.startsWith("MODEL_FIRST_RESPONSE_TIMEOUT") || status === 408 || status === 504)
     return failure("MODEL_FIRST_RESPONSE_TIMEOUT", timeoutMessage, true, "模型服务暂未响应");
   if (status === 402 || /\b(?:insufficient_quota|out of budget|billing|monthly usage limit reached)\b/iu.test(error))
     return failure("MODEL_QUOTA_EXCEEDED", "模型服务额度不足，本轮未完成。请联系管理员处理后重试。", false, "模型服务额度不足");

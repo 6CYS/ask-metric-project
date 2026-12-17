@@ -201,6 +201,9 @@ export function createSessionHistoryReadTool(): AgentHarnessTool<AskMetricReques
             entries: page.entries,
             next_before_seq: page.next_before_seq,
             has_more: page.has_more,
+            ...(params.before_seq === undefined && !page.has_more && !page.entries.length
+              ? {notice: "本会话没有更早的记录。不能从其他会话补条件，必要时用 clarification 请用户补充。"}
+              : {}),
           },
           { kind: "session_history_read", status: "ok", history_sources: page.sources ?? {tasks: [], organizationScopes: []} },
         );

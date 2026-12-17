@@ -24,7 +24,9 @@ def test_empty_result_can_restate_executed_period_and_ranking_target(body):
     result = report(body, source=empty_ranking())
     assert result["status"] == "succeeded"
     assert result["partial_analysis"] is True
-    assert result["narrative_repaired"] is False
+    assert "前3名" in result["public_answer"] and "2026-08-31" in result["public_answer"]
+    assert "没有可用数据" in result["public_answer"]
+    assert result["result_completeness"] != "complete"
 
 
 def test_empty_bottom_ranking_uses_its_confirmed_position():
@@ -52,8 +54,9 @@ def test_inquiry_without_values_keeps_gap_metadata_without_appending_diagnostics
 def test_empty_ranking_binds_the_requested_scope_independently_of_prose(body):
     result = report(body, source=empty_ranking())
     assert "前3名" in result["report"]["presentation"]["scope"]
-    assert result["comparison_path"] == [{"position": "top", "top_n": 3, "data": "empty"}]
-    assert result["interpretation_verification"] == "pending"
+    assert "前3名" in result["public_answer"] and "后3名" not in result["public_answer"]
+    assert "前四名" not in result["public_answer"]
+    assert "interpretation_verification" not in result
     assert result["result_completeness"] != "complete"
 
 

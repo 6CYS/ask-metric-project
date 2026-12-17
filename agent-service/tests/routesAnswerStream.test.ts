@@ -673,6 +673,46 @@ describe("正文 SSE 的观察边界", () => {
     await expect(createHistoryAuthorizer(backend)(turn)).rejects.toMatchObject({code: "HISTORY_PERMISSION_DENIED"});
   });
 
+  it("待查回执的期别声明保留已核实结果，仍校验待查机构、任务身份和旁路事实", async () => {
+    const backend = new BackendClient("https://unused.invalid", "user", 1000);
+    const getTask = vi.spyOn(backend, "getTask").mockResolvedValue({
+      task_id: "task", version: 1, status: "SUCCEEDED", conversation_id: "session-1", result: {result_id: "r"},
+    });
+    const resolve = vi.spyOn(backend, "resolveBusinessField").mockImplementation((_field, codes) =>
+      Promise.resolve({status: "resolved", value: {codes}}));
+    const success = {role: "tool" as const, entry_id: "q", timestamp: 0, tool: "metric_query",
+      tool_call_id: "q", is_error: false, details: {kind: "analysis_evidence", status: "succeeded",
+        org_codes: ["A"], tasks: [{task_id: "task", status: "succeeded", result_id: "r"}]}};
+    const required = {metric_code: "D", org_codes: ["A", "B"], comparisons: ["ytd"], dates: ["2026-07-31"]};
+    const time = {date_selection: "exact", start: "2026-07-31", end: "2026-07-31"};
+    const target = {version: 1, operationId:"op",ref:"target:op",sourceQuestion:"再看变化",topic:"余额",
+      organizations:{codes:["A","B"],names:["甲","乙"]},time,
+      required_metrics:[{metric_code:"D",org_codes:["A","B"],comparisons:["ytd"]}]};
+    const accepted = {...success, details:{...success.details,inquiry_target_snapshot:target}};
+    const coverage = {target_ref: "target:op", complete: false, required_observations: [required],
+      requested_time:time, covered_org_codes: ["A"], missing_org_codes: ["B"],missing_org_names:["乙"],
+      missing_queries:[{org_code:"B",org_name:"乙",time,metric_codes:["D"]}]};
+    const failure = {kind: "analysis_answer", status: "ARGUMENT_ERROR", validation_stage: "prerequisite",
+      error_code: "INQUIRY_TARGET_INCOMPLETE", retryable:true, target_coverage: coverage};
+    const turn = (details: unknown): ProjectedMessage[] => [accepted, {role: "tool", entry_id: "a",
+      timestamp: 1, tool: "analysis_answer", tool_call_id: "a", is_error: true, details}];
+    const authorize = createHistoryAuthorizer(backend);
+    await expect(authorize([success, ...turn(failure).slice(1)])).rejects.toMatchObject({code: "HISTORY_SCOPE_UNAVAILABLE"});
+    expect(await redactInaccessibleHistory(turn(failure), authorize)).toEqual(turn(failure));
+    expect(getTask).toHaveBeenCalledWith("task");
+    expect(resolve).toHaveBeenCalledWith("organization", ["A", "B"]);
+    for (const invalid of [
+      {...failure, kind: "unknown"},
+      {...failure, target_coverage: {...coverage, rows: [{value: 1}]}},
+      {...failure, result: {kind: "metric_read", status: "succeeded", task_id: "task", result_id: "other"}},
+      ...[{value: 1}, {comparisons: [{value: 1}]}, {comparisons: ["unknown"]}].map(extra => ({
+        ...failure, target_coverage: {...coverage, required_observations: [{...required, ...extra}]},
+      })),
+    ]) await expect(authorize(turn(invalid))).rejects.toMatchObject({code: "HISTORY_SCOPE_UNAVAILABLE"});
+    resolve.mockResolvedValue({status: "resolved", value: {codes: ["A"]}});
+    await expect(createHistoryAuthorizer(backend)(turn(failure))).rejects.toMatchObject({code: "HISTORY_PERMISSION_DENIED"});
+  });
+
   it("问数空失败仅接受无数据状态和本任务缺口，成功查询继续按原身份独立复核", async () => {
     const backend = new BackendClient("https://unused.invalid", "user", 1000);
     const failed = {task_id: "failed", version: 1, status: "FAILED" as const, conversation_id: "session-1", result: null};

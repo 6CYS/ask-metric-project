@@ -57,7 +57,15 @@ export function businessReportPresentation(details: MetricAskDetails): AnalysisR
   const singleOrganization = !details.partial_analysis && !details.truncated
     && strings(details.org_codes) && details.org_codes.length === 1 && details.org_codes[0]?.trim()
     && strings(details.run_refs) && details.run_refs.length === 1 && details.run_refs[0]?.trim()
+  // 调查设想只作未核实的纯文本展示，不参与结论、图表、复制和导出。
+  const investigations = Array.isArray(report.investigations) ? report.investigations.slice(0, 8).filter(item =>
+    item?.status === "unverified" && (item.purpose === "follow_up" || item.purpose === "hypothesis")
+    && typeof item.scope === "string" && item.scope.trim()
+    && typeof item.question === "string" && item.question.trim() && Array.from(item.question).length <= 300
+    && typeof item.approach === "string" && item.approach.trim() && Array.from(item.approach).length <= 500,
+  ) : []
   return { summary: report.summary, sections: report.sections, scope: view.scope,
+    ...(investigations.length ? { investigations } : {}),
     ...(singleOrganization ? { single_organization: true } : {}),
     ...(view.profile === "diagnostic" && isInquiryLineage(report.lineage) ? { lineage: report.lineage } : {}),
     ...(Array.isArray(view.changes) ? { changes: view.changes } : {}),

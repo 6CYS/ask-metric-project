@@ -51,6 +51,45 @@ const tick = async () => {
 };
 
 describe("专题与归因的流式正文", () => {
+  it("比较列表闭合后只送验选定的关系，不等待分析建议，不推送草稿或重复送验", async () => {
+    const send = vi.fn();
+    const render = vi.fn(() => Promise.resolve("核实后的两项比较。"));
+    const projector = new AnswerStreamProjector(send, render);
+    const contrasts = [{input_refs:["e1.v1","e1.v2"],measure:"change"}];
+    const feed = (args:Record<string,unknown>) => projector.onWatchEvent(update("", false, [{
+      type:"toolCall", id:"answer", name:"analysis_answer", arguments:args,
+    }]), mode);
+    feed({comparisons:contrasts});
+    await tick();
+    expect(render).not.toHaveBeenCalled();
+    feed({comparisons:contrasts,investigation:[]});
+    await tick();
+    expect(render).toHaveBeenCalledWith("",expect.any(AbortSignal),false,{comparisons:contrasts});
+    feed({comparisons:contrasts,investigation:[{question:"仍在生成"}],body:"草稿不得直接显示。"});
+    await tick();
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls).toEqual([["answer_delta",{call_seq:1,mode:"text",text:"核实后的两项比较。"}]]);
+    projector.close();
+  });
+
+  it("比较预览核验尚未返回时请求被替代，不能向下一轮泄漏", async () => {
+    const send = vi.fn();
+    let finish: ((text:string) => void) | undefined;
+    const render = vi.fn<(body:string, signal:AbortSignal) => Promise<string>>(
+      () => new Promise<string>(resolve => { finish = resolve; }),
+    );
+    const projector = new AnswerStreamProjector(send, render);
+    projector.onWatchEvent(update("", false, [{type:"toolCall", id:"answer",name:"analysis_answer",
+      arguments:{comparisons:[{input_refs:["e1.v1","e1.v2"], measure:"value"}], investigation:[]}}]),mode);
+    expect(render).toHaveBeenCalledTimes(1);
+    projector.onWatchEvent(update(""), {...mode,callSeq:2});
+    expect(render.mock.calls[0]?.[1].aborted).toBe(true);
+    finish?.("过期正文。");
+    await tick();
+    expect(send).not.toHaveBeenCalled();
+    projector.close();
+  });
+
   it.each(["body", "diagnosis"])("专题 %s 的预览保留交付类型及归因意图", async (field) => {
     const render = vi.fn((text: string) => Promise.resolve(text));
     const projector = new AnswerStreamProjector(vi.fn(), render);
@@ -592,6 +631,19 @@ describe("核验后回答投影", () => {
     }
     expect(send.mock.calls.map((call) => call[0])).toEqual(["answer_delta"]);
     expect(render).toHaveBeenCalledTimes(2);
+    projector.close();
+  });
+
+  it("正文由分段核验转为等待全文时撤回已发图文，再从完整正文继续", async () => {
+    const send = vi.fn<(type: string, data: AnswerStreamData) => void>();
+    const render = vi.fn().mockResolvedValueOnce("甲").mockResolvedValueOnce(null).mockResolvedValueOnce("全文");
+    const projector = new AnswerStreamProjector(send, render);
+    for (const text of ["甲", "甲\n\n乙", "甲\n\n乙\n\n丙"]) {
+      projector.onWatchEvent(draft(text + "\n\n"), mode);
+      await tick();
+    }
+    expect(send.mock.calls.map(([type]) => type)).toEqual(["answer_delta", "answer_reset", "answer_delta"]);
+    expect(render.mock.calls.at(-1)?.[0]).toBe("甲\n\n乙\n\n丙");
     projector.close();
   });
 

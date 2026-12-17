@@ -11,6 +11,7 @@ import {normalizeAnswerChoiceForQuestion, normalizeAnswerForQuestion, validateRe
   type QuestionBinding, type QuestionOption, type QuestionSnapshotDraft, type QuestionStatus} from "./questions.js";
 
 const NS = "askmetric.semantic.v2";
+export const conversationValue = value<string>("askmetric", "conversationId");
 export interface SemanticIssue {code: string; category: string; message: string; remediation: "pi" | "user" | "retry" | "stop"; field?: string;
   /** 仅宿主从冻结入场状态签发，供Pi显式修正来源；不能自动改写提案。 */
   source_options?: Array<{task_ref: string; target_ref: string}>}
@@ -137,6 +138,9 @@ export const semanticRef = () => randomUUID();
 /** 领域状态只保存于同一Pi Session；CAS和许可消费不另建会话或后台循环。 */
 export class NativeSemanticTaskStore {
   constructor(private readonly session: Session) {}
+  async conversationId() {
+    return (await this.session.getValue?.(conversationValue, BACKGROUND_CONTEXT))?.value;
+  }
   async index() {return structuredClone((await this.session.getValue(indexAddress, BACKGROUND_CONTEXT))?.value ?? {version: 0, order: []});}
   async get(ref: string) {return structuredClone((await this.session.getValue(taskAddress(ref), BACKGROUND_CONTEXT))?.value);}
   async turn(id: string) {return structuredClone((await this.session.getValue(turnAddress(id), BACKGROUND_CONTEXT))?.value);}

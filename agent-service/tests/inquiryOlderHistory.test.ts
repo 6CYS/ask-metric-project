@@ -32,16 +32,17 @@ describe("较早历史的受控恢复", () => {
     const recoveryContexts: string[] = [];
     const evidence = () => ({kind: "analysis_evidence", status: "succeeded", run_ref: "analysis:old-run",
       scope_id: oldOperation, execution_turn_id: oldOperation, conversation_id: "conv", org_codes: [TEST_ACTOR.org_code],
-      actual_dates: ["2026-07-31"], rows: [], observations: [], gaps: [], limitations: [],
+      actual_dates: ["2026-07-31"], rows: [{metric_code: "M1", org_code: TEST_ACTOR.org_code,
+        stat_date: "2026-07-31", metric_value: "12元"}], observations: [], gaps: [], limitations: [],
       tasks: [{task_id: "old-task", result_id: "old-result"}], metric_descriptors: [{code: "M1", name: "旧指标", unit: "元"}],
-      evidence_items: [{ref: "old.f1", type: "fact", fact_id: "fact:old-task:1", metric_code: "M1",
+      evidence_items: [{ref: "old.f1", type: "fact", fact_id: "fact:old-task:0:metric_value", metric_code: "M1",
         metric_name: "旧指标", org_code: TEST_ACTOR.org_code, org_name: TEST_ACTOR.org_name,
         date: "2026-07-31", value: "12", unit: "元", display: "12元"}]});
     const backend = {
       searchBusinessKnowledge: vi.fn(async () => ({revision: "a".repeat(64), entries: []})),
       getTask: vi.fn(async () => {
         if (revoked && round === 5) throw new BackendApiError(403, "已撤权", "FORBIDDEN");
-        return {task_id: "old-task", status: "SUCCEEDED", result: {result_id: "old-result"}};
+        return {task_id: "old-task", conversation_id: "conv", version: 1, status: "SUCCEEDED", result: {result_id: "old-result"}};
       }),
       resolveBusinessField: vi.fn(async (_kind: string, codes: string[]) => ({status: "resolved", value: {codes}})),
       analysisEvidence: vi.fn(async () => evidence()),
@@ -61,6 +62,7 @@ describe("较早历史的受控恢复", () => {
           if (Array.isArray(payload.entries)) {
             expect(payload.questions?.[0]?.preview).toContain("看看最早那家机构");
             expect(JSON.stringify(payload.questions)).not.toContain("12元");
+            expect(JSON.stringify(payload)).not.toContain("回到最早那家机构的数据");
             const found = payload.entries.find((entry: {preview: string}) => entry.preview.includes('"run_ref":"analysis:old-run"'));
             if (found) {name = "session_history_read"; args = {kind: "entry", entry_id: found.entry_id};}
             else if (payload.has_more) {name = "session_history_read"; args = {kind: "list", limit: 20, before_seq: payload.next_before_seq};}

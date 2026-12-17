@@ -13,13 +13,16 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from ask_metric.application.business_overview import bind_metrics
 from ask_metric.application.catalog_search import search_metrics
+from ask_metric.application.metric_candidates import metric_candidate_index
 from ask_metric.application.metric_relationships import project_topic_relationships
 from ask_metric.core.errors import ApplicationError
 from ask_metric.core.runtime_resources import runtime_config_dir
+from ask_metric.domain.metric_matching import normalize_metric_name
 from ask_metric.domain.metric_relationships import MetricRelation
 from ask_metric.domain.metric_value_semantics import (
     AMOUNT_DIFFERENCE_PERIODS,
     COMPARISON_PERIODS,
+    GROWTH_RATE_PERIODS,
     is_raw_amount_base,
     raw_amount_difference_base,
 )
@@ -29,9 +32,6 @@ CONFIG_DIR = runtime_config_dir()
 METHOD_VERSION = "general-analysis-v1"
 DISCOVERY_RELATION_LIMIT = 8
 DISCOVERY_RELATED_METRIC_LIMIT = 24
-GROWTH_RATE_PERIODS = {
-    "较同期增幅": "yoy", "较上月增幅": "mom", "较年初增幅": "ytd", "较上季增幅": "qoq",
-}
 
 
 class MetricExtension(BaseModel):
@@ -97,6 +97,10 @@ class MetricSemantics:
                     self.items[code] = item.model_copy(update={
                         "unit": item.catalog_percent_unit, "value_policy": "catalog_units_v1",
                     })
+        self.change_counts: dict[tuple[str | None, str | None, str | None], int] = defaultdict(int)
+        for item in self.items.values():
+            if item.value_basis in AMOUNT_DIFFERENCE_PERIODS:
+                self.change_counts[item.source_metric_code, item.base_name, item.value_basis] += 1
         self.source_bases: dict[tuple[str, str], list[str]] = defaultdict(list)
         for item in self.items.values():
             if item.value_basis == "当日数" and item.source_metric_code and item.base_name:
@@ -263,7 +267,12 @@ class MetricSemantics:
         if raw and item.value_basis in AMOUNT_DIFFERENCE_PERIODS:
             bases = self.source_bases.get((item.source_metric_code or "", item.base_name or ""), [])
             value["source_amount_base_code"] = (
-                bases[0] if len(bases) == 1 and not encoding and value.get("quantity_kind") not in {"ratio", "ranking"}
+                bases[0]
+                if len(bases) == 1
+                and self.change_counts[item.source_metric_code, item.base_name, item.value_basis]
+                == 1
+                and not encoding
+                and value.get("quantity_kind") not in {"ratio", "ranking"}
                 and is_raw_amount_base(self.descriptor(bases[0]))
                 else None
             )
@@ -325,12 +334,32 @@ class MetricSemantics:
             self.secret, f"analysis-binding-v1:{self.actor_id}:{body}".encode(), hashlib.sha256
         ).hexdigest()
 
+    def resolve_terms(self, terms: list[str]) -> list[dict]:
+        """仅在当前授权目录中按编码或完整名称、别名消歧。未唯一命中的候选不给执行引用。"""
+        index = None
+        matches: list[dict] = []
+        for term in terms:
+            if term in self.items:
+                matches.append({"term": term, "code": term})
+                continue
+            if index is None:
+                index = metric_candidate_index(list(self.items.values()))
+            codes = sorted(index.full_terms.get(normalize_metric_name(term), ()))
+            if len(codes) == 1:
+                matches.append({"term": term, "code": codes[0]})
+            else:
+                matches.append({"term": term, "candidates": [
+                    {"code": code, "name": self.items[code].name, "unit": self.items[code].unit,
+                     "value_basis": self.items[code].value_basis} for code in codes[:5]
+                ], "total": len(codes)})
+        return matches
+
     def comparison_links(self, descriptors: list[dict]) -> tuple[list[dict], dict]:
         """目录提示、实际查询与历史复核通过同一双向唯一性检查认定正式比较期。"""
         requested = {item["code"] for item in descriptors}
         parent_by_change = {}
         for item in descriptors:
-            if item.get("value_basis") in COMPARISON_PERIODS:
+            if item.get("value_basis") in COMPARISON_PERIODS | GROWTH_RATE_PERIODS:
                 bases = self.source_bases.get((item["source_metric_code"], item["base_name"]), [])
                 if len(bases) == 1:
                     parent_by_change[item["code"]] = bases[0]
@@ -345,6 +374,22 @@ class MetricSemantics:
             }
             for row in comparisons if row["base_metric_code"] == parent_by_change.get(row["code"])
         }
+        if any(item.get("value_basis") in GROWTH_RATE_PERIODS for item in descriptors):
+            for rate in self.bind_growth_rates(list(set(parent_by_change.values()))):
+                period = GROWTH_RATE_PERIODS[rate["value_basis"]]
+                encoding = (
+                    rate.get("source_value_encoding")
+                    if rate.get("value_policy") == "source_raw_v1"
+                    else rate.get("value_encoding")
+                )
+                if (
+                    rate["base_metric_code"] == parent_by_change.get(rate["code"])
+                    and period in COMPARISON_PERIODS.values()
+                    and encoding in {"ratio", "percent"}
+                ):
+                    parents[rate["code"]] = {
+                        "base_metric_code": rate["base_metric_code"], "comparison_period": period,
+                    }
         return [row for row in comparisons if row["base_metric_code"] in requested], parents
 
     def bind_comparisons(
@@ -620,25 +665,26 @@ class MetricSemantics:
     def comparison_candidates(self, descriptors: list[dict]) -> list[dict]:
         """提供已绑定指标的正式比较入口，不猜编码，不证明指定机构当前有数。"""
         selected = {item["code"] for item in descriptors}
-        families = {
-            (hint["topic"], hint["metric_id"])
-            for item in descriptors
-            if (hint := item.get("analysis_hint")) and not hint.get("comparison")
-        }
+        families: dict[tuple[str, str], set[str]] = defaultdict(set)
+        for item in descriptors:
+            hint = item.get("analysis_hint") or {}
+            if hint.get("topic") and hint.get("metric_id") and not hint.get("comparison"):
+                families[hint["topic"], hint["metric_id"]].add(item["code"])
         result = []
         # 主题比较和普通目录沿用同一组期间，避免缺少较年初入口时改查其他基期。
         for period in ("mom", "yoy", "ytd"):
             for code, attributes in self.topic_attributes.items():
                 hint = attributes.get("analysis_hint", {})
+                parents = families.get((hint.get("topic"), hint.get("metric_id")))
                 if (
-                    code not in selected
-                    and (hint.get("topic"), hint.get("metric_id")) in families
+                    code not in selected and parents and len(parents) == 1
                     and hint.get("comparison") == period
                     and hint.get("comparison_role") == "difference"
                 ):
                     descriptor = self.descriptor(code)
                     result.append(
-                        {**descriptor, "binding_ref": self.binding(descriptor, "比较补查")}
+                        {**descriptor, "binding_ref": self.binding(descriptor, "比较补查"),
+                         "base_metric_code": next(iter(parents)), "comparison_period": period}
                     )
         # 未纳入领域主题的原值金额同样可从正式目录找到差额；发现候选不等于查到该期数值。
         catalog_bases = [item["code"] for item in descriptors
@@ -648,8 +694,51 @@ class MetricSemantics:
                           if item["code"] not in selected)
         return result[:DISCOVERY_RELATED_METRIC_LIMIT]
 
+    def _direct_children(self, codes: set[str]) -> dict[str, set[str]]:
+        # 同一父项可分多条导入。仅取目录中可导航的一层，比例的分子分母不是分项。
+        branches: dict[str, set[str]] = defaultdict(set)
+        if codes:
+            for relation in self.discovery_relations():
+                parent = relation["parent"]
+                if parent in codes and relation.get("kind", "classification") in {
+                    "classification", "composition",
+                }:
+                    branches[parent].update(relation["children"])
+        return branches
+
+    def child_value_candidates(
+        self, anchors: list[dict], excluded: set[str], limit: int,
+        *, issued: dict[str, set[str]] | None = None,
+    ) -> list[dict]:
+        """当日原值的直属核查入口。仅作导航，不能证明分项有数、可加总或有因果关系。"""
+        if limit <= 0:
+            return []
+        bases = {m["code"] for m in anchors if m.get("value_basis") == "当日数"}
+        seen = excluded | bases
+        result: list[dict] = []
+        for parent, branch in self._direct_children(bases).items():
+            # 首次补查不截断同组候选。回读逐对复核，已签发的子项不重新竞争父项或名额。
+            eligible = {code for code in branch
+                        if code in self.items and self.items[code].value_basis == "当日数"}
+            if issued is not None:
+                eligible &= issued.get(parent, set())
+            elif eligible != branch:
+                continue
+            pending = sorted(eligible - seen)
+            if len(pending) + len(result) > limit:
+                continue
+            for code in pending:
+                metric = self.descriptor(code)
+                result.append({
+                    **metric, "binding_ref": self.binding(metric, code),
+                    "navigation_parent_code": parent,
+                })
+                seen.add(code)
+        return result
+
     def child_comparison_candidates(
         self, changes: list[dict], excluded: set[str], limit: int,
+        *, issued: dict[str, set[str]] | None = None,
     ) -> list[dict]:
         """已取差额的直属分项仅供继续查数，不据此声明加减关系或贡献。"""
         parents = {}
@@ -660,14 +749,16 @@ class MetricSemantics:
         if not parents or limit <= 0:
             return []
 
-        # 同一父项可能分多条导入。先合并直属项，不能截取一部分伪装成完整分组。
-        branches: dict[str, set[str]] = {base: set() for base, _ in parents}
-        for relation in self.discovery_relations():
-            base = relation["parent"]
-            if base in branches and relation.get("kind", "classification") in {
-                "classification", "composition",
-            }:
-                branches[base].update(relation["children"])
+        branches = self._direct_children({base for base, _ in parents})
+        if issued is not None:
+            # 只反查已签发的期间和子项。新增的同级项不能让原入口超出签发容量。
+            requested = {
+                base for members in issued.values() for code in members
+                if (child := self.items.get(code)) and child.value_basis in COMPARISON_PERIODS
+                and child.source_metric_code and child.base_name
+                for base in self.source_bases.get((child.source_metric_code, child.base_name), [])
+            }
+            branches = {base: children & requested for base, children in branches.items()}
         groups = {base: sorted(group) for base, group in branches.items()
                   if group and len(group) <= limit + len(excluded)}
         if not groups:
@@ -685,14 +776,63 @@ class MetricSemantics:
         for (base, period), code in parents.items():
             if base not in groups or bound.get((base, period), {}).get("code") != code:
                 continue
-            if not all((child, period) in bound for child in groups[base]):
+            hints = [bound[child, period] for child in groups[base] if (child, period) in bound]
+            if issued is not None:
+                hints = [row for row in hints if row["code"] in issued.get(code, set())]
+            elif len(hints) != len(groups[base]):
                 continue
-            hints = [bound[child, period] for child in groups[base]]
             pending = [row for row in hints if row["code"] not in seen]
             if len(result) + len(pending) <= limit:
                 result.extend({**row, "comparison_parent_code": code} for row in pending)
                 seen.update(row["code"] for row in pending)
         return result
+
+    def current_followups(self, anchors: list[dict], offered: list[dict]) -> list[dict]:
+        """重建旧入口与当前目录的交集。旧名称没有授权效力，同码冲突不按出现顺序取舍。"""
+        if (not offered or not isinstance(offered, list)
+                or len(offered) > DISCOVERY_RELATED_METRIC_LIMIT):
+            return []
+        # 签名验证指标身份，父项须另与本次回执及当前目录逐一核对。
+        signed: dict[str, set[tuple[str, str | None, str | None]]] = defaultdict(set)
+        value_children: dict[str, set[str]] = defaultdict(set)
+        change_children: dict[str, set[str]] = defaultdict(set)
+        for item in offered:
+            if (not isinstance(item, dict) or not isinstance(item.get("code"), str)
+                    or not isinstance(item.get("binding_ref"), str)):
+                return []
+            parent = item.get("navigation_parent_code")
+            change_parent = item.get("comparison_parent_code")
+            if any(p is not None and not isinstance(p, str) for p in (parent, change_parent)):
+                return []
+            signed[item["code"]].add((item["binding_ref"], parent, change_parent))
+            if parent:
+                value_children[parent].add(item["code"])
+            if change_parent:
+                change_children[change_parent].add(item["code"])
+        candidates = self.comparison_candidates(anchors)
+        changes = [m for m in anchors if m.get("value_basis") in COMPARISON_PERIODS]
+        bases = [m["code"] for m in anchors if m.get("value_basis") == "当日数"]
+        if changes and change_children:
+            candidates.extend(self.child_comparison_candidates(
+                changes, {m["code"] for m in anchors}, DISCOVERY_RELATED_METRIC_LIMIT,
+                issued=change_children,
+            ))
+        if bases:
+            candidates.extend({**rate, "growth_period": GROWTH_RATE_PERIODS[rate["value_basis"]]}
+                              for rate in self.bind_growth_rates(bases))
+        if bases and value_children:
+            candidates.extend(self.child_value_candidates(
+                anchors, {m["code"] for m in anchors}, DISCOVERY_RELATED_METRIC_LIMIT,
+                issued=value_children,
+            ))
+        valid = {
+            item["code"]: item for item in candidates
+            if signed.get(item["code"]) == {(
+                item["binding_ref"], item.get("navigation_parent_code"),
+                item.get("comparison_parent_code"),
+            )}
+        }
+        return [valid[code] for code in signed if code in valid]
 
     def relations(self, descriptors: list[dict]) -> list[dict]:
         codes = {item["code"] for item in descriptors}

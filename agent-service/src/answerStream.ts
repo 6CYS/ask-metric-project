@@ -7,7 +7,8 @@ import type { BusinessReportChart } from "./analysis/reportCharts.js";
 
 export type AnswerStreamMode = NonNullable<AskMetricRequestContext["answerStream"]>;
 export type AnswerResetReason = "tool_call" | "retry" | "error" | "superseded";
-export type AnswerPreviewForm = "body" | "diagnosis" | "report_body" | "report_diagnosis";
+export type AnswerPreviewForm = "body" | "diagnosis" | "report_body" | "report_diagnosis"
+  | {comparisons: unknown[]};
 export type AnswerStreamPreview = string | { text: string; charts?: BusinessReportChart[] };
 export type AnswerStreamData =
   | { call_seq: number; mode: "text" | "reply"; text: string; charts?: BusinessReportChart[] }
@@ -148,6 +149,23 @@ export class AnswerStreamProjector {
     // 工具参数结束前，正文后面仍可能出现显式选图或空图集。
     const automaticCharts = ended && call.arguments.chart === undefined && call.arguments.charts === undefined;
     const document = call.arguments.document_kind === "report";
+    // 增量解析器可能给最后一项临时补上括号。只有下一个顶层参数已开始，
+    // 才能把整组比较交给正式报告核实。未完成的调查意见不进预览。
+    const checks: unknown = call.arguments.comparisons;
+    const keys = Object.keys(call.arguments);
+    if (!document && Array.isArray(checks) && checks.length > 0 && checks.length <= 20 &&
+        keys.indexOf("comparisons") < keys.length - 1 && call.arguments.interpretations === undefined) {
+      const key = JSON.stringify(checks);
+      if (typeof this.form === "object" && this.pending === key) return;
+      if (this.pending || this.sent) this.reset("superseded");
+      this.form = {comparisons:structuredClone(checks)};
+      this.pending = key;
+      this.pendingLivePreview = !event.recovery && !!event.runId;
+      this.automaticCharts = false;
+      this.scheduleFlush();
+      return;
+    }
+    if (typeof this.form === "object" && this.pending) this.reset("superseded");
     const form = diagnosis === undefined ? (document ? "report_body" : "body")
       : (document ? "report_diagnosis" : "diagnosis");
     this.acceptBody(body, ended, automaticCharts, form, !event.recovery && !!event.runId);
@@ -243,7 +261,7 @@ export class AnswerStreamProjector {
     this.processed = body;
     try {
       const preview = await this.render(
-        body,
+        typeof this.form === "object" ? "" : body,
         controller.signal,
         this.automaticCharts,
         this.form,
@@ -251,7 +269,13 @@ export class AnswerStreamProjector {
       if (this.closed || generation !== this.generation || controller.signal.aborted) return;
       this.transientFailures = 0;
       // 历史回答的标题可能先于引用到达；等待依据，不把未完整的前缀永久判错。
-      if (preview === null) return;
+      if (preview === null) {
+        // 需要全文时旧图文已不再独立成立。保留核验期间新到的累计前缀。
+        if (this.sent) this.send("answer_reset", { call_seq: stream.callSeq, reason: "superseded" });
+        this.sent = "";
+        this.sentCharts = undefined;
+        return;
+      }
       const text = typeof preview === "string" ? preview : preview?.text;
       const charts = typeof preview === "object" ? preview.charts : undefined;
       const chartIdentity = charts === undefined ? this.sentCharts : JSON.stringify(charts);

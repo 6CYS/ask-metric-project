@@ -40,7 +40,7 @@ const source = {
   kind: "analysis_evidence",
   status: "succeeded",
   run_ref: "analysis:previous",
-  tasks: [],
+  tasks: [{task_id: "old-task", result_id: "old-result", status: "succeeded"}],
   org_codes: ["320000000"],
   org_names: ["测试银行"],
   date_selection: "latest_snapshot",
@@ -108,6 +108,68 @@ function request(allowed = true) {
 }
 
 describe("inquiry 历史问答投影", () => {
+  it.each([true, false])("刚才第二项怎么查只承接未核实的设想，授权=%s", async allowed => {
+    const ideas = ["到期与续存能否匹配", "资金稳定性是否相同", "未展示的调查"];
+    const report = tool("analysis_answer", {
+      kind: "business_report", status: "succeeded", public_answer: "已取得查询值。",
+      org_codes: source.org_codes, tasks: [], run_refs: [source.run_ref],
+      report: {body_evidence: [{paragraph: 1, evidence_refs: ["raw.f2"]}],
+        investigations: ideas.map((question, i) => ({
+          question, scope: "测试银行", approach: "按期限分组", status: "unverified", purpose: "follow_up",
+          evidence_refs: [i < 2 ? "raw.f2" : "invisible"],
+          ...(i === 1 ? {condition:"若短期资金集中", rationale:"可区分结构变化和规模变化"}
+            : {decision:"应先核实期限还是留存？"}),
+        }))},
+    });
+    const history = await prepareInquiryHistory(request(allowed), [
+      ...prior().slice(0, -1), report, user("刚才第二项怎么查？"),
+    ]);
+    expect(JSON.stringify(history.messages)).not.toMatch(/续存能否|资金稳定性|按期限分组/u);
+    if (!allowed) {
+      expect(history.referenceContext).toEqual([]);
+      return;
+    }
+    expect(history.referenceContext[0]).toMatchObject({unverified_investigations: {items: [
+      {position: 1, question: ideas[0], decision:"应先核实期限还是留存？"},
+      {position: 2, question: ideas[1], approach: "按期限分组",
+        condition:"若短期资金集中", rationale:"可区分结构变化和规模变化"},
+    ]}});
+    expect(JSON.stringify(history.referenceContext)).not.toContain("未展示的调查");
+  });
+
+  it.each(["missing", "other-run", "null", "invalid-org"])(
+    "调查编号不能靠正文自报来源进入下一轮，独立第二项继续保留 %s", async variant => {
+      const selected = {...source, evidence_items: [
+        {...source.evidence_items[0], ...(variant === "invalid-org" ? {org_code: "elsewhere"} : {}),
+          ...(variant === "null" ? {value: null} : {})}, source.evidence_items[1],
+      ]};
+      const first = variant === "missing" ? "no-fact" : variant === "other-run" ? "other.f1" : "raw.f1";
+      const second = "raw.f2";
+      const ideas = ["不应继承的核查方向", "续作与到账是否同步"];
+      const report = tool("analysis_answer", {
+        kind: "business_report", status: "succeeded", public_answer: "已取得查询值。",
+        org_codes: source.org_codes, tasks: [], run_refs: [source.run_ref],
+        report: {body_evidence: [{paragraph: 1, evidence_refs: [first, second]}],
+          investigations: [first, second].map((ref, index) => ({
+            question: ideas[index], scope: "未经核对的范围", approach: "对照到账日期",
+            status: "unverified", purpose: "hypothesis", evidence_refs: [ref],
+          }))},
+      });
+      const req = request();
+      const history = await prepareInquiryHistory(req, [
+        user("看余额"), assistant([]), tool("metric_query", selected),
+        tool("metric_query", {...source, run_ref: "not-selected", evidence_items: [
+          {...source.evidence_items[0], ref: "other.f1"},
+        ]}), report, user("第二项如何验证？"),
+      ]);
+      expect(history.referenceContext[0]).toMatchObject({unverified_investigations: {
+        items: [{position: 2, question: ideas[1]}],
+      }});
+      expect(JSON.stringify(history.referenceContext)).not.toMatch(/不应继承|未经核对的范围/u);
+      expect(getPriorComparisonConclusions(req)).toEqual([]);
+    },
+  );
+
   it("补充原回答时能定位正文实际引用的查询，排除仅查过的结果", async () => {
     const unused = {...source, run_ref: "analysis:unused", evidence_items: [{...source.evidence_items[0], ref: "other.f1"}]};
     const messages = [
@@ -950,18 +1012,19 @@ describe("归因追问引用上轮正式差额", () => {
     expect(compact.comparisonHistory).toEqual([{ turns_back: 2, periods: ["同比（较同期）", "较上月"] }]);
   });
 
-  it.each(["report", "historical-graph"])("继续问总项时分项只是依据，仍可直接追问分项（%s）", async version => {
+  it.each(["report", "partial", "historical-graph"])("继续问总项时分项只是依据，仍可直接追问分项（%s）", async version => {
     const original = answered().map(message => {
       if (message.role !== "toolResult") return message;
       if (message.toolName === "metric_query") return {...message, details: {
-        ...(message.details as object), inquiry_attribution_anchors: [
+        ...(version === "partial" ? {kind:"semantic_results",status:"partial",results:[message.details]} : message.details as object),
+        inquiry_attribution_anchors: [
           {metric_code: "YOY", org_code: source.org_codes[0], date: day},
         ],
       }};
       if (message.toolName !== "analysis_answer") return message;
       return {...message, details: {...(message.details as object), report: {
         body_evidence: [{paragraph: 1, evidence_refs: ["raw.OTHER", "raw.YOY"],
-          ...(version === "report" ? {attribution_parent_ref: "raw.YOY"} : {})},
+          ...(version !== "historical-graph" ? {attribution_parent_ref: "raw.YOY"} : {})},
           {paragraph: 2, evidence_refs: ["raw.YOY", "raw.MOM", "raw.OTHER"], chart_refs: []}],
         ...(version === "historical-graph" ? {lineage: {org_name: source.org_names[0], date: day,
           parent: {metric_code: "BAL", metric_name: "存款"}, children: [{metric_code: "LOAN", metric_name: "贷款"}]}} : {}),

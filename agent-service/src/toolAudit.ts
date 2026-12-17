@@ -26,6 +26,23 @@ export function diagnosticToolInput(input: unknown) {
     const v = source[key];
     output[key]=nested(v);
   }
+  const required = object(source.target_change).required_metrics;
+  if (Array.isArray(required)) {
+    const goals = required.map(object);
+    output.coverage = {
+      metrics: goals.length,
+      order: goals.filter(g => g.relation === "order").length,
+      direction: goals.filter(g => g.relation === "direction").length,
+      trend: goals.filter(g => g.relation === "trend").length,
+      // 目标声明和实际选数分开记录。声明变化类型不代表已指定发布值。
+      automatic: goals.filter(g => Array.isArray(g.comparisons) && g.comparisons.length && !g.comparison_basis).length,
+      published: goals.filter(g => g.comparison_basis === "published").length,
+      period_values: goals.filter(g => g.comparison_basis === "period_values").length,
+      comparisons: goals.reduce((count, g) => count + (Array.isArray(g.comparisons) ? g.comparisons.length : 0), 0),
+    };
+  }
+  if (Array.isArray(source.interpretations)) output.relations = source.interpretations.map(object)
+    .reduce((count, note) => count + (Array.isArray(note.comparisons) ? note.comparisons.length : 0), 0);
   const full = JSON.stringify(diagnosticSafeValue(output));
   // 保证 JSON 可解析，不能把任意字符串切半后冒充结构化条件。
   return full.length<=900?{json:full,truncated}:{json:JSON.stringify({fields:Object.keys(output),omitted:"conditions_exceed_capture_limit"}),truncated:true};

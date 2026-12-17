@@ -17,6 +17,8 @@ from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
 _COMPARISONS = {
     "gt": (gt, "超过"), "gte": (ge, "不低于"), "lt": (lt, "低于"), "lte": (le, "不超过"),
 }
+# 仅扩展用户输入的阈值，不把展示单位提升为数据源的可用单位。
+_THRESHOLD_SCALES = {**MONEY_UNIT_SCALES, "万亿元": Decimal("1000000000000")}
 _COUNT_UNITS = {"个", "户", "人", "笔", "家", "张", "台", "次", "天"}
 
 
@@ -54,14 +56,24 @@ def source_threshold(
             if unit == "比值" and encoding == "percent":
                 return threshold * 100
             return threshold
-        if unit in MONEY_UNIT_SCALES and not encoding and metric.get("quantity_kind") != "ratio":
+        if unit in _THRESHOLD_SCALES and not encoding and metric.get("quantity_kind") != "ratio":
             if raw:
                 source_unit = metric.get("source_unit")
             if source_unit in MONEY_UNIT_SCALES:
-                return threshold * MONEY_UNIT_SCALES[unit] / MONEY_UNIT_SCALES[source_unit]
+                return threshold * _THRESHOLD_SCALES[unit] / MONEY_UNIT_SCALES[source_unit]
         if not raw and source_unit == unit and unit in _COUNT_UNITS:
             return threshold
     return None
+
+
+def criterion_label(criterion: FilterCriterion, metric: dict) -> str:
+    name = metric["name"]
+    if metric.get("value_basis") == "当日数" and metric.get("base_name"):
+        name = metric["base_name"]
+    if criterion.basis == "sign":
+        sign = "为正" if criterion.operator == "gt" else "为负"
+        return f"{name}{sign}"
+    return f"{name}{_COMPARISONS[criterion.operator][1]}{criterion.value}{criterion.unit}"
 
 
 def filter_organizations(step: AnalysisStep, context, result, verified_dates):
@@ -76,15 +88,8 @@ def filter_organizations(step: AnalysisStep, context, result, verified_dates):
         if threshold is None:
             result["gaps"].append(f"{metric['name']}与阈值单位“{criterion.unit}”的口径无法确认，未执行筛选。")
             return
-        compare, label = _COMPARISONS[criterion.operator]
-        tests.append((metric["code"], compare, threshold))
-        name = metric["name"]
-        if metric.get("value_basis") == "当日数" and metric.get("base_name"):
-            name = metric["base_name"]
-        if criterion.basis == "sign":
-            labels.append(name + ("为正" if criterion.operator == "gt" else "为负"))
-        else:
-            labels.append(f"{name}{label}{criterion.value}{criterion.unit}")
+        tests.append((metric["code"], _COMPARISONS[criterion.operator][0], threshold))
+        labels.append(criterion_label(criterion, metric))
 
     # 仅签发所有指标的基础查询均成功、未经截断的日期。查询成功后个别机构缺数仍是未知。
     day_sets = [verified_dates.get(ref, set()) for ref in step.metric_refs]

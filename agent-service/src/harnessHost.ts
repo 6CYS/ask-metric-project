@@ -47,7 +47,6 @@ import {
   loadTurnBusinessKnowledge,
 } from "./businessKnowledgeContext.js";
 import { BUILTIN_PROMPT, preferenceInstructions } from "./inquiry/promptPreferences.js";
-import { currentInquiryAttributionRequest } from "./inquiry/target.js";
 import { createBusinessSkillReadTool, inquiryBusinessSkills, inquirySkillContext } from "./businessSkills.js";
 import type { BusinessSkillSnapshot } from "./databaseBusinessSkills.js";
 import type { AgentServiceConfig } from "./config.js";
@@ -61,7 +60,7 @@ import {
   userQuestionPreview,
 } from "./inquiry/history.js";
 import { freezeInquiryTargetContext, inquiryTargetReference } from "./inquiry/targetContext.js";
-import { inquirySourceContext, readInquiryTargetSnapshot } from "./inquiry/target.js";
+import { currentInquiryAnswerIntent, inquirySourceContext, inquiryTargetFromMessage } from "./inquiry/target.js";
 import {
   INQUIRY_TOOLS,
   inquiryAfterTool,
@@ -69,18 +68,16 @@ import {
   inquiryResponse,
   inquirySystemPrompt,
   inquiryToolAdmission,
-  normalizeInquiryArguments,
 } from "./inquiry/runtime.js";
 import { projectInquiryMessages } from "./inquiry/view.js";
 import { modelPayloadDiagnostics } from "./modelPayloadDiagnostics.js";
-import { compareWording } from "./inquiry/numericClaims.js";
-import { observeModelWait, type ModelBundle, type ModelWaitPhase } from "./models.js";
+import { deadlineMessage, observeModelWait, type ModelBundle, type ModelWaitPhase } from "./models.js";
 import { materializeAgentRuntime, type AgentRuntimeSnapshot } from "./databaseAgentRuntime.js";
 import type { ConfigurationVersions } from "./configurationVersions.js";
 import { modelUsage } from "./modelUsage.js";
 import { activeDiagnostic, diagnosticAddress, diagnosticWarning, errorCode, errorFields, RoundDiagnostics, withDiagnostic } from "./inquiryDiagnostics.js";
-import {RoundExecution, observeRoundExecution, type RoundExecutionSnapshot} from "./roundExecution.js";
-import { CONVERSATION_REPLY } from "./tools/turnContract.js";
+import {RoundExecution, activeRoundExecution, observeRoundExecution, type RoundExecutionSnapshot} from "./roundExecution.js";
+import { CONVERSATION_REPLY, currentTurnMessages } from "./tools/turnContract.js";
 import {receiptDelivery} from "./runtime/delivery.js";
 import { modelFailure } from "./modelFailure.js";
 import { readFileSync } from "node:fs";
@@ -96,7 +93,7 @@ import {
   type WriteCommandRecord,
 } from "./requestContext.js";
 import { authenticationFailure, withBackendAuthentication } from "./runtime/authentication.js";
-import { safeWorkingHistory } from "./semantic-task/contextMemory.js";
+import { safeWorkingHistory, verifyTurnSources } from "./semantic-task/contextMemory.js";
 import { isSemanticFeedback } from "./semantic-task/feedback.js";
 import {
   normalizeAnswerInput,
@@ -105,7 +102,7 @@ import {
   type ClickAnswerInput,
   type PendingQuestion,
 } from "./semantic-task/questions.js";
-import { NativeSemanticTaskStore } from "./semantic-task/store.js";
+import { conversationValue, NativeSemanticTaskStore } from "./semantic-task/store.js";
 import { auditToolCall, withToolExecutionAudit } from "./toolAudit.js";
 import {
   admitInquiryInput,
@@ -135,7 +132,6 @@ const applicationVersion: string | null = (() => {
 const DEFAULT_RESIDENCY = { idleMs: 30 * 60_000, maxResident: 200, sweepIntervalMs: 60_000 };
 const TITLE_CACHE_LIMIT = 5_000;
 const ownerValue = value<string>(NS, "owner");
-const conversationValue = value<string>(NS, "conversationId");
 const businessProtocolValue = value<"fixed_v1" | "semantic_v2">(NS, "businessProtocol");
 
 /** 一次浏览器请求的持久关联：先落盘再接纳，重试凭同一 requestId 找回 */
@@ -193,7 +189,6 @@ function canonicalJson(input: unknown): string {
 }
 
 export interface HostedSession {
-  checkNumericClaims?: AskMetricRequestContext["checkNumericClaims"];
   configureRuntime?: (config: AgentServiceConfig, context: Context) => Promise<void>;
   runtimeVersion?: string;
   businessProtocol: "fixed_v1" | "semantic_v2";
@@ -311,8 +306,8 @@ export class HarnessHost {
   private readonly executionWrites = new WeakMap<RoundExecution, Promise<void>>();
   /** 同会话打开 Promise 去重：并发请求共享同一次打开，不重复打开同一 Session */
   private readonly live = new Map<string, Promise<HostedSession>>();
-  /** 会话级授权状态：撤权后该会话的后续模型请求（含压缩）在 provider 边界被拒 */
-  private readonly authorization = new Map<string, { authorized: boolean }>();
+  /** 每个驱动独立授权，恢复和下一轮都须重新校验上下文 */
+  private readonly authorizedRounds = new WeakMap<RoundExecution, string>();
   /** 同会话接纳串行化：请求关联的“读→写→accept”跨多个 await，并发时会互相覆盖 */
   private readonly admissions = new Map<string, Promise<void>>();
   /** 恢复包含原生终态后的兼容提示；观察方共享同一次恢复，避免提前发送终态快照。 */
@@ -626,13 +621,13 @@ export class HarnessHost {
   ): Promise<HostedSession> {
     const sessionId = session.metadata.id;
     const opening = (async (): Promise<HostedSession> => {
-      // 授权状态对象按会话共享引用，撤权即刻对该会话全部后续模型请求生效
-      const authorization = { authorized: true };
-      if (!observer) this.authorization.set(sessionId, authorization);
-      const authorize = () => authorization.authorized && !observer &&
-        (!this.store.cluster || this.store.cluster.isWriter(sessionId));
+      // 只有当前驱动完成上下文复核后才允许发送。旧操作的失败和迟到回调不能改变新操作的授权。
+      const authorize = () => {
+        const round = activeRoundExecution();
+        return !!round && this.authorizedRounds.get(round) === sessionId && round.snapshot().ended_at === null && !observer &&
+          (!this.store.cluster || this.store.cluster.isWriter(sessionId));
+      };
       const bundle = this.createModels(authorize);
-      let activeModel = bundle.model;
       // 协议只读判定：无标记或 fixed_v1 的历史会话一律只读，不再按其协议恢复执行。
       const businessProtocol =
         (await session.getValue(businessProtocolValue, BACKGROUND_CONTEXT))?.value ?? "fixed_v1";
@@ -700,16 +695,10 @@ export class HarnessHost {
         lane,
         open,
         createdAt: session.metadata.createdAt,
-        checkNumericClaims: async (proof, signal) => {
-          const response = await compareWording({models: bundle.models, model: activeModel}, proof, signal);
-          if (!authorize()) throw new Error("CONTEXT_ACCESS_CHANGED");
-          return response;
-        },
         configureRuntime: async (runtime, context) => {
           const current = this.createModels(authorize, runtime);
           for (const provider of current.models.getProviders()) bundle.models.setProvider(provider);
           await lane.setModel({ provider: current.model.provider, modelId: current.model.id }, context);
-          activeModel = current.model;
           await harness.setRetryPolicy(this.options.retry ?? runtime.modelRetry, context);
           await harness.setCompactionSettings(runtime.compaction, context);
           await lane.setActiveTools(sessionTools.filter(tool =>
@@ -974,12 +963,12 @@ export class HarnessHost {
         }),
       );
       const retry = this.options.retry ?? this.runtimeConfig(request).modelRetry;
-      const terminalModelFailure =
-        event.message.stopReason === "error" &&
-        !isContextOverflow(event.message) &&
-        (!isRetryableAssistantError(event.message) ||
-          !retry?.enabled ||
-          (request.modelCall?.attempt ?? 1) > (retry.maxRetries ?? 0));
+      const attempt = request.modelCall?.attempt ?? 1;
+      const failed = event.message.stopReason === "error" && !overflow;
+      const retryable = failed && isRetryableAssistantError(event.message) &&
+        retry.enabled && attempt <= retry.maxRetries;
+      const expired = retryable && request.execution?.retryFits(retry.baseDelayMs, attempt) === false;
+      const terminalModelFailure = failed && (!retryable || expired);
       for (const block of event.message.content)
         if (block.type === "toolCall")
           auditToolCall(
@@ -1003,25 +992,22 @@ export class HarnessHost {
           arguments: {reply_type: "clarification", missing: remaining},
         }]}};
       }
-      const response = inquiryResponse(event.message, request, messages, terminalModelFailure);
+      if (request.contextFailure && event.message.errorMessage === "CONTEXT_ACCESS_CHANGED")
+        return {message: {...event.message, errorMessage: request.contextFailure}};
+      const response = inquiryResponse(expired ? {...event.message, errorMessage: deadlineMessage} : event.message,
+        request, messages, terminalModelFailure);
       if (response.stopReason !== "toolUse") return {message: response};
-      const content = response.content.map(block => {
-        if (block.type !== "toolCall") return block;
-        const normalized = normalizeInquiryArguments(block.name, block.arguments, request, messages);
-        if (normalized.fields.length) request.diagnostics?.record("tool.arguments_normalized", {
-          tool_call_id: block.id, tool: block.name, fields: normalized.fields.join(","),
-        }, "info");
-        const call = {...block, arguments: normalized.args};
+      for (const call of response.content) {
+        if (call.type !== "toolCall") continue;
         const tool = sessionTools.find(item => item.name === call.name);
         if (tool) try {
           validateToolArguments(tool, {...call, arguments: tool.prepareArguments ? tool.prepareArguments(call.arguments) as Record<string, unknown> : call.arguments});
         } catch (error) {
           const paths = error instanceof Error ? [...error.message.split("\n\nReceived arguments:")[0]!.matchAll(/^\s*- ([A-Za-z0-9_.[\]-]+): /gm)].map(match => match[1]).join(",") : "";
-          request.diagnostics?.record("tool.schema_failed", {tool_call_id: block.id, tool: block.name, error_code: "TOOL_SCHEMA_VALIDATION", fields: paths}, "failed", true);
+          request.diagnostics?.record("tool.schema_failed", {tool_call_id: call.id, tool: call.name, error_code: "TOOL_SCHEMA_VALIDATION", fields: paths}, "failed", true);
         }
-        return call;
-      });
-      return {message: {...response, content}};
+      }
+      return {message: response};
     });
     const questionIndexes = new WeakMap<
       AskMetricRequestContext,
@@ -1029,6 +1015,7 @@ export class HarnessHost {
     >();
     harness.hooks.on("transform_context", async (event, context) => {
       const request = requireRequestContext(context);
+      if (request.execution) this.authorizedRounds.delete(request.execution);
       const contextStarted = performance.now();
       request.diagnostics?.record("context.prepare",{message_count:event.messages.length,context_tokens_estimated:estimateContextTokens(event.messages).tokens,estimate_method:"pi_history_estimate",context_window:this.runtimeConfig(request).model.contextWindow});
       const suffix = this.runtimeConfig(request).model.userMessageSuffix;
@@ -1069,6 +1056,7 @@ export class HarnessHost {
             ];
         }
         const history = await prepareInquiryHistory(request, contextMessages, Boolean(promptId));
+        await verifyTurnSources(request, currentTurnMessages(history.authorizedMessages), request.operationId);
         const [knowledge, organizations] = await Promise.all([
           loadTurnBusinessKnowledge(
             request,
@@ -1077,11 +1065,10 @@ export class HarnessHost {
           ),
           typeof request.backend.orgCatalog === "function" ? orgCatalog(request, context.abortSignal) : undefined,
         ]);
-        const { messages, instructions, reference: methodReference, supplied, attached } = inquirySkillContext(
+        const { messages, reference: methodReference, supplied, attached } = inquirySkillContext(
           projectInquiryMessages(history.messages, sessionTools),
           currentSkills,
-          Boolean(currentInquiryAttributionRequest(history.authorizedMessages, request.operationId)),
-          request.operationId,
+          request.businessSkillVersion,
         );
         const previous = request.businessSkillsInContext;
         request.businessSkillsInContext = supplied;
@@ -1205,21 +1192,25 @@ export class HarnessHost {
           target_bytes: Buffer.byteLength(targetReference),
           reference_bytes:Buffer.byteLength(reference) + Buffer.byteLength(archive),authorized_history_messages:history.authorizedMessages.length,
           referenced_tasks:sources.tasks.size,skill_count:currentSkills.length});
-        return {
-          messages: injected,
-          systemPrompt:
-            inquirySystemPrompt(
+        const systemPrompt = inquirySystemPrompt(
               date,
               Boolean(request.inquiryTargetContext),
               this.runtimeConfig(request).answerStreaming,
               this.runtimeConfig(request).topicQueryEnabled,
+              Boolean(request.inquiryTargetContext && !request.inquiryAdmission &&
+                currentInquiryAnswerIntent(history.authorizedMessages, request.operationId).attributionGoal === "cause"),
             ) +
-            preferenceInstructions(request.inquiryPrompt, date) + instructions,
-        };
+            preferenceInstructions(request.inquiryPrompt, date);
+        if (request.execution && !context.abortSignal?.aborted && request.operationId === event.runId)
+          this.authorizedRounds.set(request.execution, request.sessionId);
+        return {messages: injected, systemPrompt};
       } catch (error) {
         // 原生变换钩子会捕获异常并沿用原文；必须同时撤销提供方授权并清空发送副本。
         request.diagnostics?.record("context.failed",errorFields(error),"failed",true);
-        this.markContextAccessChanged(request.sessionId);
+        if (request.execution) this.authorizedRounds.delete(request.execution);
+        request.contextFailure = error instanceof BackendApiError && [401, 403].includes(error.status)
+          ? "CONTEXT_ACCESS_CHANGED" : error instanceof Error && error.message === "HISTORY_SCOPE_UNAVAILABLE"
+          ? "HISTORY_SCOPE_UNAVAILABLE" : "HISTORY_AUTHORIZATION_UNAVAILABLE";
         console.error(
           JSON.stringify({
             event: "inquiry_context_unavailable",
@@ -1302,7 +1293,6 @@ export class HarnessHost {
   }
 
   private async applyRuntime(hosted: HostedSession, request: AskMetricRequestContext, context: Context) {
-    if (hosted.checkNumericClaims) request.checkNumericClaims = hosted.checkNumericClaims;
     if (!request.agentRuntimeVersion) return;
     const runtime = this.runtimeConfig(request);
     const runtimeVersion = `${request.agentRuntimeVersion}:${Boolean(runtime.topicQueryEnabled)}`;
@@ -1405,19 +1395,21 @@ export class HarnessHost {
     const executionFlow = "inquiry_v1" as const;
     const bridge = this.createCommandBridge(hosted, input.request_id);
     const trustedAnswers = input.answers ?? [];
+    const execution = (hosted.activeRequest?.requestId === input.request_id ? hosted.activeRequest.execution : undefined)
+        ?? new RoundExecution({request_id: input.request_id, operation_id: operationId},
+        deps.receivedAt ?? Date.now(), existing?.value.execution, undefined, false, this.config.roundTimeoutMs);
     const requestContext: AskMetricRequestContext = {
       actor: deps.actor,
       backend: deps.backend.withTraceId?.(input.request_id) ?? deps.backend,
       originalMessage: input.message,
-      ...await this.requestConfigurationSnapshot(deps.backend, existing?.value ?? input.configurationVersions),
+      ...await observeRoundExecution(existing?.value.execution?.ended_at ? undefined : execution, () =>
+        this.requestConfigurationSnapshot(deps.backend, existing?.value ?? input.configurationVersions)),
       promptFingerprint: fingerprint,
       sessionId: hosted.sessionId,
       requestId: input.request_id,
       operationId,
       executionFlow,
-      execution: (hosted.activeRequest?.requestId === input.request_id ? hosted.activeRequest.execution : undefined)
-        ?? new RoundExecution({request_id: input.request_id, operation_id: operationId},
-        deps.receivedAt ?? Date.now(), existing?.value.execution),
+      execution,
       ...(existing?.value.inquiryTargetContext
         ? { inquiryTargetContext: structuredClone(existing.value.inquiryTargetContext) }
         : {}),
@@ -1471,7 +1463,7 @@ export class HarnessHost {
         const priorAnswers = trustedAnswers.length
           ? await priorInquiryAnswers(hosted, trustedAnswers, semanticTasks)
           : [];
-        const admission = await admitInquiryInput(input, {
+        const admission = await observeRoundExecution(execution, () => admitInquiryInput(input, {
           actorId: deps.actor.id,
           sessionId: hosted.sessionId,
           operationId,
@@ -1503,7 +1495,7 @@ export class HarnessHost {
               business_date: businessDate(),
               source_question: text,
             }),
-        });
+        }));
         if (admission) requestContext.inquiryAdmission = admission;
         if (
           !admission &&
@@ -1512,10 +1504,8 @@ export class HarnessHost {
           !input.selected_answers &&
           !input.clarification_selection
         )
-          requestContext.inquiryTargetContext = await freezeInquiryTargetContext(
-            hosted.lane,
-            requestContext,
-          );
+          requestContext.inquiryTargetContext = await observeRoundExecution(execution, () =>
+            freezeInquiryTargetContext(hosted.lane, requestContext));
       }
     } catch (error) {
       if (error instanceof QuestionAnswerError || error instanceof InquiryAdmissionError)
@@ -1635,7 +1625,7 @@ export class HarnessHost {
     } catch { diagnosticWarning(request.sessionId,request.requestId,"INITIALIZATION_FAILED"); }
   }
 
-  private observeDrive<T>(hosted: HostedSession, request: AskMetricRequestContext, drive: () => T): T {
+  private async observeDrive<T>(hosted: HostedSession, request: AskMetricRequestContext, drive: () => Promise<T>): Promise<T> {
     let checkpointKey: string | undefined;
     if (request.execution) request.execution.onChange = snapshot => {
       hosted.executionObservers?.forEach(notify => notify(request.operationId, snapshot));
@@ -1650,7 +1640,14 @@ export class HarnessHost {
         this.checkpointExecution(hosted, request, snapshot);
       }
     };
-    return observeRoundExecution(request.execution, () => withDiagnostic(request.diagnostics, () => observeModelWait(phase => {
+    // Pi 退避由原生 lane 等待，模型看门狗在此期间不运行。只取消本次 operation。
+    const deadline = request.execution && setTimeout(() => {
+      if (hosted.activeRequest === request) void this.abort(hosted, request.operationId).catch(() => {
+        request.diagnostics?.record("deadline.abort_failed", {}, "failed");
+      });
+    }, request.execution.remainingMs());
+    try {
+      return await observeRoundExecution(request.execution, () => withDiagnostic(request.diagnostics, () => observeModelWait(phase => {
       if (hosted.activeRequest !== request) return;
       request.modelWait = phase;
       request.execution?.setSlow(phase);
@@ -1658,7 +1655,10 @@ export class HarnessHost {
       if (request.reportModelWait) request.reportModelWait(phase);
       else if (this.store.cluster) this.store.cluster.publish(hosted.ownerUserId, hosted.sessionId, request.operationId,
         "model_wait", { phase }).catch(() => {});
-    }, drive)));
+      }, drive)));
+    } finally {
+      clearTimeout(deadline);
+    }
   }
 
   async drivePrompt(
@@ -1691,6 +1691,7 @@ export class HarnessHost {
         throw error;
       })
       .finally(() => {
+        if (ownsActiveRequest && admitted.request.execution) this.authorizedRounds.delete(admitted.request.execution);
         if (ownsActiveRequest && hosted.activeRequest === admitted.request)
           delete hosted.activeRequest;
         this.touch(hosted.sessionId);
@@ -1742,7 +1743,7 @@ export class HarnessHost {
     );
   }
 
-  private checkpointExecution(hosted: HostedSession, request: AskMetricRequestContext, snapshot: RoundExecutionSnapshot) {
+  private checkpointExecution(hosted: HostedSession, request: Pick<AskMetricRequestContext, "requestId" | "execution">, snapshot: RoundExecutionSnapshot) {
     const execution = request.execution;
     if (!execution) return;
     const pending = (this.executionWrites.get(execution) ?? Promise.resolve()).then(async () => {
@@ -1900,8 +1901,22 @@ export class HarnessHost {
         hosted.open.push(...pending.slice(index));
         throw new Error("OPERATION_PROTOCOL_CONFLICT");
       }
+      const execution = new RoundExecution({request_id: requestRef.value, operation_id: operation.operationId},
+          association.value.createdAt, association.value.execution, undefined, true, this.config.roundTimeoutMs);
       let configuration;
-      try { configuration = await this.requestConfigurationSnapshot(deps.backend, association.value); }
+      try {
+        if (!execution.remainingMs()) {
+          // 恢复时不能把已经过期的请求再次放回执行队列。
+          await stopLegacyOperation(hosted.lane, operation.operationId, BACKGROUND_CONTEXT);
+          execution.finish();
+          this.checkpointExecution(hosted, {execution, requestId: requestRef.value}, execution.snapshot());
+          await this.executionWrites.get(execution);
+          resumed += 1;
+          continue;
+        }
+        configuration = await observeRoundExecution(execution, () =>
+          this.requestConfigurationSnapshot(deps.backend, association.value));
+      }
       catch (error) {
         hosted.open.push(...pending.slice(index));
         throw error;
@@ -1938,8 +1953,7 @@ export class HarnessHost {
         sessionId: hosted.sessionId,
         requestId: requestRef.value,
         operationId: operation.operationId,
-        execution: new RoundExecution({request_id: requestRef.value, operation_id: operation.operationId},
-          association.value.createdAt, association.value.execution, undefined, true),
+        execution,
         commands: this.createCommandBridge(hosted, requestRef.value),
         frames: new NativeFrameStore(hosted.session),
         semanticTasks: new NativeSemanticTaskStore(hosted.session),
@@ -1970,10 +1984,10 @@ export class HarnessHost {
           continue;
         }
         // 恢复可能从已落盘的工具调用继续，先重读自动资料中的正式候选，不能依赖进程内目录状态。
-        await loadTurnBusinessKnowledge(
+        await observeRoundExecution(execution, async () => loadTurnBusinessKnowledge(
           requestContext,
           businessKnowledgeContextTerms(await requestContext.turnMessages?.() ?? []),
-        );
+        ));
         const ownsActiveRequest = !hosted.activeRequest;
         if (ownsActiveRequest) { hosted.activeRequest = requestContext; await this.startDiagnostics(hosted,requestContext,true); }
         const result = await this.observeDrive(hosted, requestContext, () => hosted.lane.drive(
@@ -1987,6 +2001,7 @@ export class HarnessHost {
             return result;
           },async error => { if (ownsActiveRequest) {requestContext.execution?.finish(); await this.recordRequestTiming(hosted, requestContext); requestContext.diagnostics?.record("drive.failed",errorFields(error),"failed"); await requestContext.diagnostics?.finish("unknown", null, requestContext.execution?.snapshot());} throw error; })
           .finally(() => {
+            if (ownsActiveRequest && requestContext.execution) this.authorizedRounds.delete(requestContext.execution);
             if (ownsActiveRequest && hosted.activeRequest === requestContext)
               delete hosted.activeRequest;
           });
@@ -2038,8 +2053,10 @@ export class HarnessHost {
   async abort(hosted: HostedSession, operationId: string): Promise<void> {
     // 共享信箱可能稍晚送达；旧操作的停止请求不能落到下一轮，也无需让原生 lane 报错。
     if ((await hosted.lane.inspectExecution(BACKGROUND_CONTEXT)).current?.id !== operationId) return;
-    if (hosted.activeRequest?.operationId === operationId)
+    if (hosted.activeRequest?.operationId === operationId) {
+      if (hosted.activeRequest.execution) this.authorizedRounds.delete(hosted.activeRequest.execution);
       invalidateAnswerStream(hosted.activeRequest);
+    }
     await hosted.lane.requestAbort(operationId, BACKGROUND_CONTEXT);
   }
 
@@ -2052,25 +2069,12 @@ export class HarnessHost {
     });
   }
 
-  /**
-   * 标记会话授权失效（如历史引用被撤权）：之后的模型请求在 provider 边界被拒，
-   * 页面应提示用户开启干净的新会话；原生记录保留，不做摘要清洗。
-   */
-  markContextAccessChanged(sessionId: string): void {
-    const state = this.authorization.get(sessionId);
-    if (state) state.authorized = false;
-  }
-
-  isAuthorized(sessionId: string): boolean {
-    return this.authorization.get(sessionId)?.authorized ?? false;
-  }
-
   /** 缓存淘汰或会话关闭：只关闭句柄，不删除历史数据 */
   async closeSession(sessionId: string): Promise<void> {
     const pending = this.live.get(sessionId);
     this.live.delete(sessionId);
     this.lastUsed.delete(sessionId);
-    this.authorization.delete(sessionId);
+
     if (!pending) return;
     const hosted = await pending.catch(() => undefined);
     // harness.close 会连带关闭原生 Session；仓库层缓存同步释放
@@ -2277,7 +2281,7 @@ export function createHistoryBridge(
 ): HistoryBridge {
   const { lane } = hosted;
   type Sources = import("./requestContext.js").HistoryReadSources;
-  let original: Promise<{ entries: Entry[]; turns: Map<string, Entry[]> }> | undefined;
+  let original: Promise<{ entries: Entry[]; prior: Entry[]; turns: Map<string, Entry[]> }> | undefined;
   const checked = new Map<Entry[], Promise<{ entries: Entry[]; sources: Sources }>>();
   const view = () =>
     (original ??= (async () => {
@@ -2290,7 +2294,12 @@ export function createHistoryBridge(
           turn.push(entry);
           turns.set(entry.id, turn);
         }
-      return { entries, turns };
+      // 原生 lane 已包含本轮用户输入和刚产生的工具调用。它们不属于用户要找回的历史。
+      // 来源复核仍使用完整分支，避免正在使用的本轮证据丢失。
+      const current = entries.findIndex(entry => isUserQuestion(entry) && "requestId" in entry.message
+        && entry.message.requestId === request().requestId);
+      const prior = current < 0 ? entries : entries.slice(0, current);
+      return { entries, prior, turns };
     })());
   const check = (turn: Entry[]) => {
     if (!checked.has(turn))
@@ -2393,15 +2402,11 @@ export function createHistoryBridge(
         const parentRef = current.parentRef;
         if (!parentRef) return false;
         const entry = [...snapshot.entries].reverse().find(item =>
-          item.type === "message" && item.message.role === "toolResult" &&
-          ["metric_query", "metric_availability", "topic_query"].includes(item.message.toolName) &&
-          readInquiryTargetSnapshot((item.message.details as {inquiry_target_snapshot?: unknown} | undefined)?.inquiry_target_snapshot)?.ref === parentRef);
+          item.type === "message" && inquiryTargetFromMessage(item.message)?.ref === parentRef);
         if (!entry) return false;
         const permitted = await authorized([entry], snapshot.turns);
         const checked = permitted.entries[0];
-        const parent = checked?.type === "message" && checked.message.role === "toolResult"
-          ? readInquiryTargetSnapshot((checked.message.details as {inquiry_target_snapshot?: unknown} | undefined)?.inquiry_target_snapshot)
-          : undefined;
+        const parent = checked?.type === "message" ? inquiryTargetFromMessage(checked.message) : undefined;
         if (!parent) return false;
         current = parent;
       }
@@ -2419,7 +2424,7 @@ export function createHistoryBridge(
     async list(beforeSeq, limit = 10) {
       const capped = Math.min(Math.max(limit ?? 10, 1), 20);
       const snapshot = await view();
-      const found = [...snapshot.entries]
+      const found = [...snapshot.prior]
         .reverse()
         .filter((entry) => beforeSeq === undefined || entry.seq < beforeSeq);
       const permitted = await authorized(found.slice(0, capped), snapshot.turns);
@@ -2454,7 +2459,7 @@ export function createHistoryBridge(
     async read(entryId, offset = 0, length = 4000) {
       const cappedLength = Math.min(Math.max(length, 1), 8000);
       const snapshot = await view();
-      const originalHit = snapshot.entries.find((entry) => entry.id === entryId);
+      const originalHit = snapshot.prior.find((entry) => entry.id === entryId);
       if (originalHit?.type === "message") {
         const permitted = await authorized([originalHit], snapshot.turns);
         const hit = permitted.entries[0]!;

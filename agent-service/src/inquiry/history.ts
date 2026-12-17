@@ -5,7 +5,7 @@ import { safeWorkingHistory } from "../semantic-task/contextMemory.js";
 import { preparePreviousAnswerReferences } from "./comparisonConclusions.js";
 import { sourceConditions } from "./sourceConditions.js";
 import { inquiryCatalogView } from "./view.js";
-import { readInquiryTargetSnapshot } from "./target.js";
+import { inquiryTargetFromMessage } from "./target.js";
 import { inquiryPermissionDenied } from "./authorization.js";
 import { authenticationFailure } from "../runtime/authentication.js";
 import { clarificationFields, type ClarificationField } from "./clarification.js";
@@ -99,9 +99,7 @@ export function earlierInquiryQuestions(
             item.details.inquiry_scope_role !== "reference" &&
             ["metric_query", "topic_query"].includes(item.toolName),
         );
-      const snapshot = readInquiryTargetSnapshot(
-        record(receipt?.details) ? receipt.details.inquiry_target_snapshot : undefined,
-      );
+      const snapshot = receipt && inquiryTargetFromMessage(receipt);
       if (!snapshot || snapshot.sourceQuestion !== userQuestionText(user)) continue;
       const { codes, scope, unresolved_names } = snapshot.organizations;
       if (
@@ -309,6 +307,14 @@ function relatedCatalog(messages: AgentMessage[], sources: Row[]): unknown {
   });
 }
 
+function currentInquiryTargetForHistory(messages: AgentMessage[]) {
+  for (const message of [...messages].reverse()) {
+    const accepted = inquiryTargetFromMessage(message);
+    if (accepted) return accepted;
+  }
+  return undefined;
+}
+
 function compactTurn(messages: AgentMessage[]): { messages: AgentMessage[]; reference?: Row } {
   const user = messages[0],
     assistant = [...messages].reverse().find((message) => message.role === "assistant");
@@ -331,6 +337,13 @@ function compactTurn(messages: AgentMessage[]): { messages: AgentMessage[]; refe
       seen.add(id);
       return [context];
     });
+  const details = messages.flatMap(message =>
+    message.role === "toolResult" && record(message.details) ? [message.details] : []);
+  const accepted = currentInquiryTargetForHistory(messages);
+  const report = [...details].reverse().find(item => item.kind === "business_report" && item.status === "succeeded");
+  const coverage = report && record(report.report) ? rows(report.report.requirement_coverage) : [];
+  const gap = [...details].reverse().find(item => item.error_code === "INQUIRY_TARGET_INCOMPLETE");
+  const missing = !report && record(gap?.target_coverage) ? rows(gap.target_coverage.missing_queries) : [];
   const body = historicalAnswer(messages);
   const content =
     body.length > MAX_ANSWER_LENGTH
@@ -345,10 +358,16 @@ function compactTurn(messages: AgentMessage[]): { messages: AgentMessage[]; refe
       user,
       { ...assistant, content: [{ type: "text", text: content }], stopReason: "stop" },
     ],
-    ...(sources.length
+    ...(sources.length || accepted
       ? {
           reference: {
             question,
+            ...(accepted ? {accepted_target: {ref: accepted.ref, topic: accepted.topic,
+              time: accepted.time, required_metrics: accepted.required_metrics?.slice(0, 24)}} : {}),
+            ...(report ? {delivery: {status: report.result_completeness ?? "unknown",
+              outstanding: coverage.filter(item => item.status !== "covered").slice(0, 8)
+                .map(item => ({id: item.id, status: item.status}))}} : {}),
+            ...(missing.length ? {outstanding_queries: missing.slice(0, 8)} : {}),
             sources: visibleSources,
             ...(catalog ? { related_catalog: catalog } : {}),
             ...(sources.length > MAX_SOURCES_PER_TURN ? { sources_truncated: true } : {}),

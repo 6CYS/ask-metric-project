@@ -7,6 +7,7 @@
  * 不使用随机键；AbortSignal.any 合并调用方取消与 HTTP 超时。
  */
 
+import { activeRoundExecution } from "./roundExecution.js";
 import { activeDiagnostic, errorCode, errorFields } from "./inquiryDiagnostics.js";
 
 export interface BackendUser {
@@ -271,6 +272,7 @@ export class BackendApiError extends Error {
 }
 
 interface CallOptions {
+  stage?: "investigation" | "delivery";
   /** 调用方取消信号（原生 Context.abortSignal），与 HTTP 超时合并 */
   signal?: AbortSignal | undefined;
   /** 稳定请求标识：后端幂等记录按它回读，重试必须复用同一值 */
@@ -298,7 +300,10 @@ export class BackendClient {
     const fields = () => ({method:init.method??"GET",route:path.split("?")[0]?.split("/").slice(0,5).join("/")??null,
       request_id:options.requestId??null,trace_id:this.traceId??null,http_status:httpStatus,duration_ms:Math.round(performance.now()-started)});
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    // 新调查默认不得消耗收尾时间，仅最终报告和权限复核可以使用保留预算。
+    const remaining = activeRoundExecution()?.remainingMs(options.stage ?? "investigation") ?? this.timeoutMs;
+    if (!remaining) throw new BackendApiError(504, "本轮剩余时间不足，未发起新请求。", "BACKEND_TIMEOUT");
+    const timer = setTimeout(() => controller.abort(), Math.min(this.timeoutMs, remaining));
     // 合并调用方取消与本地超时；区分取消与超时由调用方按 signal 来源判断
     const signal = options.signal
       ? AbortSignal.any([controller.signal, options.signal])
@@ -358,12 +363,12 @@ export class BackendClient {
   }
 
   businessSkillSnapshot(versionId?: string): Promise<unknown> {
-    return this.request(`/api/v1/business-skills/runtime${versionId ? `/${encodeURIComponent(versionId)}` : ""}`);
+    return this.request(`/api/v1/business-skills/runtime${versionId ? `/${encodeURIComponent(versionId)}` : ""}`, {}, {stage: "delivery"});
   }
 
   agentRuntimeSnapshot(versionId?: string, options?: CallOptions, promptVersion?: string): Promise<unknown> {
     const query = promptVersion ? `?prompt_version=${encodeURIComponent(promptVersion)}` : "";
-    return this.request(`/api/v1/runtime-config/agent-runtime${versionId ? `/${encodeURIComponent(versionId)}` : ""}${query}`, {}, options);
+    return this.request(`/api/v1/runtime-config/agent-runtime${versionId ? `/${encodeURIComponent(versionId)}` : ""}${query}`, {}, {...options, stage: "delivery"});
   }
 
   businessSkillList(): Promise<unknown> {
@@ -409,12 +414,13 @@ export class BackendClient {
     return this.request("/api/v1/analysis/methods", {}, options);
   }
   analysisBindMetrics(metricCodes: readonly string[], options?: CallOptions & {
-    includeComparisons?: boolean; includeGrowthRates?: boolean;
+    includeComparisons?: boolean; includeGrowthRates?: boolean; resolveTerms?: boolean;
   }): Promise<Record<string, unknown>> {
     // 旧后端严格限制请求体字段，查询参数可在分批升级时安全忽略。
     const query = options?.includeGrowthRates ? "?include_growth_rates=true" : "";
     return this.request(`/api/v1/analysis/catalog/bind${query}`, {
       method: "POST", body: JSON.stringify({metric_codes: metricCodes,
+        ...(options?.resolveTerms ? {resolve_terms: true} : {}),
         ...(options?.includeComparisons ? {include_comparisons: true} : {})}),
     }, options);
   }
@@ -425,7 +431,8 @@ export class BackendClient {
     return this.request("/api/v1/analysis/execute", {method: "POST", body: JSON.stringify(payload)}, {...options, idempotencyKey: key});
   }
   analysisReport(payload: Record<string, unknown>, options?: CallOptions): Promise<Record<string, unknown>> {
-    return this.request("/api/v1/analysis/report", {method: "POST", body: JSON.stringify(payload)}, options);
+    return this.request("/api/v1/analysis/report", {method: "POST", body: JSON.stringify(payload)},
+      {...options, stage: payload.preview ? "investigation" : "delivery"});
   }
 
   analysisCalculate(payload: Record<string, unknown>, key: string, options?: CallOptions): Promise<Record<string, unknown>> {
@@ -448,7 +455,7 @@ export class BackendClient {
       method: "POST", body: JSON.stringify({entity, raw_values: rawValues, ...(referenceYear !== undefined ? {reference_year: referenceYear} : {}), ...semanticSource,
         // 模型随原文提交的日期换算；缺省或宽松校验未通过时省略，由服务端确定性解析兜底。
         ...(modelValue ? {model_value: modelValue} : {})}),
-    }, options);
+    }, entity === "organization" ? {...options, stage: "delivery"} : options);
   }
 
   inspectBusinessGoal(question: string, businessDate: string, options?: CallOptions, referenceYear?: number,
@@ -506,7 +513,7 @@ export class BackendClient {
     return this.request<TaskCommandResult>(
       `/api/v1/query-tasks/${encodeURIComponent(taskId)}`,
       {},
-      options,
+      {...options, stage: "delivery"},
     );
   }
 

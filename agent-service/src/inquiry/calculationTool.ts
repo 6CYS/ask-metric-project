@@ -123,7 +123,7 @@ export function createInquiryCalculationTool(): AgentHarnessTool<AskMetricReques
           return {isError: true, content: [{type: "text", text: JSON.stringify(failure)}], details: failure};
         }
         if (!conversationId || selected.length !== requested.length)
-          throw new BackendApiError(422, "请先查询或读取所需事实，再使用本轮回执的引用计算。", "ANALYSIS_CALCULATION_SOURCE");
+          throw new BackendApiError(422, "计算只接受本轮已查或回读的原值引用，不附加展示格式。已有的排名统计直接在 body 使用对应排名行给出的引用，未签发的统计量不能自行填入。", "ANALYSIS_CALCULATION_SOURCE");
         // 同轮相同有序输入只保留一个签发结果。复用提示不生成新证据，正式报告仍会重验来源。
         const previousSuccess = evidence.find((item): item is {ref: string; evidence: InquiryCalculation} =>
           isInquiryCalculation(item.evidence) && item.evidence.execution_turn_id === request.operationId &&

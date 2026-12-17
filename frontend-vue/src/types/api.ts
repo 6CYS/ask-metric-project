@@ -310,7 +310,19 @@ export type InquiryLineage = {
 }
 
 /** 已由服务端校验的报告内容；只负责展示，不在前端重新生成业务结论。 */
+export type PendingInvestigation = {
+  status: "unverified"
+  purpose: "follow_up" | "hypothesis"
+  decision?: string
+  condition?: string
+  rationale?: string
+  scope: string
+  question: string
+  approach: string
+}
+
 export type AnalysisReportView = {
+  investigations?: PendingInvestigation[]
   /** 仅在单次查询回执确认唯一机构时使用，兼容明细行缺失编码的旧报告。 */
   single_organization?: true
   lineage?: InquiryLineage

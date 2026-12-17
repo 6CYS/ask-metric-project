@@ -85,3 +85,58 @@ it("无关工具读取失败不能覆盖目录故障，单独成功的知识读�
   const recovered: unknown = await runTool(createConversationReplyTool(), {reply_type: "business_explanation", answer: definition}, request);
   expect(recovered).toHaveProperty("details.answer", definition);
 });
+
+describe("纯口径问题的可交付条件", () => {
+  const request = {operationId:"op", inquiryTargetContext:{version:1 as const}};
+  const {name, parameters, description} = createConversationReplyTool();
+  const payload = {tools:[{function:{name, parameters, description}}]};
+  const sent = (messages: AgentMessage[]) => JSON.stringify(inquiryPayload(payload, messages, false, "native", request).tools);
+  const receipt: AgentMessage = {role:"toolResult", toolName:"metric_search", toolCallId:"found", timestamp:0,
+    isError:false, content:[], details:{kind:"analysis_catalog", status:"succeeded", candidate_map:[{binding_ref:"k1"}]}};
+
+  it("没有本轮资料时只允许选择实际可执行的回复，目录返回后开放相应选择", () => {
+    const first = sent([]);
+    expect(first).not.toContain("business_explanation");
+    expect(first).not.toContain("catalog_gap");
+    expect(first).not.toContain('"answer"');
+    expect(first).toContain("metric_search");
+    expect(first).toContain("clarification");
+    const empty = sent([{...receipt, details:{kind:"analysis_catalog", status:"succeeded", candidate_map:[]}}]);
+    expect(empty).toContain("catalog_gap");
+    expect(empty).not.toContain("business_explanation");
+    expect(sent([receipt])).toContain("business_explanation");
+    expect(sent([receipt])).toContain('"answer"');
+    expect(sent([receipt, {role:"user", timestamp:1, content:"再解释另一个指标"}])).toEqual(first);
+    expect(sent([{...receipt, isError:true}])).not.toContain("business_explanation");
+    expect(parameters.properties.answer).toBeDefined();
+  });
+
+  it("提前请求业务说明时反馈可以读取的资料入口，不引导到任务回读", async () => {
+    const result: unknown = await runTool(createConversationReplyTool(),
+      {reply_type:"business_explanation", answer:"这是口径说明。"},
+      testRequestContext({} as BackendClient, new MemoryCommandBridge(), {turnMessages:() => Promise.resolve([])}));
+    expect(result).toMatchObject({isError:true});
+    expect(result).toHaveProperty("content.0.text", expect.stringContaining("metric_search"));
+  });
+});
+
+it.each(["catalog_unavailable", "no_result", "incomplete", "clarification", "catalog_gap",
+  "filter_scope", "guidance"] as const)("宿主按实际收尾原因记录结果，保留原提示 %s", async reason => {
+  const id = "recover";
+  const request = testRequestContext({} as BackendClient, new MemoryCommandBridge(), {
+    conversationReplyRecovery:{toolCallId:id, reason},
+  });
+  const result: unknown = await runTool(createConversationReplyTool(), {reply_type:"runtime_recovery"},
+    request, undefined, id);
+  if (["catalog_gap", "filter_scope", "guidance"].includes(reason)) {
+    expect(result).toMatchObject({details:{kind:"conversation_reply",status:"answered"}});
+  } else {
+    expect(result).toMatchObject({details:{kind:"runtime_delivery",outcome:"incomplete",
+      operation_id:request.operationId}});
+    expect(result).toHaveProperty("details.public_answer",expect.any(String));
+    if (reason === "catalog_unavailable") expect(result).toHaveProperty(
+      "details.public_answer",expect.stringContaining("检索服务暂时不可用"));
+    if (reason === "no_result") expect(result).toHaveProperty(
+      "details.public_answer",expect.stringContaining("未取得可用结果"));
+  }
+});

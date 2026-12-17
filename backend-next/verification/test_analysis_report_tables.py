@@ -448,11 +448,12 @@ def test_attached_formal_rank_is_a_fact_for_the_same_organization_and_day(previe
     )
     result = report(body, **options)
     data = result if preview else result["report"]
-    assert data["preview_text" if preview else "summary"] == "余额12万元（第3名）。"
+    assert data["preview_text" if preview else "summary"] == "余额12万元（各项存款余额排名第3名）。"
     assert {"total", "ordinal"} <= set(data["body_evidence"][0]["evidence_refs"])
     rank.update(org_code="O2", org_name=source["org_names"][1])
-    with pytest.raises(ApplicationError, match="名次"):
-        report(body, **options)
+    for variant in (body, body.replace("{{total}}", "{{total}}（12万元）")):
+        with pytest.raises(ApplicationError, match="名次"):
+            report(variant, **options)
     source["actual_dates"].append("2026-08-26")
     rank.update(org_code=balance["org_code"], org_name=balance["org_name"], date="2026-08-26")
     with pytest.raises(ApplicationError, match="名次"):
@@ -486,3 +487,280 @@ def test_ranking_uses_middle_amount_of_odd_group_not_mean_or_top_n():
     source = _with_ranking_counts(source)
     observation = next(row for row in source["evidence_items"] if row["ref"] == "rank-1")
     assert observation["median"] == "1.01万元" and observation["median"] != observation["mean"]
+
+
+def ratio_ranking(encoding="ratio"):
+    source = amount_ranking()
+    metric = next(m for m in source["metric_descriptors"] if m["code"] == "total_mom")
+    metric.update(name="测试比率", unit="%", value_basis="当日数", value_encoding=encoding)
+    values = ({"O1": "0.01225", "O2": "0.02445"} if encoding == "ratio"
+              else {"O1": "1.225", "O2": "2.445"})
+    for fact in source["evidence_items"]:
+        if fact.get("fact_id"):
+            fact.update(unit="%", metric_name=metric["name"], value=values[fact["org_code"]],
+                        display="1.23%" if fact["org_code"] == "O1" else "2.45%")
+    return source
+
+
+@pytest.mark.parametrize("encoding", ["percent", "ratio"])
+@pytest.mark.parametrize("preview", [True, False])
+def test_ratio_median_uses_original_values_and_difference_is_in_percentage_points(
+encoding, preview
+):
+    source = _with_ranking_counts(ratio_ranking(encoding))
+    first = source["observations"][0]
+    # 取中间两项原值的平均数，不能先舍入，也不能只取榜单第一位。
+    assert first["median"] == "1.84%" and first["difference_from_median"] == "-0.61个百分点"
+    assert "mean" not in first and "difference_from_mean" not in first
+    text = "中位数{{rank-1|median}}%，本机构减中位数{{rank-1|difference_from_median}}个百分点。"
+    result = report(text, source=source, preview=preview)
+    actual = result["preview_text"] if preview else result["report"]["summary"]
+    assert actual == "中位数1.84%，本机构减中位数-0.61个百分点。"
+    for ref, unit in (("median", "万元"), ("median", "个百分点"), ("difference_from_median", "%")):
+        with pytest.raises(ApplicationError):
+            report("{{rank-1|" + ref + "}}" + unit, source=source, preview=preview)
+
+
+@pytest.mark.parametrize("issue", ["truncated",
+                                   "unknown", "different_encoding", "raw", "wrong_unit",
+                                   "growth", "role", "ordinal", "different_day",
+                                   "mixed_basis", "mixed_meta", "fact_role", "base", "legacy_base",
+                                   "conflict", "period", "member_period", "duplicate",
+                                   "missing", "wrong_rank"])
+def test_ratio_median_rechecks_source_and_scope_on_read(issue):
+    source = _with_ranking_counts(ratio_ranking())
+    concept = next(m for m in source["metric_descriptors"] if m["code"] == "total_mom")
+    member = next(a for a in source["evidence_items"] if a["ref"] == "other_mom")
+    for row in source["observations"] + source["evidence_items"]:
+        if row.get("rank"):
+            row.update(median="55.55%", difference_from_median="11.11个百分点")
+    if issue == "truncated":
+        source["tasks"][0]["truncated"] = True
+    elif issue == "unknown":
+        concept.pop("value_encoding")
+    elif issue == "different_encoding":
+        member["value_encoding"] = "percent"
+    elif issue == "raw":
+        member["value_policy"] = "source_raw_v1"
+    elif issue == "wrong_unit":
+        member["unit"] = "元"
+    elif issue == "growth":
+        concept["value_basis"] = "较同期增幅"
+    elif issue == "role":
+        concept["analysis_hint"] = {"comparison_role":"difference","comparison":"mom"}
+    elif issue == "fact_role":
+        member.update(comparison="mom", comparison_role="rate")
+    elif issue == "mixed_basis":
+        member.update(value_basis="较同期增幅")
+    elif issue == "mixed_meta":
+        member.update(metadata_version="previous")
+    elif issue == "base":
+        member.update(role="base")
+    elif issue == "legacy_base":
+        member.pop("role", None)
+        source["rows"] = [{"org_code": member["org_code"], "metric_code": member["metric_code"],
+                           "stat_date": member["date"], "value_role": "比较基期"}]
+    elif issue == "conflict":
+        source["has_fact_conflicts"] = True
+    elif issue == "period":
+        concept["comparison"] = "yoy"
+    elif issue == "member_period":
+        member["comparison_period"] = "yoy"
+    elif issue == "duplicate":
+        source["evidence_items"].append({**member, "value": "0.912"})
+    elif issue == "ordinal":
+        concept["quantity_kind"] = "ranking"
+    elif issue == "different_day":
+        member["date"] = "2026-08-25"
+    elif issue == "missing":
+        source["evidence_items"].remove(member)
+    else:
+        source["observations"][0]["rank"] = 2
+    checked = _with_ranking_counts(source)
+    for row in checked["observations"] + checked["evidence_items"]:
+        assert "median" not in row and "difference_from_median" not in row
+
+
+@pytest.mark.parametrize("source_fn", [ratio_ranking, amount_ranking])
+@pytest.mark.parametrize("issue", ["truncated", "step", "repeated_input", "missing_observation",
+                                   "wrong_org", "wrong_day", "count_only", "duplicate_fact_id"])
+def test_derived_rank_fields_require_a_matching_complete_source_after_read(source_fn, issue):
+    source = _with_ranking_counts(source_fn())
+    atom = next(item for item in source["evidence_items"] if item["ref"] == "rank-1")
+    assert "median" in atom and atom["higher_count"] == 1
+    for saved in [atom, *source["observations"]]:
+        saved.update(higher_count=27, lower_count=99, equal_count=54)
+    if issue == "truncated":
+        source["tasks"][0]["truncated"] = True
+    elif issue == "step":
+        atom["step_ids"] = ["s2"]
+    elif issue == "repeated_input":
+        atom["input_refs"].append(atom["input_refs"][0])
+    elif issue == "missing_observation":
+        source["observations"].clear()
+    elif issue == "wrong_org":
+        atom["org_code"] = "O2"
+    elif issue == "wrong_day":
+        atom["date"] = "2000-01-02"
+    elif issue == "count_only":
+        source["observations"].clear()
+        for key in ["mean", "median", "difference_from_mean", "difference_from_median"]:
+            atom.pop(key, None)
+    else:
+        member = next(a for a in source["evidence_items"] if a["ref"] == "other_mom")
+        source["evidence_items"].append({**member, "ref": "extra", "step_ids": ["s2"]})
+    checked = _with_ranking_counts(source)
+    for item in checked["observations"] + checked["evidence_items"]:
+        assert not {
+            "higher_count", "lower_count", "equal_count", "median", "difference_from_median",
+            "mean", "difference_from_mean",
+        }.intersection(item)
+
+
+@pytest.mark.parametrize("preview", [True, False])
+@pytest.mark.parametrize("with_fact", [True, False])
+@pytest.mark.parametrize("stat_first", [True, False])
+def test_rank_and_statistics_share_only_their_own_coordinate(preview, with_fact, stat_first):
+    source = _with_ranking_counts(ratio_ranking())
+    source["execution_mode"] = "inquiry"
+    position = "{{rank-1}}"
+    stats = "{{rank-1|median}}{{rank-1|difference_from_median}}{{rank-1|higher_count}}"
+    tokens = (stats + position) if stat_first else (position + stats)
+    body = ("{{total_mom}}" if with_fact else "") + tokens
+    result = report(body, source=source, preview=preview, explicit_comparison_values=True,
+                    value_formats=[dict(ref="rank-1", kind="ranking")], requested_org_codes=["O1"])
+    text = result["preview_text"] if preview else result["report"]["summary"]
+    assert all(text.count(content) == 1 for content in (
+        "测试甲农村商业银行", "测试比率", "第1名", "1.84%", "-0.61个百分点", "1家",
+    ))
+    assert ("1.23%" in text) == with_fact
+    assert (text.index("1.84%") < text.index("第1名")) == stat_first
+    assert "测试乙" not in text and "2.45%" not in text
+
+
+@pytest.mark.parametrize("conflict", [
+    "encoding", "rank", "base", "omitted", "operator", "step_scope", "reduced_scope",
+])
+def test_invalid_peer_order_cannot_sign_a_position_or_statistics(conflict):
+    source = _with_ranking_counts(ratio_ranking())
+    order = source["observations"][0]
+    position = next(a for a in source["evidence_items"] if a["ref"] == "rank-1")
+    other = next(a for a in source["evidence_items"] if a["ref"] == "other_mom")
+    if conflict == "encoding":
+        other.update(value_encoding="percent", display="0.02%")
+    elif conflict == "base":
+        other["role"] = "base"
+    elif conflict == "omitted":
+        position["input_refs"] = ["total_mom"]
+        order["comparison_fact_refs"] = ["fact-total_mom"]
+    elif conflict in {"step_scope", "reduced_scope"}:
+        for item in source["evidence_items"]:
+            if item.get("fact_id"):
+                item["step_ids"] = ["s2"]
+        if conflict == "reduced_scope":
+            position["input_refs"] = ["total_mom"]
+            order["comparison_fact_refs"] = ["fact-total_mom"]
+    elif conflict == "operator":
+        position["position"] = order["position"] = "top"
+    else:
+        position["rank"] = order["rank"] = 2
+        source["plan"]["steps"][0]["top_n"] = 2
+    refreshed = _with_ranking_counts(source)
+    assert not any(a.get("ref") == "rank-1"
+                   for a in refreshed["observations"] + refreshed["evidence_items"])
+    assert any(a["ref"] == "total_mom" for a in refreshed["evidence_items"])
+    assert refreshed["complete"] is False
+    assert refreshed["gaps"] and refreshed["inquiry_issues"]
+    assert any(a["ref"] == "rank-1" for a in source["evidence_items"])
+
+
+@pytest.mark.parametrize("preview", [True, False])
+@pytest.mark.parametrize("case", [
+    "required", "reference", "wrong_target", "other_day", "ambiguous", "omitted",
+])
+def test_rank_of_a_selected_peer_value_must_be_required_and_unambiguous(preview, case):
+    source = _with_ranking_counts(ratio_ranking())
+    source["execution_mode"] = "inquiry"
+    goal = dict(metric_code="total_mom", ranking=case != "reference",
+                org_codes=["O2" if case == "wrong_target" else "O1"])
+    if case == "other_day":
+        goal["dates"] = ["2025-01-02"]
+    if case == "ambiguous":
+        source["observations"].append(dict(source["observations"][0], ref="rank-alt"))
+        position = next(item for item in source["evidence_items"] if item["ref"] == "rank-1")
+        source["evidence_items"].append(dict(position, ref="rank-alt"))
+    body = "" if case == "omitted" else "{{total_mom}}"
+    body += "{{rank-1|median}}{{rank-1|difference_from_median}}"
+    result = report(body, source=source, preview=preview, explicit_comparison_values=True,
+                    requested_org_codes=["O1"], required_observations=[goal])
+    data = result if preview else result["report"]
+    text = data["preview_text"] if preview else data["summary"]
+    assert "1.84%" in text and "-0.61个百分点" in text
+    assert text.count("第1名") == int(case == "required")
+    assert ("1.23%" in text) == (case != "omitted")
+    assert "2.45%" not in text
+    if case != "wrong_target":
+        assert "测试乙" not in text
+    if case == "required":
+        assert "从低到高" in text
+        assert "rank-1" in data["body_evidence"][0]["evidence_refs"]
+        if not preview:
+            assert not any("名次" in gap for gap in data.get("gaps", []))
+
+
+@pytest.mark.parametrize("position", ["top", "bottom"])
+@pytest.mark.parametrize("explicit", [True, False])
+def test_position_text_uses_the_actual_sort_order_for_a_formal_ordinal(position, explicit):
+    source = amount_ranking()
+    source["execution_mode"] = "inquiry"
+    source["plan"]["steps"][0]["position"] = position
+    metric = next(m for m in source["metric_descriptors"] if m["code"] == "total_mom")
+    metric.update(name="存款排名", value_basis="排名", unit="名")
+    source["observations"][0]["position"] = position
+    for item in source["evidence_items"]:
+        if item["ref"] == "rank-1":
+            item["position"] = position
+        elif item.get("fact_id"):
+            value = 1 if (item["org_code"] == "O1") == (position == "top") else 2
+            item.update(unit="名", value=str(value), metric_name="存款排名", display=f"第{value}名")
+    source = _with_ranking_counts(source)
+    body = "{{total_mom}}" + ("{{rank-1}}" if explicit else "")
+    result = report(body, source=source, explicit_comparison_values=True,
+                    value_formats=[dict(ref="rank-1", kind="ranking")] if explicit else [],
+                    requested_org_codes=["O1"], required_observations=[
+                        dict(metric_code="total_mom", org_codes=["O1"], ranking=True),
+                    ])
+    text = result["report"]["summary"]
+    assert ("从低到高" if position == "top" else "从高到低") in text
+    assert ("从高到低" if position == "top" else "从低到高") not in text
+
+
+@pytest.mark.parametrize("larger", [False, True])
+@pytest.mark.parametrize("preview", [True, False])
+def test_median_gap_has_a_direction_and_does_not_need_a_period(larger, preview):
+    source = ratio_ranking()
+    source["execution_mode"] = "inquiry"
+    for metric in source["metric_descriptors"]:
+        metric.update(semantic_status="catalog_only", quantity_kind=None, frequency=None)
+    if larger:
+        source["plan"]["steps"][0]["position"] = "top"
+        source["observations"][0]["position"] = "top"
+        for item in source["evidence_items"]:
+            if item["ref"] == "rank-1":
+                item["position"] = "top"
+            elif item.get("fact_id"):
+                item.update(value="0.02445" if item["org_code"] == "O1" else "0.01225",
+                            display="2.45%" if item["org_code"] == "O1" else "1.23%")
+    body = "{{total_mom}}{{rank-1|median}}{{rank-1|difference_from_median}}"
+    result = report(body, source=_with_ranking_counts(source), preview=preview,
+                    explicit_comparison_values=True,
+                    requested_org_codes=["O1"], required_observations=[
+                        dict(metric_code="total_mom", org_codes=["O1"], ranking=True),
+                    ])
+    text = result["preview_text"] if preview else result["report"]["summary"]
+    assert ("高于" if larger else "低于") in text
+    assert ("低于" if larger else "高于") not in text
+    assert "1.84%" in text and "0.61个百分点" in text and "第1名" in text
+    if not preview:
+        assert "未确认累计起点" in text
+        assert all("累计起点" not in s for s in result["gaps"])

@@ -7,6 +7,7 @@ from typing import Any
 
 from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
 
+RANK_COUNT_FIELDS = ("higher_count", "lower_count", "equal_count")
 RANK_AMOUNT_FIELDS = ("mean", "difference_from_mean", "median", "difference_from_median")
 
 # 捕获整个数值词元，避免把非法符号、科学计数或错误分组的尾部当作合法值。

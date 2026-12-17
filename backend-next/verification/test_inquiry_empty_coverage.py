@@ -211,3 +211,85 @@ def test_empty_earlier_intersection_does_not_deny_a_later_common_record():
     result = compose_analysis_report(service, object(), request)
     assert "有共同记录" in result["report"]["summary"]
     assert "有效数值" in result["report"]["summary"]
+
+
+def test_empty_dates_group_only_verified_like_scopes_and_report_the_second_search():
+    from ask_metric.application.analysis_report_coverage import empty_inquiry_narrative
+
+    source, service, _ = empty_period()
+    original = source["empty_coverages"][0]
+    # 同机构的分批结果有不同时间范围。另查日期只覆盖其中一部分。
+    template = source["metric_descriptors"][0]
+    labels = {f"f{i}": f"观察项{i}" for i in range(12)}
+    source["metric_descriptors"] = [
+        {**template, "code": key, "name": name} for key, name in labels.items()
+    ]
+    source["empty_coverages"] = []
+    for key in labels:
+        proof = deepcopy(original)
+        proof["request"]["metric_codes"] = [key]
+        if key == "f11":
+            proof["request"]["start"] = "2026-08-01"
+        source["empty_coverages"].append(proof)
+    probe = deepcopy(original)
+    probe["request"].update(start=None, end=None, metric_codes=["f7", "f8"])
+    checked = {
+        "request": probe["request"], "groups": [probe], "org_count": 1,
+        "org_names": source["org_names"], "metric_names": ["观察项7", "观察项8"],
+        "metric_count": 2,
+    }
+    summary = empty_inquiry_narrative(service, object(), [source], [checked])
+    assert summary.count("2026-07-01") == 1
+    assert "11项" in summary
+    assert "2026-08-01" in summary and "观察项11" in summary
+    assert "观察项7" in summary and "观察项8" in summary
+    assert "全部" in summary
+    assert "未接入" not in summary and "未报送" not in summary
+    # 错范围的最后一项不能借前面的成功获得缺数结论。
+    source["empty_coverages"][-1]["request"]["org_codes"] = ["O2"]
+    with pytest.raises(ApplicationError) as caught:
+        empty_inquiry_narrative(service, object(), [source], [checked])
+    assert caught.value.code == "ANALYSIS_REPORT_EMPTY_UNCONFIRMED"
+
+
+def test_no_record_does_not_expand_to_other_organizations_or_other_date_bounds():
+    from ask_metric.application.analysis_report_coverage import empty_inquiry_narrative
+
+    source, service, _ = empty_period()
+    other = deepcopy(source)
+    other["org_codes"] = ["O2"]
+    other["org_names"] = ["另一机构"]
+    other["empty_coverages"][0]["request"]["org_codes"] = ["O2"]
+    summary = empty_inquiry_narrative(service, object(), [source, other], [])
+    assert source["org_names"][0] in summary and "另一机构" in summary
+    assert summary.count("2026-07-01") == 2 and "全部日期" not in summary
+
+
+def test_empty_full_history_identifies_limits_and_a_way_to_continue_without_loaning_scope():
+    from ask_metric.application.analysis_report_coverage import empty_inquiry_narrative
+
+    source, service, _ = empty_period()
+    check = source["empty_coverages"][0]
+    template = source["metric_descriptors"][0]
+    descriptors = [{**template, "code": f"f{i}", "name": f"观察指标{i}"} for i in range(20)]
+    source["metric_descriptors"] = descriptors
+    check["request"]["metric_codes"] = [item["code"] for item in descriptors]
+    probe = deepcopy(check)
+    explored = descriptors[:9]
+    probe["request"].update(start=None, end=None, metric_codes=[item["code"] for item in explored])
+    verified = {
+        "request": probe["request"], "groups": [probe], "org_count": 1,
+        "org_names": source["org_names"], "metric_names": [item["name"] for item in explored],
+        "metric_count": len(explored),
+    }
+    summary = empty_inquiry_narrative(service, object(), [source], [verified])
+    assert "20项" in summary and "9项" in summary
+    assert "全部日期" in summary
+    assert summary.count("观察指标") < 9
+    assert "零" in summary and "核对" in summary
+    assert "未接入" not in summary and "未报送" not in summary
+    # 有共同日限制时，不能推断单家所有日期都缺数。
+    probe["request"]["match"] = "all"
+    probe["scope"] = "common"
+    actual = empty_inquiry_narrative(service, object(), [source], [verified])
+    assert "全部日期" not in actual and "9项" not in actual

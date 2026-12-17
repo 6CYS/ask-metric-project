@@ -62,7 +62,29 @@ describe("调查模型紧凑证据视图", () => {
       ({...item, comparison_parent_code: "M1", comparison_period: "mom"}))});
     expect(JSON.stringify(result)).not.toContain("private");
     expect(inquiryEvidenceView({...source, evidence_items: []}, "e3")).not.toHaveProperty("followup_metrics");
-    expect(view(source).recovery?.some(item => item.includes("同级"))).toBe(true);
+    expect(inquiryEvidenceView(source, "e3", new Set(["M2"]))).not.toHaveProperty("followup_metrics");
+  });
+
+  it("取值的直属核查对象只随可见父事实和同批短引用交付，专题不扩大范围", () => {
+    const source = {...evidence(),
+      metric_descriptors: [{code: "M1", unit: "元"}, {code: "M2", unit: "%", value_encoding: "ratio"}],
+      binding_map: {k4: "signed-left", k5: "signed-right"},
+      candidate_map: [{code: "L", binding_ref: "k4"}, {code: "R", binding_ref: "k5"}],
+      followup_metrics: [{code: "L", binding_ref: "signed-left", navigation_parent_code: "M1"},
+        {code: "R", binding_ref: "signed-right", navigation_parent_code: "M2"}]};
+    const first = {code: "L", binding_ref: "k4", navigation_parent_code: "M1", usage: "navigation_only"};
+    const topic = {...loanTopic, metric_codes: ["M1"]};
+    expect(inquiryEvidenceView(source, "e1")).toMatchObject({followup_metrics: [
+      first, {code: "R", binding_ref: "k5", navigation_parent_code: "M2", usage: "navigation_only"}]});
+    const projected = topicEvidenceView(source, "e1", topic);
+    expect(projected).toMatchObject({followup_metrics: [first]});
+    expect(JSON.stringify(projected)).not.toContain("signed-left");
+    expect(inquiryEvidenceView({...source, evidence_items: []}, "e1")).not.toHaveProperty("followup_metrics");
+    expect(inquiryEvidenceView({...source, evidence_items: [{...fact("r.a", "M1", "A", ""), value: null}]}, "e1"))
+      .not.toHaveProperty("followup_metrics");
+    for (const binding_map of [{}, {k4: "signed-right"}]) {
+      expect(topicEvidenceView({...source, binding_map}, "e1", topic)).not.toHaveProperty("followup_metrics");
+    }
   });
 
   it("筛选回执的默认位置和条数不作为已执行排名展示", () => {
@@ -160,6 +182,8 @@ describe("调查模型紧凑证据视图", () => {
       {ref: "r.j1", type: "observation", judgment_kind: "comparison_direction", input_refs: ["r.f1"]},
     ]};
     expect(view(source)).toMatchObject({tables: [{reference_usage: "value_only"}], findings: []});
+    const renamed = {...source, metric_descriptors: [{...metric, name: "比较值"}]};
+    expect(view(renamed)).toMatchObject({tables: [{reference_usage: "value_only"}], findings: []});
     const projected = topicEvidenceView(source, "e1", loanTopic);
     expect(projected).not.toHaveProperty("profiles.0.periods.0.facts.ORG_PRVSN_CVR_RT_CMP_SAMEPRD.direction");
     const current = {...source, metric_descriptors: [{code, value_basis: "当日数", unit: "%", value_encoding: "ratio"}],
@@ -460,6 +484,18 @@ describe("调查模型紧凑证据视图", () => {
       expect(result).not.toHaveProperty("measurement_period");
     }
   });
+  it.each(["ratio", "percent"])("正式增幅在本轮工具、交付和追问中共用基期和角色 %s", encoding => {
+    const source = {...evidence(), metric_descriptors: [{code: "R", value_basis: "较同期增幅",
+      base_metric_code: "base", comparison_period: "yoy", unit: "%", value_encoding: encoding}],
+      evidence_items: [{...fact("r.f1", "R", "A", "1.2%"), value_encoding: encoding}]};
+    expect(view(source).tables[0]).toMatchObject({
+      comparison_role: "rate", comparison_period: "yoy", answer_ref: "{{e1.v1}}",
+    });
+    const conflict = {...source, evidence_items: source.evidence_items.map(item =>
+      ({...item, comparison_role: "difference", comparison: "yoy"}))};
+    expect(view(conflict).tables[0]).not.toMatchObject({reference_usage: "change_or_value"});
+  });
+
   it("比较缺基期区分同源同期间的正式增量和增幅，不能串用", () => {
     const extra = (code: string, base: string, comparison: string, role = "difference") => ({
       code, source_metric_code: base, name: code, binding_ref: code,
@@ -473,22 +509,24 @@ describe("调查模型紧凑证据视图", () => {
       evidence_items: [fact("r.f1", "M1", "A", "1.23亿元")],
       plan: {steps: [{method: "compare", comparisons: ["mom"]}]},
       candidate_map: candidates, followup_metrics: candidates};
-    const notice = view(source).recovery?.join("");
+    expect(view(source).recovery?.join("")).not.toContain("k1");
+    const notice = view({...source, binding_map: {k1: "k1", k2: "k2", k3: "k3", k4: "k4"}}).recovery?.join("");
     expect(notice).toContain("k1");
     expect(notice).not.toMatch(/k2|k3|k4|季内/);
     expect(notice).toContain("跨机构排位直接用 ranking 核验增幅");
     const catalog = view({...source, candidate_map: [
-      {code: "delta", binding_ref: "registered"}, {code: "other", binding_ref: "unrelated"},
-    ], followup_metrics: [
-      {code: "delta", base_metric_code: "M1", comparison_period: "mom"},
-      {code: "other", base_metric_code: "M1", comparison_period: "yoy"},
+      {code: "delta", binding_ref: "k5"}, {code: "other", binding_ref: "k6"},
+    ], binding_map: {k5: "registered", k6: "unrelated"}, followup_metrics: [
+      {code: "delta", base_metric_code: "M1", comparison_period: "mom", binding_ref: "registered"},
+      {code: "other", base_metric_code: "M1", comparison_period: "yoy", binding_ref: "unrelated"},
     ]}).recovery?.join("");
-    expect(catalog).toContain("registered");
+    expect(catalog).toContain("k5");
+    expect(catalog).not.toMatch(/registered|k6/);
     expect(catalog).toContain("comparisons");
     expect(catalog).not.toContain("unrelated");
     const ranked = view({...source, plan: {steps: [{method: "ranking", comparisons: ["mom"]}]},
-      candidate_map: [{code: "rate", binding_ref: "r"}],
-      followup_metrics: [{code: "rate", growth_period: "mom", base_metric_code: "M1"}]});
+      candidate_map: [{code: "rate", binding_ref: "k7"}], binding_map: {k7: "r"},
+      followup_metrics: [{code: "rate", growth_period: "mom", base_metric_code: "M1", binding_ref: "r"}]});
     expect(ranked.recovery?.join("")).toContain("仍按所选指标排序");
     expect(ranked.recovery?.join("")).toContain("跨机构排位直接用 ranking 核验增幅");
     expect(ranked.recovery?.join("")).not.toContain("两期观测未能完整比较");
@@ -541,11 +579,40 @@ describe("调查模型紧凑证据视图", () => {
     {ref: "r.o1", type: "observation", display: "机构A，2026-07-31，测试金额为1.23亿元。"});
     source.observations = [{type: "value", text: "重复的逐值说明"}];
     const result = view(source);
-    expect(result.findings).toMatchObject([{ref: "e1.j1", input_refs: ["e1.v3"], metric_code: "M1", rank: 1,
+    expect(result.findings).toMatchObject([{ref: "e1.j1", input_refs: ["e1.v3"], metric_code: "M1", rank: 1, rank_ref:"{{e1.j1|format=ranking}}",
       position: "top", higher_count: 0, lower_count: 1, equal_count: 1, mean: "2万元", difference_from_mean: "1万元"}]);
     expect(result.calculations).toMatchObject([{ref: "e1.v4", input_refs: ["e1.v1", "e1.v3"], calculation: {method: "difference"}}]);
     expect(JSON.stringify(result)).not.toContain("重复的逐值说明");
   });
+  it.each([false,true])("同业评价只指向已签发的排名统计，优先举所问机构的引用示例 %s",stat=>{
+    const source=evidence(), facts=[fact("r.a","M1","A","1元"),fact("r.b","M1","B","2元")];
+    const rankings=[...facts].reverse().map((item,index)=>({ref:"r.j"+(index+1),type:"observation",
+      judgment_kind:"ranking",rank:index+1,position:"top",org_code:item.org_code,date:item.date,
+      display:"已核算名次",higher_count:index,lower_count:1-index,equal_count:1,
+      input_refs:facts.map(x=>x.ref),...(stat?{median:"1.5元",difference_from_median:index?"-0.5元":"0.5元"}:{})}));
+    const sourceWithTarget={...source,evidence_items:[...facts,...rankings],
+      inquiry_target_snapshot:{organizations:{codes:["A"]}}};
+    const value=view(sourceWithTarget);
+    const projected=projectInquiryMessages([{role:"toolResult",toolName:"metric_query",toolCallId:"ranking",
+      details:sourceWithTarget,content:[{type:"text",text:JSON.stringify(value)}],isError:false,timestamp:1}]);
+    const message=projected[0];
+    if (message?.role!=="toolResult" || message.content[0]?.type!=="text") throw Error("缺少查询回执");
+    const help=message.content[0].text;
+    expect(help).toContain("{{e1.j2|format=ranking}}");
+    expect(help).toContain("{{e1.j2|higher_count}}");
+    const projectedHelp: unknown = JSON.parse(help);
+    expect(projectedHelp).toMatchObject({ranking_focus:[{
+      org_code:"A", answer_ref:"{{e1.v1}}", rank_ref:"{{e1.j2|format=ranking}}",
+      statistics:{
+        higher_count:{value:1, ref:"{{e1.j2|higher_count}}"}, lower_count:{value:0},
+        ...(stat ? {median:{value:"1.5元", ref:"{{e1.j2|median}}"}} : {}),
+      },
+    }]});
+    expect(help).not.toContain("|mean");
+    if(stat)expect(help).toContain("{{e1.j2|difference_from_median}}");
+    else expect(help).not.toContain("|median");
+  });
+
   it("表格按后端名次排列并保留原引用，不根据金额重新排名，未入榜事实仍保留", () => {
     const source = evidence();
     const facts = [fact("r.f1", "M1", "A", "1元"), fact("r.f2", "M1", "B", "1元"), fact("r.f3", "M1", "C", "1元")];
@@ -685,6 +752,60 @@ describe("本轮模型上下文只引用已经出现的相同回执", () => {
     expect([first, batch]).toEqual(before);
   });
 
+  it("同范围已完成的观察给模型保留实际数值、短引用、父项和不同口径，执行明细留在原回执", () => {
+    const limitations = ["范围随批准的口径，不证明因果"];
+    const followups = ["mom","yoy"].map((period, i) => ({
+      name:"分项" + period, code:"X" + period, source_metric_code:"X", base_metric_code:"X",
+      comparison_period:period, comparison_parent_code:"P" + period, binding_ref:"k"+(i+1),
+      semantic_status:"catalog_only", limitations, description:i ? "另一种期间" : "本期",
+      methods:["observe"], unit:"元",
+    }));
+    const view = {...source, plan:{steps:[{id:"s1", method:"observe"}]}, actual_dates:["2026-07-31"],
+      date_selection:"exact", organizations:{A:"机构A"}, limitations, gaps:[], result_completeness:"complete",
+      tables: [{metric_code:"Pmom", rows:[["e1.v1","A","-100.01"]], comparison_period:"mom", limitations},
+        {metric_code:"Pyoy", rows:[["e1.v2","A","99"]], comparison_period:"yoy", limitations}],
+      source_values: {"e1.v1":"-100.013","e1.v2":"99.001"}, followup_metrics:followups,
+      data_availability:{status:"available",missing_scope:[],missing_scope_truncated:false}, unavailable_metrics:[],
+      query_execution:{status:"completed", data_status:"available", failed:0, unfinished:0, truncated:false,
+        tasks:[{status:"succeeded"}], requirement_dispositions:[{id:"q",status:"steps_completed"}]},
+    };
+    const original = {...view,execution_mode:"inquiry",inquiry_target_snapshot:{ref:"current"},complete:true,
+      tasks:[{status:"succeeded",truncated:false,data_availability:{status:"available",null_value_count:0}}]};
+    const message = tool(view, original, "metric_query");
+    const before = structuredClone(message);
+    const projected = projectInquiryMessages([message]);
+    const visible = payload(projected[0]);
+    expect(JSON.stringify(visible).length).toBeLessThan(JSON.stringify(view).length);
+    expect(visible).toMatchObject({source_values:view.source_values,limitations,
+      tables:view.tables.map(({metric_code,rows,comparison_period})=>({metric_code,rows,comparison_period})),
+      followup_metrics:followups.map(({name,code,comparison_parent_code,comparison_period,binding_ref,description}) =>
+        ({name,code,comparison_parent_code,comparison_period,binding_ref,description})),
+      query_execution:{status:"completed",requirement_dispositions:view.query_execution.requirement_dispositions},
+    });
+    expect(JSON.stringify(visible)).toContain("catalog_only");
+    expect(JSON.stringify(visible).split(limitations[0] ?? "").length).toBe(2);
+    expect(message).toEqual(before);
+    const contrast = [...view.tables,...view.tables].map((table, i) => ({
+      ...table, date:"2026-07-31", comparison_role:i === 3 ? "rate" : "difference",
+      reference_usage:"change_or_value", base_name:i < 2 ? "业务甲" : "业务乙",
+      rows:[["e1.v"+(i+1),"A","100"]],
+    }));
+    const selected = tool({...view, tables:contrast}, {...original, inquiry_attribution_goal:"cause"}, "metric_query");
+    const comparison = payload(projectInquiryMessages([selected])[0]);
+    expect(comparison).toMatchObject({differences_by_period:{
+      mom: [["e1.v1","业务甲"],["e1.v3","业务乙"]],
+      yoy: [["e1.v2","业务甲"]],
+    }});
+    expect(comparison).toHaveProperty("tables.3.comparison_role","rate");
+    expect(visible).not.toHaveProperty("differences_by_period");
+    for (const extra of [{gaps:["部分缺少"]}, {result_completeness:"partial"},
+      {plan:{steps:[{method:"filter"}]}}, {query_execution:{...view.query_execution,truncated:true}},
+      {unavailable_metrics:[{reason:"unknown_unit"}]}]) {
+      const failure = tool({...view,...extra},original,"metric_query");
+      expect(projectInquiryMessages([failure])[0]).toBe(failure);
+    }
+  });
+
   it("同编号而数值、限制改变或换轮时不复用旧正文", () => {
     const changed = tool({kind: "semantic_results", results: [
       {...source, limitations: []}, {...source, tables: []},
@@ -705,4 +826,74 @@ describe("本轮模型上下文只引用已经出现的相同回执", () => {
       related_metrics: [{binding_ref: "k52", code: "N"}], relations: [{id: "r"}]}, changed]});
     expect(payload(message)).toEqual(body);
   });
+
+  it("同轮目录检索只给一份相同定义，换轮、裁掉前文或修改口径都恢复完整内容", () => {
+    const item = {code: "X", name: "测试项", binding_ref: "k1", description: "当日余额", unit: "元"};
+    const link = {code: "X", binding_ref: "k1"};
+    const changed = {...item, unit: "万元"};
+    const page = {keyword: "规模", matches: [link], related_metrics: [{...item, explanation: item.description}]};
+    const prior = tool({items: [item], results: [page]}, {}, "metric_search");
+    const later = tool({items: [item], results: [{...page, keyword: "资金", related_metrics: [changed]}]}, {}, "metric_search");
+    const projected = projectInquiryMessages([prior, later]);
+    expect(payload(projected[0])).toEqual({items: [item], results: [{...page, related_metrics: [link]}]});
+    expect(payload(projected[1])).toEqual({items: [link], results: [
+      {...page, keyword: "资金", related_metrics: [changed]},
+    ]});
+    expect(projectInquiryMessages([later])[0]).toBe(later);
+    expect(projectInquiryMessages([prior, {role:"user", content:"新问题", timestamp:2}, later])[2]).toBe(later);
+    expect(payload(prior)).toEqual({items:[item],results:[page]});
+  });
+});
+
+
+it("同日有数机构数按签发范围给出短引用，不展开全部输入", () => {
+  const receipt = {...evidence(), complete:true, sample_counts:[
+    {ref:"r.f1", input_refs:["r.f1","r.f3"], metric_code:"M1", date:"2026-07-31", value:2, unit:"家"},
+  ]};
+  const exposed = view(receipt);
+  expect(exposed).toMatchObject({sample_counts:[
+    {ref:"e1.v1|sample_count", metric_code:"M1", date:"2026-07-31", value:2, unit:"家"},
+  ]});
+  expect(JSON.stringify(exposed)).not.toContain("r.f3");
+});
+
+it("专题的正式比较候选只随实际可见的原值，比较期间与增幅角色沿用签发回执", () => {
+  const topic = {...loanTopic, metric_codes: ["M1"]};
+  const data = {...evidence(), binding_map: {k1:"s1", k2:"s2", k3:"s3"},
+    candidate_map: [{code:"delta",binding_ref:"k1"}, {code:"rate",binding_ref:"k2"},
+      {code:"other",binding_ref:"k3"}],
+    followup_metrics: [{code:"delta",binding_ref:"s1",base_metric_code:"M1",comparison_period:"mom"},
+      {code:"rate",binding_ref:"s2",base_metric_code:"M1",growth_period:"yoy"},
+      {code:"other",binding_ref:"s3",base_metric_code:"M2",comparison_period:"mom"}]};
+  const projected = topicEvidenceView(data, "e1", topic);
+  expect(projected).toMatchObject({followup_metrics:[
+    {code:"delta",binding_ref:"k1",base_metric_code:"M1",comparison_period:"mom"},
+    {code:"rate",binding_ref:"k2",base_metric_code:"M1",growth_period:"yoy"}]});
+  for (const change of [
+    {binding_map:{k1:"s2",k2:"s1"}},
+    {followup_metrics:data.followup_metrics.map(item => ({...item,binding_ref:undefined}))},
+    {followup_metrics:data.followup_metrics.flatMap(item => [item,{...item,base_metric_code:"M3"}])},
+    {followup_metrics:data.followup_metrics.map(item => ({...item,comparison_period:"mom",growth_period:"mom"}))},
+  ]) expect(topicEvidenceView({...data,...change}, "e1", topic)).not.toHaveProperty("followup_metrics");
+});
+
+it("缺少短引用时不给模型回传目录签名", () => {
+  const item = {code:"A",binding_ref:"long-signed-binding",base_metric_code:"M1",comparison_period:"mom"};
+  const source = {...evidence(),binding_map:{},candidate_map:[item],followup_metrics:[item]};
+  expect(JSON.stringify(inquiryEvidenceView(source, "e1"))).not.toContain(item.binding_ref);
+});
+
+it("单行金额可直接引用，正式差额与增幅各按口径展示，多行仍由模型选择机构", () => {
+  const point = fact("f", "M1", "A", "1.23亿元");
+  const values = [
+    point,
+    {...point, ref:"delta", metric_code:"D", comparison:"mom", comparison_role:"difference"},
+    {...point, ref:"rate", metric_code:"R", unit:"%", value_encoding:"percent", comparison:"mom", comparison_role:"rate"},
+  ];
+  const single = view({...evidence(), evidence_items:values});
+  expect(single.tables).toMatchObject([
+    {answer_ref:"{{e1.v1}}"}, {answer_ref:"{{e1.v2|change}}"}, {answer_ref:"{{e1.v3}}"},
+  ]);
+  const batch = view({...evidence(), evidence_items:[...values, fact("other", "M1", "B", "2.34亿元")]});
+  expect(batch.tables[0]).not.toHaveProperty("answer_ref");
 });

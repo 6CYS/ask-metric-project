@@ -61,7 +61,7 @@ export interface LogRound {
   error_code: string | null;
   task_ids: string[];
   steps: LogStep[];
-  query_started: boolean;
+  query_started: boolean | null;
   access_restricted: boolean;
   structured_input?: boolean;
   trace?: NonNullable<ReturnType<typeof queryLogTrace>> & {
@@ -396,7 +396,7 @@ export function projectLogRounds(
         model_first_token_ms: timings?.model_first_token_ms?.filter(value => duration(value) !== null) ?? []}} : {}),
       context: receipt.restricted ? { organizations: [], dates: [], metrics: [] } : receipt.context,
       steps,
-      query_started: receipt.task_ids.length > 0,
+      query_started: receipt.restricted ? null : receipt.task_ids.length > 0,
       access_restricted: receipt.restricted,
     };
   });

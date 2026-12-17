@@ -1,13 +1,18 @@
-import {readInquiryTargetSnapshot} from "./inquiry/target.js";
+import {isDeepStrictEqual as equal} from "node:util";
+import {isInquiryScope, readInquiryTargetSnapshot, type InquiryTargetSnapshot} from "./inquiry/target.js";
 import type {PendingQuestion, QuestionBinding} from "./semantic-task/questions.js";
 
 export interface HistoryQuestionSource {question_id: string; version: number; option_ids: string[]; selected: boolean}
 export interface HistoryQuestionReader {
+  conversationId?(): Promise<string | undefined>;
   question(questionId: string, version?: number): Promise<{question: PendingQuestion; binding: QuestionBinding} | undefined>;
 }
 /** 历史、快照和实时回执共用的权限来源提取。正文快照只是展示，不是授权票据。 */
 export interface HistorySources {
   tasks: Map<string, string | undefined>;
+  evidenceTasks: Set<string>;
+  requiredRows: Map<string, number>;
+  sampleTasks: Set<string>;
   failedTasks: Map<string, "status_only" | "unverifiable">;
   organizationScopes: string[][];
   questions: HistoryQuestionSource[];
@@ -16,8 +21,8 @@ const object = (value: unknown): Record<string, unknown> | undefined =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 const absent = (value: unknown): boolean => value === null || value === undefined;
 const queryKinds = new Set(["metric_query_structured", "metric_ask", "metric_read"]);
-const targetKeys = ["inquiry_target_snapshot", "inquiry_target_candidate"];
-const factKeys = ["rows", "sample_rows", "facts", "comparisons"];
+const targetKeys = ["inquiry_target_snapshot", "inquiry_target_candidate", "inquiry_admission_snapshot"];
+const factKeys = ["rows", "sample_rows", "sample_counts", "facts", "comparisons"];
 const hasFacts = (value: Record<string, unknown>) => factKeys.some(key => Array.isArray(value[key]));
 
 /** Python 失败任务只带 unknown，不允许用失败标记掩盖结果或事实。 */
@@ -50,18 +55,216 @@ export function emptyAnalysisFailure(value: unknown): boolean {
     const item = object(value);
     return item?.type === "gap" && Object.keys(item).every(key => ["ref", "type", "display", "missing_task_id"].includes(key))
       && (item.missing_task_id === undefined || typeof item.missing_task_id === "string" && failed.has(item.missing_task_id));
-  }) && ["facts", "sample_rows", "table_rows", "observations", "comparisons", "results", "payloads"].every(key =>
+  }) && ["facts", "sample_rows", "sample_counts", "table_rows", "observations", "comparisons", "results", "payloads"].every(key =>
     node[key] === undefined || Array.isArray(node[key]) && !node[key].length)
     && (node.fact_count === undefined || node.fact_count === 0);
 }
 
 /** 只在投影受限回合时使用。被排除的项、参照项也要鉴权，但不生成明细入口。 */
-interface ReceiptSelection {tasks: Set<string>; failed: boolean}
+interface ReceiptSelection {tasks: Set<string>; failed: boolean; runs: Record<string, unknown>[]}
 export type HistorySelections = WeakMap<object, ReceiptSelection>;
 
+// 只在报告的前置失败位置接纳声明。它必须能由此前接纳的目标生成，不能提供任何结果或授权。
+function matchesCoverage(value: unknown, target: InquiryTargetSnapshot): boolean {
+  const coverage = object(value);
+  const strings = (items: unknown): items is string[] => Array.isArray(items) &&
+    items.every(item => typeof item === "string" && item.trim()) && new Set(items).size === items.length;
+  const {codes, names, unresolved_names} = target.organizations;
+  if (!coverage || coverage.target_ref !== target.ref || coverage.complete !== false ||
+      !equal(coverage.requested_time, target.time) ||
+      !Object.keys(coverage).every(key => ["target_ref", "complete", "requested_time", "required_observations",
+        "covered_org_codes", "missing_org_codes", "missing_org_names", "missing_queries", "common_run_ref", "common_run_refs"].includes(key)) ||
+      coverage.common_run_ref !== undefined && typeof coverage.common_run_ref !== "string" ||
+      coverage.common_run_refs !== undefined && !strings(coverage.common_run_refs)) return false;
+  const missing = coverage.missing_org_codes;
+  if (!strings(missing) || !missing.length || !missing.every(code => codes.includes(code)) ||
+      !equal(coverage.covered_org_codes, codes.filter(code => !missing.includes(code))) ||
+      !equal(coverage.missing_org_names, [...new Set([...missing.map(code => names[codes.indexOf(code)]), ...unresolved_names ?? []])]) ||
+      !Array.isArray(coverage.missing_queries) || coverage.missing_queries.length !== missing.length) return false;
+  const time = target.time;
+  const days = time.date_selection === "exact" ? time.dates?.length ? [...new Set(time.dates)].sort()
+    : time.start && time.start === time.end ? [time.start] : undefined : undefined;
+  const observations = coverage.required_observations ?? [];
+  if (!Array.isArray(observations) || target.required_metrics && observations.length !== target.required_metrics.length) return false;
+  for (const [index, raw] of observations.entries()) {
+    const item = object(raw);
+    const goal = target.required_metrics?.[index];
+    if (!item || !Object.keys(item).every(key => ["metric_code", "org_codes", "dates", "comparisons", "aggregate", "ranking", "comparison_role", "comparison_basis", "relation"].includes(key)) ||
+        typeof item.metric_code !== "string" || !item.metric_code.trim() ||
+        !equal(item.org_codes, goal?.org_codes ?? codes) || !equal(item.dates, days) ||
+        item.comparison_basis !== goal?.comparison_basis || item.comparison_role !== goal?.comparison_role || item.relation !== goal?.relation ||
+        item.ranking !== undefined && item.ranking !== true ||
+        item.aggregate !== (target.organizations.scope && !goal?.org_codes ? true : undefined) ||
+        goal && (item.metric_code !== goal.metric_code || !equal(item.comparisons, goal.comparisons)) ||
+        item.comparisons !== undefined && (!strings(item.comparisons) || !item.comparisons.length ||
+          !item.comparisons.every(period => ["mom","yoy","ytd"].includes(period)))) return false;
+  }
+  return coverage.missing_queries.every((raw, index) => {
+    const query = object(raw), code = missing[index];
+    if (!query || !code || query.org_code !== code || query.org_name !== names[codes.indexOf(code)] ||
+        !Object.keys(query).every(key => ["org_code", "org_name", "time", "metric_codes", "missing_comparisons"].includes(key)) ||
+        query.metric_codes !== undefined && (!strings(query.metric_codes) || !query.metric_codes.length ||
+          target.required_metrics && !query.metric_codes.every(metric => target.required_metrics?.some(goal =>
+            goal.metric_code === metric && (!goal.org_codes || goal.org_codes.includes(code)))))) return false;
+    if (query.missing_comparisons !== undefined && (!Array.isArray(query.missing_comparisons) ||
+        !query.missing_comparisons.every(rawGap => {
+          const gap = object(rawGap);
+          return gap && Object.keys(gap).length === 2 && strings(gap.periods) && gap.periods.length &&
+            gap.periods.every(period => observations.some(raw => {
+              const item = object(raw);
+              return item?.metric_code === gap.metric_code && strings(item?.org_codes) && item.org_codes.includes(code) &&
+                strings(item.comparisons) && item.comparisons.includes(period);
+            }));
+        }))) return false;
+    if (equal(query.time, time)) return true;
+    const dates = object(query.time)?.dates;
+    return !!time.dates && strings(dates) && !!dates.length && dates.every(day => days?.includes(day)) &&
+      equal(query.time, {date_selection: "exact", start: dates[0], end: dates.at(-1), dates});
+  });
+}
+
+/** 复用标志本身不授予跨操作读取权。只有回读工具能保留原查询的操作身份。 */
+export function verifyReceiptIdentity(tool: string, value: unknown, operation: string | undefined,
+    unavailable: () => never, conversation?: string): void {
+  const receipt = object(value);
+  if (!receipt) return;
+  if (conversation && receipt.conversation_id && receipt.conversation_id !== conversation) unavailable();
+  const read = tool === "analysis_read" && receipt.kind === "analysis_evidence" && receipt.result_reused === true;
+  if (operation && !read && (receipt.execution_turn_id && receipt.execution_turn_id !== operation ||
+      receipt.scope_id && receipt.scope_id !== operation ||
+      receipt.inquiry_admission_snapshot && object(receipt.inquiry_admission_snapshot)?.operationId !== operation ||
+      receipt.inquiry_target_snapshot && object(receipt.inquiry_target_snapshot)?.operationId !== operation)) unavailable();
+  if (receipt.kind === "semantic_results") for (const group of [receipt.results, receipt.payloads]) {
+    if (group === undefined) continue;
+    for (const nested of Array.isArray(group) ? group : [group])
+      verifyReceiptIdentity(tool, nested, operation, unavailable, conversation);
+  }
+}
+
+function verifyObservationOwners(receipt: Record<string, unknown>, tasks: unknown[],
+    requiredRows: Map<string, number>, sampleTasks: Set<string>, unavailable: () => never, projectFailures: boolean) {
+  const mixed = tasks.some(failedTaskId);
+  const owners = new Set(tasks.map(object).filter(task => task && task.status !== "failed").map(task => task?.task_id));
+  const items = Array.isArray(receipt.evidence_items) ? receipt.evidence_items.map(object) : [];
+  const facts = items.filter(item => item?.type === "fact");
+  const ids = new Set<unknown>(), refs = new Set<unknown>();
+  if (Array.isArray(receipt.facts) && receipt.facts.length) unavailable();
+  const unique = new Set<string>();
+  const ownersByRef = new Map<unknown, string>();
+  for (const atom of items) {
+    if (!atom) unavailable();
+    if (typeof atom.ref === "string") {
+      if (!atom.ref || unique.has(atom.ref)) unavailable();
+      unique.add(atom.ref);
+    }
+    // 分析原子没有单独的任务/结果凭据，不能自带另一套身份。
+    if (!absent(atom.task_id) || !absent(atom.result_id)) unavailable();
+    if (atom.type === "calculation" && ![atom.input_refs, atom.input_fact_refs]
+      .some(inputs => Array.isArray(inputs) && inputs.length)) unavailable();
+    if (atom.type === "gap" && (atom.value !== undefined || atom.fact_id !== undefined || atom.result_id !== undefined)) unavailable();
+    if (atom.type !== "fact" && atom.fact_id === undefined) continue;
+    if (!mixed && atom.fact_id === undefined) continue;
+    const match = typeof atom.fact_id === "string" && /^fact:([^:]+):(0|[1-9]\d*):(metric_value|current_value|base_value)$/.exec(atom.fact_id);
+    if (!match || !match[1] || !owners.has(match[1]) || !Number.isSafeInteger(Number(match[2]) + 1) ||
+        atom.type !== "fact" || ids.has(atom.fact_id)) unavailable();
+    const task = match[1];
+    ownersByRef.set(atom.ref, task);
+    requiredRows.set(task, Math.max(requiredRows.get(task) ?? 0, Number(match[2]) + 1));
+    ids.add(atom.fact_id);
+    if (typeof atom.ref === "string") refs.add(atom.ref);
+  }
+  if (receipt.sample_counts !== undefined) {
+    if (!Array.isArray(receipt.sample_counts) || receipt.complete !== true || mixed ||
+        !Array.isArray(receipt.org_codes) || !Array.isArray(receipt.actual_dates) ||
+        ["withdrawn_refs", "inquiry_issues", "scope_gap_org_codes"].some(key =>
+          receipt[key] !== undefined && !(Array.isArray(receipt[key]) && !receipt[key].length)) ||
+        tasks.some(raw => object(raw)?.status !== "succeeded" || object(raw)?.truncated !== false)) unavailable();
+    const target = new Set(receipt.org_codes);
+    if (!target.size || target.size !== receipt.org_codes.length) unavailable();
+    const seen = new Set<unknown>();
+    for (const raw of receipt.sample_counts) {
+      const sample = object(raw);
+      if (!sample || Object.keys(sample).some(key =>
+        !["ref","input_refs","metric_code","date","unit","value"].includes(key)) ||
+        !Array.isArray(sample.input_refs) || sample.unit !== "家" || seen.has(sample.ref) ||
+        typeof sample.date !== "string" || !receipt.actual_dates.includes(sample.date) ||
+        typeof sample.metric_code !== "string" || !sample.metric_code ||
+        !sample.input_refs.length || sample.ref !== sample.input_refs[0] ||
+        !sample.input_refs.every(ref => refs.has(ref))) unavailable();
+      seen.add(sample.ref);
+      const covered = new Map<unknown, Set<string>>();
+      let latest = false;
+      for (const value of tasks) {
+        const task = object(value), spec = object(task?.request), time = object(spec?.time);
+        if (!spec || !time || !Array.isArray(spec.metric_codes) || !spec.metric_codes.includes(sample.metric_code) ||
+            !Array.isArray(spec.org_codes) || typeof task?.task_id !== "string") continue;
+        if (time.preset === "latest") {
+          if (spec.selection !== "latest" || typeof time.as_of !== "string" || sample.date > time.as_of ||
+              time.start || time.end || time.dates) continue;
+        } else if (typeof time.start !== "string" || typeof time.end !== "string" ||
+            sample.date < time.start || sample.date > time.end ||
+            time.dates && (!Array.isArray(time.dates) || !time.dates.includes(sample.date))) continue;
+        latest ||= spec.selection === "latest" || spec.selection === "latest_in_range";
+        sampleTasks.add(task.task_id);
+        for (const code of spec.org_codes) {
+          const owners = covered.get(code) ?? new Set<string>();
+          owners.add(task.task_id);
+          covered.set(code, owners);
+        }
+      }
+      if (!equal(target, new Set(covered.keys()))) unavailable();
+      const group = new Map<unknown, {ref: unknown, value: unknown}>();
+      for (const fact of facts) {
+        if (fact?.role !== "current" || fact.value === null || fact.value === undefined ||
+            fact.metric_code !== sample.metric_code || fact.date !== sample.date) continue;
+        const owner = ownersByRef.get(fact.ref);
+        if (!owner || !covered.get(fact.org_code)?.has(owner) ||
+            typeof fact.fact_id !== "string" || fact.fact_id.endsWith(":base_value")) unavailable();
+        const prior = group.get(fact.org_code);
+        if (prior && prior.value !== fact.value) unavailable();
+        if (!prior) group.set(fact.org_code, {ref: fact.ref, value: fact.value});
+      }
+      if (sample.value !== group.size || latest && group.size !== target.size ||
+          !equal(sample.input_refs, Array.from(group.values(), item => item.ref))) unavailable();
+    }
+  }
+  // 后端的计算和观察可引用原始事实 ID 或本回执的引用。缺口和失效的计算不能成为新依据。
+  const observations = Array.isArray(receipt.observations) ? receipt.observations.map(object) : [];
+  const derived = [...items, ...observations];
+  for (const atom of derived) {
+    if (!atom) unavailable();
+    for (const key of ["input_fact_refs", "fact_refs", "comparison_fact_refs"]) {
+      const inputs = atom[key];
+      if (inputs !== undefined && (!Array.isArray(inputs) || !inputs.every(id => ids.has(id)))) unavailable();
+    }
+    if (atom.type === "calculation" && Array.isArray(atom.input_fact_refs) && atom.input_fact_refs.length &&
+        typeof atom.ref === "string" && atom.input_refs === undefined) refs.add(atom.ref);
+  }
+  if (mixed || ids.size) for (const atom of derived) {
+    if (atom?.input_refs === undefined) continue;
+    if (!Array.isArray(atom.input_refs) || !atom.input_refs.every(ref => refs.has(ref))) unavailable();
+    // 已签发的增幅差可作为后续判断的输入，不能循环引用或从缺口派生。
+    if (atom.type === "calculation" && atom.input_refs.length && typeof atom.ref === "string") refs.add(atom.ref);
+  }
+  // 历史混合失败强制走受限投影，只从后台的新授权结果重建明细，完全不使用缓存行。
+  // 模型没有这个投影出口，进入上下文前必须核对每一行。
+  if (Array.isArray(receipt.rows) && !(mixed && projectFailures)) {
+    if ((mixed || ids.size) && receipt.rows.length !== facts.length) unavailable();
+    for (const [index, raw] of receipt.rows.entries()) {
+      const row = object(raw), atom = facts[index];
+      if (!row || row.task_id !== undefined && !owners.has(row.task_id) ||
+          row.fact_id !== undefined && row.fact_id !== atom?.fact_id) unavailable();
+      if ((mixed || ids.size) && (!atom || atom.org_code !== row.org_code || atom.metric_code !== row.metric_code ||
+          atom.date !== row.stat_date || atom.display !== row.metric_value)) unavailable();
+    }
+  }
+}
+
 /** 不认识的事实容器、缺引用和同一来源的冲突均失败关闭；不会执行查询 SQL。 */
-export function historySources(values: unknown[], unavailable: () => never, selections?: HistorySelections): HistorySources {
+export function historySources(values: unknown[], unavailable: () => never, selections?: HistorySelections,
+  liveTargets = new Map<string, InquiryTargetSnapshot>()): HistorySources {
   const tasks = new Map<string, string | undefined>(), organizationScopes: string[][] = [], questions: HistoryQuestionSource[] = [];
+  const evidenceTasks = new Set<string>(), sampleTasks = new Set<string>(), requiredRows = new Map<string, number>();
   const failedTasks: HistorySources["failedTasks"] = new Map(), resultTasks = new Set<string>();
   let referencesSeen = 0;
   const text = (value: unknown): string => typeof value === "string" && value.trim() ? value : unavailable();
@@ -134,6 +337,13 @@ export function historySources(values: unknown[], unavailable: () => never, sele
       if (!Array.isArray(node.org_codes) || !node.org_codes.length || !node.org_codes.every(code => typeof code === "string" && code)) unavailable();
       organizationScopes.push(node.org_codes as string[]); referencesSeen++;
       if (!Array.isArray(node.tasks)) unavailable();
+      if (kind === "analysis_evidence") verifyObservationOwners(node, node.tasks, requiredRows, sampleTasks, unavailable, !!selections);
+      // 计划被拒绝或超额时可无任务，但不能附带观测值。
+      const hasObservations = kind === "analysis_evidence" && (Number(node.row_count) > 0 ||
+          [node.rows, node.evidence_items, node.observations].some(items => Array.isArray(items) &&
+            items.some(item => object(item)?.type !== "gap")));
+      if (hasObservations && !node.tasks.some(value => object(value)?.status !== "failed" && object(value)?.task_id))
+        unavailable();
       // 同批存在独立的成功任务时，整份缓存仍受限，只能投影后端重新核实的结果引用。
       const mixed = (kind === "analysis_evidence" || kind === "business_report")
         && node.tasks.some(value => object(value)?.status === "succeeded")
@@ -143,10 +353,13 @@ export function historySources(values: unknown[], unavailable: () => never, sele
         && Object.keys(node).every(key => ["kind", "status", "org_codes", "inquiry_scope", "tasks"].includes(key))
         && node.tasks.every(failedTaskId);
       const statusOnly = mixed || reusedFailure || emptyAnalysisFailure(node);
+      if (kind === "analysis_evidence" && !context.reusedSource && node.tasks.length &&
+          node.tasks.every(value => object(value)?.status === "succeeded")) selected?.runs.push(node);
       for (const value of node.tasks as unknown[]) {
         const source = object(value); if (!source) unavailable();
         const failure = source.status === "failed" ? (statusOnly ? "status_only" : "unverifiable") : undefined;
         const ref = add(source.task_id, source.result_id, failure);
+        if (hasObservations && !failure) evidenceTasks.add(ref.task);
         if (selected && failure) selected.failed = true;
         if (source.status === "succeeded" && source.answer_selected !== false && source.inquiry_scope_role !== "reference")
           selected?.tasks.add(ref.task);
@@ -250,7 +463,16 @@ export function historySources(values: unknown[], unavailable: () => never, sele
           if (!target) unavailable();
           organizationScopes.push(target.organizations.codes);
           for (const [field, member] of Object.entries(target)) if (field !== "required_metrics") collect(member);
-        } else if (kind === "inquiry_query_reuse" && success && key === "source") collect(child, {reusedSource: true}, selected);
+        } else if (kind === "inquiry_query_reuse" && success && key === "source") {
+          const source = object(child);
+          if (source?.kind !== "analysis_evidence" || source.status !== "succeeded" ||
+              !Object.keys(source).every(k => ["kind", "status", "org_codes", "inquiry_scope", "tasks"].includes(k)) ||
+              source.inquiry_scope !== undefined && !isInquiryScope(source.inquiry_scope) ||
+              !Array.isArray(source.tasks) || !source.tasks.every(task => object(task) &&
+                ["succeeded", "failed"].includes(String(object(task)?.status)) &&
+                Object.keys(object(task) ?? {}).every(k => ["task_id", "result_id", "status"].includes(k)))) unavailable();
+          collect(child, {reusedSource: true}, selected);
+        }
         else collect(child);
       }
     }
@@ -268,13 +490,43 @@ export function historySources(values: unknown[], unavailable: () => never, sele
   };
   for (const value of values) {
     const receipt = object(value);
+    if (receipt?.inquiry_admission_snapshot !== undefined) {
+      const admitted = readInquiryTargetSnapshot(receipt.inquiry_admission_snapshot);
+      if (!admitted?.required_metrics?.length || receipt.inquiry_scope_role ||
+          receipt.execution_turn_id && receipt.execution_turn_id !== admitted.operationId ||
+          receipt.scope_id && receipt.scope_id !== admitted.operationId ||
+          receipt.inquiry_target && object(receipt.inquiry_target)?.target_ref !== admitted.ref) unavailable();
+      organizationScopes.push(admitted.organizations.codes);
+    }
+    const target = readInquiryTargetSnapshot(receipt?.inquiry_target_snapshot);
+    if (receipt?.inquiry_target_snapshot !== undefined && !target) unavailable();
+    if (target) organizationScopes.push(target.organizations.codes);
+    if (target?.organizations.scope_gap_org_codes) organizationScopes.push(target.organizations.scope_gap_org_codes);
+    if (receipt && target && !receipt.result_reused && !receipt.inquiry_reuse_target_ref && target.ref === `target:${target.operationId}` && ["analysis_evidence","semantic_results",
+        "inquiry_query_reuse","data_availability","inquiry_query_error"].includes(String(receipt?.kind))) {
+      if (receipt.execution_turn_id && receipt.execution_turn_id !== target.operationId ||
+           receipt.scope_id && receipt.scope_id !== target.operationId) unavailable();
+      const previous = liveTargets.get(target.ref);
+      if (previous && (!equal(previous.required_metrics,target.required_metrics) ||
+          !equal(previous.organizations,target.organizations) || !equal(previous.time,target.time))) unavailable();
+      liveTargets.set(target.ref, target);
+    }
+    if (receipt?.kind === "analysis_answer" && receipt.error_code === "INQUIRY_TARGET_INCOMPLETE") {
+      const bound = liveTargets.get(text(object(receipt.target_coverage)?.target_ref));
+      if (!Object.keys(receipt).every(key => ["kind", "status", "error_code", "validation_stage", "retryable", "target_coverage"].includes(key)) ||
+          !bound || receipt.status !== "ARGUMENT_ERROR" || receipt.validation_stage !== "prerequisite" ||
+          receipt.retryable !== true || !matchesCoverage(receipt.target_coverage, bound)) unavailable();
+      organizationScopes.push(bound.organizations.codes);
+
+      continue;
+    }
     if (!selections || !receipt) {collect(value); continue;}
-    const selected = {tasks: new Set<string>(), failed: false};
+    const selected: ReceiptSelection = {tasks: new Set<string>(), failed: false, runs: []};
     collect(receipt, {}, selected);
     selections.set(receipt, selected);
   }
   for (const task of resultTasks) if (failedTasks.has(task)) failedTasks.set(task, "unverifiable");
-  return {tasks, failedTasks, organizationScopes, questions};
+  return {tasks, failedTasks, evidenceTasks, requiredRows, sampleTasks, organizationScopes, questions};
 }
 
 /** 将公开问题引用定向还原为实际展示范围；问题读取不移动焦点，也不执行查询。 */

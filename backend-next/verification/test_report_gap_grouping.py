@@ -274,3 +274,36 @@ def test_same_day_unavailable_metrics_retain_separate_null_reason():
     assert grouped_report_gaps([issued], [*issued["gaps"], gaps[-1]]) == [
         gaps[-1], f"测试余额、测试利润在{day}没有可用数据。",
     ]
+
+
+def test_peer_rank_coverage_keeps_denominator_and_does_not_expand_unrequested_names():
+    source = ranking_source()
+    original = deepcopy(source["gaps"])
+    for focus in ("A", "B", "X", None):
+        notes = grouped_report_gaps([source], original, ranking_focus=focus)
+        assert (len(notes) == 1 and "排名" in notes[0] and "2家" in notes[0]
+                and "测试余额" in notes[0])
+        if focus == "A":
+            assert "乙行" not in notes[0] and "丙行" not in notes[0] and "3家" in notes[0]
+        else:
+            assert "乙行、丙行" in notes[0]
+    assert source["gaps"] == original
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_group_only_identical_same_day_exclusions_in_a_peer_comparison(shared):
+    source = ranking_source(mixed=True)
+    step = source["plan"]["steps"][1]
+    if shared:
+        step.update(method="ranking", position="top", top_n=1)
+        selected = next(row for row in source["observations"] if row["type"] == "ranking")
+        source["observations"].append(dict(selected, step_id=step["id"], metric="m2"))
+    original = deepcopy(source)
+    notes = grouped_report_gaps([source], source["gaps"], ranking_focus="A")
+    assert len(notes) == (1 if shared else 2)
+    if shared:
+        assert all(item in notes[0] for item in ("2家", "3家", "测试余额", "测试利润"))
+        assert "乙行" not in notes[0] and "丙行" not in notes[0]
+    else:
+        assert any("测试利润" in item and "排名" not in item for item in notes)
+    assert source == original

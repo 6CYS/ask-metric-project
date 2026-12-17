@@ -25,7 +25,7 @@ type Scenario = "fresh" | "mixed" | "no-source" | "historical" | "cancelled" | "
   | "rate-limited" | "quota" | "access-changed";
 
 // 真实宿主、原生错误事件和既有部分交付工具；只隔离模型服务与业务 HTTP。
-async function runScenario(scenario: Scenario) {
+async function runScenario(scenario: Scenario, longBackoff = false) {
   const directory = await mkdtemp(join(tmpdir(), "inquiry-model-failure-"));
   const store = new NativeSessionStore(directory);
   const log = vi.spyOn(console, "info").mockImplementation(() => {});
@@ -103,7 +103,7 @@ async function runScenario(scenario: Scenario) {
   const config = loadConfig({AGENT_MODEL_API_KEY: "unused", AGENT_MODEL_BASE_URL: model.baseUrl,
     AGENT_MODEL_NAME: model.id, AGENT_DATA_DIR: directory, AGENT_COMPACTION_ENABLED: "false",
     AGENT_MODEL_RETRY_ENABLED: ["retry-exhausted", "timeout-exhausted", "timeout-rate-limited", "rate-limited", "quota"].includes(scenario) ? "true" : "false",
-    AGENT_MODEL_MAX_RETRIES: "1", AGENT_MODEL_RETRY_BASE_DELAY_MS: "1"});
+    AGENT_MODEL_MAX_RETRIES: "1", AGENT_MODEL_RETRY_BASE_DELAY_MS: longBackoff ? "30000" : "1", AGENT_ROUND_TIMEOUT_MS: "10000"});
   const host = new HarnessHost(config, () => ({models, model}), store, tools);
   try {
     const session = await host.createSession(TEST_ACTOR);
@@ -114,7 +114,8 @@ async function runScenario(scenario: Scenario) {
       if (projected?.type === "activity") activities.push(projected);
     });
     const pending = host.runPrompt(session, {protocol_version: 3, request_id: scenario, message: "看看存款情况和原因"},
-      {actor: TEST_ACTOR, backend: {analysisReport} as unknown as BackendClient});
+      {actor: TEST_ACTOR, backend: {analysisReport, resolveBusinessField: () =>
+        Promise.resolve({status: "resolved", value: {codes: [TEST_ACTOR.org_code]}})} as unknown as BackendClient});
     if (scenario === "cancelled") {await modelWaiting; await host.abort(session, operationId);}
     const result = await pending;
     watch.unsubscribe();
@@ -146,6 +147,17 @@ describe("问数中途模型异常的有界交付", () => {
     expect(result.execution?.timeouts).toHaveLength(count);
     for (const item of result.execution?.timeouts ?? [])
       expect(item).toMatchObject({code: MODEL_FIRST_RESPONSE_TIMEOUT, recovery: "unrecovered"});
+  });
+  it("下一次退避超出整轮时限时用原始成功证据收尾，不把超时记为用户取消", async () => {
+    const result = await runScenario("retry-exhausted", true);
+    expect(result.modelCalls).toBe(2);
+    expect(result.queryCalls).toBe(1);
+    expect(result.reports).toHaveLength(1);
+    expect(result.answers).toContain(confirmed);
+    expect(result.receipts.at(-1)).toMatchObject({toolName: PARTIAL_ANALYSIS, details: {
+      status: "succeeded", partial_analysis: true, fallback_reason: "model_timeout",
+    }});
+    expect(result.execution?.timeouts).toMatchObject([{code:"MODEL_DEADLINE_EXCEEDED"}]);
   });
   it.each(["rate-limited", "quota"] as const)("%s真实宿主按预算重试，额度故障立即收尾", async scenario => {
     const result = await runScenario(scenario);

@@ -93,7 +93,12 @@ def test_rendered_table_variants_keep_exact_value_validation(separator, trailing
         f"| {separator} | {separator} | {separator} |\n"
         "| 余额 | " + value + "{{total|cite}} | " + trailing_cells
     )
-    if value == "100元":
+    if trailing_cells == "说明 | 多余列 |":
+        # Markdown 可能隐藏溢出列，后端须拒绝整张错位表，不能让余列充当可见依据。
+        with pytest.raises(ApplicationError) as caught:
+            report(body)
+        assert caught.value.code == "ANALYSIS_REPORT_FORMAT"
+    elif value == "100元":
         assert report(body)["report"]["summary"] == body.replace("{{total|cite}}", "")
     else:
         with pytest.raises(ApplicationError) as caught:

@@ -99,6 +99,8 @@ class LineageEvidence:
     graph: dict
     changes: dict[str, str]
     reconciliation: str = ""
+    complete_children: bool = False
+    offsets: frozenset[tuple[str, str]] = frozenset()
 
 
 def report_lineage_evidence(
@@ -210,9 +212,19 @@ def report_lineage_evidence(
             proof[code] = (amount_in_yuan(current, base_unit), amount_in_yuan(prior, base_unit),
                            amount_in_yuan(difference, change_unit))
     reconciliation = ""
+    offsets: frozenset[tuple[str, str]] = frozenset()
     if len(composition_groups) == 1:
         components = next(iter(composition_groups))
         percentages, reconciliation = _contributions(proof, parent, components)
+        # 只有组成和两期原值均对平，才能以统一的元核对分项间的部分抵消。不能用舍入占比。
+        if percentages:
+            sign = proof[parent][2].compare(0)
+            offsets = frozenset(
+                (changes[left], changes[right])
+                for left in components for right in components
+                if proof[left][2].compare(0) == -sign and proof[right][2].compare(0) == sign
+                and proof[left][2].copy_abs() < proof[right][2].copy_abs()
+            )
         for code, percent in percentages.items():
             nodes[code]["contribution_pct"] = percent
     graph = {
@@ -220,7 +232,7 @@ def report_lineage_evidence(
         "parent": nodes[parent], "children": [nodes[code] for code in children if code in nodes],
     }
     # 血缘提供可追溯的原值、图和对账结果；不从节点排序推断经营原因。
-    return LineageEvidence(graph, changes, reconciliation)
+    return LineageEvidence(graph, changes, reconciliation, set(children) <= changes.keys(), offsets)
 
 
 def build_report_lineage(
@@ -407,7 +419,7 @@ def period_observations(
     *, semantics: MetricSemantics,
     drill_facts: list[dict] | None = None,
     comparison_facts: list[dict] | None = None,
-    interpretation_refs: set[str] | None = None,
+    focus_refs: set[str] | None = None,
 ) -> list[NarrativeParagraph]:
     """只对齐本轮已核验的事实。下钻关系用于选择对照对象，不解释原因。"""
     if not facts or len({(f.get("org_code"), f.get("date")) for f in facts}) != 1:
@@ -528,9 +540,9 @@ def period_observations(
         and (not owner or k in aligned_balances or any(k in g for g in rates.values()))
     )
     # 只显示同口径分项，其他值保留在明细。即使缺少模型解读，也不根据大小关系拼写分析。
-    if interpretation_refs:
+    if focus_refs:
         focus.extend(k for group in changes.values() for k, f in group.items()
-                     if f["ref"] in interpretation_refs and k not in focus)
+                     if f["ref"] in focus_refs and k not in focus)
     if not set(focus) <= comparable:
         return []
     table = _change_table(focus, changes, rates, aligned_balances)

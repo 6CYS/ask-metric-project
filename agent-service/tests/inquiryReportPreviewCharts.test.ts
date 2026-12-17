@@ -270,7 +270,7 @@ describe("已核验预览图表", () => {
     expect(result).toHaveProperty("charts.length", 1);
   });
 
-  it("筛选全文重建时不把结论段再次生成的名单追加到已核验正文", async () => {
+  it("依赖筛选全文的片段须待终稿，不增量发出名单", async () => {
     const test = fixture();
     const draft = "甲行{{M1.A}}，乙行{{M1.B}}。";
     const full = draft + "\n\n甲行满足条件{{M1.A|cite}}。";
@@ -282,8 +282,8 @@ describe("已核验预览图表", () => {
         {paragraph: 3, evidence_refs: ["M1.B"]},
       ],
     });
-    expect(await test.preview(draft, test.request, undefined, false)).toBe(text);
-    expect(await test.preview(full, test.request, undefined, false)).toBe(text);
+    expect(await test.preview(draft, test.request, undefined, false)).toBeNull();
+    expect(await test.preview(full, test.request, undefined, false)).toBeNull();
     expect(test.analysisReport.mock.calls.map(([payload]) => payload.summary)).toEqual([draft, full]);
   });
 

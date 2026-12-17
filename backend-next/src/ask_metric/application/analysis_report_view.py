@@ -145,9 +145,10 @@ def focused_sources(sources: list[dict], references: list[str]) -> list[dict]:
             step for step in source["plan"]["steps"] if bindings.intersection(step["metric_refs"])
         ]
         full_steps = {step["id"] for step in steps if set(step["metric_refs"]) <= bindings}
-        observations = [
-            item for item in source["observations"] if item.get("step_id") in full_steps
-        ]
+        ranking_steps = {
+            (step["id"], metric["code"]) for step in steps if step["method"] == "ranking"
+            for metric in metrics if metric["binding_ref"] in step["metric_refs"]
+        }
         # selected 已在全部授权来源中展开完整依据链；跨运行计算的父事实可位于另一份视图。
         # 每份视图仍只投影自己的原子，末尾统一检查所有所选依据确实保留。
         allowed = set(selected)
@@ -174,7 +175,31 @@ def focused_sources(sources: list[dict], references: list[str]) -> list[dict]:
         # 缺数原子仅有运行级归属，保留该查询的已授权范围，不从说明文字猜机构。
         if gaps:
             selected_orgs.update(source["org_codes"])
-        observations = [item for item in observations if item["ref"] in allowed]
+        # 同一步可独立排名多个指标。只随所选排名保留该指标当日的完整参评依据，
+        # 不能因为同一步的另一项未被追问而丢失名次，也不能缩小参评样本。
+        observations = []
+        for item in source["observations"]:
+            ref = item["ref"]
+            if ref not in allowed:
+                continue
+            step_id = item.get("step_id")
+            if item["type"] != "ranking":
+                if step_id in full_steps:
+                    observations.append(item)
+                continue
+            metric = item.get("metric")
+            inputs = [atoms[key] for key in atoms[ref].get("input_refs", [])]
+            ids = item.get("comparison_fact_refs", [])
+            if (
+                (step_id, metric) in ranking_steps and inputs and len(ids) == len(inputs)
+                and all(
+                    a["type"] == "fact" and a.get("metric_code") == metric
+                    and a.get("date") == item.get("date") and a.get("fact_id")
+                    for a in inputs
+                )
+                and {a["fact_id"] for a in inputs} == set(ids)
+            ):
+                observations.append(item)
         # 筛选判断明确包含有值和缺数机构；仅回读数值时不扩大本轮范围。
         filter_missing_orgs = {
             code

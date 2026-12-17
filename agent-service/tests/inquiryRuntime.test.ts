@@ -36,6 +36,152 @@ describe("普通问数首次声明的字段归位", () => {
     expect(normalizeInquiryArguments("metric_query", {target_change: declared, organizations}, request, []).args)
       .toEqual({target_change: declared});
   });
+  it("首次查询的顶层主题归入新目标，追问换主题须同时明确必答项", () => {
+    const topic = "贷款余额";
+    const required_metrics = [{metric_code:"loan"}];
+    const declared = {mode:"new", organizations, time:{expression:"上月末"}};
+    const args = {method:"observe", metric_refs:["k1"], topic, target_change:declared};
+    const normalized = normalizeInquiryArguments("metric_query", args, request, []);
+    expect(normalized).toEqual({fields:["topic"], args:{
+      method:"observe", metric_refs:["k1"], target_change:{...declared, topic},
+    }});
+    expect(normalizeInquiryArguments("metric_query", normalized.args, request, []).fields).toEqual([]);
+    for (const update of [{target_change:{...target_change, required_metrics}}, {target_change, required_metrics}]) {
+      expect(normalizeInquiryArguments("metric_query", {...update, topic}, request, []).args)
+        .toEqual({target_change:{...target_change, topic, required_metrics}});
+    }
+    const repeated = {...target_change, topic};
+    expect(normalizeInquiryArguments("metric_query", {target_change:repeated, topic}, request, []).args)
+      .toEqual({target_change:repeated});
+  });
+  it("追问只认原话题，冲突、沿用、补查和已受理的目标不能借顶层主题改写", () => {
+    const baseline = {version:1 as const, ref:target_change.base_ref, operationId:"previous", sourceQuestion:"查询",
+      topic:"存款余额", organizations:{codes:["A"], names:["甲"]}, time:{date_selection:"latest_snapshot", anchor_date:"2026-12-01"},
+      required_metrics:[{metric_code:"deposit"}]};
+    const context = {...request, inquiryTargetContext:{...request.inquiryTargetContext, baseline}};
+    const repeated = {topic:baseline.topic, target_change:{...target_change, organizations}};
+    expect(normalizeInquiryArguments("metric_query", repeated, context, []).args)
+      .toEqual({target_change:{...repeated.target_change, topic:baseline.topic}});
+    const fresh = {topic:"贷款余额", target_change:{mode:"new"}};
+    for (const args of [
+      {...fresh, target_change}, {...fresh, target_change:{...target_change, required_metrics:[]}},
+      {...fresh, target_change:{...target_change, mode:"continue"}},
+      {...fresh, target_change:{mode:"new", topic:baseline.topic}, required_metrics:[{metric_code:"loan"}]},
+      {...fresh, independent:true}, {...fresh, target_ref:"approved"},
+      {...repeated, target_change:{...target_change, base_ref:"other"}},
+    ]) expect(normalizeInquiryArguments("metric_query", args, context, []).args).toBe(args);
+    const accepted: AgentMessage = {role:"toolResult", toolCallId:"query", toolName:"metric_query",
+      content:[], timestamp:0, isError:false, details:{inquiry_target_snapshot:{...baseline, operationId:"op"}}};
+    expect(normalizeInquiryArguments("metric_query", fresh, context, [accepted]).args).toBe(fresh);
+  });
+  it("追因声明整体归位，冲突时不选择其一；独立观察显式名单只补 named", () => {
+    const attribution = {attribution_request: true, attribution_refs:["e1.v2"], attribution_selection:"selected"};
+    const args = {target_change, ...attribution};
+    const next = normalizeInquiryArguments("metric_query", args, request, []);
+    expect(next.args).toEqual({target_change:{...target_change, ...attribution}});
+    expect(normalizeInquiryArguments("metric_query", next.args, request, []).fields).toEqual([]);
+    const conflict = {...args, target_change:{...target_change, attribution_refs:["another"]}};
+    expect(normalizeInquiryArguments("metric_query", conflict, request, []).args).toBe(conflict);
+    const named = {independent:true, method:"observe", org_names:["甲","乙"]};
+    expect(normalizeInquiryArguments("metric_query", named, request, []).args).toEqual({...named, scope:"named"});
+    for (const extra of [{scope:"all_banks"}, {target_change}, {org_names:[]}, {method:"ranking"}]) {
+      const obj = {...named, ...extra};
+      expect(normalizeInquiryArguments("metric_query", obj, request, []).args).toBe(obj);
+    }
+  });
+  it("首次声明的图表偏好只归位无冲突的值，不能改变其他目标", () => {
+    for (const chart_preference of ["none", "auto"]) {
+      const args = {target_change, organizations, chart_preference};
+      const normalized = normalizeInquiryArguments("metric_query", args, request, []);
+      expect(normalized.args).toEqual({target_change:{...target_change, organizations, chart_preference}});
+      expect(normalizeInquiryArguments("metric_query", normalized.args, request, []).fields).toEqual([]);
+    }
+    for (const extra of [{independent:true}, {target_ref:"other"}, {target_change:{...target_change, chart_preference:"none"}}]) {
+      const args = {target_change, chart_preference:"auto", ...extra};
+      expect(normalizeInquiryArguments("metric_query", args, request, []).args).toBe(args);
+    }
+  });
+  it("仅去除首次明确替换机构时与目标完全一致的重复名单，保留冲突和局部范围", () => {
+    const change = {...target_change, organizations, org_names:organizations.names};
+    const args = {target_change:change};
+    const result = normalizeInquiryArguments("metric_query", args, request, []);
+    expect(result.args).toEqual({target_change:{...target_change, organizations}});
+    expect(result.fields).toEqual(["target_change.org_names"]);
+    expect(args.target_change.org_names).toEqual(["甲","乙"]);
+    for (const extra of [
+      {org_names:["乙","甲"]}, {org_names:["甲"]}, {organizations:undefined},
+      {organizations:{...organizations, mode:"add"}}, {mode:"continue"},
+    ]) {
+      const conflict = {target_change:{...change, ...extra}};
+      expect(normalizeInquiryArguments("metric_query", conflict, request, []).args).toBe(conflict);
+    }
+    for (const extra of [{scope:"named", org_names:["甲"]}, {independent:true}, {target_ref:"accepted"}]) {
+      const local = {...args, ...extra};
+      expect(normalizeInquiryArguments("metric_query", local, request, []).args).toBe(local);
+    }
+  });
+  it("一次校正多层字段后即进入稳定形态，不借重复字段改写冲突的名单", () => {
+    const time = {expression:"2026-03-04"};
+    const args = {target_change:{...target_change,org_names:["甲","乙"]}, organizations, time};
+    const actual = normalizeInquiryArguments("metric_query",args,request,[]);
+    expect(actual.args).toEqual({target_change:{...target_change,organizations,time}});
+    expect(normalizeInquiryArguments("metric_query",actual.args,request,[]).fields).toEqual([]);
+    const opposite = {...args,target_change:{...target_change, org_names:["乙","甲"]}};
+    expect(normalizeInquiryArguments("metric_query",opposite,request,[]).args.target_change)
+      .toMatchObject({organizations,org_names:["乙","甲"]});
+  });
+
+  it("重复范围的唯一排除名单不能丢失，冲突名单和不同日期不能自动合并", () => {
+    const all = {mode:"replace", scope:"all_banks"};
+    const reduced = {...all, exclude_names:["甲","乙"]};
+    const time = {expression:"上月末"};
+    const args = {organizations:reduced, time, target_change:{mode:"new", organizations:all, time}};
+    const normalized = {target_change:{mode:"new", organizations:reduced, time}};
+    expect(normalizeInquiryArguments("metric_query",args,request,[]).args).toEqual(normalized);
+    expect(normalizeInquiryArguments("metric_query",{...normalized, organizations:all},request,[]).args).toEqual(normalized);
+    for (const organizations of [{...all, exclude_names:["甲"]}, {...all, exclude_names:[]}, {mode:"add",scope:"all_banks"}]) {
+      const conflict = {...normalized, organizations};
+      expect(normalizeInquiryArguments("metric_query",conflict,request,[]).args).toBe(conflict);
+    }
+    const other = {...normalized, time:{expression:"上年末"}};
+    expect(normalizeInquiryArguments("metric_query",other,request,[]).args).toBe(other);
+  });
+  it("继续最近共同日只接受同一名单和空期间，不擅自重取最新，日期由已交付事实核定", () => {
+    const baseline = {version:1 as const, ref:"previous", operationId:"last", sourceQuestion:"比较",
+      topic:"余额", organizations:{codes:["a","b"],names:["甲","乙"]}, time:{date_selection:"latest_common"}};
+    const context = {operationId:"op", inquiryTargetContext:{version:1 as const, time_contract:3 as const, baseline}};
+    const continued = {mode:"continue", base_ref:baseline.ref};
+    const local = {target_change:continued, scope:"named",org_names:["甲"],date:"2025-01-01"};
+    expect(normalizeInquiryArguments("metric_query",{...local,chart_preference:"none"},context,[]).args)
+      .toEqual({...local,target_change:{...continued,chart_preference:"none"}});
+    for (const extra of [{time:null}, {organizations}, {organizations:{mode:"replace", names:["甲","乙"]}}, {}]) {
+      expect(normalizeInquiryArguments("metric_query", {target_change:continued,...extra}, context, []).args)
+        .toEqual({target_change:continued});
+    }
+    for (const extra of [{time:{expression:"2025-01-01"}}, {organizations:{...organizations,names:["丙"]}},
+      {organizations:{mode:"replace",names:["乙","甲"]}},
+      {target_change:{...continued, organizations}}, {target_change:{...continued,topic:"存款"}}]) {
+      const args = {target_change:continued,...extra};
+      expect(normalizeInquiryArguments("metric_query",args,context,[]).args).toEqual(args);
+    }
+  });
+  it("只延续机构期间并声明原指标的新比较时，保留显式比较和日期继承，不改写冲突的标的", () => {
+    const baseline = {version:1 as const, ref:"previous", operationId:"last", sourceQuestion:"前次查询",
+      topic:"余额", organizations:{codes:["a"],names:["甲"]}, time:{date_selection:"latest_snapshot"},
+      required_metrics:[{metric_code:"total"}]};
+    const context = {operationId:"op", inquiryTargetContext:{version:1 as const, time_contract:3 as const, baseline}};
+    const change = {mode:"continue", base_ref:baseline.ref, required_metrics:[{metric_code:"total", comparisons:["yoy","mom"]}]};
+    const query = {method:"compare", metric_refs:["total"], target_change:change};
+    const result = normalizeInquiryArguments("metric_query", query, context, []);
+    expect(result.args).toEqual({...query, target_change:{...change, mode:"update"}});
+    for (const extra of [{organizations}, {time:null}, {topic:"新增主题"},
+      {required_metrics:[{metric_code:"other", comparisons:["yoy"]}]},
+      {required_metrics:[{metric_code:"total", org_names:["乙"], comparisons:["yoy"]}]}]) {
+      const args = {...query, target_change:{...change,...extra}};
+      expect(normalizeInquiryArguments("metric_query",args,context,[]).args).toEqual(args);
+    }
+  });
+
   it("独立补查、局部机构、已接纳目标和互相冲突的名单不重写", () => {
     for (const extra of [
       {independent:true}, {scope:"named"}, {org_names:["甲"]}, {target_ref:"approved"},
@@ -62,14 +208,21 @@ describe("正文交付通道提示", () => {
     expect(diagnosis).toHaveProperty("description", expect.stringMatching(/已核实[^。]*待核查/));
   });
 
-  it("归因先查直接分项，重复主项的中间汇总仅按目录和工具范围继续下钻", () => {
+  it("当前轮已绑定追因后只描述可用回答入口，保留用户选定的调查要求", () => {
+    const prompt = inquirySystemPrompt("2026-12-08", true, true, true, true);
+    expect(prompt).toContain("先填comparisons");
+    expect(prompt).toContain("用户选定");
+    expect(prompt).not.toContain("普通取值用body");
+    expect(prompt).not.toContain("发现放interpretations");
+    expect(prompt).toContain("导航关系不能证明组成或经营原因");
+  });
+
+  it("归因按已取得的证据选择调查，不强制首查路径", () => {
     const prompt = inquirySystemPrompt("2026-12-08", true, true);
-    expect(prompt).toMatch(/直接分项[^。]*正式增减额/);
-    expect(prompt).toMatch(/中间汇总[^。]*目录[^。]*工具[^。]*下一层/);
-    expect(prompt).toMatch(/同级[^。]*同一批[^。]*基期/);
-    expect(prompt).toContain("drill_query.metric_refs");
-    expect(prompt).toContain("resolution.metric_refs");
-    expect(prompt).not.toContain("沿主指标的一层正式关系");
+    expect(prompt).toContain("导航关系不能证明组成或经营原因");
+    expect(prompt).toContain("comparison_role");
+    expect(prompt).toContain("relation=order");
+    expect(prompt).not.toContain("首次用observe");
   });
 
   it.each([false, true])("专题报告的交付字段在流式开关为 %s 时均对模型可见", (streaming) => {
@@ -132,6 +285,49 @@ describe("流式正文的模型输出协议", () => {
       tool_choice: streaming ? "required" : "auto",
       tools: [tools[2]],
     });
+  });
+  it.each(["topic_query", "metric_query"])("%s 返回后先提供判断和依据，兼容用的旧解读字段不再引导重复撰写", (toolName) => {
+    const request = {operationId:"op", inquiryTargetContext:{version:1 as const}};
+    const evidence: AgentMessage = {
+      role:"toolResult", toolCallId:"query", toolName, content:[], timestamp:0,
+      isError:false, details:{kind:"analysis_evidence", status:"succeeded"},
+    };
+    const {parameters} = createInquiryReportTool();
+    const sent = inquiryPayload({tools:[{name:"analysis_answer", parameters}]}, [evidence], true, "native", request);
+    const schema = JSON.stringify(sent.tools);
+    expect(sent.tools).toHaveProperty("0.parameters.properties.interpretations.items.properties.comparisons");
+    expect(sent.tools).not.toHaveProperty("0.parameters.properties.interpretations.items.properties.text");
+    expect(parameters.properties.interpretations.items.properties).toHaveProperty("text");
+    expect(schema.indexOf('"interpretations":')).toBeLessThan(schema.indexOf('"diagnosis":'));
+    expect(schema.indexOf('"comparisons":')).toBeLessThan(schema.indexOf('"investigation":'));
+    expect(schema.indexOf('"interpretations":')).toBeLessThan(schema.indexOf('"body":'));
+  });
+
+  it.each([true, false])("模型选择对照和方向，数值高低由原值核算，旧工具仍校验显式顺序 cause=%s", cause => {
+    const request = {operationId:"op", inquiryTargetContext:{version:1 as const}};
+    const evidence: AgentMessage = {
+      role:"toolResult", toolCallId:"query", toolName:"metric_query",content:[],timestamp:0,
+      isError:false, details:{kind:"analysis_evidence",status:"succeeded",
+        inquiry_target_snapshot:{version:1,ref:"primary",operationId:"op",sourceQuestion:"变化",
+          topic:"余额",organizations:{codes:["A"],names:["甲"]}, time:{date_selection:"exact",start:"2026-01-01",end:"2026-01-01"}},
+        ...(cause ? {inquiry_attribution_request:"为什么",inquiry_attribution_goal:"cause"} : {})},
+    };
+    const {parameters} = createInquiryReportTool();
+    const sent = inquiryPayload({tools:[{name:"analysis_answer", parameters}]}, [evidence], true, "native", request);
+    const plan = "0.parameters.properties." +
+      (cause ? "investigation.items.properties" : "interpretations.items.properties.investigation.properties");
+    expect(sent.tools).toHaveProperty(plan + ".decision",
+      expect.objectContaining({minLength:1, maxLength:160}));
+    expect(sent.tools).not.toHaveProperty(plan + ".condition");
+    expect(sent.tools).not.toHaveProperty(plan + ".rationale");
+    expect(parameters.properties.interpretations.items.properties.investigation.properties).toHaveProperty("rationale");
+    const path = "0.parameters.properties." + (cause ? "" : "interpretations.items.properties.") +
+      "comparisons.items.properties.relation.anyOf";
+    expect(sent.tools).toHaveProperty(path, [
+      expect.objectContaining({const:"order"}), expect.objectContaining({const:"direction"}), expect.objectContaining({const:"offset"}),
+    ]);
+    expect(parameters.properties.interpretations.items.properties.comparisons.items.properties.relation.anyOf)
+      .toEqual(expect.arrayContaining([expect.objectContaining({const:"lt"}),expect.objectContaining({const:"gt"})]));
   });
   it("没有可用工具时不向模型发送无法满足的必选工具约束", () => {
     expect(inquiryPayload({ tools: [] }, [], true)).toMatchObject({
@@ -838,7 +1034,7 @@ describe("连续无进展的原生工具批次", () => {
     }
     const first = empty("first", "民营企业数");
     const stalled = [...first, ...empty("alternative", "民企户数")];
-    it("已有正式候选且连续三批完整空页时先换动作，有新线索仍可检索", () => {
+    it("不同检索连续查空不能关闭其他指标的目录入口", () => {
       const catalog = batch("catalog", [{name: "metric_search", failed: false,
         details: {kind: "analysis_catalog", status: "succeeded", execution_turn_id: request.operationId,
           candidate_map: [{code: "M1", name: "余额", binding_ref: "k1"}]}}]);
@@ -851,7 +1047,7 @@ describe("连续无进展的原生工具批次", () => {
         expect(visible([...attempts, ...empty("third", "其他口径", extra)])).toEqual(tools);
       }
       const exhausted = [...attempts, ...empty("third", "其他口径")];
-      expect(visible(exhausted)).toEqual(tools.slice(1));
+      expect(visible(exhausted)).toEqual(tools);
       expect(visible([...exhausted, ...batch("knowledge", [{name: "business_knowledge_search", failed: false}])])).toEqual(tools);
       expect(visible([...stalled, ...empty("third", "其他口径")])).toEqual(tools);
     });
@@ -1019,17 +1215,23 @@ describe("连续无进展的原生工具批次", () => {
     expect(inquiryResponse({...next, stopReason: "toolUse"}, request, messages)).toEqual(next);
   });
 
-  it.each(["analysis_calculate", "analysis_read"])("连续复用相同输入先引导交付，保留新请求 %s", name => {
+  it.each(["analysis_calculate", "analysis_read", "metric_query", "metric_availability"])("连续复用相同输入先引导交付，保留新请求 %s", name => {
     const source = {kind: "analysis_evidence", status: "succeeded", execution_turn_id: "op-1",
       run_ref: "current", row_count: 1, evidence_items: []};
-    const reused = {name, args: {current_ref: "e1.v1", base_ref: "e1.v2"}, failed: false,
-      details: {kind: "inquiry_calculation_reuse", status: "succeeded", no_new_evidence: true}};
+    const query = name === "metric_query" || name === "metric_availability";
+    const args = query ? {metric_refs:["k1"], scope:"named",org_names:["甲机构"]} :
+      {current_ref: "e1.v1", base_ref: "e1.v2"};
+    const reused = {name, args, failed: false,
+      details: {kind: query ? "inquiry_query_reuse" : "inquiry_calculation_reuse",
+        status: "succeeded", no_new_evidence: true}};
     const messages = [...batch("source", [{failed:false, details:source}]), ...batch("a", [reused]), ...batch("b", [reused])];
     const repeat = batch("repeat", [reused])[0];
     const next = batch("fresh", [reused, {args:{metric_refs:["k2"]}}])[0];
     if (repeat?.role !== "assistant" || next?.role !== "assistant") throw new Error("缺少模型调用");
     const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
     expect(inquiryResponse({...next, stopReason:"toolUse"}, request, messages)).toEqual(next);
+    const advanced = [...messages, ...batch("new-result", [{failed:false,details:{...source,run_ref:"another"}}])];
+    expect(inquiryResponse({...repeat,stopReason:"toolUse"}, request, advanced)).toEqual(repeat);
     expect(inquiryResponse({...repeat, stopReason:"toolUse"}, request, messages)?.content)
       .toMatchObject([{name:CONVERSATION_REPLY, arguments:{reply_type:"runtime_recovery"}}]);
   });
@@ -1066,6 +1268,40 @@ describe("连续无进展的原生工具批次", () => {
         messages,
       ),
     ).toEqual(next);
+  });
+
+
+  it.each(["metric_query", "metric_availability"])("%s 省略 named 不改变重复判断或名单冲突保护", name => {
+    const organizations = {mode: "replace", names: ["乙"]};
+    const change = {mode: "update", base_ref: "prior", organizations};
+    const args = {target_change: {...change, organizations: {...organizations, scope: "named"}}};
+    const messages = [...batch("first", [{name, args}]), ...batch("second", [{name, args}])];
+    expect(inquiryToolAdmission(messages, name, {target_change: change})).toHaveProperty("block");
+    for (const next of [{...organizations, mode: "add"}, {...organizations, names: ["甲"]}]) {
+      expect(inquiryToolAdmission(messages, name, {target_change: {...change, organizations: next}})).toBeUndefined();
+    }
+    const request = {operationId: "next", inquiryTargetContext: {version: 1 as const}};
+    const normalize = (org_names: string[]) => normalizeInquiryArguments(name,
+      {target_change: {...change, org_names}}, request, []).args.target_change;
+    expect(normalize(["乙"])).not.toHaveProperty("org_names");
+    expect(normalize(["甲"])).toHaveProperty("org_names", ["甲"]);
+    expect(normalizeInquiryArguments(name, {...args, organizations}, request, []).args).toEqual({target_change: change});
+  });
+  it("恢复判断按即将执行的真实字段去重，换位置不能绕过，改日期可纠正", () => {
+    const req = testRequestContext({} as BackendClient,new MemoryCommandBridge());
+    req.inquiryTargetContext = {version:1,time_contract:3};
+    const change = {mode:"update", base_ref:"old"};
+    const time = {expression:"2025-12-31"};
+    const args = {method:"observe",metric_refs:["k1"]};
+    const old = ["a","b","c"].flatMap(id => batch(id,[{args:{...args,target_change:{...change,time}}}]));
+    const ask = (value: typeof time) => {
+      const next = batch("again", [{args:{...args, purpose:"换种表达", time:value, target_change:change}}])[0];
+      if (next?.role !== "assistant") throw Error("缺少调用");
+      return inquiryResponse({...next,stopReason:"toolUse"},req,old);
+    };
+    expect(ask(time).content).toMatchObject([{name:CONVERSATION_REPLY,arguments:{reply_type:"runtime_recovery"}}]);
+    expect(ask({expression:"2025-11-30"}).content).toMatchObject([{name:"metric_query",
+      arguments:{target_change:{...change, time:{expression:"2025-11-30"}}}}]);
   });
 
   it("第三次原输入失败不结束整轮，预算内仍能换工具和修正参数", () => {
@@ -1722,7 +1958,7 @@ describe("连续无进展的原生工具批次", () => {
       turnMessages: () => Promise.resolve(messages),
     });
     const topic = createTopicQueryTool(query);
-    const args = { topic_id: firstTopic.id, scope: "named", org_names: ["org-1"], date: "这半年" };
+    const args = { topic_id: firstTopic.id, plan_version: "a".repeat(64), scope: "named", org_names: ["org-1"], date: "这半年" };
     try {
       for (const id of ["first", "second"]) {
         const result = (await runTool(topic, args, request)) as AgentToolResult<unknown>;
@@ -1875,6 +2111,38 @@ describe("调查预算关闭后的目标缺口恢复", () => {
       turnMessages: () => Promise.resolve(messages),
       answerEvidence: () => Promise.resolve([{ ref: "e1", evidence: source }]),
     });
+
+  it.each(["本轮", "空参数", "其他轮", "来源错误", "无回显", "已收尾", "诊断空白", "空比较", "空引用",
+    "空判断", "空解读", "无效元素", "先有正文", "先有比较", "非空诊断"])(
+    "回答参数连续被 SDK 拒绝后，只用本轮仍可核实的数据恢复一次 %s", mode => {
+      const messages: AgentMessage[] = mode === "其他轮"
+        ? [receipt("metric_query",{...source, execution_turn_id:"previous"})] : queried(1);
+      if (mode === "来源错误") messages.push(receipt("analysis_answer",{
+        kind:"analysis_answer",status:"ARGUMENT_ERROR",error_code:"ANALYSIS_REPORT_EVIDENCE",
+      },true));
+      if (mode === "已收尾") messages.push(receipt(PARTIAL_ANALYSIS, undefined, true));
+      for (const id of ["one", "two"]) {
+        const selected = {comparisons:[{input_refs:["e1.v1", "e1.v2"]}]};
+        const cases: Record<string, unknown> = {
+          空参数:{}, 诊断空白:{diagnosis:["  "]}, 空比较:{comparisons:[{}]}, 无效元素:{comparisons:[null]},
+          空引用:{comparisons:[{input_refs:[" "]}]}, 空判断:{interpretations:[{}]},
+          空解读:{interpretations:[{comparisons:[]}]}, 非空诊断:{diagnosis:["{{e1.v1}}"]},
+          先有正文:id === "one" ? {body:"{{e1.v1}}"} : {}, 先有比较:id === "one" ? selected : {},
+        };
+        const part = cases[mode] ?? selected;
+        const args = typeof part === "object" ? {...part, unknown:id} : {unknown:id};
+        messages.push({...answer, content:[{type:"toolCall", id, name:"analysis_answer", arguments:args}]},
+          {role:"toolResult", toolName:"analysis_answer",toolCallId:id, timestamp:1, isError:true,
+            content:[{type:"text",text:'Validation failed for tool "analysis_answer":\n  - root: must not have additional properties' +
+              (mode === "无回显" ? "" : "\n\nReceived arguments:\n" + JSON.stringify(args, null, 2))}]});
+      }
+      expect(inquiryBudgetExhausted(messages)).toBe(true);
+      const result = inquiryResponse(answer,requestFor(messages),messages);
+      if (["本轮", "先有正文", "先有比较", "非空诊断"].includes(mode)) {
+        expect(result.content).toMatchObject([{name:PARTIAL_ANALYSIS,arguments:{reason:"action_incomplete"}}]);
+      } else expect(result.content).not.toMatchObject([{name:PARTIAL_ANALYSIS}]);
+    },
+  );
 
   it("首次目标覆盖失败后转既有部分交付，不再重交必然失败的正文", async () => {
     const messages = [...queried(), missing];

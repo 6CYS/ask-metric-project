@@ -23,7 +23,7 @@ import {activeRoundExecution} from "./roundExecution.js";
 export const ASK_METRIC_PROVIDER_ID = "ask-metric";
 /** 模型在首次响应时限内未返回任何内容；错误文本含 timeout，由原生重试策略自动重试一次。 */
 export const MODEL_FIRST_RESPONSE_TIMEOUT = "MODEL_FIRST_RESPONSE_TIMEOUT";
-/** 仅保留旧会话错误码兼容；新请求不再按固定总时长中断持续输出。 */
+/** 模型和原生退避共享本轮预算，流式进度不会延长截止时间。 */
 export const MODEL_DEADLINE_EXCEEDED = "MODEL_DEADLINE_EXCEEDED";
 /** 已开始输出后长时间没有有效进展；只重试未完成的模型生成，已执行工具不会重放。 */
 export const MODEL_STREAM_IDLE_EXCEEDED = "MODEL_STREAM_IDLE_EXCEEDED";
@@ -61,12 +61,15 @@ function hasOutputProgress(event: AssistantMessageEvent): boolean {
   }
 }
 
-/** 首次有效输出前计时，之后每次进展续期；持续正常输出没有固定总时限。 */
+export const deadlineMessage = "MODEL_DEADLINE_EXCEEDED: 本轮模型预算已用尽。";
+
+/** 首次有效输出前计时，之后只更新空闲时限，整轮保留独立的交付时间。 */
 function watchResponseProgress(firstResponseMs?: number, idleMs?: number, noticeMs?: number): ResponseProgressWatch {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
   const reportWait = modelWaitObserver.getStore();
+  const round = activeRoundExecution();
   let notified = false;
   let errorMessage: string | undefined;
   const started = performance.now();
@@ -78,7 +81,11 @@ function watchResponseProgress(firstResponseMs?: number, idleMs?: number, notice
   };
   const arm = (ms: number | undefined, first: boolean) => {
     dispose();
-    if (!ms || controller.signal.aborted) return;
+    if (controller.signal.aborted) return;
+    const remaining = round?.remainingMs("model");
+    const deadline = remaining !== undefined && (!ms || remaining <= ms);
+    if (deadline) ms = remaining;
+    if (ms === undefined) return;
     if (reportWait && noticeMs && noticeMs < ms) {
       noticeTimer = setTimeout(() => {
         notified = true;
@@ -86,7 +93,7 @@ function watchResponseProgress(firstResponseMs?: number, idleMs?: number, notice
       }, noticeMs);
     }
     timer = setTimeout(() => {
-      errorMessage = first
+      errorMessage = deadline ? deadlineMessage : first
         ? `${MODEL_FIRST_RESPONSE_TIMEOUT}: 模型服务未在时限内开始返回内容（first response timeout）。`
         : `${MODEL_STREAM_IDLE_EXCEEDED}: 模型输出长时间没有有效进展（stream idle timeout），本次生成未正常完成。`;
       controller.abort();
@@ -170,7 +177,7 @@ export function wrapStreamsWithAuthorization(
   const guarded: ProviderStreams = {
     stream: (model, context, options) => {
       if (!authorize()) return denied(model as Model<"openai-completions">);
-      const invalid = configurationError();
+      const invalid = configurationError() ?? (activeRoundExecution()?.remainingMs("model") === 0 ? deadlineMessage : undefined);
       if (invalid) return denied(model as Model<"openai-completions">, invalid);
       const watch = watchResponseProgress(firstResponseTimeoutMs, idleTimeoutMs, slowNoticeMs);
       const requestOptions = timed(options, watch, model as Model<"openai-completions">);
@@ -182,7 +189,7 @@ export function wrapStreamsWithAuthorization(
     },
     streamSimple: (model, context, options) => {
       if (!authorize()) return denied(model as Model<"openai-completions">);
-      const invalid = configurationError();
+      const invalid = configurationError() ?? (activeRoundExecution()?.remainingMs("model") === 0 ? deadlineMessage : undefined);
       if (invalid) return denied(model as Model<"openai-completions">, invalid);
       const watch = watchResponseProgress(firstResponseTimeoutMs, idleTimeoutMs, slowNoticeMs);
       const requestOptions = timed(options, watch, model as Model<"openai-completions">);
@@ -197,7 +204,7 @@ export function wrapStreamsWithAuthorization(
     const fetchDeferred = inner.fetchDeferred.bind(inner);
     guarded.fetchDeferred = (model, handle, options) => {
       if (!authorize()) throw new Error("CONTEXT_ACCESS_CHANGED");
-      const invalid = configurationError();
+      const invalid = configurationError() ?? (activeRoundExecution()?.remainingMs("model") === 0 ? deadlineMessage : undefined);
       if (invalid) throw new Error(invalid);
       // 延迟结果回读沿用其原等待策略，此处仅补齐调用计时与取消结算。
       const watch = watchResponseProgress();

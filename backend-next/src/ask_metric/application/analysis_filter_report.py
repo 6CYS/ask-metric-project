@@ -2,7 +2,7 @@
 
 from decimal import Decimal, localcontext
 
-from ask_metric.application.analysis_filter import source_threshold
+from ask_metric.application.analysis_filter import criterion_label, source_threshold
 from ask_metric.application.analysis_report_view import NarrativeParagraph, raw_report_value
 from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.analysis_methods import FilterCriterion
@@ -56,8 +56,22 @@ def companion_refs(source: dict) -> tuple[set[str], set[str], list[str]]:
     return facts_and_calculations, judgments, gaps
 
 
+def _count_summary(observation: dict, metrics: dict) -> str:
+    """仅压缩名单展示。原始筛选条件、缺失范围及未舍入的筛选结果仍来自同一回执。"""
+    matched = len(observation["matched_org_codes"])
+    checked = len(observation["covered_org_codes"])
+    missing = len(observation["missing_org_codes"])
+    criteria = [FilterCriterion.model_validate(item) for item in observation["criteria"]]
+    condition = "且".join(criterion_label(item, metrics[item.metric_ref]) for item in criteria)
+    count = f"{observation['date']}，有{matched}家符合{condition}。"
+    if missing:
+        return (count + f"所选{checked + missing}家中可核实{checked}家"
+                f"，另有{missing}家数据不全，未计入判断。")
+    return count + f"共核实{checked}家。"
+
+
 def filter_narrative(
-    source: dict, presentations: dict,
+    source: dict, presentations: dict, *, count_only: bool = False,
 ) -> tuple[list[NarrativeParagraph], list[dict]]:
     """从已重验的筛选回执交付同一份名单、计数和明细，不从模型正文反推集合。"""
     paragraphs: list[NarrativeParagraph] = []
@@ -76,7 +90,8 @@ def filter_narrative(
         if observation["type"] != "filter":
             continue
         day = observation["date"]
-        paragraphs.append({"text": observation["text"], "evidence_refs": [observation["ref"]]})
+        text = _count_summary(observation, metrics) if count_only else observation["text"]
+        paragraphs.append({"text": text, "evidence_refs": [observation["ref"]]})
         if not observation["matched_org_codes"]:
             continue
         columns: dict[str, tuple[str, str, Decimal | None]] = {}
@@ -153,6 +168,8 @@ def filter_narrative(
                     detail["value_presentation"] = presentation
                 detail_rows[fact["ref"]] = detail
             table.append(cells)
+        if count_only:
+            continue
         lines = [
             "| " + " | ".join(cell.replace("|", "\\|").replace("\n", " ") for cell in row) + " |"
             for row in table

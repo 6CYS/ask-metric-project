@@ -171,6 +171,7 @@ export interface MetricAskDetails {
   gaps?: string[]
   report?: {
     lineage?: AnalysisReportView["lineage"]
+    investigations?: AnalysisReportView["investigations"]
     summary?: string
     sections?: Array<{ title: string; text: string }>
     charts?: BusinessReportChart[]

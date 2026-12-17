@@ -175,7 +175,7 @@ function pretty(value: unknown) {
             <p class="am-step-note">{{ step.note }}<template v-if="step.usage"> · 输入 {{ step.usage.input_tokens ?? '未知' }} / 输出 {{ step.usage.output_tokens ?? '未知' }} Token</template></p>
           </li>
         </ol>
-        <p v-if="!round.query_started" class="am-not-started">本轮没有查询执行记录。</p>
+        <p v-if="!round.access_restricted && round.query_started === false" class="am-not-started">本轮没有查询执行记录。</p>
         <p v-if="round.access_restricted" class="am-not-started">
           本轮结果当前不可访问，查询详情已隐藏。
         </p>

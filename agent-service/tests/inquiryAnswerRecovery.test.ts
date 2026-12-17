@@ -1,3 +1,4 @@
+import { RoundDiagnostics, type InquiryDiagnostic } from "../src/inquiryDiagnostics.js";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { describe, expect, it, vi } from "vitest";
 import { BackendApiError, type BackendClient } from "../src/backendClient.js";
@@ -103,6 +104,34 @@ describe("正文修正不能抹去未解决的证据错误", () => {
     });
   });
 
+  it("只记录最终未能交付的状态，不提前结束纠错或在诊断中带出原稿", async () => {
+    const test = setup("ANALYSIS_REPORT_NUMBER","ANALYSIS_REPORT_FORMAT");
+    const traces: InquiryDiagnostic[] = [];
+    const collector = RoundDiagnostics.create({
+      session_id:"session-1", request_id:"req-1", operation_id:test.request.operationId, model_name:"test",
+      model_context_window:1000,model_max_tokens:100,first_response_timeout_ms:null,
+      stream_idle_timeout_ms:null,max_retries:0,config_version:null,skill_version:null,
+      topic_version:null,app_version:null,
+    }, snapshot => {
+      traces.push(snapshot);
+      return Promise.resolve();
+    });
+    if (!collector) throw new Error("缺少诊断对象");
+    test.request.diagnostics = collector;
+    const event = {toolName:"analysis_answer",toolCallId:"rejected",args:{body:"不可见的错误原稿"},
+      content:[],isError:false,details:{kind:"analysis_answer",status:"ARGUMENT_ERROR",retryable:true,
+        error_code:"ANALYSIS_REPORT_FORMAT"}};
+    inquiryAfterTool(event, test.request, []);
+    const result = inquiryAfterTool({...event,toolCallId:"final"},test.request,test.messages);
+    expect(result).toMatchObject({details:{kind:"runtime_delivery",outcome:"incomplete"}});
+    await collector.finish("completed");
+    const last = traces.at(-1);
+    expect(last?.delivery_result).toMatchObject({status:"no_answer",row_count:0});
+    expect(last?.events.filter(e=>e.event_type==="delivery.result")).toMatchObject([
+      {fields:{tool_call_id:"final",delivery_result:"no_answer"}},
+    ]);
+    expect(JSON.stringify(last)).not.toContain("不可见的错误原稿");
+  });
   it("只有正文数值问题时继续复用原有最后一次事实恢复", async () => {
     const test = setup("ANALYSIS_REPORT_NUMBER", "ANALYSIS_REPORT_NUMBER");
     const result: unknown = await runTool(

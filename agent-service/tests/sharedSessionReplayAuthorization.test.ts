@@ -60,15 +60,17 @@ function view(entries: Entry[], operation: string, running: boolean): HostedSess
 }
 
 async function replay(
-  type: "answer_delta" | "message_done",
+  type: "answer_delta" | "message_done" | "snapshot",
   switched: boolean,
   running: boolean,
-  denied: boolean,
+  denied: boolean | "afterSnapshot",
   writerExecution?: RoundExecution,
 ) {
   vi.spyOn(BackendClient.prototype, "getMe").mockResolvedValue(TEST_ACTOR);
+  let snapshotRead = false;
   vi.spyOn(BackendClient.prototype, "getTask").mockImplementation(() => {
-    if (denied) return Promise.reject(new BackendApiError(403, "旧结果访问权限已撤销"));
+    if (denied === true || (denied === "afterSnapshot" && snapshotRead)) return Promise.reject(new BackendApiError(403, "旧结果访问权限已撤销"));
+    snapshotRead = true;
     return Promise.resolve({
       task_id: "old-task",
       status: "SUCCEEDED",
@@ -111,7 +113,9 @@ async function replay(
     cluster: {
       events: () =>
         Promise.resolve([
-          { seq: 1, type, data: { text: protectedText, call_seq: 1, mode: "text" } },
+          { seq: 1, type, data: type === "snapshot"
+            ? { running: false, messages: [] }
+            : { text: protectedText, call_seq: 1, mode: "text" } },
           { seq: 2, type: "run_terminal", data: { run_status: "completed", answer_status: "ok" } },
         ]),
     },
@@ -133,6 +137,18 @@ async function replay(
 afterEach(() => vi.restoreAllMocks());
 
 describe("共享会话重放只授权事件所属回合", () => {
+  it.each([false, "afterSnapshot"] as const)("终态用当前操作的落盘来源重新核验，撤权=%s", async denied => {
+    const result = await replay("snapshot", false, false, denied);
+    const terminal = result.text.split("event: snapshot").at(-1);
+    expect(result.text.split("event: snapshot")).toHaveLength(3);
+    if (denied) {
+      expect(terminal).toContain("HISTORY_PERMISSION_DENIED");
+      expect(terminal).not.toContain("old-task");
+    } else {
+      expect(terminal).toContain("old-task");
+    }
+  });
+
   for (const type of ["answer_delta", "message_done"] as const) {
     it(`${type}在执行节点重放上一尝试的正文时保留当前重试阶段`, async () => {
       const execution = new RoundExecution({request_id: "req-1", operation_id: "old-operation"}, Date.now());
@@ -162,6 +178,13 @@ describe("共享会话重放只授权事件所属回合", () => {
       expect(result.text).toContain(protectedText);
       expect(result.text).toContain("event: run_terminal");
       expect(result.text).not.toContain("SESSION_OPERATION_CHANGED");
+    });
+
+    it(`${type}首快照复核成功后撤权，后到的正文批次须独立复核`, async () => {
+      const result = await replay(type, false, false, "afterSnapshot");
+      expect(result.text).toContain("old-task");
+      expect(result.text).not.toContain(protectedText);
+      expect(result.text).toContain("HISTORY_PERMISSION_DENIED");
     });
 
     it(`${type}同轮重放仍拒绝已撤销的来源权限`, async () => {

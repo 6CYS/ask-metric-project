@@ -18,6 +18,7 @@ import {LEGACY_OPERATION_INTERRUPTED_MESSAGE} from "./inquiry/legacyRecovery.js"
 import {AUTHENTICATION_REQUIRED, authenticationFailure} from "./runtime/authentication.js";
 import {isConversationRouteCorrection} from "./tools/turnContract.js";
 import {isAnswerDeliveryTool} from "./executionPresentation.js";
+import { reportFeedbackKeys, reportInvestigations } from "./analysis/narrative.js";
 import type {RoundExecution} from "./roundExecution.js";
 
 // 仅处理正式回执和已知包装，不遍历事实表。公共历史、流式事件和重连均不带管理端片段。
@@ -25,9 +26,16 @@ export function withoutRevisionNotes(value: unknown): unknown {
   if (!value || typeof value !== "object" || Array.isArray(value)) return value;
   const data = value as Record<string, unknown>;
   let out = data;
-  if ("revision_notes" in value) {
-    out = { ...value };
-    delete out.revision_notes;
+  for (const field of ["revision_notes", ...reportFeedbackKeys]) {
+    if (!(field in data)) continue;
+    if (out === data) out = {...data};
+    delete out[field];
+  }
+  if ("investigations" in data) {
+    const investigations = reportInvestigations(data);
+    out = {...out};
+    if (investigations.length) out.investigations = investigations;
+    else delete out.investigations;
   }
   for (const key of ["report", "semantic_task", "state", "evidence", "results", "result", "payloads"]) {
     const item = data[key];
@@ -111,6 +119,9 @@ function incompleteFailure(errorMessage: string) {
     return {code: errorMessage, retryable: true,
       message: "本轮业务参数批次未通过校验，原条件已保留，未执行新的查询。请重试本轮请求。"};
   }
+  if (errorMessage === "HISTORY_AUTHORIZATION_UNAVAILABLE" || errorMessage === "HISTORY_SCOPE_UNAVAILABLE")
+    return {code: errorMessage, retryable: false, message: errorMessage === "HISTORY_SCOPE_UNAVAILABLE"
+      ? "本轮结果来源无法核实，已停止使用相关内容。" : "本轮上下文暂时无法核实，请稍后重试。"};
   if (errorMessage === "CONTEXT_ACCESS_CHANGED") {
     return {code: errorMessage, retryable: false,
       message: "当前访问权限已变化，本轮已停止。请重新打开会话并确认访问权限后再试。"};

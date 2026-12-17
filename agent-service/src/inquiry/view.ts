@@ -1,7 +1,9 @@
 import {isDeepStrictEqual} from "node:util";
 import type {AgentMessage} from "@earendil-works/pi-agent-core";
 import {analysisEvidenceAliases} from "../analysis/verifiedFindings.js";
+import {activeRoundExecution} from "../roundExecution.js";
 import {queryResultStatus} from "../queryResultStatus.js";
+import {formalComparison, publishedBasis} from "./comparisonIdentity.js";
 
 type Row = Record<string, unknown>;
 const record = (value: unknown): value is Row => !!value && typeof value === "object" && !Array.isArray(value);
@@ -104,16 +106,25 @@ export function verifiedCommonDateGaps(evidence: Row): Set<string> | undefined {
 }
 
 /** 只改变模型读取形式；原子身份、权限、原始精度及审计记录仍由原回执维护。 */
-export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object {
+export function inquiryEvidenceView(evidence: Row, evidenceRef: string, drillParents?: ReadonlySet<string>): object {
   const scope = pick(evidence, ["kind", "status", "run_ref", "scope_id", "frame_id", "execution_turn_id", "actual_dates", "analysis_date",
     "date_selection", "trend_windows", "organization_alignment", "common_date_status", "requested_start", "requested_end", "checked_on", "row_count", "gaps", "limitations",
     "source_notice", "snapshot_notice", "defaults_applied", "plan"]);
   if (record(scope.plan) && Array.isArray(scope.plan.steps)) {
     const plan = scope.plan;
+    const codes = new Map(rows(evidence.metric_descriptors).map(item => [text(item.binding_ref), text(item.code)]));
+    const bindings = new Map(Object.entries(record(evidence.binding_map) ? evidence.binding_map : {})
+      .filter(([alias]) => /^k\d+$/.test(alias)).map(([alias, signed]) => [signed, alias]));
+    const reference = (ref: string) => bindings.get(ref) ?? codes.get(ref);
     scope.plan = {...plan, steps: rows(plan.steps).map(step => {
       const {rationale, ...rest} = step;
       // 服务端计划为每个步骤序列化了默认排名参数，普通筛选没有签发这些名次。
       const visible = rationale === plan.objective ? rest : {...step};
+      // 原计划保留在原生回执，模型只需要本轮短引用或正式编码。
+      if (Array.isArray(step.metric_refs))
+        visible.metric_refs = strings(step.metric_refs).flatMap(ref => reference(ref) || []);
+      if (Array.isArray(step.criteria))
+        visible.criteria = rows(step.criteria).map(item => ({...item, metric_ref: reference(text(item.metric_ref))}));
       if (step.method === "filter") {
         delete visible.top_n;
         delete visible.position;
@@ -162,19 +173,25 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
     const metricCode = text(atom.metric_code) || text(atom.calculation_id) || "calculation";
     const date = text(atom.date), hint = record(metric.analysis_hint) ? metric.analysis_hint : {};
     const basis = atom.comparison ?? hint.comparison ?? metric.value_basis;
-    const role = atom.comparison_role ?? hint.comparison_role;
-    // 比较身份由执行元数据或正式口径确定；目录名称本身不能签发方向引用。
-    const period = text(atom.comparison) || text(hint.comparison);
-    const formalChange = period
+    const declared = publishedBasis(metric.value_basis);
+    const link = formalComparison({...metric, code: metricCode});
+    const role = atom.comparison_role ?? hint.comparison_role ?? link?.role;
+    // 执行、目录、回读必须指向相同的角色和期间。旧的单项差额仍可按正式口径展示方向。
+    const period = text(atom.comparison) || text(hint.comparison) || link?.period;
+    const compatible = !declared || ((!role || declared.role === role) &&
+      (!period || period === declared.period) && (!metric.comparison_period || metric.comparison_period === declared.period));
+    const formalChange = compatible && (period
       ? ["mom", "yoy", "ytd"].includes(period) && ["difference", "rate"].includes(text(role))
-      : ["较上月", "较同期", "较年初"].includes(text(metric.value_basis));
+      : declared?.role === "difference");
     const reason = unavailable.get(ref);
     const raw = (atom.value_policy ?? metric.value_policy) === "source_raw_v1";
     const unknownScale = raw && !["ratio", "percent"].includes(text(metric.source_value_encoding))
       && !metric.source_amount_base_code;
     if (unknownScale) unknownRawScale.add(ref);
-    // 正式差额的符号与百分比倍率无关；当期原值、增幅及缺失值不能证明同一方向。
-    const difference = formalChange && (period ? role === "difference" : !text(metric.name).endsWith("增幅"));
+    // 旧源值仅标注了基期时，须有源指标关联或已签发的角色，不能从名称猜测方向。
+    const linkedSource = text(metric.source_metric_code);
+    const difference = formalChange && (role ?? declared?.role) === "difference"
+      && (!unknownScale || role === "difference" || !!linkedSource && linkedSource !== metricCode);
     if (atom.type === "fact" && difference && decimal.test(text(atom.value)) && text(atom.display)
       && (unknownScale || reason === "unknown_percentage_encoding")) directionOnly.add(ref);
     const usage = directionOnly.has(ref) ? "direction_only" : formalChange && !unknownScale && !reason ? "change_or_value" : "value_only";
@@ -189,7 +206,7 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
         ? {source_unit_notice: "历史原值缺少已核验的源单位，不可自行换算。"} : {}),
       ...(observationDateOnly ? {date_role: "observation_only", measurement_period: "unconfirmed"} : {}),
       ...pick(compactInquiryMetric(metric), ["source_metric_code", "base_name", "description", "explanation", "quantity_kind", "frequency",
-        "semantic_source", "semantic_status", "limitations", "source_value_encoding"]),
+        "semantic_source", "semantic_status", "limitations", "source_value_encoding", "base_metric_code", "comparison_period"]),
       ...(atom.value_policy ?? metric.value_policy ? {value_policy: atom.value_policy ?? metric.value_policy} : {}),
       ...(basis !== undefined ? {basis} : {}), ...(role !== undefined ? {comparison_role: role} : {}),
       ...(atom.type === "fact" ? {reference_usage: usage} : {}),
@@ -216,6 +233,10 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
     const table = tables.get(key) ?? {...header, columns: ["ref", "org", "value"], rows: [], step_ids: []} as EvidenceTable;
     const alias = aliases.get(ref) ?? ref;
     table.rows.push([alias, org, text(atom.display)]);
+    // 单行可直接选用展示引用。多行仍按原有列与机构定位，不能共用首行的引用。
+    if (table.rows.length === 1 && aliases.has(ref) && atom.type === "fact" && !unknownScale) {
+      table.answer_ref = "{{" + alias + (difference ? "|change" : "") + "}}";
+    } else delete table.answer_ref;
     // 表内为已换算的展示值。小批量事实同时提供原始十进制串，避免以舍入结果反推原值。
     if (atom.type === "fact" && numericAtoms.length <= 12 && text(atom.display) !== text(atom.value))
       sourceValues[alias] = text(atom.value);
@@ -235,6 +256,13 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
     return [{...pick(group, ["kind", "metric_code", "relation", "period", "role", "directions", "direction", "rate_comparable"]),
       input_refs: refs.map(ref => aliases.get(ref))}];
   });
+  // 模型只需一条可展示的短引用。完整机构集合由回执保留，报告端独立复算。
+  const samples = rows(evidence.sample_counts).flatMap(item => {
+    const alias = aliases.get(text(item.ref));
+    if (!alias || !inputs(item).length || inputs(item).some(ref => !aliases.has(ref) || unavailable.has(ref)))
+      return [];
+    return [{...pick(item, ["metric_code", "date", "value", "unit"]), ref:alias + "|sample_count"}];
+  });
   const findings = atoms.filter(atom => {
     const kind = text(atom.judgment_kind);
     const direction = kind === "comparison_direction" || kind === "baseline_divergence";
@@ -252,7 +280,9 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
         if (!rankingOrder.has(ref)) rankingOrder.set(ref, rankingOrder.size);
       }
       // 每行保留排名对象，避免模型沿用首行名次。依据列表仍只展示该行对应的事实引用。
-      return {ref: aliases.get(text(atom.ref)) ?? text(atom.ref),
+      const ref = aliases.get(text(atom.ref)) ?? text(atom.ref);
+      return {ref,
+        ...(subject ? {rank_ref:"{{" + ref + "|format=ranking}}"} : {}),
         ...pick(atom, ["judgment_kind", "display", "rank", "position", "org_code", "date", "step_ids",
           "higher_count", "lower_count", "equal_count", "mean", "difference_from_mean", "median", "difference_from_median"]),
         ...(subject ? {metric_code: subject.metric_code} : pick(atom, ["metric_code"])),
@@ -278,39 +308,67 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
     ...(record(task.request) ? {request: pick(task.request, ["metric_codes", "org_codes", "time", "selection", "operation"])} : {}),
   })));
   const boundary = record(evidence.verified_findings) ? text(evidence.verified_findings.boundary) : "";
-  const followupByCode = new Map(rows(evidence.followup_metrics).map(metric => [text(metric.code), metric]));
+  const followupByCode = new Map<string, Row | undefined>();
+  for (const item of rows(evidence.followup_metrics)) {
+    const code = text(item.code);
+    if (code) followupByCode.set(code, followupByCode.has(code) ? undefined : item);
+  }
   // 下钻候选只带回正式目录关系和短引用，不能将候选当作本批已查到的数值。
-  const queried = new Set(numericAtoms.map(atom => text(atom.metric_code)));
+  const queried = new Set(numericAtoms.filter(atom => atom.type === "fact" &&
+    (!unavailable.has(text(atom.ref)) || directionOnly.has(text(atom.ref)))).map(atom => text(atom.metric_code)));
   const followupMetrics = rows(evidence.candidate_map).flatMap((metric): Row[] => {
     const binding = followupByCode.get(text(metric.code));
     if (!binding) return [];
     const parent = text(binding.comparison_parent_code);
-    if (!parent) return [compactInquiryMetric(metric)];
-    if (!queried.has(parent) || !text(metric.binding_ref)) return [];
+    // 候选需要当前可见的父项实值。目录说明不能替代未查询或已失效的分支。
+    if (parent && (!queried.has(parent) || drillParents && !drillParents.has(parent))) return [];
+    const anchor = text(binding.navigation_parent_code);
+    const alias = text(metric.binding_ref);
+    const signed = record(evidence.binding_map) ? evidence.binding_map[alias] : undefined;
+    const matches = signed === binding.binding_ref || (!anchor && signed === undefined && alias === binding.binding_ref);
+    if (!/^k\d+$/u.test(alias) || !text(binding.binding_ref) || !matches) return [];
+    if (!anchor && !parent) {
+      const base = text(binding.base_metric_code);
+      const period = text(binding.comparison_period), growth = text(binding.growth_period);
+      if (base && (!queried.has(base) || Boolean(period) === Boolean(growth) ||
+          !["mom", "yoy", "ytd"].includes(period || growth))) return [];
+      if (base && !signed) return [];
+      const item = compactInquiryMetric(metric);
+      // 不把目录检索时的其他父项、旧期间等带进本次签发的候选。
+      delete item.base_metric_code;
+      delete item.comparison_period;
+      delete item.growth_period;
+      if (base)
+        return [{...item, base_metric_code: base, ...(growth ? {growth_period: growth} : {comparison_period: period})}];
+      return [item];
+    }
+    if ((anchor && parent) || !queried.has(anchor || parent)) return [];
+    if (anchor)
+      return [{...compactInquiryMetric(metric), navigation_parent_code: anchor, usage: "navigation_only"}];
     return [{...compactInquiryMetric(metric), comparison_parent_code: parent,
       comparison_period: binding.comparison_period}];
   });
   const recovery = [...new Set([...missing.values()].map(metric => unavailableRecovery(metric.reason, metric.data_status)))];
-  if (followupMetrics.some(metric => metric.comparison_parent_code))
-    recovery.push("归因时，followup_metrics 中 comparison_parent_code 指向本批已查的上级变动额。按期间核对同级分项，沿用本轮已有值，用 observe 合批补查缺项。目录关系仅供定位，不能据此断言成因。");
+  if (followupMetrics.some(metric => metric.comparison_parent_code)) {
+    const elapsed = activeRoundExecution()?.snapshot().total_ms;
+    const timing = elapsed === undefined || elapsed === null ? "" : "本次取证返回时用户已等待约" + Math.round(elapsed / 1000) + "秒。";
+    recovery.push(timing + "followup_metrics 是同基期的可选线索，comparison_parent_code 指向上级变动额，不能证明构成、贡献或成因。已有依据能解释主要差异就交付，进一步的调查价值写进 investigation。仍缺关键证据才按需 observe。");
+  }
   // 排名按所选指标执行。仅依据本次回执里的正式候选提示补查，不能把余额榜解释成增速榜。
   const steps = record(evidence.plan) ? rows(evidence.plan.steps) : [];
   if (steps.some(step => step.method === "filter") && !steps.some(step => step.method === "ranking"))
-    recovery.push("仅执行阈值筛选，未核实名次。名单顺序不表示排名；若要求筛选后的名次，说明未能核实，不能将名单前几行当作榜单。");
+    recovery.push("仅执行阈值筛选，未核实名次。正文用筛选结论引用，是否展开名单已由查询的 filter_output 声明。名单顺序不表示排名；若要求筛选后的名次，说明未能核实，不能将名单前几行当作榜单。");
   const ranking = steps.some(step => step.method === "ranking" && strings(step.comparisons).length);
   const periods = new Set(steps.flatMap(step =>
     step.method === "compare" || step.method === "ranking" ? strings(step.comparisons) : []));
   if (periods.size && (ranking || evidence.result_completeness === "partial")) {
     // 目录候选的比较期间来自正式绑定；旧专题才需要 analysis_hint 补充。
-    const followups = new Map(rows(evidence.followup_metrics)
-      .filter(metric => queried.has(text(metric.base_metric_code)))
-      .map(metric => [text(metric.code), metric]));
     const alternatives: string[] = [];
     let hasRate = false;
     for (const metric of followupMetrics) {
       const hint = record(metric.analysis_hint) ? metric.analysis_hint : undefined;
       if (queried.has(text(metric.code)) || !text(metric.binding_ref)) continue;
-      const binding = followups.get(text(metric.code));
+      const binding = followupByCode.get(text(metric.code));
       const matchingHint = hint && periods.has(text(hint.comparison)) && queried.has(text(metric.source_metric_code));
       if (periods.has(text(binding?.comparison_period)) || (matchingHint && hint.comparison_role === "difference"))
         alternatives.push(text(metric.binding_ref));
@@ -361,8 +419,10 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
   const missingScopes = rows(availability?.queries).flatMap(query=>rows(query.missing));
   if (comparisonGroups.length)
     recovery.push("需要量化同指标差距时，按 comparison_groups 的两端用 analysis_calculate(operation=compare)，current_ref 为被减数、base_ref 为减数。在表格中引用 difference，不手算、不列算式。");
+  if (rankingOrder.size)
+    recovery.push("评价同业位置，从 ranking_focus 选所问行和有意义的参照。在 body 同一段直接放 answer_ref、rank_ref 及所需 statistics 的 ref，名次、数值和家数都用引用。median 是有数机构中位数，difference_from_median 是本机构减中位数，符号反映相对位置。higher_count 和 lower_count 是严格高于和低于本机构的家数，equal_count 含本机构。名次及统计只用 findings 同一排名行已返回的字段，不估算，不交给 analysis_calculate。缺少参照需说明限制，不能据此评级。");
   if (steps.some(step => step.method === "ranking") && missingScopes.length && strings(evidence.gaps).length)
-    recovery.push("排名只覆盖有有效值的机构。交付时系统会附缺数说明和已核实的名单，正文只需说明实际参评范围及对结论的影响，不要再次列名单。");
+    recovery.push("排名只覆盖有有效值的机构。交付时系统会注明缺数范围，正文只需说明实际参评范围及对结论的影响，不要再次列名单。");
   // 原始缺数范围仍在回执；模型仅接收有界摘要，避免缺数名单挤占上下文。
   const money = [...tables.values()].find(table => table.unit === "元" && table.value_policy !== "source_raw_v1"
     && table.rows[0]?.[0] && sourceValues[table.rows[0][0]])?.rows[0]?.[0];
@@ -377,6 +437,7 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
     ...(recovery.length ? {recovery} : {}),
     evidence_ref: evidenceRef, organizations, tables: [...tables.values()], unavailable_metrics: [...missing.values()],
     ...(comparisonGroups.length ? {comparison_groups: comparisonGroups} : {}),
+    ...(samples.length ? {sample_counts: samples} : {}),
     findings, calculations,
     ...(followupMetrics.length ? {followup_metrics: followupMetrics} : {})};
 }
@@ -407,28 +468,121 @@ export function inquiryCatalogView(value: unknown): unknown {
   return {...metadata, items: [...items.values()].map(compactInquiryMetric), results: output};
 }
 
-/** 同批检索分页可能重叠。只缩写相同身份、完整定义也相同的项，页内保留原顺序。 */
-function projectCatalogPages(value: unknown): unknown {
+/** 只引用本次实际发送给模型的同轮定义。跨检索、跨页共享，仍保留匹配位置和口径差异。 */
+function projectCatalogPages(value: unknown, known: Map<string, Row>): unknown {
   if (!record(value) || !Array.isArray(value.results)) return value;
-  const known = new Map<string, Row>();
+  function project(item: unknown, relation = false) {
+    if (!record(item)) return item;
+    const identity = relation ? {id: text(item.id)}
+      : {binding_ref: text(item.binding_ref), code: text(item.code)};
+    if (!Object.values(identity).every(Boolean)) return item;
+    const key = JSON.stringify(identity);
+    const descriptor = relation ? item : compactInquiryMetric(item);
+    if (!known.has(key)) known.set(key, descriptor);
+    else if (isDeepStrictEqual(known.get(key), descriptor)) return identity;
+    return descriptor;
+  }
+  if (Array.isArray(value.items)) value.items = value.items.map(item => project(item));
   for (const page of value.results) {
     if (!record(page)) continue;
     for (const field of ["related_metrics", "relations"]) {
       const items = page[field];
-      if (!Array.isArray(items)) continue;
-      page[field] = items.map((item: unknown) => {
-        if (!record(item)) return item;
-        const identity = field === "relations" ? {id: text(item.id)}
-          : {binding_ref: text(item.binding_ref), code: text(item.code)};
-        if (!Object.values(identity).every(Boolean)) return item;
-        const key = JSON.stringify(identity);
-        if (!known.has(key)) known.set(key, item);
-        else if (isDeepStrictEqual(known.get(key), item)) return identity;
-        return item;
-      });
+      if (Array.isArray(items)) page[field] = items.map(item => project(item, field === "relations"));
     }
   }
   return value;
+}
+
+/** 只列所问机构这一行已有的统计项。排名列以签发的判断为来源，不能套在原值引用上。 */
+function rankingFocus(value: Row, full: unknown): Row {
+  if (!record(full) || full.run_ref !== value.run_ref || full.inquiry_scope_role ||
+      !record(full.inquiry_target_snapshot) || !record(full.inquiry_target_snapshot.organizations)) return value;
+  const targets = strings(full.inquiry_target_snapshot.organizations.codes);
+  if (targets.length !== 1) return value;
+  const selections = rows(value.findings).flatMap(finding => {
+    if (finding.judgment_kind !== "ranking" || finding.org_code !== targets[0] ||
+        !text(finding.ref) || strings(finding.input_refs).length !== 1) return [];
+    const ref = text(finding.ref);
+    const fields = ["higher_count","lower_count","equal_count","mean","median","difference_from_mean","difference_from_median"];
+    const statistics = Object.fromEntries(fields.flatMap(field =>
+      finding[field] === null || finding[field] === undefined ? [] :
+        [[field, {value: finding[field], ref: "{{" + ref + "|" + field + "}}"}]]));
+    // 同一排名的指标值与名次使用不同引用。只为当前表中可展示的原值提供入口。
+    const [subject] = strings(finding.input_refs);
+    const table = rows(value.tables).find(row =>
+      row.metric_code === finding.metric_code && row.date === finding.date &&
+      Array.isArray(row.rows) && row.rows.some(cells =>
+        Array.isArray(cells) && cells[0] === subject && cells[1] === finding.org_code));
+    return [{...pick(finding,["org_code","metric_code","date","rank","position"]),
+      ...(table?.reference_usage === "value_only" && !table.source_unit_notice
+        ? {answer_ref:"{{" + subject + "}}"} : {}),
+      rank_ref:"{{" + ref + "|format=ranking}}", statistics}];
+  });
+  return selections.length ? {...value, ranking_focus:selections} : value;
+}
+
+/** 单日单机构的完整观察只在发给模型的副本里合并重复定义。保留逐项口径、原值、
+ * 正式身份和限制；失败、截断、缺数或复杂步骤仍需要执行明细来判断如何补查。 */
+function observationView(value: Row, full: unknown): Row {
+  const execution = value.query_execution;
+  const steps = record(value.plan) ? rows(value.plan.steps) : [];
+  if (!record(full) || full.run_ref !== value.run_ref || full.execution_mode !== "inquiry" ||
+      !full.inquiry_target_snapshot || full.complete !== true || value.result_completeness !== "complete" ||
+      !record(execution) || execution.status !== "completed" || execution.truncated !== false ||
+      execution.failed !== 0 || execution.unfinished !== 0 || execution.data_status !== "available" ||
+      !record(value.data_availability) || value.data_availability.missing_scope_truncated !== false ||
+      rows(value.data_availability.missing_scope).length || !Array.isArray(value.gaps) || value.gaps.length ||
+      !Array.isArray(value.unavailable_metrics) || value.unavailable_metrics.length ||
+      !record(value.organizations) || Object.keys(value.organizations).length !== 1 ||
+      value.date_selection !== "exact" || strings(value.actual_dates).length !== 1 ||
+      !steps.length || steps.some(step => step.method !== "observe") || !rows(full.tasks).length ||
+      rows(full.tasks).some(task => task.status !== "succeeded" || task.truncated !== false ||
+        task.error_code || !record(task.data_availability) || task.data_availability.status !== "available" ||
+        task.data_availability.null_value_count !== 0)) return value;
+  const batch = {...execution};
+  delete batch.tasks;
+  const compact = (item: Row) => {
+    const row = {...item};
+    if (row.base_metric_code && row.base_metric_code === row.source_metric_code) delete row.source_metric_code;
+    if (isDeepStrictEqual(row.limitations, value.limitations)) delete row.limitations;
+    if (row.description === "") delete row.description;
+    return row;
+  };
+  const result: Row = {...value, query_execution: batch, tables: rows(value.tables).map(compact)};
+  // 多个基期的短引用常交错排列。按签发基期给模型一份索引，仍由它选择比较对象。
+  // 相同基期并不授予可比、构成或因果关系，单位及精度仍由正式交付核实。
+  if (full.inquiry_attribution_goal === "cause") {
+    const grouped = new Map<string, string[][]>();
+    for (const table of rows(value.tables)) {
+      const period = text(table.comparison_period);
+      const row: unknown = Array.isArray(table.rows) && table.rows.length === 1 ? table.rows[0] : undefined;
+      if (!["yoy", "mom", "ytd"].includes(period) || table.comparison_role !== "difference" ||
+          table.reference_usage !== "change_or_value" || table.date !== strings(value.actual_dates)[0] ||
+          !text(table.base_name) || !Array.isArray(row) || !text(row[0]) ||
+          !Object.hasOwn(value.organizations, text(row[1]))) continue;
+      const group = grouped.get(period) ?? [];
+      group.push([text(row[0]), text(table.base_name)]);
+      grouped.set(period, group);
+    }
+    if (grouped.size > 1) result.differences_by_period = Object.fromEntries(grouped);
+  }
+  const choices = rows(value.followup_metrics);
+  if (choices.length > 1) {
+    const common: Row = {};
+    for (const key of ["semantic_status", "semantic_source", "methods", "limitations", "unit"]) {
+      const shared = choices[0]?.[key];
+      if (shared !== undefined && choices.every(item => isDeepStrictEqual(item[key], shared)))
+        common[key] = shared;
+    }
+    const defaults = compact(common);
+    if (Object.keys(defaults).length) result.followup_defaults = defaults;
+    result.followup_metrics = choices.map(item => {
+      const row = compact(item);
+      for (const key of Object.keys(common)) delete row[key];
+      return row;
+    });
+  }
+  return result;
 }
 
 function projectEvidence(value: unknown, full: unknown, seen: Map<string, Row>): unknown {
@@ -452,7 +606,7 @@ function projectEvidence(value: unknown, full: unknown, seen: Map<string, Row>):
       return {kind: "inquiry_query_reuse", status: "succeeded", evidence_ref: ref,
         run_ref: value.run_ref, no_new_evidence: true};
     }
-    return value;
+    return rankingFocus(observationView(value, full), full);
   }
   const body = rows(value.payloads).find(payload => payload.kind === value.kind && typeof payload.evidence_ref === "string");
   const ref = text(value.evidence_ref) || text(body?.evidence_ref);
@@ -460,24 +614,56 @@ function projectEvidence(value: unknown, full: unknown, seen: Map<string, Row>):
   const source = record(full) && full.kind === value.kind && full.run_ref === value.run_ref ? full : value;
   // 老历史可能只保存已过滤的短引用正文；没有完整原子集合时不能重新签发编号。
   if (rows(source.evidence_items).some(atom => /^e[1-9]\d*\.[vj][1-9]\d*$/u.test(text(atom.ref)))) return value;
-  return inquiryEvidenceView(source, ref);
+  return rankingFocus({...inquiryEvidenceView(source, ref)}, source);
 }
 
 type ToolSchemas = readonly {name: string; parameters: unknown}[];
 
-/** SDK 的顶层多余属性错误不带字段名，只用已声明的字段路径说明错位，不回显参数值。 */
-function misplacedPaths(args: Row, schema: unknown): string[] {
-  if (!record(schema) || schema.additionalProperties !== false || !record(schema.properties)) return [];
-  const properties = schema.properties;
-  return Object.entries(properties).flatMap(([name, child]) => {
-    if (!record(child) || !record(child.properties)) return [];
-    return Object.keys(child.properties).filter(key => Object.hasOwn(args, key) && !Object.hasOwn(properties, key))
-      .map(key => `${name}.${key}`);
+/** SDK 的多余属性错误只给出父路径。只用工具声明过的字段说明错位，不回显参数值。 */
+function misplacedPaths(args: Row, schema: unknown, error: string): string[] {
+  const parents = new Set(Array.from(error.matchAll(/^ {2}- ([\w.]+): must not have additional properties$/gm),
+    match => match[1]));
+  if (!parents.size) return [];
+  const locations = new Map<string, Set<string>>();
+  const misplaced = new Map<string, string>();
+  // 只沿受信工具声明下行。数组下标仅用于精确对照 SDK 报错，提示使用通用路径。
+  function visit(node: unknown, value: unknown, path = "", actual = "") {
+    if (!record(node)) return;
+    if (Array.isArray(node.anyOf))
+      for (const option of node.anyOf) visit(option, value, path, actual);
+    if (node.items) {
+      if (Array.isArray(value) && value.length)
+        value.forEach((item, i) => visit(node.items, item, path + "[]", actual + "." + i));
+      else visit(node.items, undefined, path + "[]", actual);
+    }
+    if (!record(node.properties)) return;
+    const fields = node.properties;
+    const object = record(value) ? value : undefined;
+    const prefix = path ? path + "." : "";
+    if (object && node.additionalProperties === false && parents.has(actual || "root"))
+      for (const key of Object.keys(object))
+        if (!Object.hasOwn(fields, key)) misplaced.set(prefix + key, key);
+    for (const [name, field] of Object.entries(fields)) {
+      const paths = locations.get(name) ?? new Set<string>();
+      paths.add(prefix + name);
+      locations.set(name, paths);
+      visit(field, object?.[name], prefix + name, actual ? actual + "." + name : name);
+    }
+  }
+  visit(schema, args);
+  return [...misplaced].flatMap(([path, key]) => {
+    // 目标变更、逐项覆盖、本批取数权限不同。错层名单缺少操作，不能按同名字段迁移。
+    if (path === "target_change.org_names" || path === "target_change.scope" ||
+        path === "target_change.organizations.org_names") {
+      return [path + " 不在此层。改变目标用 target_change.organizations，mode=replace 替换或 add 追加，名单填 names。沿用则省略。"];
+    }
+    const choices = locations.get(key);
+    return choices && !choices.has(path) ? [`${path} 请按用途核对 ${[...choices].join(" 或 ")}`] : [];
   });
 }
 
 /** 仅压缩 SDK 明确未执行的参数错误，保留字段约束；原会话仍保存完整参数用于诊断。 */
-function validationFailures(messages: readonly AgentMessage[], tools: ToolSchemas) {
+export function validationFailures(messages: readonly AgentMessage[], tools: ToolSchemas) {
   const calls = new Map<string, {name: string; arguments: Record<string, unknown>}>();
   const failures = new Map<string, string>();
   for (const message of messages) {
@@ -493,11 +679,7 @@ function validationFailures(messages: readonly AgentMessage[], tools: ToolSchema
     const echo = `\n\nReceived arguments:\n${JSON.stringify(call.arguments, null, 2)}`;
     if (!body.endsWith(echo)) continue;
     const error = body.slice(0, -echo.length);
-    const paths = error.includes("\n  - root: must not have additional properties")
-      ? misplacedPaths(call.arguments, tools.find(tool => tool.name === call.name)?.parameters) : [];
-    const change = record(call.arguments.target_change) ? call.arguments.target_change : undefined;
-    if (change && record(change.time) && Object.hasOwn(change.time, "selection") &&
-        error.includes("target_change.time: must not have additional properties")) paths.push("target_change.selection（与time同级）");
+    const paths = misplacedPaths(call.arguments, tools.find(tool => tool.name === call.name)?.parameters, error);
     const hint = paths.length ? ` 错放字段请核对路径：${paths.join("、")}。` : "";
     failures.set(message.toolCallId, `${error}\n该调用未执行，失败参数已从发送副本移除。请按原问题及工具定义修正参数。${hint}`);
   }
@@ -508,8 +690,12 @@ function validationFailures(messages: readonly AgentMessage[], tools: ToolSchema
 export function projectInquiryMessages(messages: readonly AgentMessage[], tools: ToolSchemas = []): AgentMessage[] {
   const failures = validationFailures(messages, tools);
   const seen = new Map<string, Row>();
+  const catalog = new Map<string, Row>();
   return messages.map(message => {
-    if (message.role === "user") seen.clear();
+    if (message.role === "user") {
+      seen.clear();
+      catalog.clear();
+    }
     if (message.role === "assistant" && message.content.some(block => block.type === "toolCall" && failures.has(block.id)))
       return {...message, content: message.content.map(block => block.type === "toolCall" && failures.has(block.id)
         ? {...block, arguments: {}} : block)};
@@ -520,7 +706,7 @@ export function projectInquiryMessages(messages: readonly AgentMessage[], tools:
     try {value = JSON.parse(message.content[0].text);} catch {return message;}
     // value 是从原消息解析出的独立副本，复用目录与审计仍然读取完整回执。
     const view = message.toolName === "analysis_catalog" ? inquiryCatalogView(value)
-      : message.toolName === "metric_search" ? projectCatalogPages(value)
+      : message.toolName === "metric_search" ? projectCatalogPages(value, catalog)
       : projectEvidence(value, message.details, seen);
     const projected = JSON.stringify(view);
     return projected === message.content[0].text ? message : {...message, content: [{type: "text", text: projected}]};

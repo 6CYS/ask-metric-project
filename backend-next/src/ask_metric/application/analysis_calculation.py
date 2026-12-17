@@ -1,19 +1,24 @@
 """复用已授权分析事实作同指标比较或同机构同日金额核对；计算和存储仍由现有计算服务负责。"""
 
 from copy import deepcopy
-from decimal import Decimal
+from datetime import date
+from decimal import Decimal, DecimalException
 from typing import Literal, NoReturn
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ask_metric.application.analysis_execution import comparison_day_for
 from ask_metric.application.analysis_report_view import validated_report_atoms
 from ask_metric.application.metric_semantics import MetricSemantics, digest
+from ask_metric.application.verified_findings import analysis_comparison
 from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.calculation import (
     CalculationExpression,
     CalculationRequest,
     CalculationScope,
     FactBinding,
+    evaluate_expression,
+    quantity,
 )
 from ask_metric.domain.metric_value_semantics import comparison_encoding_confirmed
 from ask_metric.domain.value_formatting import format_value
@@ -98,47 +103,165 @@ def comparison_inputs(
     return metric, current, base
 
 
-def comparison_atoms(result, metric, current, base):
-    expected = {"difference": "current-base", "change_rate": "(current-base)/base"}
+COMPARISON_FORMULAS = {"difference": "current-base", "change_rate": "(current-base)/base"}
+
+
+def verify_comparison_result(atom: dict, metric: dict, current: dict, base: dict) -> None:
+    """复用签发运算的精度、量纲和展示。快照内的计算编号和输入身份不能证明结果未变。"""
+    name = atom["name"]
+    difference = name == "difference"
+    raw = metric.get("value_policy") == "source_raw_v1"
+    unit = metric.get("unit")
+    encoding = metric.get("value_encoding")
+    if (not comparison_encoding_confirmed(metric)
+            or any(fact.get("unit") != unit for fact in (current, base))
+            or atom.get("value_encoding") not in {None, encoding if difference else "ratio"}
+            or atom.get("value_policy") not in {
+                None, metric.get("value_policy") if difference else "derived_v1"
+            }):
+        reject("计算与输入原值的正式单位或数值编码不一致。")
+    if not difference and (Decimal(str(base["value"])) <= 0
+                           or not raw and unit not in MONEY_UNIT_SCALES):
+        reject("本次比较缺少有效的相对变化率分母或量纲。")
+    inputs = {
+        role: quantity(fact["value"], unit, raw_identity=metric["code"] if raw else None,
+                       value_encoding=encoding)
+        for role, fact in (("current", current), ("base", base))
+    }
+    result = evaluate_expression(CalculationExpression(
+        name=name, label=name, expression=COMPARISON_FORMULAS[name],
+        display="decimal" if difference else "percent",
+    ), inputs)
+    if difference:
+        value = source_difference_value(
+            result["value"], metric, {"inputs": {"current": {"value_encoding": encoding}}}
+        )
+        display = display_number(value, metric, difference=True)
+    else:
+        value = result["value"]
+        display = f"{result['display_value']}{result['unit']}"
+        unit = result["unit"]
+    if (Decimal(value) != Decimal(str(atom["value"])) or atom.get("unit") != unit
+            or atom.get("display") != display):
+        reject("比较结果与签发原值、量纲或展示不一致，请重新核实。")
+
+
+def verified_query_evidence(source: dict) -> tuple[dict, dict[str, dict]]:
+    """在原回执内按事实身份和日期复算。仅移除失效计算及依赖，不重编号或改写快照。"""
+    items = source.get("evidence_items", [])
+    pending = {
+        item["ref"]: item for item in items if item.get("type") == "calculation"
+        and item.get("name") in COMPARISON_FORMULAS
+        and (source.get("execution_mode") == "inquiry"
+             or "input_fact_refs" in item or "calculation_id" in item)
+    }
+    if not pending:
+        return source, {}
+    facts: dict[str, dict | None] = {}
+    for item in items:
+        if item.get("type") == "fact" and item.get("fact_id"):
+            key = item["fact_id"]
+            facts[key] = item if key not in facts else None
+    metrics = {m["code"]: m for m in source["metric_descriptors"]}
+    calculations = {}
+    for ref, atom in pending.items():
+        ids = atom.get("input_fact_refs")
+        basis = analysis_comparison(atom, {})
+        if (not basis or not atom.get("calculation_id") or not isinstance(ids, list)
+                or len(ids) != 2 or not all(isinstance(i, str) for i in ids)
+                or ids[0] == ids[1]):
+            continue
+        ordered = {
+            fact["date"]: fact for key in ids if (fact := facts.get(key))
+            and fact.get("metric_code") == atom.get("metric_code")
+            and fact.get("org_code") == atom.get("org_code")
+        }
+        try:
+            day = atom["date"]
+            prior = str(comparison_day_for(date.fromisoformat(day), basis[0]))
+            current, base = ordered[day], ordered[prior]
+            metric = metrics[atom["metric_code"]]
+            verify_comparison_result(atom, metric, current, base)
+        except (ApplicationError, DecimalException, KeyError, TypeError, ValueError, OverflowError):
+            continue
+        calculations[ref] = {
+            **atom, "input_refs": [current["ref"], base["ref"]],
+            "formula": COMPARISON_FORMULAS[atom["name"]],
+        }
+    removed = pending.keys() - calculations.keys()
+    if not removed:
+        return source, calculations
+    while linked := {
+        item["ref"] for item in items if item["ref"] not in removed
+        and removed.intersection(item.get("input_refs", []))
+    }:
+        removed.update(linked)
+    checked = {
+        **source,
+        "evidence_items": [item for item in items if item["ref"] not in removed],
+        "observations": [
+            item for item in source.get("observations", []) if item["ref"] not in removed
+        ],
+    }
+    checked.pop("verified_findings", None)
+    return checked, calculations
+
+
+def _signed_comparison_item(result, item, metric, current, base):
+    difference = item["name"] == "difference"
+    value = item["value"]
+    if difference:
+        value = source_difference_value(value, metric, result)
+    display = (
+        display_number(value, metric, difference=True)
+        if difference
+        else f"{item['display_value']}{item['unit']}"
+    )
+    atom = {
+        "ref": f"calculation.{result['calculation_id']}.{item['name']}",
+        "type": "calculation",
+        "name": item["name"],
+        "value": value,
+        "display": display,
+        "unit": metric["unit"] if difference else item["unit"],
+        "value_policy": metric.get("value_policy") if difference else "derived_v1",
+        "value_encoding": metric.get("value_encoding") if difference else "ratio",
+        "metric_code": metric["code"],
+        "metric_name": metric["name"],
+        "org_code": current["org_code"],
+        "date": current["date"],
+        "calculation_id": result["calculation_id"],
+        "formula": item["expression"],
+        "input_refs": [current["ref"], base["ref"]],
+        "input_fact_refs": [current["fact_id"], base["fact_id"]],
+    }
+    verify_comparison_result(atom, metric, current, base)
+    return atom
+
+
+def comparison_atoms(result, metric, current, base, *, reread=False):
     items = result.get("results", [])
     if (
         not items
+        or any(not isinstance(item, dict) or not isinstance(item.get("name"), str)
+               for item in items)
         or len({item["name"] for item in items}) != len(items)
         or "difference" not in {item["name"] for item in items}
-        or any(expected.get(item["name"]) != item["expression"] for item in items)
+        or any(item["name"] not in COMPARISON_FORMULAS for item in items)
     ):
         reject("所选计算不是完整的同指标比较回执。")
     atoms = []
     for item in items:
-        difference = item["name"] == "difference"
-        value = item["value"]
-        if difference:
-            value = source_difference_value(value, metric, result)
-        display = (
-            display_number(value, metric, difference=True)
-            if difference
-            else f"{item['display_value']}{item['unit']}"
-        )
-        atoms.append(
-            {
-                "ref": f"calculation.{result['calculation_id']}.{item['name']}",
-                "type": "calculation",
-                "name": item["name"],
-                "value": value,
-                "display": display,
-                "unit": metric["unit"] if difference else item["unit"],
-                "value_policy": metric.get("value_policy") if difference else "derived_v1",
-                "value_encoding": metric.get("value_encoding") if difference else "ratio",
-                "metric_code": metric["code"],
-                "metric_name": metric["name"],
-                "org_code": current["org_code"],
-                "date": current["date"],
-                "calculation_id": result["calculation_id"],
-                "formula": item["expression"],
-                "input_refs": [current["ref"], base["ref"]],
-                "input_fact_refs": [current["fact_id"], base["fact_id"]],
-            }
-        )
+        try:
+            if COMPARISON_FORMULAS[item["name"]] != item.get("expression"):
+                reject("比较算式与已签发的运算不符。")
+            atoms.append(_signed_comparison_item(result, item, metric, current, base))
+        except (ApplicationError, DecimalException, KeyError, TypeError, ValueError):
+            # 输入与权限已整组核对。存储重读时，一个结果受损不撤销另一项独立复算的结果。
+            if not reread:
+                reject("比较计算结果未通过原值复核。")
+    if not atoms:
+        reject("没有可按签发输入复核的比较结果。")
     return atoms
 
 
@@ -357,6 +480,7 @@ def attach_calculation_sources(
     atoms = validated_report_atoms(sources)
     facts = {item["fact_id"]: item for item in atoms.values() if item.get("type") == "fact"}
     tasks = {task["task_id"] for source in sources for task in source["tasks"]}
+    withdrawn = {key for s in sources for key in s.get("_withdrawn_fact_ids", []) if key}
     for reference in references:
         if reference.task_id not in tasks:
             reject("计算所在任务不属于本次报告来源。")
@@ -384,6 +508,11 @@ def attach_calculation_sources(
             fact_id = result.get("inputs", {}).get(name, {}).get("fact_id")
             if fact_id in facts:
                 inputs[name] = facts[fact_id]
+        missing = set(names) - inputs.keys()
+        if missing and all(result["inputs"][name].get("fact_id") in withdrawn for name in missing):
+            # 任务、会话及已撤回的输入身份均已核对。另一项不一致仍拒绝整笔计算。
+            _verify_inputs({"inputs": {k: result["inputs"][k] for k in inputs}}, inputs)
+            continue
         _verify_inputs(result, inputs)
         current, base = inputs["current"], inputs["base"]
         if operation in _AMOUNT_OPERATIONS:
@@ -393,7 +522,7 @@ def attach_calculation_sources(
             metric, current, base = comparison_inputs(
                 service, actor, sources, atoms, current["ref"], base["ref"], semantics=semantics,
             )
-            items = comparison_atoms(result, metric, current, base)
+            items = comparison_atoms(result, metric, current, base, reread=True)
         owner = next(source for source in sources if current in source["evidence_items"])
         for atom in items:
             if atom["ref"] not in atoms:
