@@ -12,8 +12,27 @@ const rate: AnalysisCriterion = { metric_ref: "N", operator: "lt", value: "2", u
 const check = (text: string, criteria: AnalysisCriterion[], previous: AnalysisCriterion[] = []) =>
   planFilterCriteria(criteria, text, [previous], true, names) !== undefined;
 describe("筛选条件对应各自的原文与已核实条件", () => {
-  it("比较方向和边界不能因为同一个数出现在原文就通过", () => {
-    const question = "哪些机构存款超5亿且不良率不高于2%？";
+  it.each(["不能低于", "不应低于", "不是低于", "不低于"])("自然语言方向由模型提交：%s", wording => {
+    const question = `存款${wording}5亿元的机构`;
+    const criterion = { ...deposit, operator: "gte" as const };
+    const source = { kind: "quantity" as const, excerpt: question };
+    expect(planFilterCriteria([{ ...criterion, source }], question, [], false, names)).toEqual([[criterion]]);
+    expect(check(question, [{ ...criterion, value: "6" }])).toBe(false);
+  });
+  it("明确改为相反方向时，模型可用本轮原文更新已执行的条件", () => {
+    const question = "改为存款不应高于5亿元";
+    const changed = { ...deposit, operator: "lte" as const };
+    const source = { kind: "quantity" as const, excerpt: question };
+    expect(planFilterCriteria([{ ...changed, source }], question, [[deposit]], true, names)).toEqual([[changed]]);
+  });
+  it("已摘录本轮新条件时，不将原门槛再强制加入筛选", () => {
+    const question = "把存款门槛从5亿元改到6亿元";
+    const changed = { ...deposit, value: "6" };
+    const source = { kind: "quantity" as const, excerpt: "6亿元" };
+    expect(planFilterCriteria([{ ...changed, source }], question, [[deposit]], true, names)).toEqual([[changed]]);
+  });
+  it("明确写出的数学符号和边界不能因为同一个数出现在原文就通过", () => {
+    const question = "哪些机构存款>5亿且不良率≤2%？";
     const inclusive = { ...rate, operator: "lte" } as const;
     expect(check(question, [deposit, inclusive])).toBe(true);
     expect(check(question, [deposit, rate])).toBe(false);
@@ -39,6 +58,9 @@ describe("筛选条件对应各自的原文与已核实条件", () => {
     const lo = { ...deposit, operator: "gte", value: "10" } as const;
     const hi = { ...deposit, operator: "lte", value: "20" } as const;
     expect(check(question, [hi, lo])).toBe(true);
+    expect(check(question + "两端都不含。", [
+      { ...lo, operator: "gt" }, { ...hi, operator: "lt" },
+    ])).toBe(true);
     expect(check(question, [lo])).toBe(false);
     expect(
       check(question, [
@@ -57,16 +79,16 @@ describe("筛选条件对应各自的原文与已核实条件", () => {
     const prior = [deposit, upper];
     const next = { ...upper, value: "25" };
     expect(check("把存款的上限改成25亿元", [deposit, next], prior)).toBe(true);
-    expect(check("把存款的上限改成25亿元", [deposit, { ...next, operator: "gt" }], prior)).toBe(
+    expect(check("改成存款<25亿元", [deposit, { ...next, operator: "gt" }], prior)).toBe(
       false,
     );
     expect(check("把存款的上限改成25亿元", [deposit, upper], prior)).toBe(false);
   });
-  it("限定比较运算符的否定词改变开闭边界", () => {
+  it("中文开闭边界由模型选择，显式符号仍按原文核对", () => {
     expect(check("不良率没有超过2%的机构", [{ ...rate, operator: "lte" }])).toBe(true);
-    expect(check("不良率没有超过2%的机构", [{ ...rate, operator: "gt" }])).toBe(false);
+    expect(check("不良率<=2%的机构", [{ ...rate, operator: "gt" }])).toBe(false);
     expect(check("不良率不到2%的机构", [rate])).toBe(true);
-    expect(check("不良率不到2%的机构", [{ ...rate, operator: "gt" }])).toBe(false);
+    expect(check("不良率<2%的机构", [{ ...rate, operator: "gt" }])).toBe(false);
   });
   it("同量纲的两个正式指标没有可核实的名称关联时不靠数字位置认领", () => {
     const unmapped = new Map([
@@ -119,7 +141,7 @@ describe("筛选条件对应各自的原文与已核实条件", () => {
       expect(planFilterCriteria([first, next, wrong], question, [], false, metrics, [[1], [2], [3]])).toBeUndefined();
     }
   });
-  it("仅有一个已选正式指标时可复用同题摘录中的业务称呼", () => {
+  it("同一正式指标可直接引用省略名称的原文，无需推测或拼接业务称呼", () => {
     const metrics = new Map([["R", ["个人活期存款余额较同期增幅", "个人活期存款余额"]]]);
     const text = "分别统计个人活期存款余额同比增幅高于10%的机构和低于0%的机构";
     const source = (excerpt: string) => ({kind: "quantity" as const, excerpt});
@@ -128,7 +150,7 @@ describe("筛选条件对应各自的原文与已核实条件", () => {
     const plan = (label: string) => planFilterCriteria([
       {...high, source: source("同比增幅高于10%")}, {...low, source: source(label + "低于0%")},
     ], text, [], false, metrics, [[1], [2]]);
-    expect(plan("同比增幅")).toEqual([[high], [low]]);
+    expect(plan("")).toEqual([[high], [low]]);
     expect(plan("客群增幅")).toBeUndefined();
   });
   it("数量前后可核对的正式名称都能绑定，不把其他分句的名称错绑过来", () => {

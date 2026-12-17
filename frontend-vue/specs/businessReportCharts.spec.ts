@@ -77,7 +77,7 @@ describe("报告中的已核验图表", () => {
   })
   it("日期或点值不完整的系列不进入图表，正文继续保留", () => {
     for (const invalid of [{ ...comparison, dates: [] }, { ...comparison, points: [{...comparison.points[0], value: "NaN"}, comparison.points[1]] }]) {
-      expect(businessReportPresentation(details([invalid]))?.charts).toBeUndefined()
+      expect(businessReportPresentation(details([invalid]))?.charts).toEqual([])
     }
   })
   it("实时回执和历史JSON重放都保留原始金额、显示精度与占比", () => {

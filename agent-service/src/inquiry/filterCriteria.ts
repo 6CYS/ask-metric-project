@@ -85,39 +85,30 @@ function decimalToken(token: string): string | undefined {
 type Operator = AnalysisCriterion["operator"];
 type MetricNames = ReadonlyMap<string, readonly string[]>;
 interface Threshold {
-  subject: string | number;
-  subjectText: string;
   key: string;
   family: string;
-  operator?: Operator;
-  bound?: "upper" | "lower";
-  metric?: string;
+  operator: Operator | undefined;
+  metric: string | undefined;
   pairedKey?: string;
-
 }
 
-// 只读取紧邻数量的比较符和正式名称。结构化查询目标负责范围、期间和子问。
-const operators: Array<[Operator, RegExp]> = [
-  ["gte", /(?:>=|≥|大于(?:或)?等于|至少|达到)$/],
-  ["lte", /(?:<=|≤|小于(?:或)?等于|至多|最多)$/],
-  ["gt", /(?:>|超过|高于|大于|多于|超)$/],
-  ["lt", /(?:<|低于|小于|少于|不足|不到)$/],
-];
-const complement: Record<Operator, Operator> = { gt: "lte", gte: "lt", lt: "gte", lte: "gt" };
+// 中文条件的方向和开闭由模型提交。这里只对照原文中的数学符号。
+const symbols = new Map<string, Operator>([
+  [">=", "gte"], ["≥", "gte"], ["<=", "lte"], ["≤", "lte"], [">", "gt"], ["<", "lt"],
+]);
 
-function adjacentMetric(left: string, right: string, names: MetricNames): string | undefined {
-  const nearest = new Set<string>();
+function catalogMetric(text: string, names: MetricNames): string | undefined {
+  const matches = new Set<string>();
   let longest = 0;
   for (const [ref, terms] of names) {
     for (const term of terms) {
-      if (!term || term.length < longest || !(left.endsWith(term) || right.startsWith(term)))
-        continue;
-      if (term.length > longest) nearest.clear();
+      if (!term || term.length < longest || !text.includes(term)) continue;
+      if (term.length > longest) matches.clear();
       longest = term.length;
-      nearest.add(ref);
+      matches.add(ref);
     }
   }
-  return nearest.size === 1 ? [...nearest][0] : undefined;
+  return matches.size === 1 ? [...matches][0] : undefined;
 }
 
 function statedThresholds(question: string, criteria: AnalysisCriterion[], names: MetricNames) {
@@ -163,70 +154,46 @@ function statedThresholds(question: string, criteria: AnalysisCriterion[], names
 
   const values: Threshold[] = [];
 
-  let previousEnd = 0;
-  for (const match of text.matchAll(expression)) {
-    const g = match.groups!;
-    let left = text.slice(0, match.index).trimEnd();
-    const right = text.slice(match.index + match[0].length).trimStart();
-    let operator: Operator | undefined;
-    for (const [op, token] of operators) {
-      const cmp = token.exec(left);
-      if (!cmp) continue;
-      left = left.slice(0, cmp.index).trimEnd();
-      const negative = /(?:没有|并非|不得|不|没|未)$/.exec(left);
-      operator = negative ? complement[op] : op;
-      if (negative) left = left.slice(0, negative.index).trimEnd();
-      break;
-    }
-    const postfix = /^(及?以上|及?以下|以内)/.exec(right);
-    operator ??= (postfix && (postfix[1]!.endsWith("以上") ? "gte" : "lte")) || undefined;
-    const boundLabel = /([上下])限(?:\s*(?:为|是|=|:|改[成为]|调[至为]))?$/.exec(left);
-    const bound = boundLabel?.[1] === "上" ? "upper" : boundLabel ? "lower" : undefined;
-    if (boundLabel) left = left.slice(0, boundLabel.index).trimEnd();
-    const subjectPrefix = (
-      boundLabel ? left.replace(/的$/, "") : left.replace(/(?:介于|在)$/, "")
-    ).trimEnd();
-    const afterOperator = right.slice(postfix?.[0].length ?? 0);
-    const afterPossessive = afterOperator.replace(/^的\s*/, "");
-    let metric = adjacentMetric(subjectPrefix, afterPossessive, names);
+  const matches = [...text.matchAll(expression)];
+  const parts = matches.map((match, i) => {
+    const prior = matches[i - 1];
+    return text.slice(prior ? prior.index + prior[0].length : 0, match.index);
+  });
+  const last = matches.at(-1);
+  if (!last) return values;
+  parts.push(text.slice(last.index + last[0].length));
+  // 只比对数量两侧的目录原名或别名，不按连接词推断指标或分组。
+  const labels = parts.map(part => catalogMetric(part, names));
+  const offset = !labels[0] && labels.at(-1) ? 1 : 0;
+  for (const [i, match] of matches.entries()) {
+    const g = match.groups;
+    if (!g) continue;
+    const symbol = /(?:[<>]=?|[≥≤])\s*$/u.exec(parts[i] ?? "");
+    const operator = symbols.get(symbol?.[0].trim() ?? "");
+    const metric = labels[i + offset];
     const unit = g.unit ?? (g.prefix === "百分之" ? "%" : "比值");
     const value = decimalToken(g.value ?? g.ratio!);
     if (value === undefined) continue;
     const upperKey = quantityKey(value, unit);
     const from = g.from && decimalToken(g.from);
     const lowerUnit = g.fromUnit ?? unit;
-    const range = from !== undefined && (/(?:介于|在)$/.test(left) || right.startsWith("之间"));
     const lowerKey = from === undefined ? undefined : quantityKey(from, lowerUnit);
-    const conditional = operator || bound || range;
-    if (countUnits.has(dimension(unit)) && !conditional && !metric) continue;
-    const between = subjectPrefix.slice(previousEnd).trim();
-    const previous = values.at(-1);
-    const sameSubject = previous && /^(?:[,、]|且|并且|和|与|&&|\s)*$/u.test(between);
-    if (sameSubject) metric ??= previous.metric;
-    const subject = metric ?? (sameSubject ? previous.subject : match.index);
+    if (countUnits.has(dimension(unit)) && !operator && !lowerKey && !metric) continue;
     if (lowerKey)
       values.push({
-        subject,
-        subjectText: subjectPrefix,
         key: lowerKey,
         family: dimension(canonicalFilterUnit(lowerUnit)),
-        ...(metric ? { metric } : {}),
-        ...(range ? { operator: "gte", pairedKey: upperKey } : {}),
+        metric,
+        pairedKey: upperKey,
+        operator: "gte",
       });
     values.push({
-      subject,
-      subjectText: subjectPrefix,
       key: upperKey,
       family: dimension(canonicalFilterUnit(unit)),
-      ...(bound ? { bound } : {}),
-      ...(metric ? { metric } : {}),
-      ...(range && lowerKey
-        ? { operator: "lte", pairedKey: lowerKey }
-        : operator
-          ? { operator }
-          : {}),
+      metric,
+      operator: lowerKey ? "lte" : operator,
+      ...(lowerKey ? { pairedKey: lowerKey } : {}),
     });
-    previousEnd = match.index + match[0].length;
   }
   return values;
 }
@@ -265,17 +232,12 @@ export function planFilterCriteria(
     distinctCount(criteria, old.metric_ref) < distinctCount(previous, old.metric_ref))) return undefined;
 
   const stated = statedThresholds(question, criteria, names);
-  const priorFor = (c: AnalysisCriterion) => previous.filter(p => p.metric_ref === c.metric_ref);
-  function matches(t: Threshold, c: AnalysisCriterion) {
+  function matches(t: Threshold, c: SourcedCriterion) {
     if (t.key !== valueKey(c) || t.metric && t.metric !== c.metric_ref) return false;
-    if (t.operator) return t.operator === c.operator;
-    const prior = priorFor(c);
-    if (t.bound) {
-      const side = t.bound === "upper";
-      const oldBounds = prior.filter(old => upper(old.operator) === side);
-      return oldBounds.length ? oldBounds.some(old => old.operator === c.operator)
-        : c.operator === (side ? "lte" : "gte");
-    }
+    // 区间只核对两端方向，是否包含端点由模型按问意选择。
+    if (t.operator) return t.pairedKey ? upper(t.operator) === upper(c.operator) : t.operator === c.operator;
+    if (c.source?.kind === "quantity") return true;
+    const prior = previous.filter(old => old.metric_ref === c.metric_ref);
     return !prior.length || prior.some(old => old.operator === c.operator);
   }
   function supports(t: Threshold, c: SourcedCriterion) {
@@ -300,24 +262,19 @@ export function planFilterCriteria(
             c.operator !== (kind === "positive_change" ? "gt" : "lt")) return undefined;
         continue;
       }
-      const quoted = statedThresholds(excerpt, criteria, names).filter(t =>
-        t.key === valueKey(c) && (!t.metric || t.metric === c.metric_ref) &&
-        (!t.operator && !t.bound || matches(t, c)));
+      const quoted = statedThresholds(excerpt, criteria, names).filter(t => matches(t, c));
       if (!quoted.length) return undefined;
       const family = dimension(canonicalFilterUnit(c.unit));
       const soleMetric = criteria.every(other => other.metric_ref === c.metric_ref ||
         dimension(canonicalFilterUnit(other.unit)) !== family) &&
         stated.every(t => t.family !== family || !t.metric || t.metric === c.metric_ref);
-      // 省略主语的门槛只能归给唯一可核实的指标。重述的名称和数量边界须分别在原题有依据。
-      if (!quoted.some(q => {
-        if (verbatim && (q.subjectText || soleMetric || (!q.operator && priorFor(c).length))) return true;
-        return stated.some(t => matches(t, c) && t.operator && t.operator === q.operator &&
-          (t.metric === c.metric_ref && (verbatim || q.metric === c.metric_ref) ||
-            soleMetric && q.subjectText && stated.some(anchor => anchor.family === family &&
-              anchor.subjectText.endsWith(q.subjectText))));
-      })) return undefined;
+      // 同量纲多指标以各自的原文摘录和正式目录核对。单一指标允许复述本题已有的共同名称。
+      if (!soleMetric && !quoted.some(t => t.metric) && stated.some(t => t.family === family && t.metric))
+        return undefined;
+      if (!verbatim && !(soleMetric && (names.get(c.metric_ref) ?? []).some(term =>
+        term && excerpt.startsWith(term) && question.includes(excerpt.slice(term.length))))) return undefined;
       // 重申父条件可以沿用原数；只摘一个旧数字时，不能遗漏本轮尚无条件承接的新值。
-      if (inherited && !quoted.some(t => t.metric || t.operator || t.bound) &&
+      if (inherited && !quoted.some(t => t.metric || t.operator) &&
           stated.some(t => t.family === dimension(canonicalFilterUnit(c.unit)) &&
             (!t.metric || t.metric === c.metric_ref) &&
             ![...criteria, ...previous].some(item => valueKey(item) === t.key))) return undefined;
@@ -325,9 +282,8 @@ export function planFilterCriteria(
     if (stated.some(t => supports(t, c))) continue;
     if (!inherited || c.source || stated.some(t =>
       t.family === dimension(canonicalFilterUnit(c.unit)) && (!t.metric || t.metric === c.metric_ref) &&
-      (!t.bound || (t.bound === "upper") === upper(c.operator)) &&
       // 其余指标可由各自的已核实条件或此次显式摘录承接。
-      !previous.some(old => !t.operator && !t.bound && valueKey(old) === t.key) &&
+      !previous.some(old => !t.operator && valueKey(old) === t.key) &&
       !criteria.some(other => other !== c && supports(t, other)))) return undefined;
   }
   let result: SourcedCriterion[][];
@@ -348,27 +304,20 @@ export function planFilterCriteria(
     }
   } else result = [criteria];
 
-  // 每个明确门槛都须有条件承接。同一份名单内核对指标归属，不同名单可以独立引用同一指标。
-  const bindings = result.flatMap(group => {
-    const owners = new Map<string, Threshold["subject"]>();
-    return group.map(criterion => ({criterion, owners}));
-  });
+  // 续问中旧值可以作为背景出现，沿用或修改由上面的已执行条件与原文摘录核对。
+  const required = stated.filter(t => t.operator || (!previous.length && (t.metric || !criteria.some(c => c.source))));
   const used = new Set<string>();
-  const required = stated.filter(t => t.operator || t.bound).sort((a, b) => Number(!!b.metric) - Number(!!a.metric));
   for (const t of required) {
-    const binding = bindings.find(({criterion: c, owners}) => supports(t, c) &&
-      (!used.has(criterionKey(c)) || t.metric && owners.get(c.metric_ref) === t.metric) &&
-      (!owners.has(c.metric_ref) || owners.get(c.metric_ref) === t.subject));
+    const binding = criteria.find(c => supports(t, c) && !used.has(criterionKey(c)));
     if (!binding) return undefined;
-    binding.owners.set(binding.criterion.metric_ref, t.subject);
-    used.add(criterionKey(binding.criterion));
+    used.add(criterionKey(binding));
   }
 
   // 显式区间是一条双边界条件；拆开会把区间外的机构也计入其中。
   for (const group of result) {
     if (group.some(c => stated.some(t => t.pairedKey && supports(t, c) &&
       !group.some(other => other.metric_ref === c.metric_ref && valueKey(other) === t.pairedKey &&
-        other.operator === (t.operator === "gte" ? "lte" : "gte"))))) return undefined;
+        upper(other.operator) !== upper(c.operator))))) return undefined;
   }
   return result.map(group => group.map(({metric_ref, operator, value, unit, basis, source}) => {
     if (basis === "sign" || source?.kind === "positive_change" || source?.kind === "negative_change")

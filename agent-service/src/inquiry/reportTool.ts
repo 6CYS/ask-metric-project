@@ -216,32 +216,6 @@ export function createInquiryReportTool(): AgentHarnessTool<
   };
 }
 
-/** 业务正文保留已核验内容，只遮盖用户明确要求逐字复述的带引号原文。 */
-function omitRequestedLiteral(body: string, request: AskMetricRequestContext, sources: Source[]): string {
-  const quoted = /[“‘「『"']([^”’」』"'\r\n]+)[”’」』"']/gu;
-  const requested = [...request.originalMessage.matchAll(quoted)].flatMap(match => {
-    const prefix = request.originalMessage.slice(0, match.index).trimEnd();
-    const literal = match[1]?.trim();
-    return literal && /(?:复述|原样输出|逐字输出)[\s:：]*$/u.test(prefix) ? [literal] : [];
-  });
-  if (!requested.length) return body;
-
-  // 正式指标或机构标签仍按查询证据显示。去掉复述片段不会改变引用、权限或取数结果。
-  const protectedLabels = new Set(sources.flatMap(({evidence}) => [
-    ...(evidence.metric_descriptors ?? []).map(metric => metric.name),
-    ...(evidence.evidence_items ?? []).flatMap(item =>
-      "org_name" in item && typeof item.org_name === "string" ? [item.org_name] : []),
-  ]));
-  for (const literal of new Set(requested)) {
-    if (literal.length < 4 || [...protectedLabels].some(label => label?.includes(literal))) continue;
-    body = body.split(/(\{\{[^{}]+\}\})/gu).map((chunk, index) =>
-      index % 2 === 0 ? chunk.replaceAll(literal, "〔无关引文已省略〕") : chunk
-    ).join("");
-  }
-  return body;
-}
-
-
 function reportHeading(markdown: string): string | undefined {
   return /^# [ \t]*([^\s][^\r\n]*)\r?\n(?=\s*\S)/u.exec(markdown)?.[1]?.trim();
 }
@@ -277,7 +251,7 @@ async function prepareInquiryReport(
   if (overlappingBodies && (!target && !attributionRequest || topicalReport))
     throw new NarrativeReferenceError("请根据问题选择普通正文或归因分析，只提交一种。");
   // 模型偶尔用两种正文重复回答。按本轮已接纳目标保留一份，仍由原证据链核验。
-  const ordinaryBody = overlappingBodies && !attributionRequest ? input.body : input.diagnosis ?? input.body;
+  const body = (overlappingBodies && !attributionRequest ? input.body : input.diagnosis ?? input.body) ?? "";
   const targetCoverage = target ? inquiryTargetCoverage(messages, target) : undefined;
   const commonRun = targetCoverage?.common_run_ref;
   const commonRefs = targetCoverage?.common_run_refs ?? (commonRun ? [commonRun] : undefined);
@@ -303,7 +277,6 @@ async function prepareInquiryReport(
       ),
   );
   const sourcesWithCalculations = [...available, ...calculations];
-  const body = omitRequestedLiteral(ordinaryBody ?? "", request, available);
   // 未查询的已知机构仍可补查；无法解析的机构只说明缺口，不要求重复取数。
   if (targetCoverage?.missing_queries.length && !fallback)
     throw new BackendApiError(

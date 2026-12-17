@@ -3225,6 +3225,7 @@ describe("机构阈值筛选", () => {
     });
     expect((await run(["5","3"])).isError).not.toBe(true);
     expect((await run(["3","5"])).details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
+    f.request.originalMessage = "请列出测试余额>5亿元的机构；也列出测试收入>3亿元的机构";
     expect((await run(["5","3"],"lt")).details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
     expect(f.backend.analysisExecute).toHaveBeenCalledTimes(1);
   });
@@ -3352,9 +3353,9 @@ describe("机构阈值筛选", () => {
   });
 
   it.each([
-    ["测试余额上限为300亿元", "gte", "lte"],
-    ["测试余额下限300亿元", "lte", "gte"],
-  ])("明确的上下限不可倒置：%s", async (question, wrong, correct) => {
+    ["测试余额≤300亿元", "gte", "lte"],
+    ["测试余额>=300亿元", "lte", "gte"],
+  ])("明确的数学符号不可倒置：%s", async (question, wrong, correct) => {
     const f = fixture();
     f.request.originalMessage = question;
     await f.call("metric_search", {keywords: ["测试余额"]});
@@ -3374,6 +3375,10 @@ describe("机构阈值筛选", () => {
     const f = fixture();
     f.request.originalMessage = question;
     await f.call("metric_search", {keywords: ["测试余额"]});
+    f.backend.analysisCatalog.mockResolvedValueOnce({
+      items: [{...secondDescriptor, name: "对公贷款"}], total: 1, page: 1, page_size: 12,
+    });
+    await f.call("metric_search", {keywords: ["对公贷款"]});
     const result = await f.call("metric_query", {...args, metric_refs: ["k1"], criteria});
     expect(result.details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
     expect(f.backend.analysisExecute).not.toHaveBeenCalled();
@@ -3404,6 +3409,10 @@ describe("机构阈值筛选", () => {
     const f = fixture();
     f.request.originalMessage = question;
     await f.call("metric_search", {keywords: ["测试余额"]});
+    f.backend.analysisCatalog.mockResolvedValueOnce({
+      items: [{...secondDescriptor, name: "客户数", unit: "户"}], total: 1, page: 1, page_size: 12,
+    });
+    await f.call("metric_search", {keywords: ["客户数"]});
     const result = await f.call("metric_query", {...args, metric_refs: ["k1"], criteria: [balance]});
     expect(result.isError === true).toBe(!allowed);
     expect(f.backend.analysisExecute).toHaveBeenCalledTimes(allowed ? 1 : 0);

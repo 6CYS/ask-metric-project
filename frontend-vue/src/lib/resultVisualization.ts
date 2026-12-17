@@ -20,20 +20,11 @@ export type VisualizationDecision = {
   reason: string
 }
 
-const TABLE_PREFERENCE_PATTERN = /表格|列表|(?:只|仅)(?:要|用|看|需)?(?:文字|文本)|(?:不要|不用|无需|不需要|不)(?:画|绘制|生成|展示|显示)?(?:图表|图)/
-const CHART_REQUEST_PATTERN = /图表|柱状图|柱图|折线图|画图|绘图/
 export const MAX_TREND_CHART_POINTS = 24
 export const MAX_RANKING_CHART_POINTS = 20
 export const MAX_COMPARISON_CHART_POINTS = 15
 
-export function prefersTable(question: string) {
-  return TABLE_PREFERENCE_PATTERN.test(question.trim())
-}
-
-export function resolveResultVisualization(
-  response: ChatResponse,
-  question = "",
-): VisualizationDecision {
+export function resolveResultVisualization(response: ChatResponse): VisualizationDecision {
   const result = response.result
   const rows = result?.table?.rows ?? []
   const tableOnly = (reason: string): VisualizationDecision => ({
@@ -44,13 +35,11 @@ export function resolveResultVisualization(
   })
   if (!result || !rows.length) return tableOnly("结果为空")
 
-  const tablePreferred = prefersTable(question)
-  const chartRequested = CHART_REQUEST_PATTERN.test(question)
+  // 报告已选图或明确不配图时，明细不自动补图。旧回执沿用可比结果的默认视图。
+  const report = response.analysis_report
   const withPreference = (decision: VisualizationDecision): VisualizationDecision => ({
     ...decision,
-    defaultView: tablePreferred || (!chartRequested && (
-      response.analysis_report?.default_result_view === "table" || decision.points.length < 3
-    ))
+    defaultView: report?.charts !== undefined || report?.default_result_view === "table" || decision.points.length < 3
       ? "table" : decision.defaultView,
   })
   const organizations = uniqueText(rows, "org_name")

@@ -59,7 +59,7 @@ export function businessReportPresentation(details: MetricAskDetails): AnalysisR
     ...(Array.isArray(view.changes) ? { changes: view.changes } : {}),
     source_notices: [...new Set(view.source_notices.filter(Boolean))], limitations: [...new Set(view.limitations.filter(Boolean))],
     gaps: [...new Set(details.gaps ?? [])], partial: details.partial_analysis === true,
-    ...(charts.length ? { charts } : {}),
+    ...(report.charts !== undefined ? { charts } : {}),
     ...(documentKind ? { document_kind: documentKind } : {}),
     ...(typeof view.document_title === "string" && view.document_title.trim()
       ? { document_title: view.document_title.trim() } : {}),

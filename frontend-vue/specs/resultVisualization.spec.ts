@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { createSSRApp } from "vue"
+import { createSSRApp, type Component } from "vue"
 import { renderToString } from "vue/server-renderer"
 
 import ChatResultContent from "../src/components/chat/ChatResultContent.vue"
@@ -30,8 +30,8 @@ describe("按真实结果选择图表", () => {
       { ...rows[2]!, rank: 1, rank_position: position },
     ]
     const input = response(ranked, type)
-    const decision = resolveResultVisualization(input, "用柱状图展示")
-    expect(decision.defaultView).toBe("horizontal_bar")
+    const decision = resolveResultVisualization(input)
+    expect(decision.allowedViews).toContain("horizontal_bar")
     expect(decision.points.map(point => point.label)).toEqual(["丙行", "甲行"])
     expect(input.result?.table?.rows).toEqual(ranked)
 
@@ -55,21 +55,25 @@ describe("按真实结果选择图表", () => {
       ...rows[index]!, org_name: "甲行", metric_name, value_role: "分析时点",
     }))
     const input = response(mixed, "metric_query")
-    expect(resolveResultVisualization(input, question).allowedViews).toEqual(["table"])
+    expect(resolveResultVisualization(input).allowedViews).toEqual(["table"])
     const html = await renderToString(createSSRApp(ChatResultContent, { response: input, question }))
     expect(html).not.toContain('aria-label="结果展示方式"')
     expect(html).not.toContain('role="img"')
     expect(html).toContain("数据明细")
   })
 
-  it("单值与两个数字不自动画图，显式请求两个机构柱图时可以展示", () => {
+  it("单值与两个数字不自动画图，两家机构可手动切换柱图", () => {
     expect(resolveResultVisualization(response(rows.slice(0, 1))).defaultView).toBe("table")
-    expect(resolveResultVisualization(response(rows.slice(0, 2))).defaultView).toBe("table")
-    expect(resolveResultVisualization(response(rows.slice(0, 2)), "画柱状图").defaultView).toBe("horizontal_bar")
+    const decision = resolveResultVisualization(response(rows.slice(0, 2)))
+    expect(decision.defaultView).toBe("table")
+    expect(decision.allowedViews).toContain("horizontal_bar")
   })
 
-  it.each(["用表格展示", "只用文字回答", "只要文字", "只看文字", "仅需文字", "不要图表", "不用画图", "不画图"])("遵循用户偏好：%s", (question) => {
-    expect(resolveResultVisualization(response(), question).defaultView).toBe("table")
+  it("旧回执的默认图不受原问中的“表格”字样影响", async () => {
+    const html = await renderToString(createSSRApp(ChatResultContent as Component, {
+      response: response(), question: "不要表格，只要柱状图",
+    }))
+    expect(html).toContain('role="img"')
   })
 
   it("报告行使用原始数值字段，不从带单位的文案猜数值", () => {
@@ -102,7 +106,7 @@ describe("按真实结果选择图表", () => {
 
   it.each(["%", "比例"])("未明确编码的%s原值不作为图表百分数", (unit) => {
     const percentageRows = rows.map(row => ({ ...row, unit, metric_value: "0.025" }))
-    const decision = resolveResultVisualization(response(percentageRows), "画柱状图")
+    const decision = resolveResultVisualization(response(percentageRows))
     expect(decision.defaultView).toBe("table")
     expect(decision.allowedViews).toEqual(["table"])
     expect(decision.points).toEqual([])
@@ -151,7 +155,7 @@ describe("图表默认交付", () => {
     expect(html).toContain("查看 3 条数据明细")
   })
 
-  it("已交付的区间筛选名单默认保留表格，仍可切换或按明确要求展示机构比较图", async () => {
+  it("已交付的区间筛选名单按回执默认保留表格，仍可手动切换机构比较图", async () => {
     const input = response(rows, "metric_query")
     input.analysis_report = businessReportPresentation({
       kind: "business_report", status: "succeeded",
@@ -171,7 +175,25 @@ describe("图表默认交付", () => {
     const explicit = await renderToString(createSSRApp(ChatResultContent, {
       response: input, question: question + "用柱状图展示。",
     }))
-    expect(explicit).toContain('role="img"')
+    expect(explicit).not.toContain('role="img"')
+    expect(explicit).toContain("横向柱状图")
+  })
+
+  it("报告明确不配图时不从明细自动补图", async () => {
+    const input = response()
+    input.analysis_report = businessReportPresentation({
+      kind: "business_report", status: "succeeded",
+      report: {
+        summary: "机构排名如下。", plans: [], sections: [], charts: [],
+        presentation: { version: 1, scope: "2026-08-27", source_notices: [], limitations: [] },
+      },
+    })
+    const html = await renderToString(createSSRApp(ChatResultContent as Component, {
+      response: input, question: "柱状图免了",
+    }))
+    expect(html).not.toContain('role="img"')
+    expect(html).toContain("<table")
+    expect(html).toContain("横向柱状图")
   })
 
   it("已经交付结构饼图时不再自动追加柱图", async () => {

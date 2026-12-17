@@ -205,6 +205,17 @@ describe("已执行查询方案的结构报告", () => {
 });
 
 describe("正文与参考查询的范围分离", () => {
+  it("预览和正式交付均保留用户要求复述的业务表述，并解析事实引用", async () => {
+    const test = harness();
+    test.request.originalMessage = "查甲行净利润较同期的变化，并复述“具体原因还需核实”。";
+    const body = "甲行净利润较同期{{e1.v1}}，具体原因还需核实。";
+    await executeInquiryReport({ body }, test.request);
+    test.analysisReport.mockResolvedValueOnce({ kind: "analysis_report_preview", status: "succeeded", preview_text: answer });
+    await createInquiryReportPreview()(body, test.request, undefined, false);
+    const summary = "甲行净利润较同期{{run-1.f1}}，具体原因还需核实。";
+    expect(test.analysisReport.mock.calls.map(([payload]) => payload.summary)).toEqual([summary, summary]);
+  });
+
   it("本轮独立补查仅在正文引用时作为背景进入报告", async () => {
     const primary = source("primary");
     const reference = { ...source("reference"), inquiry_scope_role: "reference" as const };

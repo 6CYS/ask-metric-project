@@ -2,11 +2,7 @@ import type { Token } from "markdown-it"
 
 import type { AnalysisReportView, BusinessReportChart, ReportChange } from "@/types/api"
 import { annotateReportChanges } from "./reportChanges"
-import {
-  normalizeAssistantParagraphs,
-  parseAssistantMarkdown,
-  stripLegacySavedConditions,
-} from "./assistantMarkdown"
+import { normalizeAssistantParagraphs, parseAssistantMarkdown } from "./assistantMarkdown"
 
 type ReportPart =
   | { kind: "markdown"; key: string; block: string; tokens: Token[] }
@@ -23,9 +19,7 @@ function paragraphEndLines(source: string): number[] {
   const record = (end: number) => {
     const paragraph = source.slice(start, end).trimEnd()
     if (!paragraph.trim()) return
-    const prefix = stripLegacySavedConditions(
-      normalizeAssistantParagraphs(source.slice(0, start + paragraph.length)),
-    )
+    const prefix = normalizeAssistantParagraphs(source.slice(0, start + paragraph.length))
     lines.push(prefix.split("\n").length)
   }
   for (const separator of source.matchAll(/\n\s*\n/g)) {

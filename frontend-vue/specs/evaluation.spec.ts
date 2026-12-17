@@ -126,7 +126,7 @@ describe("测评正式报告转换", () => {
     }
     expect(
       evaluationEvidenceResponse(invalid, "message-a")?.analysis_report?.charts,
-    ).toBeUndefined()
+    ).toEqual([])
     expect(evaluationEvidenceResponse(invalid, "message-a")?.analysis_report?.summary).toBe(
       "隔离报告正文。",
     )

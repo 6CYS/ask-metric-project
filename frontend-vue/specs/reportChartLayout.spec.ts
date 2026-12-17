@@ -77,6 +77,13 @@ function expectOrder(html: string, ...parts: string[]) {
 }
 
 describe("报告图表随对应正文展示", () => {
+  it("保留正文中间的已保存条件，配图仍跟随指定段落", async () => {
+    const html = await render(details("首段。\n\n已保存条件：仅显示可比机构。\n\n末段。", [
+      chart("机构比较图", { after_paragraph: 2 }),
+    ]))
+    expectOrder(html, "首段。", "已保存条件：仅显示可比机构。", "机构比较图", "末段。")
+  })
+
   it("多图分别进入对应段落，实时终态和历史重放正文均只出现一次", async () => {
     const input = details("首段规模。\n\n次段利润。\n\n末段建议。", [
       chart("利润比较图", { after_paragraph: 2 }),

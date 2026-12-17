@@ -10,12 +10,11 @@ export function isCatalogExplanationQuestion(question: string): boolean {
   return /(?:目录|口径|定义|搜索|(?:有哪些|有什么).*(?:指标|机构)|(?:指标|机构).*有哪些|有吗[？?。\s]*$)/u.test(question);
 }
 
-/** 原生 text 也可能是内部规划，不能依赖 thinking 开关或几个敏感词决定是否交付。 */
+/** 只拦截内部通道或工具协议泄露，普通业务措辞不能单独否定整条回答。 */
 export function publicTextProblem(text: string): string | undefined {
   if (/<\/?(?:think|analysis|tool_call|system|developer)\b|<\|(?:im_start|DSML)/iu.test(text)) return "包含内部通道标记";
   const protocol = /(?:resolve_business_turn|admitted_context|business_skill_read|analysis_report_present|top_n\s*=|operation\s*=|target[12]\s*[:：]|"(?:targets|toolCall|arguments)"\s*:)/u;
   if (protocol.test(text) && /(?:让我|我(?:需要|应该|可以|先)|构造|调用|根据协议|选择全部|拆分|待确认问题)/u.test(text)) return "包含工具编排过程或内部参数";
-  if (/(?:让我|我(?:应该|需要)(?:先)?)(?:构造|调用|规划|提交|回答待确认|重新考虑)/u.test(text)) return "包含尚未执行的内部规划";
   return undefined;
 }
 

@@ -52,7 +52,7 @@ const response = computed<Partial<ChatResponse>>(() => props.pending ? {} : prop
 const emptyVisualization: VisualizationDecision = { defaultView: "table", allowedViews: ["table"], points: [], reason: "" }
 const emit = defineEmits<{ debug: []; answerStreamComplete: [] }>()
 const visualization = computed(() => !props.pending && props.response
-  ? resolveResultVisualization(props.response, props.question) : emptyVisualization)
+  ? resolveResultVisualization(props.response) : emptyVisualization)
 const selectedResultView = ref<ResultView | null>(null)
 const hasReportChart = computed(() => Boolean(response.value.analysis_report?.charts?.length))
 const resultMode = computed<ResultView>(() => {
