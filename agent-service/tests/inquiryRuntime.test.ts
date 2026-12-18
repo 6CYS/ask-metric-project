@@ -1051,6 +1051,42 @@ describe("连续无进展的原生工具批次", () => {
     expect(inquiryResponse({ ...next, stopReason: "toolUse" }, request, [...failed, ...catalog])).toEqual(next);
   });
 
+  it("期间与原问不符时只换取数策略不重做解析，仍可修正表达、日历和目标", () => {
+    const expression = "最近一期往前六个月";
+    const time = {expression, calendar: {start: "2026-02-27", end: "2026-08-27"}};
+    const input = (selection: string) => ({metric_refs: ["k1"], method: "trend",
+      target_change: {mode: "new", topic: "余额走势", time, selection}});
+    const details = {kind: "inquiry_query_error", status: "error", code: "ANALYSIS_DATE_UNRESOLVED",
+      validation_stage: "target_date", resolution: {status: "needs_confirmation", expression,
+        metadata: {reason: "period_expression_not_grounded"}}};
+    const first = batch("a", [{args: input("all_in_range"), details}]);
+    const second = batch("b", [{args: input("available_in_range"), details}]);
+    const failed = [...first, ...second];
+    const next = input("latest_in_range");
+    expect(inquiryToolAdmission(first, "metric_query", next)).toBeUndefined();
+    expect(inquiryToolAdmission(failed, "metric_query", next)).toHaveProperty("block");
+    for (const patch of [{time: {expression: "往前六个月"}}, {time: {...time, calendar: {start: "2026-03-01", end: "2026-08-27"}}},
+      {topic: "收入走势"}])
+      expect(inquiryToolAdmission(failed, "metric_query", {...next, target_change: {...next.target_change, ...patch}})).toBeUndefined();
+    expect(inquiryToolAdmission(failed, "metric_availability", next)).toBeUndefined();
+    const progress = batch("progress", [{name: "metric_availability", failed: false, details: {kind: "data_availability", status: "succeeded"}}]);
+    expect(inquiryToolAdmission([...failed, ...progress], "metric_query", next)).toBeUndefined();
+    const blocked = batch("blocked", [{args: next}]);
+    const retry = batch("retry", [{args: input("all_in_range")}])[0];
+    if (retry?.role !== "assistant") throw new Error("缺少重复提案");
+    const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
+    expect(inquiryResponse({...retry, stopReason: "toolUse"}, request, [...failed, ...blocked]).content).toMatchObject([{name: CONVERSATION_REPLY}]);
+  });
+  it.each(["BACKEND_TIMEOUT", "INQUIRY_TARGET_INVALID", "ANALYSIS_DATE_UNRESOLVED"])(
+    "其他失败 %s 不合并不同策略的重试", code => {
+      const args = {target_change: {mode: "new", time: {expression: "最近一期"}, selection: "latest"}};
+      const details = {code, validation_stage: "target_date", resolution: {expression: "最近一期", metadata: {reason: "unsupported_expression"}}};
+      const first = batch("a", [{args, details}]);
+      expect(inquiryToolAdmission(first, "metric_query", args)).toBeUndefined();
+      expect(inquiryToolAdmission([...first, ...batch("b", [{args, details}])], "metric_query",
+        {target_change: {...args.target_change, selection: "latest_common"}})).toBeUndefined();
+    });
+
   it.each([false, true])("重复参数失败后保留修正输入，混合批=%s", (mixed) => {
     const messages = [...batch("first", [{}]), ...batch("second", [{}])];
     const next = batch("next", [...(mixed ? [{}] : []), { args: { metric_refs: ["k1"] } }])[0];

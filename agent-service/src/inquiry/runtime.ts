@@ -243,6 +243,26 @@ function inquiryAttempts(messages: AgentMessage[]) {
   const requests = new Map<string, {count: number; failures: number}>(),
     deliveries = new Map<string, number>();
   const bindings = new Map<string, string>();
+  const ungrounded = new Set<string>();
+  const attemptKey = (tool: string, args: unknown, failure?: Record<string, unknown>) => {
+    const input = inputRecord(args);
+    const change = inputRecord(input.target_change);
+    const expression = inputRecord(change.time).expression;
+    if ((tool === "metric_query" || tool === "metric_availability") && typeof expression === "string" && expression) {
+      // 期间原文在选择取数策略之前校验。仅已确认的原文不符可忽略 selection，其他条件仍须完全一致。
+      const resolution = inputRecord(failure?.resolution);
+      const mismatch = failure?.code === "ANALYSIS_DATE_UNRESOLVED" && failure.validation_stage === "target_date" &&
+        resolution.expression === expression && inputRecord(resolution.metadata).reason === "period_expression_not_grounded";
+      if (mismatch || ungrounded.size) {
+        const target = {...change};
+        delete target.selection;
+        const key = inquiryCallKey(tool, {...input, target_change: target}, bindings);
+        if (key && mismatch) ungrounded.add(key);
+        if (key && ungrounded.has(key) && (mismatch || !failure?.code)) return "target_date:" + key;
+      }
+    }
+    return inquiryCallKey(tool, args, bindings);
+  };
   let deliveryStalled = false;
   for (const message of current) {
     if (message.role === "toolResult") collectAttemptBindings(bindings, message.details);
@@ -261,7 +281,7 @@ function inquiryAttempts(messages: AgentMessage[]) {
         receipt.isError || ["error", "failed", "ARGUMENT_ERROR"].includes(String(details.status));
       // 首次 focus 回读补出已省略的事实；执行器只在新切片回执上提供 topic_slice_key。
       if (!failed && (details.no_new_evidence !== true || details.topic_slice_key)) progress = true;
-      const key = inquiryCallKey(call.name, call.arguments, bindings);
+      const key = attemptKey(call.name, call.arguments, failed ? details : undefined);
       if (key !== undefined && !["analysis_answer", CONVERSATION_REPLY].includes(call.name))
         repeated.set(key, failed && repeated.get(key) !== false);
       failures.push(
@@ -277,6 +297,7 @@ function inquiryAttempts(messages: AgentMessage[]) {
     deliveryStalled = false;
     if (progress) {
       requests.clear();
+      ungrounded.clear();
       deliveries.clear();
       continue;
     }
@@ -291,7 +312,7 @@ function inquiryAttempts(messages: AgentMessage[]) {
       deliveryStalled = count >= MAX_ANSWER_ATTEMPTS;
     }
   }
-  return { requests, bindings, deliveryStalled };
+  return { requests, attemptKey, deliveryStalled };
 }
 
 export function inquiryBudgetExhausted(messages: AgentMessage[]): boolean {
@@ -451,7 +472,7 @@ export function inquiryToolAdmission(
         terminate: false,
       },
     };
-  const key = inquiryCallKey(tool, args, attempts.bindings);
+  const key = attempts.attemptKey(tool, args);
   if (key !== undefined && (attempts.requests.get(key)?.count ?? 0) >= MAX_ANSWER_ATTEMPTS)
     return {
       block: {
@@ -724,7 +745,7 @@ export function inquiryResponse(
   if (!exhausted && !investigationClosed && investigationOnly && saved.length > MAX_ANSWER_ATTEMPTS) {
     const attempts = inquiryAttempts(messages);
     repeatingFailure = calls.every(call => {
-      const key = inquiryCallKey(call.name, call.arguments, attempts.bindings);
+      const key = attempts.attemptKey(call.name, call.arguments);
       return key !== undefined && (attempts.requests.get(key)?.failures ?? 0) > MAX_ANSWER_ATTEMPTS;
     });
   }
