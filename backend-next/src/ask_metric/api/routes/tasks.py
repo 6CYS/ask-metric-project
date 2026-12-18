@@ -92,6 +92,8 @@ def execute_basic_query(
         request_id=f"basic:{idempotency_key}",
         actor=actor,
     ))
+    if not actor.has_module("query-runs"):
+        result = result.model_copy(update={"debug": {}, "timings_ms": {}})
     return BasicQueryResponse(query=spec, result=result)
 
 
@@ -154,7 +156,10 @@ def get_query_task(
     service: Annotated[QueryTaskApplicationService, Depends(get_query_task_service)],
     actor: Annotated[ActorContext, Depends(require_actor)],
 ) -> TaskCommandResult:
-    return service.get_task(task_id, actor)
+    result = service.get_task(task_id, actor)
+    if not actor.has_module("query-runs"):
+        return result.model_copy(update={"debug": {}, "timings_ms": {}})
+    return result
 
 
 @router.get("/query-tasks/{task_id}/result", response_model=TaskResultPage)

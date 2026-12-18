@@ -91,7 +91,7 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
   <section ref="root" aria-label="指标目录" class="min-w-0" @click.capture="rememberAction">
     <TabsRoot v-model="view">
       <PageHeader
-        title="指标管理"
+        :title="canManage ? '指标管理' : '指标查看'"
         :refreshing="refreshing"
         :refresh-disabled="busy"
         @refresh="emit('refresh')"
@@ -128,6 +128,7 @@ defineExpose({ view, search, scope, restoreFocus, showCreatedMetric })
         <div class="list-toolbar">
           <BaseSearch ref="searchInput" v-model="search" :label="searchLabel" :disabled="busy" />
           <BaseSelect
+            v-if="canManage"
             v-model="scope"
             :options="[
               { value: 'enabled', label: '已启用' },

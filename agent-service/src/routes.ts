@@ -5,12 +5,14 @@
  */
 import { BACKGROUND_CONTEXT, operationResult } from "@earendil-works/pi-agent-core";
 import { Hono } from "hono";
+import { questionsForSession, storedQuestions } from "./historyQuestions.js";
+import { businessEvent, businessSnapshot } from "./businessView.js";
 import { hasModule } from "./moduleAccess.js";
 import { streamSSE } from "hono/streaming";
 import { BackendClient, BackendApiError, type BackendUser } from "./backendClient.js";
 import type { ModelWaitPhase } from "./models.js";
 import type { AgentServiceConfig } from "./config.js";
-import { HarnessHost, type HostedSession, type PromptInput } from "./harnessHost.js";
+import { businessProtocolValue, HarnessHost, type HostedSession, type PromptInput } from "./harnessHost.js";
 import { getLegacySession, listLegacySessions, projectLegacyMessages } from "./legacySessions.js";
 import type { NativeSessionStore } from "./nativeSessions.js";
 import { NativeSemanticTaskStore } from "./semantic-task/store.js";
@@ -160,6 +162,29 @@ export function createApp(
     return c.json({ session_id: hosted.sessionId, title: "问数会话", created_at: hosted.createdAt }, 201);
   });
 
+  app.get("/me/question-history", async (c) => {
+    // 仅在自己的会话中读提问，不借用可跨用户的审计读取器，不恢复执行。
+    const user = c.get("user");
+    c.header("Cache-Control", "no-store");
+    const excluded = new Set(await evaluations?.listSessionIds(user.id) ?? []);
+    const items = store.cluster ? await storedQuestions(store.cluster.database, user.id, excluded) : [];
+    if (!store.cluster) for (const metadata of await store.list(user.id)) {
+      if (c.req.raw.signal.aborted) break;
+      if (excluded.has(metadata.id)) continue;
+      const questions = await host.readSession(user, metadata.id, async session => {
+        const entries = await session.findEntries({ order: "asc" }, BACKGROUND_CONTEXT);
+        return projectEntries(entries.filter(entry => entry.type === "message" && entry.message.role === "user"));
+      }, metadata);
+      if (questions) items.push(...questionsForSession(metadata.id, metadata.createdAt, questions));
+    }
+    const archived = store.cluster ? await store.cluster.listLegacy(user.id) : listLegacySessions(config.dataDir, user.id);
+    for (const legacy of archived) {
+      if (!excluded.has(legacy.id)) items.push(...questionsForSession(legacy.id, legacy.createdAt, projectLegacyMessages(legacy, true)));
+    }
+    items.sort((a, b) => b.asked_at - a.asked_at || b.turn - a.turn);
+    return c.json({ items });
+  });
+
   app.get("/sessions", async (c) => {
     const user = c.get("user");
     // 状态核对不打开历史会话、不恢复执行，也不逐个查询标题。
@@ -214,13 +239,40 @@ export function createApp(
 
   app.get("/sessions/:id", async (c) => {
     const user = c.get("user");
-    const hosted = await host.viewSession(user, c.req.param("id"), c.req.query("resume") !== "false");
+    const history = c.req.query("view") === "history";
+    const resume = !history && c.req.query("resume") !== "false";
+    const present = (data: Record<string, unknown>) => c.json(
+      history || (!hasModule(user, "query-runs") && !c.env?.evaluationRequest) ? businessSnapshot(data) : data,
+    );
+    c.header("Cache-Control", "no-store");
+    const id = c.req.param("id");
+    if (history) {
+      if ((await evaluations?.listSessionIds(user.id))?.includes(id))
+        return c.json({ detail: "会话不存在" }, 404);
+      // 历史只读原生记录和结果，无需创建模型客户端、启动执行器或申请写租约。
+      const detail = await host.readSession(user, id, async session => {
+        const entries = await session.findEntries({ order: "asc" }, BACKGROUND_CONTEXT);
+        const results = await session.scanValues(operationResult(""), BACKGROUND_CONTEXT);
+        const messages = await redactLog(projectEntries(entries, results.map(item => item.value)),
+          c.get("token"), new NativeSemanticTaskStore(session));
+        const legacy = (await session.getValue(businessProtocolValue, BACKGROUND_CONTEXT))?.value !== "semantic_v2";
+        const operation = legacy ? undefined :
+          (await host.activeSessions(user.id)).find(item => item.session_id === id)?.operation_id;
+        const executions = operation ? await host.requestExecutions({session}) : [];
+        return {
+          session_id: id, title: await session.getName(BACKGROUND_CONTEXT), created_at: session.metadata.createdAt,
+          running: Boolean(operation), legacy, messages: snapshotMessages(messages, executions, operation),
+        };
+      });
+      if (detail) return present(detail);
+    }
+    const hosted = history ? undefined : await host.viewSession(user, id, resume);
     if (!hosted) {
       // 旧会话只读回退：不续跑、不可提问
       const legacy = store.cluster ? await store.cluster.getLegacy(user.id, c.req.param("id")) : getLegacySession(config.dataDir, user.id, c.req.param("id"));
       if (!legacy) return c.json({ detail: "会话不存在" }, 404);
       const messages = await redactInaccessibleHistory(legacyMessagesWithVerifiableAnswers(projectLegacyMessages(legacy)), createHistoryAuthorizer(new BackendClient(config.backendBaseUrl, c.get("token"), config.backendTimeoutMs)));
-      return c.json({
+      return present({
         session_id: legacy.id,
         title: legacy.title,
         created_at: legacy.createdAt,
@@ -237,7 +289,7 @@ export function createApp(
       new BackendClient(config.backendBaseUrl, c.get("token"), config.backendTimeoutMs), new NativeSemanticTaskStore(hosted.session)));
     const info = await hosted.lane.inspectExecution(BACKGROUND_CONTEXT);
     // 重启后存在未完成 operation 时，借本次已认证请求重新授权恢复
-    if (c.req.query("resume") !== "false" && !hosted.readOnlyReason && hosted.open.length > 0) {
+    if (resume && !hosted.readOnlyReason && hosted.open.length > 0) {
       const backend = new BackendClient(config.backendBaseUrl, c.get("token"), config.backendTimeoutMs);
       void host.resumeOpenOperations(hosted, { actor: user, backend }).catch((error: unknown) => {
         console.error(`会话 ${hosted.sessionId} 恢复未完成操作失败:`, error instanceof Error ? error.message : error);
@@ -246,7 +298,7 @@ export function createApp(
     const title = await hosted.session.getName(BACKGROUND_CONTEXT);
     const executions = await host.requestExecutions(hosted);
     const operationId = hosted.readOnlyReason ? null : info.current?.id ?? null;
-    return c.json({
+    return present({
       session_id: hosted.sessionId,
       title: title ?? "问数会话",
       created_at: hosted.createdAt,
@@ -336,11 +388,15 @@ export function createApp(
       const release = host.retain(sessionId);
       try {
       let observedOperationId: string | undefined;
-      const send = authorizedSender(authorize, async (type, data) => stream.writeSSE({
-        event: type,
-        data: JSON.stringify({protocol_version: 3, session_id: sessionId, ...data,
-          ...(type === "run_terminal" && observedOperationId ? {operation_id: observedOperationId} : {})}),
-      }), messages => projectQuestionStates(messages, new NativeSemanticTaskStore(historyView.session)),
+      const detailed = hasModule(user, "query-runs") || c.env?.evaluationRequest;
+      const send = authorizedSender(authorize, async (type, data) => {
+        const output = detailed ? { event: type, data } : businessEvent(type, data);
+        await stream.writeSSE({
+          event: output.event,
+          data: JSON.stringify({protocol_version: 3, session_id: sessionId, ...output.data,
+            ...(type === "run_terminal" && observedOperationId ? {operation_id: observedOperationId} : {})}),
+        });
+      }, messages => projectQuestionStates(messages, new NativeSemanticTaskStore(historyView.session)),
         () => host.requestExecutions(historyView));
       if (store.cluster) {
         try {
@@ -603,14 +659,16 @@ export function createApp(
         if (store.cluster) await store.cluster.publish(user.id, sessionId, operationId, type,
           { operation_id: operationId, request_id: input.request_id, ...data });
         if (stream.aborted) return;
+        const output = hasModule(user, "query-runs") || c.env?.evaluationRequest
+          ? { event: type, data } : businessEvent(type, data);
         await stream.writeSSE({
-          event: type,
+          event: output.event,
           data: JSON.stringify({
             protocol_version: 3,
             session_id: sessionId,
             operation_id: operationId,
             request_id: input.request_id,
-            ...data,
+            ...output.data,
           }),
         });
         if (timings && timings.firstVisibleAt === undefined && (type === "message_done" && typeof data.text === "string" && data.text.trim() || type === "answer_delta"

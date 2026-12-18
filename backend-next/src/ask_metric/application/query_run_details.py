@@ -55,6 +55,30 @@ class QueryRunSqlDetail(BaseModel):
     notice: str | None = None
 
 
+def _visible_parameters(parameters: dict[str, Any] | None) -> dict[str, Any] | None:
+    """显示查询计划的业务绑定值，历史记录中意外混入的凭据不进入浏览器或剪贴板。"""
+    if parameters is None:
+        return None
+    secret_keys = (
+        "password", "passwd", "apikey", "accesskey", "token", "secret", "privatekey",
+        "authorization",
+    )
+
+    def visible(value: Any) -> Any:
+        if isinstance(value, list):
+            return [visible(item) for item in value]
+        if isinstance(value, dict):
+            return {
+                key: "[已脱敏]" if key.lower().replace("_", "").replace("-", "").endswith(
+                    secret_keys,
+                ) else visible(item)
+                for key, item in value.items()
+            }
+        return value
+
+    return visible(parameters)
+
+
 def read_query_run_sql(
     *,
     uow: SqlAlchemyUnitOfWork,
@@ -129,7 +153,7 @@ def read_query_run_sql(
             result_id=artifact.get("result_id") if result is not None else None,
             status=run.status,
             sql_text=run.sql_text if has_sql else None,
-            sql_params=run.sql_params,
+            sql_params=_visible_parameters(run.sql_params),
             sql_availability="available" if has_sql else "not_recorded",
             row_count=run.row_count,
             latency_ms=run.latency_ms,

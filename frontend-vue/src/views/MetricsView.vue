@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { canAccess } from "@/config/navigation"
+import { canManageModule } from "@/config/navigation"
 import { computed, nextTick, onActivated, onMounted, reactive, ref, watch } from "vue"
 import { useRoute, useRouter, type LocationQuery } from "vue-router"
 import { TabsContent, TabsList, TabsRoot, TabsTrigger } from "reka-ui"
@@ -34,7 +34,9 @@ import type { MetricItem, MetricPayload } from "@/types/api"
 
 const route = useRoute()
 const router = useRouter()
-const resource = useManagementResource<MetricItem>(listMetrics)
+const auth = useAuth()
+const canManage = computed(() => canManageModule(auth.user.value, "metrics"))
+const resource = useManagementResource<MetricItem>(() => listMetrics(canManage.value ? "management" : "view"))
 type DirectoryHandle = {
   view: "base" | "all"
   scope: "enabled" | "all"
@@ -93,9 +95,7 @@ const previousLabel = computed(() => {
 })
 let directoryScroll = 0
 let detailTrigger: HTMLElement | null = null
-const auth = useAuth()
-const canManage = computed(() => canAccess(auth.user.value, "metrics"))
-const canManageKnowledge = computed(() => canAccess(auth.user.value, "knowledge"))
+const canManageKnowledge = computed(() => canManageModule(auth.user.value, "knowledge"))
 type RefreshablePanel = { refresh(): Promise<unknown> }
 const relationsPanel = ref<RefreshablePanel | null>(null)
 const knowledgePanel = ref<RefreshablePanel | null>(null)
@@ -104,7 +104,7 @@ const knowledgeBusy = ref(false)
 const activeTab = computed(() => {
   const tab = route.query.section
   if (tab === "derived" && isBase.value) return tab
-  if (tab === "relations" && canManage.value) return tab
+  if (tab === "relations") return tab
   if (tab === "knowledge" && canManageKnowledge.value) return tab
   return "info"
 })
@@ -552,7 +552,6 @@ onActivated(async () => {
             }}</span></TabsTrigger
           >
           <TabsTrigger
-            v-if="canManage"
             class="metric-tab"
             value="relations"
             :disabled="workspaceBusy"
@@ -642,12 +641,12 @@ onActivated(async () => {
           />
         </TabsContent>
         <TabsContent
-          v-if="canManage"
           value="relations"
           class="outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <MetricRelationsPanel
             ref="relationsPanel"
+            :read-only="!canManage"
             :metrics="resource.items.value"
             :selected-code="selectedCode"
             @select="inspectMetric($event)"

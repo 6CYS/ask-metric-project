@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { canAccess } from "@/config/navigation"
+import { canManageModule } from "@/config/navigation"
 import { computed, onMounted, reactive, ref } from "vue"
 import {
   Building2,
@@ -32,10 +32,10 @@ import { organizationConflicts, organizationParentOptions } from "@/lib/organiza
 import type { OrganizationLevels, OrgItem, OrgPayload } from "@/types/api"
 
 const { user } = useAuth()
-const canManage = computed(() => canAccess(user.value, "orgs"))
+const canManage = computed(() => canManageModule(user.value, "orgs"))
 const hierarchyLevels = ref<OrganizationLevels | null>(null)
 const resource = useManagementResource<OrgItem>(async () => {
-  const result = await listOrgs()
+  const result = await listOrgs(canManage.value ? "management" : "view")
   hierarchyLevels.value = result.hierarchy_levels
   return result
 })
@@ -285,7 +285,7 @@ onMounted(() => resource.load())
 <template>
   <AppShell>
     <PageHeader
-      title="机构别名"
+      :title="canManage ? '机构管理' : '机构查看'"
       :stats="stats"
       :refreshing="resource.isRefreshing.value"
       :refresh-disabled="resource.isMutating.value || resource.isLoading.value"
@@ -311,6 +311,7 @@ onMounted(() => resource.load())
 
     <ManagementListPanel
       v-model:show-disabled="showDisabled"
+      :enabled-only="!canManage"
       v-model:search="searchKeyword"
       title="机构目录"
       :match-count="tree.matchedCount"
@@ -340,7 +341,7 @@ onMounted(() => resource.load())
                 <th class="w-[12%] table-head">机构编号</th>
                 <th class="w-[16%] table-head">别名</th>
                 <th class="w-[9%] table-head">状态</th>
-                <th class="w-[17%] table-head">更新时间</th>
+                <th class="w-[17%] table-head">{{ canManage ? "更新时间" : "机构类型" }}</th>
                 <th v-if="canManage" scope="col" class="w-56 table-head text-center!">操作</th>
               </tr>
             </thead>
@@ -414,7 +415,8 @@ onMounted(() => resource.load())
                   >
                 </td>
                 <td class="table-cell text-muted-foreground">
-                  {{ formatDateTime(row.org.updated_at) }}
+                  {{ canManage ? formatDateTime(row.org.updated_at)
+                    : levelSelectOptions.find(level => level.value && level.value === row.org.hierarchy_level)?.label ?? "—" }}
                 </td>
                 <td v-if="canManage" class="table-cell">
                   <ManagementRowActions>

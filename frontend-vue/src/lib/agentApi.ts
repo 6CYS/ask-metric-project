@@ -393,8 +393,19 @@ export async function listActiveAgentSessions(signal: AbortSignal) {
   return active
 }
 
-export function getAgentSession(sessionId: string, options?: { resume?: boolean; signal?: AbortSignal }) {
-  const suffix = options?.resume === false ? "?resume=false" : ""
+export interface HistoryQuestion {
+  session_id: string
+  question: string
+  asked_at: number
+  turn: number
+}
+
+export function listMyQuestions(signal: AbortSignal) {
+  return request<{ items: HistoryQuestion[] }>("/me/question-history", { cache: "no-store", signal })
+}
+
+export function getAgentSession(sessionId: string, options?: { resume?: boolean; history?: boolean; signal?: AbortSignal }) {
+  const suffix = options?.history ? "?view=history&resume=false" : options?.resume === false ? "?resume=false" : ""
   return request<AgentSessionDetail>(`/sessions/${encodeURIComponent(sessionId)}${suffix}`, {
     cache: "no-store", signal: options?.signal,
   })

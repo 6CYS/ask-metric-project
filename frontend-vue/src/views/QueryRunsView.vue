@@ -43,8 +43,13 @@ const route = useRoute(),
   router = useRouter()
 const auth = useAuth()
 const admin = computed(() => canAccess(auth.user.value, "query-runs"))
-const diagnostic = computed(() => admin.value && route.query.view === "diagnostics")
-const text = (key: string) => (typeof route.query[key] === "string" ? route.query[key] : "")
+// KeepAlive 会保留日志页，聊天页的 session 和搜索参数不能触发日志查询或详情抽屉。
+const logQuery = computed(() => route.name === "query-runs" && admin.value ? route.query : undefined)
+const diagnostic = computed(() => logQuery.value?.view === "diagnostics")
+const text = (key: string) => {
+  const value = logQuery.value?.[key]
+  return typeof value === "string" ? value : ""
+}
 // 共用筛选条件，同时识别旧诊断页面的独立链接。
 const filterValue = (key: string, previous: string) =>
   (diagnostic.value && text(previous)) || text(key)
@@ -148,6 +153,7 @@ function navigationError() {
   error.value = "页面切换未完成，请重试。"
 }
 function change(values: LocationQueryRaw) {
+  if (!logQuery.value) return
   const f = filters.value
   void router
     .replace({
@@ -222,6 +228,7 @@ function openSession(id: string, event: MouseEvent) {
     .catch(navigationError)
 }
 function closeSession() {
+  if (!logQuery.value) return
   void router
     .replace({
       query: {
@@ -318,7 +325,7 @@ function refresh() {
 let timer: ReturnType<typeof setTimeout> | undefined
 watch(search, (value) => {
   clearTimeout(timer)
-  if (value !== filters.value.search)
+  if (logQuery.value && value !== filters.value.search)
     timer = setTimeout(() => change({ q: value || undefined }), 300)
 })
 watch(
@@ -329,14 +336,19 @@ watch(
 )
 watch(
   () =>
-    JSON.stringify([
+    logQuery.value && JSON.stringify([
       auth.user.value?.id,
       admin.value,
       diagnostic.value,
       filters.value,
       text("page"),
     ]),
-  () => {
+  (key) => {
+    if (!key) {
+      clearTimeout(timer)
+      controller?.abort()
+      return
+    }
     cursors.value = []
     return load()
   },

@@ -59,6 +59,14 @@ export class ApiError extends Error {
 
 const metricRelationshipsPath = "/api/v1/catalog/metric-relationships"
 
+export function listApprovedRelationships() {
+  type Approved = Omit<MetricRelationList["items"][number], "source" | "editable">
+  return request<{ items: Approved[] }>(
+    apiUrl(backendNextBase, "/api/v1/catalog/approved-metric-relationships"),
+    { cache: "no-store" },
+  )
+}
+
 export function listMetricRelationships() {
   return request<MetricRelationList>(apiUrl(backendNextBase, metricRelationshipsPath), { cache: "no-store" })
 }
@@ -405,8 +413,8 @@ export function listMetricOptions(purpose: "chat" | "knowledge") {
   return request<{ items: MetricOption[] }>(apiUrl(backendNextBase, `/api/v1/catalog/metrics?purpose=${purpose}`))
 }
 
-export function listMetrics() {
-  return request<{ items: MetricItem[] }>(apiUrl(backendNextBase, "/api/v1/catalog/metrics"))
+export function listMetrics(purpose: "view" | "management" = "management") {
+  return request<{ items: MetricItem[] }>(apiUrl(backendNextBase, "/api/v1/catalog/metrics" + (purpose === "view" ? "?purpose=view" : "")))
 }
 
 export async function createMetric(payload: MetricPayload) {
@@ -427,8 +435,8 @@ export async function deleteMetric(metricCode: string) {
   return result
 }
 
-export function listOrgs() {
-  return request<{ items: OrgItem[]; hierarchy_levels: OrganizationLevels }>(apiUrl(backendNextBase, "/api/v1/catalog/organizations"))
+export function listOrgs(purpose: "view" | "management" = "management") {
+  return request<{ items: OrgItem[]; hierarchy_levels: OrganizationLevels }>(apiUrl(backendNextBase, "/api/v1/catalog/organizations" + (purpose === "view" ? "?purpose=view" : "")))
 }
 
 export async function createOrg(payload: OrgPayload) {

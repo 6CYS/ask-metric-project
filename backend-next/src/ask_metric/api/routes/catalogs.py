@@ -184,18 +184,18 @@ def _metric_response(term: RowMapping, synonyms: list[str]) -> dict[str, object]
 def list_metrics(
     uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)],
     actor: Annotated[ActorContext, Depends(require_actor)],
-    purpose: Literal["management", "chat", "knowledge"] = "management",
+    purpose: Literal["management", "chat", "knowledge", "view"] = "management",
 ) -> MetricCatalogResponse:
-    if purpose != "chat":
+    if purpose not in ("chat", "view"):
         _require_module(actor, "knowledge" if purpose == "knowledge" else "metrics")
     with uow:
         assert uow.session is not None
         query = (
             _management_metric_query(uow)
-            if purpose == "management"
+            if purpose in ("management", "view")
             else select(MetricTerm.metric_code, MetricTerm.metric_name, MetricTerm.enabled)
         )
-        if purpose == "chat":
+        if purpose in ("chat", "view"):
             query = query.where(MetricTerm.enabled.is_(True))
         elif purpose == "knowledge":
             query = query.add_columns(MetricTerm.unit)
@@ -212,7 +212,7 @@ def list_metrics(
     return MetricCatalogResponse(
         items=[
             _metric_response(term, aliases.get(term["metric_code"], []))
-            if purpose == "management"
+            if purpose in ("management", "view")
             else {**term, "synonyms": aliases.get(term["metric_code"], [])}
             for term in terms
         ]
@@ -381,7 +381,9 @@ def update_metric(
         )
         # 表单只回传启用词的文本。仅改单位等字段时，保留原来的权重和停用记录。
         if set(synonyms) != set(_normalized_synonyms(active_synonyms)):
-            uow.session.execute(delete(MetricSynonym).where(MetricSynonym.metric_code == metric_code))
+            uow.session.execute(
+                delete(MetricSynonym).where(MetricSynonym.metric_code == metric_code)
+            )
             for value in synonyms:
                 uow.session.add(MetricSynonym(metric_code=metric_code, synonym=value))
         return _commit_metric(uow, metric_code, synonyms)
@@ -419,7 +421,7 @@ def list_organizations(
     uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)],
     settings: Annotated[Settings, Depends(get_overview_settings)],
     permissions: Annotated[ScopedOrganizationPermissionService, Depends(get_overview_permissions)],
-    purpose: Literal["management", "chat"] = "management",
+    purpose: Literal["management", "chat", "view"] = "management",
 ) -> OrganizationCatalogResponse:
     query = select(OrgTerm).order_by(OrgTerm.org_code)
     # 维护机构目录不扩大问数输入框的可选范围。
@@ -431,8 +433,16 @@ def list_organizations(
     with uow:
         assert uow.session is not None
         organizations = list(uow.session.scalars(query))
+    items = [_organization_response(item) for item in organizations]
+    if purpose != "management":
+        visible = {item.org_code for item in organizations}
+        for row in items:
+            if row["parent_org_code"] not in visible:
+                row["parent_org_code"] = None
+            row.pop("created_at")
+            row.pop("updated_at")
     return OrganizationCatalogResponse(
-        items=[_organization_response(item) for item in organizations],
+        items=items,
         hierarchy_levels=_organization_levels(settings),
     )
 

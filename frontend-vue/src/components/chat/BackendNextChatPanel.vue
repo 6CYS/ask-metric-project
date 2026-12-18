@@ -44,6 +44,7 @@ import {
   type AgentSnapshot,
   type AgentPromptInput,
   type AgentSessionDetail,
+  type HistoryQuestion,
   type AgentStreamEvent,
   type ModelWaitPhase,
   type AnswerReceipt,
@@ -55,10 +56,11 @@ import {
 import { getBackendTaskResult } from "@/lib/api"
 import type { BackendNextClarification, BusinessReportChart, ChatResponse, TimeVariant } from "@/types/api"
 import { useAuth } from "@/composables/useAuth"
+import { canManageModule } from "@/config/navigation"
 import { useQueryReadiness } from "@/composables/useQueryReadiness"
 import { copyText } from "@/lib/clipboard"
 import { archiveClarificationResponse, archiveTimeVariantsResponse } from "@/lib/conversationMessages"
-import { formatConversationDate, isExecutionBusy, mergeConversationHistory, sameConversation } from "@/lib/conversationHistory"
+import { formatConversationDate, historyTurnMessages, isExecutionBusy, mergeConversationHistory, sameConversation } from "@/lib/conversationHistory"
 import { composeQuestion, selectedClarificationAnswer, type ComposerEntity } from "@/lib/composerEntities"
 import { friendlyQueryError, withFailureNotice } from "@/lib/queryErrors"
 import { currentRetryReason, isRunningModelRetry } from "@/lib/executionStagePresentation"
@@ -148,8 +150,13 @@ type DisplayConversation = {
   questionStates: QuestionState[]
 }
 
-const props = withDefaults(defineProps<{ initialMessage?: string }>(), { initialMessage: "" })
+const props = withDefaults(defineProps<{
+  initialMessage?: string
+  requestedSession?: string
+  history?: { detail: AgentSessionDetail; question: HistoryQuestion }
+}>(), { initialMessage: "" })
 const auth = useAuth()
+const canDiagnose = computed(() => !props.history && canManageModule(auth.user.value, "query-runs"))
 const { state: queryReadiness, ready: queryReady } = useQueryReadiness()
 const activeConversationStorageKey = computed(() => `ask-metric.agent.active-conversation:${auth.user.value?.id ?? "anonymous"}`)
 const titleStorageKey = computed(() => `ask-metric.agent.session-titles:${auth.user.value?.id ?? "anonymous"}`)
@@ -218,9 +225,14 @@ function formatMessageTime(value?: string) {
 }
 
 const activeConversation = computed(() => conversations.value.find((item) => item.id === activeConversationId.value) ?? conversations.value[0])
+// 先沿用原会话还原工具附件和运行状态，再限定展示轮次。导出校验仍使用原消息位置。
+const visibleMessages = computed(() => {
+  const messages = activeConversation.value?.messages ?? []
+  return props.history ? historyTurnMessages(messages, props.history.question) : messages
+})
 const activeConversationIsSending = computed(() => Boolean(activeConversation.value && sendingConversationIds.value.has(activeConversation.value.id)))
 const activeExecutionBusy = computed(() => Boolean(activeConversation.value && isExecutionBusy(activeConversation.value)))
-useConversationSync(
+if (!props.history) useConversationSync(
   () => conversations.value.some(item => needsStatusCheck(item)),
   refreshRunningSessions,
 )
@@ -335,10 +347,25 @@ watch(() => props.initialMessage, (value) => {
 })
 
 watch(() => auth.user.value?.id ?? null, (userId) => {
-  return synchronizeAuthenticatedUser(userId)
+  if (!props.history) return synchronizeAuthenticatedUser(userId)
 })
 
 onMounted(() => {
+  if (props.history) {
+    // 仅复用历史快照和展示组件，不启动会话同步、重连或自动续跑。
+    const { detail } = props.history
+    const conversation = {
+      ...createConversation(detail.session_id),
+      serverId: detail.session_id,
+      title: detail.title ?? "历史问答",
+      ...conversationFromDetail(detail),
+    }
+    conversations.value = [conversation]
+    activeConversationId.value = conversation.id
+    isHistoryLoading.value = false
+    restoreTables(conversation.id)
+    return
+  }
   return synchronizeAuthenticatedUser(auth.user.value?.id ?? null)
 })
 onBeforeUnmount(() => {
@@ -351,7 +378,7 @@ onBeforeUnmount(() => {
 })
 
 onActivated(() => {
-  return activateAuthenticatedUser()
+  if (!props.history) return activateAuthenticatedUser()
 })
 
 function activateAuthenticatedUser() {
@@ -479,7 +506,7 @@ function responseFromMetricAsk(details: MetricAskDetails, answer: string): ChatR
     metric_definition: null,
     clarification: null,
     debug: { task_id: details.task_id, result_id: details.result_id, row_count: rowCount },
-    ...(details.report ? { analysis_plan: details.report.plans.flatMap(plan => plan?.questions ?? []) } : {}),
+    ...(details.report ? { analysis_plan: (details.report.plans ?? []).flatMap(plan => plan?.questions ?? []) } : {}),
     ...(analysisReport ? { analysis_report: analysisReport } : {}),
     download: rowCount > 100 && details.task_id
       ? { task_id: details.task_id, row_count: rowCount, format: "xlsx" }
@@ -528,7 +555,7 @@ function finalizeAssistantMessage(chatMessage: DisplayMessage): DisplayMessage {
       ? { ...chatMessage, response: responseFromMetricAsk(details, chatMessage.content) }
       : chatMessage
   }
-  const calculationCalls = chatMessage.toolCalls?.filter(call => ["metric_calculate", "analysis_calculate"].includes(call.tool)) ?? []
+  const calculationCalls = chatMessage.toolCalls?.filter(call => ["metric_calculate", "analysis_calculate", "calculation"].includes(call.tool)) ?? []
   const lastCalculation = calculationCalls[calculationCalls.length - 1]
   if (lastCalculation?.status === "error") {
     return { ...chatMessage, content: chatMessage.content || "本次计算未成功，暂不能提供可靠的计算结果，请重新查询所需指标后再计算。" }
@@ -619,7 +646,16 @@ function conversationFromDetail(
   detail: AgentSessionDetail, localAnswer?: DisplayMessage, previousOperationId?: string | null,
 ): Pick<DisplayConversation, "messages"> {
   const messages: DisplayMessage[] = []
-  for (const item of detail.messages) {
+  // 旧会话可能先保存查询回执再保存正文。只在同一轮有真实回答时提前挂载附件。
+  const upcomingAnswer = new Set<number>()
+  let hasAnswer = false
+  for (let index = detail.messages.length - 1; index >= 0; index--) {
+    const item = detail.messages[index]
+    if (item?.role === "user") hasAnswer = false
+    if (item?.role === "assistant") hasAnswer = true
+    if (item?.role === "tool" && hasAnswer) upcomingAnswer.add(index)
+  }
+  for (const [index, item] of detail.messages.entries()) {
     if (item.role === "user") {
       const text = "text" in item ? item.text ?? "" : ""
       if (!text.trim()) continue
@@ -671,7 +707,11 @@ function conversationFromDetail(
       continue
     }
     if (item.role === "tool" && "details" in item) {
-      const assistant = messages[messages.length - 1]
+      let assistant = messages[messages.length - 1]
+      if (assistant?.role === "user" && upcomingAnswer.has(index)) {
+        assistant = { id: createId(), role: "assistant", content: "", status: "done" }
+        messages.push(assistant)
+      }
       if (assistant?.role !== "assistant") continue
       const receipt = projectToolReceipt(assistant.toolCalls ?? [], {
         ...item, isError: item.is_error, occurred_at: item.timestamp ?? undefined,
@@ -770,7 +810,12 @@ async function loadHistory(expectedUserId = auth.user.value?.id ?? null) {
     // 刷新后优先恢复上次打开的会话。
     const savedServerId = localStorage.getItem(activeConversationStorageKey.value)
     const saved = savedServerId ? merged.find((item) => item.serverId === savedServerId) : undefined
-    if (saved && !currentActive?.messages.length) {
+    const requested = props.requestedSession && merged.find(item => item.serverId === props.requestedSession)
+    if (requested) {
+      await selectConversation(requested.id)
+    } else if (props.requestedSession) {
+      historyError.value = "该会话已删除或不可访问。"
+    } else if (saved && !currentActive?.messages.length) {
       await selectConversation(saved.id)
     } else if (currentActive && (!currentActive.loaded || needsStatusCheck(currentActive))) {
       await selectConversation(currentActive.id)
@@ -1009,14 +1054,27 @@ async function verifyExport(message: DisplayMessage) {
     && JSON.stringify(answer.response?.result) === JSON.stringify(message.response?.result)
 }
 
-function exportSourceProps(message: DisplayMessage) {
+function exportSource(message: DisplayMessage) {
   const history = activeConversation.value?.messages ?? []
   const index = history.findIndex(item => item.id === message.id)
-  if (index < 0) return { sourceId: null }
-  const source = history.slice(0, index).find(item => item.role === "assistant"
+  if (index < 0) return
+  return history.slice(0, index).find(item => item.role === "assistant"
     && item.requestId === message.exportSourceRequestId && item.status === "done"
     && item.exportSourceRequestId === undefined && !item.metricAskClarification && !item.clarification
     && Boolean(item.content.trim() || item.response?.analysis_report || item.response?.result))
+}
+
+// “导出上一条回答”通过原回答的排版生成 PDF。只为这类记录保留其引用的导出源。
+const historyPdfSource = computed(() => {
+  if (!props.history) return
+  const request = visibleMessages.value.find(item => item.status === "done" && item.exportSourceRequestId)
+  return request && exportSource(request)
+})
+const renderedMessages = computed(() => historyPdfSource.value
+  ? [...visibleMessages.value, historyPdfSource.value] : visibleMessages.value)
+
+function exportSourceProps(message: DisplayMessage) {
+  const source = exportSource(message)
   if (!source) return { sourceId: null }
   const report = source.response?.analysis_report
   return { sourceId: `chat-answer-${source.id}`, verifyExport: () => verifyExport(source), title: report?.document_title || questionForMessage(source), scope: report?.scope }
@@ -1490,7 +1548,8 @@ async function hydrateResultTables(conversationId: string) {
   const conversation = conversations.value.find((item) => item.id === conversationId)
   if (!conversation) return
   const userId = auth.user.value?.id
-  for (const chatMessage of conversation.messages) {
+  const messages = props.history ? renderedMessages.value : conversation.messages
+  for (const chatMessage of messages) {
     if (presentationDisposed || userId !== auth.user.value?.id) return
     const response = chatMessage.response
     const taskId = typeof response?.debug?.task_id === "string" ? response.debug.task_id : null
@@ -1517,7 +1576,7 @@ async function hydrateResultTables(conversationId: string) {
     }
   }
   // 复合任务逐项回填正式快照，不能只恢复最后一个目标的表格。
-  for (const chatMessage of conversation.messages) for (const result of chatMessage.queryResults ?? []) {
+  for (const chatMessage of messages) for (const result of chatMessage.queryResults ?? []) {
     if (presentationDisposed || userId !== auth.user.value?.id) return
     if (!showIndividualResults(chatMessage) || !result.task_id || result.rows || !result.row_count || result.row_count > 100) continue
     try {
@@ -1577,8 +1636,8 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
 </script>
 
 <template>
-  <section ref="panelRoot" class="grid min-h-0 flex-1 overflow-hidden border-x border-b bg-background" :class="isHistoryCollapsed ? 'grid-cols-[44px_minmax(0,1fr)] grid-rows-1' : 'grid-rows-[minmax(0,18rem)_minmax(0,1fr)] sm:grid-cols-[260px_minmax(0,1fr)] sm:grid-rows-1 lg:grid-cols-[300px_minmax(0,1fr)]'">
-    <aside v-if="!isHistoryCollapsed" aria-label="历史对话" class="flex min-h-0 flex-col border-b bg-background sm:border-r sm:border-b-0">
+  <section ref="panelRoot" class="grid min-h-0 flex-1 overflow-hidden border-x border-b bg-background" :class="history ? 'grid-cols-1 grid-rows-1' : isHistoryCollapsed ? 'grid-cols-[44px_minmax(0,1fr)] grid-rows-1' : 'grid-rows-[minmax(0,18rem)_minmax(0,1fr)] sm:grid-cols-[260px_minmax(0,1fr)] sm:grid-rows-1 lg:grid-cols-[300px_minmax(0,1fr)]'">
+    <aside v-if="!history && !isHistoryCollapsed" aria-label="历史对话" class="flex min-h-0 flex-col border-b bg-background sm:border-r sm:border-b-0">
       <div class="flex h-[var(--workspace-header-height)] shrink-0 items-center gap-2 border-b px-3">
         <BaseButton variant="ghost" class="min-w-0 flex-1 justify-start text-foreground" :disabled="isDeletingConversation" @click="handleNewConversation"><Plus />新建对话</BaseButton>
         <BaseButton data-conversation-manage variant="ghost" :disabled="isHistoryLoading || isDeletingConversation || isRenaming" :aria-pressed="isManagingConversations" @click="management.setManaging(!isManagingConversations)">{{ isManagingConversations ? '完成' : '管理' }}</BaseButton>
@@ -1630,14 +1689,14 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
         <div class="flex gap-2"><BaseButton variant="outline" :disabled="isDeletingConversation" @click="management.setManaging(false)">取消</BaseButton><BaseButton variant="destructive" class="min-w-0 flex-1" :disabled="!selectedConversations.length || isDeletingConversation" @click="openDeleteConversations(selectedConversations)"><Trash2 />删除已选（{{ selectedConversations.length }}）</BaseButton></div>
       </div>
     </aside>
-    <aside v-else class="flex min-h-0 flex-col border-r bg-muted/30">
+    <aside v-else-if="!history" class="flex min-h-0 flex-col border-r bg-muted/30">
       <div class="flex h-[var(--workspace-header-height)] shrink-0 items-center justify-center border-b">
       <BaseTooltip content="展开历史对话"><BaseButton variant="ghost" size="icon" class="text-muted-foreground" aria-label="展开历史对话" @click="isHistoryCollapsed = false"><PanelLeftOpen /></BaseButton></BaseTooltip>
       </div>
     </aside>
 
     <div class="flex min-h-0 min-w-0 flex-col">
-      <header class="flex min-h-[var(--workspace-header-height)] shrink-0 items-center gap-2 border-b px-4 py-2">
+      <header v-if="!history" class="flex min-h-[var(--workspace-header-height)] shrink-0 items-center gap-2 border-b px-4 py-2">
         <ConversationRenameField v-if="activeConversation && renameTargetId === activeConversation.id && renameSource === 'header'" :title="activeConversation.title" :busy="isRenaming" :error="renameError" @save="management.saveRename" @cancel="management.cancelRename" />
         <template v-else><h1 class="min-w-0 text-base font-semibold"><BaseTooltip :content="`${activeConversation?.title ?? '指标问数'} · 双击修改名称`"><button ref="headerTitle" type="button" class="max-w-full truncate text-left outline-none focus-visible:ring-2 focus-visible:ring-ring" :disabled="!activeConversation || activeConversation.legacy || isDeletingConversation || isRenaming" aria-label="当前会话名称" @dblclick="activeConversation && openRenameConversation(activeConversation, 'header')" @keydown.f2.prevent="activeConversation && openRenameConversation(activeConversation, 'header')">{{ activeConversation?.title ?? "指标问数" }}</button></BaseTooltip></h1></template>
       </header>
@@ -1645,8 +1704,10 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
       <div ref="messagesScroll" class="min-h-0 flex-1 overflow-y-auto bg-muted/20 px-4 py-5" @scroll="scrollFollow.onScroll">
         <BaseAlert v-if="historyError" class="mx-auto mb-4 max-w-4xl" title="任务操作失败" variant="destructive">{{ historyError }}</BaseAlert>
         <LoadingSkeleton v-if="isConversationLoading" class="mx-auto max-w-4xl" :rows="4" row-class="h-20" />
-        <div v-else-if="activeConversation?.messages.length" class="flex w-full flex-col gap-5">
-          <div v-for="chatMessage in activeConversation.messages" :key="chatMessage.id" class="flex w-full gap-3" :class="chatMessage.role === 'user' ? 'justify-end' : 'justify-start'">
+        <div v-else-if="renderedMessages.length" class="flex w-full flex-col gap-5">
+          <div v-for="chatMessage in renderedMessages" :key="chatMessage.id" class="flex w-full gap-3"
+            :inert="chatMessage === historyPdfSource"
+            :class="chatMessage === historyPdfSource ? 'pointer-events-none fixed inset-x-0 top-0 opacity-0' : chatMessage.role === 'user' ? 'justify-end' : 'justify-start'">
             <div class="min-w-0" :class="chatMessage.role === 'user' ? 'group/user max-w-[min(760px,78%)]' : 'flex w-full max-w-none flex-1 flex-col gap-2'">
               <template v-if="chatMessage.role === 'user'">
                 <div class="rounded-2xl rounded-br-md border border-border/70 bg-muted/65 px-4 py-3 text-sm text-foreground shadow-none"><p class="whitespace-pre-wrap break-words leading-6">{{ chatMessage.content }}</p></div>
@@ -1669,7 +1730,10 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
                     <span class="text-xs" :class="executionStatus(chatMessage).titleClass">{{ executionStatus(chatMessage).title }}</span>
                   </template>
                 </div>
-                <AgentMessageDiagnostics :key="chatMessage.requestId" :question="questionForMessage(chatMessage)" :task-ids="chatMessage.taskIds ?? []" :pending="chatMessage.status === 'pending'" :has-answer="Boolean(chatMessage.provisionalContent || chatMessage.answerStreaming)" :tools="chatMessage.toolCalls ?? []" :activities="chatMessage.activities ?? []" :run-timings="chatMessage.runTimings" :execution="chatMessage.execution" :model-wait="chatMessage.modelWait" />
+                <AgentMessageDiagnostics v-if="canDiagnose" :key="chatMessage.requestId" :question="questionForMessage(chatMessage)" :task-ids="chatMessage.taskIds ?? []" :pending="chatMessage.status === 'pending'" :has-answer="Boolean(chatMessage.provisionalContent || chatMessage.answerStreaming)" :tools="chatMessage.toolCalls ?? []" :activities="chatMessage.activities ?? []" :run-timings="chatMessage.runTimings" :execution="chatMessage.execution" :model-wait="chatMessage.modelWait" />
+                <p v-else-if="chatMessage.status === 'pending' && !pendingAnswer(chatMessage)" class="mb-2 text-sm text-muted-foreground" role="status">
+                  {{ history ? "本轮问答尚未完成" : "正在处理您的问题…" }}
+                </p>
                 <div v-if="isBodyPending(chatMessage) && chatMessage.response?.result" class="mt-2">
                   <p class="mb-2 text-xs text-muted-foreground">已取得步骤结果，正在继续处理本轮问题…</p>
                   <ChatResultContent :response="{ ...chatMessage.response, answer: '', answer_blocks: undefined }" :question="questionForMessage(chatMessage)" />
@@ -1681,7 +1745,7 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
                   </template>
                 </ChatResultContent>
                 <ReportDownloadButton v-if="chatMessage.status === 'done' && chatMessage.exportSourceRequestId" v-bind="exportSourceProps(chatMessage)" />
-                <div v-if="canPrepareQuestionRetry(chatMessage)" class="mt-2 flex flex-wrap items-center gap-2">
+                <div v-if="!history && canPrepareQuestionRetry(chatMessage)" class="mt-2 flex flex-wrap items-center gap-2">
                   <BaseButton variant="outline" size="sm" :disabled="Boolean(message.trim()) || activeConversationIsSending || activeExecutionBusy || !queryReady || isDeletingConversation" @click="prepareQuestionRetry(chatMessage)">重新提问</BaseButton>
                   <span class="text-xs text-muted-foreground">{{ message.trim() ? '输入框已有内容，发送或清空后可重新提问。' : '将原问题填入输入框，确认后发送。' }}</span>
                 </div>
@@ -1691,9 +1755,9 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
                 <div v-if="chatMessage.answerReceipts?.length" class="mt-3 space-y-1" aria-live="polite">
                   <p data-answer-pdf v-for="(receipt, index) in chatMessage.answerReceipts" :key="`${receipt.question_id}:${receipt.version}:${index}`" class="text-sm text-muted-foreground">{{ receipt.notice }}</p>
                 </div>
-                <TimeVariantChoices v-if="isActiveTimeVariant(chatMessage) && chatMessage.response?.time_variants" :variants="chatMessage.response.time_variants" :active="true" @choose="(variant) => chooseTimeVariant(chatMessage, variant)" />
+                <TimeVariantChoices v-if="!history && isActiveTimeVariant(chatMessage) && chatMessage.response?.time_variants" :variants="chatMessage.response.time_variants" :active="true" @choose="(variant) => chooseTimeVariant(chatMessage, variant)" />
                 <p data-answer-pdf v-if="chatMessage.availability?.length && chatMessage.availabilityError" class="text-sm text-muted-foreground">{{ chatMessage.availabilityError }}</p>
-                <div v-if="chatMessage.clarification?.fields?.length" class="mt-1">
+                <div v-if="!history && chatMessage.clarification?.fields?.length" class="mt-1">
                   <StructuredClarificationForm :clarification="chatMessage.clarification" />
                 </div>
                 </div>
@@ -1701,6 +1765,9 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
             </div>
           </div>
         </div>
+        <p v-else-if="history" class="py-16 text-center text-sm text-muted-foreground" role="status">
+          {{ isHistoryLoading ? "正在读取问数记录…" : "未找到对应的问答，请返回列表刷新后重试。" }}
+        </p>
         <div v-else class="mx-auto flex h-full max-w-3xl flex-col items-center justify-center gap-5 px-3 text-center">
           <Bot class="size-10 text-foreground" />
           <div><h2 class="text-xl font-semibold">开始指标问数</h2><p class="mt-2 text-sm text-muted-foreground">输入经营指标问题，系统将按指标口径、时间和机构范围查询数据库。</p></div>
@@ -1709,7 +1776,7 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
           </div>
         </div>
       </div>
-      <div class="shrink-0 border-t bg-background p-4">
+      <div v-if="!history" class="shrink-0 border-t bg-background p-4">
         <div v-if="!queryReady" role="status" aria-live="polite" class="mb-3 flex items-center gap-2 text-sm text-muted-foreground">
           <LoaderCircle v-if="queryReadiness.status === 'initializing'" class="size-4 shrink-0 animate-spin" />
           <AlertTriangle v-else class="size-4 shrink-0" />

@@ -20,7 +20,7 @@ import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
 import BaseModal from "@/components/ui/BaseModal.vue"
 import BaseSwitch from "@/components/ui/BaseSwitch.vue"
-import { ApiError, deleteMetricRelationship, listMetricRelationships } from "@/lib/api"
+import { ApiError, deleteMetricRelationship, listApprovedRelationships, listMetricRelationships } from "@/lib/api"
 import { metricNeighborhood, relationLabels, relationStatusLabel } from "@/lib/metricRelationships"
 import { baseLabel, catalogKind } from "@/lib/metricCatalog"
 import type { MetricItem } from "@/types/api"
@@ -31,7 +31,7 @@ import type {
   MetricRelationWriteResult,
 } from "@/types/metricRelationships"
 
-const props = defineProps<{ metrics: MetricItem[]; selectedCode: string }>()
+const props = defineProps<{ metrics: MetricItem[]; selectedCode: string; readOnly?: boolean }>()
 const emit = defineEmits<{
   select: [code: string]
   busy: [busy: boolean]
@@ -39,6 +39,7 @@ const emit = defineEmits<{
 }>()
 const items = ref<MetricRelation[]>([])
 const revision = ref("")
+const loaded = ref(false)
 const loading = ref(false)
 const error = ref("")
 const savedNotice = ref("")
@@ -97,8 +98,16 @@ async function refresh() {
   loading.value = true
   error.value = ""
   try {
+    if (props.readOnly) {
+      const result = await listApprovedRelationships()
+      if (sequence !== loadSequence) return
+      items.value = result.items.map(item => ({ ...item, source: "", editable: false }))
+      loaded.value = true
+      return
+    }
     const result = await listMetricRelationships()
     if (sequence !== loadSequence) return
+    loaded.value = true
     items.value = result.items
     revision.value = result.revision
     emit("loaded", result)
@@ -213,7 +222,7 @@ defineExpose({ refresh })
     <p v-if="savedNotice" role="status" class="text-sm">{{ savedNotice }}</p>
     <BaseAlert
       v-if="error"
-      :title="revision ? '关系刷新失败，保留当前内容' : '关系读取失败'"
+      :title="loaded ? '关系刷新失败，保留当前内容' : '关系读取失败'"
       variant="destructive"
     >
       {{ error }}
@@ -228,20 +237,20 @@ defineExpose({ refresh })
       </BaseButton>
     </BaseAlert>
     <p
-      v-if="loading && !revision"
+      v-if="loading && !loaded"
       class="py-8 text-center text-sm text-muted-foreground"
       role="status"
     >
       正在读取指标关系…
     </p>
-    <template v-else-if="selected && revision">
+    <template v-else-if="selected && loaded">
       <MetricRelationshipGraph
         :selected="selectedCode"
         :metrics="metrics"
         :relations="items"
         @select="choose"
       />
-      <div class="flex flex-wrap items-center justify-between gap-3 border-t pt-4">
+      <div v-if="!readOnly" class="flex flex-wrap items-center justify-between gap-3 border-t pt-4">
         <h3>
           <button
             type="button"
@@ -274,7 +283,7 @@ defineExpose({ refresh })
           >
         </div>
       </div>
-      <div v-if="maintenanceOpen" class="space-y-3">
+      <div v-if="!readOnly && maintenanceOpen" class="space-y-3">
         <div v-if="hasRetired" class="flex justify-end">
           <BaseSwitch v-model="showRetired" label="显示已停用" :disabled="busy" />
         </div>
@@ -367,6 +376,7 @@ defineExpose({ refresh })
       请先从目录选择一个指标。
     </p>
     <MetricRelationEditor
+      v-if="!readOnly"
       v-model:open="editorOpen"
       :relation="editing"
       :relations="items"

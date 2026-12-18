@@ -9,7 +9,7 @@ from sqlalchemy.orm import load_only
 
 from ask_metric.api.dependencies import require_actor
 from ask_metric.application.requests import ActorContext
-from ask_metric.domain.module_access import ADMIN_DEFAULTS, Module, ModuleSelection
+from ask_metric.domain.module_access import Module, ModuleSelection
 from ask_metric.domain.organization_access import HEAD_OFFICE
 from ask_metric.infrastructure.db.models import AppUser, OrgTerm
 from ask_metric.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
@@ -95,7 +95,8 @@ def list_users(
             "items": [_account(user, name, modules[user.id]) for user, name in rows],
             "page": page,
             "total": total,
-            "admin_defaults": ADMIN_DEFAULTS,
+            # 新设管理员由授权人逐项选择，存量未配置管理员保留原生效权限。
+            "admin_defaults": [],
         }
 
 
@@ -103,6 +104,8 @@ def list_users(
 def update_access(payload: AccessUpdate, actor: SuperAdmin) -> dict:
     if actor.user_id == payload.user_id:
         raise HTTPException(403, "不能修改自己的角色或权限")
+    if payload.role_code == "USER" and payload.modules:
+        raise HTTPException(422, "普通用户不能分配管理权限")
     with SqlAlchemyUnitOfWork() as uow:
         assert uow.session is not None
         # 按相同顺序锁定双方，防止两个管理员并发降级彼此。

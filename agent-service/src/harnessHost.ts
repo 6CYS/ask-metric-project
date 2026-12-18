@@ -136,7 +136,7 @@ const DEFAULT_RESIDENCY = { idleMs: 30 * 60_000, maxResident: 200, sweepInterval
 const TITLE_CACHE_LIMIT = 5_000;
 const ownerValue = value<string>(NS, "owner");
 const conversationValue = value<string>(NS, "conversationId");
-const businessProtocolValue = value<"fixed_v1" | "semantic_v2">(NS, "businessProtocol");
+export const businessProtocolValue = value<"fixed_v1" | "semantic_v2">(NS, "businessProtocol");
 
 /** 一次浏览器请求的持久关联：先落盘再接纳，重试凭同一 requestId 找回 */
 export interface RequestAssociation {
@@ -1756,7 +1756,7 @@ export class HarnessHost {
   }
 
   /** 同一 request 的最终统计供详情、快照和完成事件共用；不按消息时间推算。 */
-  async requestExecutions(hosted: HostedSession): Promise<RoundExecutionSnapshot[]> {
+  async requestExecutions(hosted: Pick<HostedSession, "session" | "activeRequest">): Promise<RoundExecutionSnapshot[]> {
     const rows = await hosted.session.scanValues(value<RequestAssociation>(NS, "request/"), BACKGROUND_CONTEXT);
     const snapshots = new Map(rows.flatMap(row => row.value.execution?.schema_version === 1
       && row.value.execution.request_id === row.address.key.slice("request/".length)

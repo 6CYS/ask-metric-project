@@ -52,6 +52,7 @@ def test_read_only_release_uses_external_config_for_maintenance_and_analysis(tmp
         analysis_semantics_path=runtime, business_knowledge_path=knowledge, jwt_secret="test",
     )
     app.include_router(metric_relationships.router)
+    app.include_router(metric_relationships.view_router)
     app.include_router(business_overview.router)
     install_exception_handlers(app)
     app.dependency_overrides[require_actor] = lambda: actor
@@ -66,6 +67,20 @@ def test_read_only_release_uses_external_config_for_maintenance_and_analysis(tmp
         })
         assert response.status_code == 201, response.text
         relation_id = response.json()["item"]["id"]
+        app.dependency_overrides[require_actor] = lambda: actor.model_copy(
+            update={"role_code": "USER"},
+        )
+        view_url = "/api/v1/catalog/approved-metric-relationships"
+        visible = client.get(view_url)
+        assert visible.json() == {"items": [{
+            "id": relation_id, "kind": "classification", "status": "approved",
+            "origin": "managed", "parent": "A", "children": ["B"],
+        }]}
+        assert client.get(URL).status_code == 403
+        assert client.delete(URL + "/" + relation_id, params={
+            "revision": response.json()["revision"],
+        }).status_code == 403
+        app.dependency_overrides[require_actor] = lambda: actor
         assert json.loads(runtime.read_text())["relations"][0]["id"] == relation_id
         assert (release / "analysis-semantics.json").read_text() == original
         request = Request({"type": "http", "app": app})

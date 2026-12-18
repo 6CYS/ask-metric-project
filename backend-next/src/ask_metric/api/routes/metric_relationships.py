@@ -33,6 +33,13 @@ def require_relationship_admin(actor: Annotated[ActorContext, Depends(require_ac
         )
 
 
+# 单独注册只读入口，管理路由仍整体受模块权限保护。
+view_router = APIRouter(
+    prefix="/api/v1/catalog", tags=["metric-relationships"],
+    dependencies=[Depends(require_actor)],
+)
+
+
 router = APIRouter(
     prefix="/api/v1/catalog/metric-relationships", tags=["metric-relationships"],
     dependencies=[Depends(require_relationship_admin)],
@@ -64,6 +71,20 @@ def relationship_catalog() -> list[MetricCatalogItem]:
 
 Store = Annotated[MetricRelationshipStore, Depends(relationship_store)]
 Catalog = Annotated[list[MetricCatalogItem], Depends(relationship_catalog)]
+
+
+@view_router.get("/approved-metric-relationships")
+def approved_relationships(store: Store, catalog: Catalog) -> dict:
+    enabled = {item.code for item in catalog}
+    return {
+        "items": [
+            {key: item[key] for key in ("id", "kind", "status", "parent", "children", "origin")}
+            for item in store.read(catalog)["items"]
+            if item["status"] == "approved"
+            and item["parent"] in enabled
+            and enabled.issuperset(item["children"])
+        ],
+    }
 
 
 @router.get("")

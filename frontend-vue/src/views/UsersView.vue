@@ -13,7 +13,7 @@ import BaseModal from "@/components/ui/BaseModal.vue"
 import BaseRadioGroup from "@/components/ui/BaseRadioGroup.vue"
 import BaseSearch from "@/components/ui/BaseSearch.vue"
 import { useAuth } from "@/composables/useAuth"
-import { canAccess, navigationItems, roleLabels } from "@/config/navigation"
+import { basicMenus, grantableModules, roleLabels, visibleMenus } from "@/config/navigation"
 import { listUsers, updateUserAccess } from "@/lib/api"
 import type { ManagedUser, ModuleKey, UserPage, UserRole } from "@/types/api"
 
@@ -66,14 +66,12 @@ const roles = computed(() =>
   })),
 )
 const isSuper = computed(() => role.value === "SYSTEM_ADMIN")
-const options = computed(() =>
-  navigationItems.filter((item) => item.routeName !== "users" || isSuper.value),
-)
+const isAdmin = computed(() => role.value === "ADMIN")
 
 function changeRole(next: UserRole) {
   role.value = next
   selected.value =
-    next === editing.value?.role_code
+    next === "ADMIN" && next === editing.value?.role_code
       ? [...editing.value.modules]
       : next === "ADMIN"
         ? [...(result.value?.admin_defaults ?? [])]
@@ -87,8 +85,8 @@ function edit(account: ManagedUser) {
   changeRole(account.role_code)
 }
 
-function toggle(key: ModuleKey | "chat" | "users", checked: boolean) {
-  if (key === "chat" || key === "users" || isSuper.value) return
+function toggle(key: ModuleKey, checked: boolean) {
+  if (!isAdmin.value) return
   selected.value = checked ? [...selected.value, key] : selected.value.filter((v) => v !== key)
 }
 
@@ -101,7 +99,7 @@ async function save() {
     const updated = await updateUserAccess({
       user_id: target.id,
       role_code: role.value,
-      modules: isSuper.value ? [] : selected.value,
+      modules: isAdmin.value ? selected.value : [],
     })
     if (editing.value !== target) return
     if (result.value)
@@ -182,16 +180,19 @@ async function save() {
                 </BaseBadge>
               </td>
               <td class="table-cell">
-                <span v-if="account.role_code === 'SYSTEM_ADMIN'">全部模块</span>
-                <div v-else class="flex flex-wrap gap-1.5">
-                  <BaseBadge
-                    v-for="item in navigationItems.filter((item) =>
-                      canAccess(account, item.routeName),
-                    )"
-                    :key="item.routeName"
-                    variant="secondary"
-                    >{{ item.label }}</BaseBadge
-                  >
+                <div class="flex flex-wrap gap-1.5">
+                  <BaseBadge v-if="account.role_code === 'SYSTEM_ADMIN'" variant="secondary">
+                    全部模块
+                  </BaseBadge>
+                  <template v-else>
+                    <BaseBadge
+                      v-for="item in visibleMenus(account)"
+                      :key="item.routeName"
+                      variant="secondary"
+                    >
+                      {{ item.label }}
+                    </BaseBadge>
+                  </template>
                 </div>
               </td>
               <td class="table-cell">
@@ -252,38 +253,27 @@ async function save() {
           </p>
         </div>
         <div>
-          <div class="mb-3 flex items-center justify-between">
-            <h2 class="font-medium">开放模块</h2>
-            <span class="text-xs text-muted-foreground">勾选即开放模块内全部操作</span>
-          </div>
+          <h2 class="mb-2 font-medium">基础业务权限</h2>
           <div class="grid grid-cols-2 gap-2">
-            <label
-              v-for="item in options"
-              :key="item.routeName"
-              class="flex items-center gap-2.5 rounded-md border px-3 py-3 has-[[data-state=checked]]:border-foreground/30"
-              :class="
-                item.routeName === 'chat' || isSuper
-                  ? 'bg-muted/40'
-                  : 'cursor-pointer hover:bg-muted/40'
-              "
-            >
-              <BaseCheckbox
-                :model-value="
-                  isSuper ||
-                  item.routeName === 'chat' ||
-                  (item.routeName !== 'users' && selected.includes(item.routeName))
-                "
-                :disabled="saving || isSuper || item.routeName === 'chat'"
-                :aria-label="item.label"
-                @update:model-value="toggle(item.routeName, $event)"
-              />
-              <component :is="item.icon" class="size-4 text-muted-foreground" aria-hidden="true" />
+            <div v-for="item in basicMenus" :key="item.routeName"
+              class="flex items-center gap-2 rounded-md bg-muted/50 px-3 py-2">
+              <BaseCheckbox :model-value="true" disabled :aria-label="item.label" />
               {{ item.label }}
-              <LockKeyhole
-                v-if="item.routeName === 'chat' || isSuper"
-                class="ml-auto size-3.5 text-muted-foreground"
-                aria-hidden="true"
-              />
+              <LockKeyhole class="ml-auto size-3.5 text-muted-foreground" aria-hidden="true" />
+            </div>
+          </div>
+          <p class="mt-2 text-xs text-muted-foreground">默认开放，包含查看本人问答对应的 SQL。机构数据范围不变。</p>
+        </div>
+        <div>
+          <h2 class="mb-2 font-medium">管理权限</h2>
+          <p v-if="isSuper" class="text-muted-foreground">拥有全部管理模块，含用户管理。</p>
+          <p v-else-if="!isAdmin" class="text-muted-foreground">普通用户不能维护目录或排查异常。</p>
+          <div v-else class="grid grid-cols-2 gap-2">
+            <label v-for="item in grantableModules" :key="item.routeName"
+              class="flex cursor-pointer items-center gap-2.5 rounded-md border px-3 py-2 hover:bg-muted/40 has-[[data-state=checked]]:border-foreground/30">
+              <BaseCheckbox :model-value="selected.includes(item.routeName)" :disabled="saving"
+                :aria-label="item.label" @update:model-value="toggle(item.routeName, $event)" />
+              {{ item.routeName === "query-runs" ? "问数日志与诊断" : item.label }}
             </label>
           </div>
         </div>

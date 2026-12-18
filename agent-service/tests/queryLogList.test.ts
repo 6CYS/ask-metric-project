@@ -42,7 +42,7 @@ beforeEach(async () => {
   store = new NativeSessionStore(directory);
   host = new HarnessHost(config, () => { throw new Error("日志不得执行模型"); }, store, []);
   me = vi.spyOn(BackendClient.prototype, "getMe").mockResolvedValue({
-    ...TEST_ACTOR, modules: ["query-runs"],
+    ...TEST_ACTOR, role_code: "ADMIN", modules: ["query-runs"],
   });
   task = vi.spyOn(BackendClient.prototype, "getTask").mockImplementation(readTask);
   scope = vi.spyOn(BackendClient.prototype, "resolveBusinessField").mockImplementation(
@@ -150,7 +150,7 @@ it("共享库单轮诊断按会话归属读取，只有全行日志账号能跨�
       } }),
     );
     const api = new Hono<{ Variables: { user: typeof TEST_ACTOR; token: string } }>();
-    const actor = { ...TEST_ACTOR, id: "owner", modules: ["query-runs"], can_query_all_organizations: false };
+    const actor = { ...TEST_ACTOR, id: "owner", role_code: "ADMIN", modules: ["query-runs"], can_query_all_organizations: false };
     api.use("*", async (c, next) => { c.set("user", actor); await next(); });
     api.route("/diagnostics", createDiagnosticRoutes(host, shared));
     const read = (round = "r1") => api.request(`/diagnostics/s1/rounds/${round}`);
@@ -288,7 +288,7 @@ describe("文件模式问数日志列表", () => {
     open.mockClear();
     expect((await list("status=success")).items[0]?.title).toBe("改名后");
     expect(open).toHaveBeenCalledTimes(1);
-    me.mockResolvedValueOnce({ ...TEST_ACTOR, id: "other-owner", modules: ["query-runs"] });
+    me.mockResolvedValueOnce({ ...TEST_ACTOR, id: "other-owner", role_code: "ADMIN", modules: ["query-runs"] });
     expect((await list()).total).toBe(0);
     await store.delete(TEST_ACTOR.id, file);
     expect((await list()).total).toBe(1);
@@ -379,4 +379,34 @@ describe("文件模式问数日志列表", () => {
     expect((await list("range=all&search=" + encodeURIComponent(answer))).total).toBe(1);
     expect(task).toHaveBeenCalledTimes(1);
   });
+});
+
+it("个人问数只读本人问题，不能继承旧管理授权，记录不触发续跑或展示诊断", async () => {
+  const own = await fixture(["completed", "completed"]);
+  const excluded = await fixture(["completed"]);
+  vi.spyOn(evaluations, "listSessionIds").mockResolvedValue([excluded.id]);
+  const resume = vi.spyOn(host, "resumeOpenOperations");
+  const headers = { Authorization: "Bearer fixture" };
+  me.mockResolvedValue({ ...TEST_ACTOR, modules: ["query-runs", "llm"], can_query_all_organizations: true });
+  expect((await get()).status).toBe(403);
+  expect((await get("/diagnostics")).status).toBe(403);
+  const route = "/me/question-history";
+  const page = await app.request(route, { headers });
+  expect(page.status).toBe(200);
+  const result = await page.json() as { items: { asked_at: number }[] };
+  expect(result.items.map(({ asked_at, ...row }) => {
+    expect(asked_at).toBeGreaterThan(0);
+    return row;
+  })).toEqual([1, 0].map(turn => ({question: "问题" + turn, session_id: own.id, turn})));
+  const path = "/sessions/" + own.id + "?view=history&resume=true";
+  const detail = await app.request(path, { headers });
+  expect(detail.status).toBe(200);
+  const body = await detail.text();
+  expect(body).toContain(answer);
+  expect(body).toContain('"legacy":true');
+  expect(body).not.toMatch(/内部输入|不展示的草稿|runtime_finalize_turn|history_sources|executions|timings_ms/);
+  expect(resume).not.toHaveBeenCalled();
+  me.mockResolvedValue({ ...TEST_ACTOR, id: "other-owner", role_code: "SYSTEM_ADMIN", can_query_all_organizations: true });
+  expect(await (await app.request(route + "?user_id=user-1", { headers })).json()).toEqual({ items: [] });
+  expect((await app.request(path, { headers })).status).toBe(404);
 });

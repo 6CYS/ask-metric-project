@@ -6,6 +6,7 @@ import LoadingSkeleton from "@/components/ui/LoadingSkeleton.vue"
 
 defineProps<{
   title: string
+  enabledOnly?: boolean
   isLoading: boolean
   isEmpty: boolean
   blockingError?: string
@@ -36,7 +37,7 @@ const search = defineModel<string>("search", { required: true })
         <span v-if="!isLoading && search.trim()" role="status" class="text-xs text-muted-foreground"
           >匹配 {{ matchCount }} 条</span
         >
-        <BaseSwitch v-model="showDisabled" label="显示已停用" class="list-switch" />
+        <BaseSwitch v-if="!enabledOnly" v-model="showDisabled" label="显示已停用" class="list-switch" />
       </div>
       <LoadingSkeleton v-if="isLoading" :rows="6" />
       <div

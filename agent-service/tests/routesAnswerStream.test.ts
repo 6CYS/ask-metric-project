@@ -222,13 +222,16 @@ function snapshots(text: string): Array<Record<string, unknown>> {
 }
 
 const backendTokens: Array<string | null> = [];
+let diagnostics = false;
 beforeEach(() => {
   backendTokens.length = 0;
+  diagnostics = false;
   vi.stubGlobal("fetch", (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const address = typeof url === "string" ? url : url instanceof URL ? url.href : url.url;
     if (!address.endsWith("/api/v1/auth/me")) throw new Error("隔离路由测试不能访问业务接口");
     backendTokens.push(new Headers(init?.headers).get("Authorization"));
-    return Promise.resolve(Response.json(TEST_ACTOR));
+    return Promise.resolve(Response.json(diagnostics
+      ? { ...TEST_ACTOR, role_code: "ADMIN", modules: ["query-runs"] } : TEST_ACTOR));
   });
   vi.spyOn(console, "info").mockImplementation(() => {});
   preview.mockReset();
@@ -339,7 +342,8 @@ describe("正文 SSE 的观察边界", () => {
     expect(terminal).toContain('"retryable":false');
     expect(text).not.toContain("private-gateway-secret");
   });
-  it("GET 活动观察在 150 秒静默期间持续发送 progress，终态后释放心跳", async () => {
+  it("日志管理员的活动观察在 150 秒静默期间持续发送 progress，终态后释放心跳", async () => {
+    diagnostics = true;
     vi.useFakeTimers();
     const test = fixture();
     test.request.execution = new RoundExecution({ request_id: "request-1", operation_id: "op-1" }, Date.now());
@@ -370,7 +374,8 @@ describe("正文 SSE 的观察边界", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("重连窗口即时收到本轮等待和恢复，其他操作的通知不串入", async () => {
+  it("日志管理员重连窗口即时收到本轮等待和恢复，其他操作的通知不串入", async () => {
+    diagnostics = true;
     const test = fixture();
     test.request.modelWait = "first_response";
     const response = await test.open("GET");

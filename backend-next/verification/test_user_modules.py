@@ -79,6 +79,12 @@ def accounts(monkeypatch):
     )
     service = AuthenticationService(app.state.settings, uow)
     app.dependency_overrides[catalogs.get_uow] = lambda: uow()
+    provider = catalogs.SqlAlchemyOrganizationScopeProvider(sessions)
+    app.dependency_overrides[catalogs.get_overview_permissions] = lambda: (
+        catalogs.ScopedOrganizationPermissionService(
+            organization_scope_provider=provider, all_organization_org_codes={HEAD_OFFICE},
+        )
+    )
     app.dependency_overrides[auth.get_authentication_service] = lambda: service
     install_exception_handlers(app)
     app.include_router(api_router)
@@ -100,11 +106,12 @@ def test_search_and_grant_boundaries(accounts):
     data = result.json()
     assert data["total"] == 2 and len(data["items"]) == 1
     assert "password_hash" not in result.text and "session_version" not in result.text
-    assert data["items"][0]["modules"] == data["admin_defaults"] == list(ADMIN_DEFAULTS)
+    assert data["items"][0]["modules"] == list(ADMIN_DEFAULTS)
+    assert data["admin_defaults"] == []
     assert not data["items"][0]["can_be_super_admin"]
     assert client.get(USERS, headers=root, params={"search": "%"}).json()["total"] == 0
     assert client.get(ME, headers=root).json()["modules"] == list(ALL_MODULES)
-    payload = {"user_id": "staff", "role_code": "USER", "modules": ["metrics"]}
+    payload = {"user_id": "staff", "role_code": "USER", "modules": []}
     for name in ("manager", "staff"):
         headers = login(name)
         assert client.get(USERS, headers=headers).status_code == 403
@@ -114,6 +121,7 @@ def test_search_and_grant_boundaries(accounts):
         ("user_id", "missing", 404),
         ("role_code", "SYSTEM_ADMIN", 422),
         ("role_code", "other", 422),
+        ("modules", ["metrics"], 422),
         ("modules", ["users"], 422),
         ("modules", ["chat"], 422),
         ("modules", ["metrics", "metrics"], 422),
@@ -132,7 +140,11 @@ def test_metric_candidates_are_separate_from_management(accounts):
     assert client.get(url + "?purpose=chat", headers=headers).json()["items"] == [
         {"metric_code": "A", "metric_name": "余额", "enabled": True, "synonyms": ["期末余额"]}
     ]
-    grant = {"user_id": "staff", "role_code": "USER", "modules": ["knowledge"]}
+    view = client.get(url + "?purpose=view", headers=headers).json()["items"]
+    assert [item["metric_code"] for item in view] == ["A"]
+    assert view[0]["metric_explanation"] == "仅管理页"
+    headers = login("manager")
+    grant = {"user_id": "manager", "role_code": "ADMIN", "modules": ["knowledge"]}
     assert client.put(ACCESS, headers=root, json=grant).status_code == 200
     candidates = client.get(url + "?purpose=knowledge", headers=headers).json()["items"]
     assert [item["metric_code"] for item in candidates] == ["A", "B"]
@@ -146,8 +158,8 @@ def test_metric_candidates_are_separate_from_management(accounts):
 
 def test_grant_all_dataset_operations_and_revoke_in_same_session(accounts):
     client, login, root = accounts
-    headers = login("staff")
-    grant = {"user_id": "staff", "role_code": "USER", "modules": ["datasets"]}
+    headers = login("manager")
+    grant = {"user_id": "manager", "role_code": "ADMIN", "modules": ["datasets"]}
     dataset = {"name": "isolated", "table_name": "isolated"}
     assert client.get(DATASETS, headers=headers).status_code == 403
     assert client.post(DATASETS, headers=headers, json=dataset).status_code == 403
@@ -200,7 +212,7 @@ def test_shared_config_is_per_account_versioned_and_survives_new_sessions(accoun
     with sessions() as db:
         assert db.execute(select(config_resources)).first() is None
     unrelated = repo.initialize("other", "other", '{"value":1}', actor="setup")
-    grant = {"user_id": "staff", "role_code": "USER", "modules": ["knowledge", "metrics"]}
+    grant = {"user_id": "staff", "role_code": "ADMIN", "modules": ["knowledge", "metrics"]}
     for account in ("staff", "head"):
         assert client.put(ACCESS, headers=root, json={**grant, "user_id": account}).is_success
     # 顺序不同不重复生成版本。
@@ -217,15 +229,15 @@ def test_shared_config_is_per_account_versioned_and_survives_new_sessions(accoun
     history = repo.versions("user-modules:staff")
     assert [v.version_number for v in history] == [2, 1]
     assert all(v.created_by == "root" for v in history)
-    assert history[0].document() == {"role_code": "USER", "modules": []}
+    assert history[0].document() == {"role_code": "ADMIN", "modules": []}
     assert repo.read("user-modules:staff").id == history[0].id
     assert repo.read("other") == unrelated
 
 
 def test_role_and_grants_rollback_together(accounts, monkeypatch):
     client, login, root = accounts
-    headers = login("staff")
-    grant = {"user_id": "staff", "role_code": "USER", "modules": ["knowledge"]}
+    headers = login("manager")
+    grant = {"user_id": "manager", "role_code": "ADMIN", "modules": ["knowledge"]}
     assert client.put(ACCESS, headers=root, json=grant).is_success
 
     def abort_after_flush(uow):
@@ -234,9 +246,9 @@ def test_role_and_grants_rollback_together(accounts, monkeypatch):
 
     monkeypatch.setattr(SqlAlchemyUnitOfWork, "commit", abort_after_flush)
     with pytest.raises(RuntimeError, match="interrupted before commit"):
-        client.put(ACCESS, headers=root, json={**grant, "role_code": "ADMIN", "modules": []})
+        client.put(ACCESS, headers=root, json={**grant, "role_code": "USER", "modules": []})
     current = client.get(ME, headers=headers).json()
-    assert (current["role_code"], current["modules"]) == ("USER", ["knowledge"])
+    assert (current["role_code"], current["modules"]) == ("ADMIN", ["knowledge"])
     with client.app.state.sessions() as db:
         assert db.scalars(select(config_versions.c.version_number)).all() == [1]
         assert db.scalar(select(config_resources.c.version_number)) == 1
@@ -262,9 +274,9 @@ def test_broken_access_never_restores_admin_defaults(accounts, damage):
 
 def test_one_grant_lookup_per_page_and_session_refresh(accounts):
     client, login, root = accounts
-    headers = login("staff")
+    headers = login("manager")
     client.cookies.set("ask_metric_session_dev", headers["Authorization"].removeprefix("Bearer "))
-    grant = {"user_id": "staff", "role_code": "USER", "modules": ["datasets"]}
+    grant = {"user_id": "manager", "role_code": "ADMIN", "modules": ["datasets"]}
     assert client.put(ACCESS, headers=root, json=grant).is_success
     with client.app.state.sessions() as db:
         engine = db.get_bind()
@@ -286,3 +298,37 @@ def test_one_grant_lookup_per_page_and_session_refresh(accounts):
         assert client.get(DATASETS).status_code == 401
     finally:
         event.remove(engine, "before_cursor_execute", count_grant_queries)
+
+
+def test_legacy_user_grants_are_ignored_for_reads_and_writes(accounts):
+    client, login, root = accounts
+    with client.app.state.sessions() as db:
+        repo = DatabaseConfigRepository(db.get_bind())
+    old = repo.initialize(
+        "user-modules:staff", "user-modules",
+        '{"role_code":"USER","modules":["metrics","orgs","llm","query-runs"]}', actor="setup",
+    )
+    headers = login("staff")
+    assert client.get(ME, headers=headers).json()["modules"] == []
+    prefix = "/api/v1/catalog/"
+    for path, code, item in (
+        ("metrics", "A", {"metric_code": "A", "metric_name": "变更"}),
+        ("organizations", "A", {"org_code": "A", "org_name": "变更"}),
+    ):
+        url = prefix + path
+        before = client.get(url, headers=root).json()["items"]
+        assert client.get(url + "?purpose=management", headers=headers).status_code == 403
+        assert client.post(url, headers=headers, json=item).status_code == 403
+        assert client.put(url + "/" + code, headers=headers, json=item).status_code == 403
+        assert client.delete(url + "/" + code, headers=headers).status_code == 403
+        assert client.get(url, headers=root).json()["items"] == before
+    for path in ("query-runs", "metric-relationships", "metric-relationships/workbook"):
+        assert client.get(prefix + path, headers=headers).status_code == 403
+    for purpose in ("view", "chat"):
+        response = client.get(prefix + "organizations?purpose=" + purpose, headers=headers)
+        assert response.status_code == 200
+        rows = response.json()["items"]
+        assert [item["org_code"] for item in rows] == ["A"]
+        assert rows[0]["parent_org_code"] is None and "updated_at" not in rows[0]
+    assert repo.read("user-modules:staff") == old
+    assert client.get(prefix + "query-runs", headers=login("head")).status_code == 403

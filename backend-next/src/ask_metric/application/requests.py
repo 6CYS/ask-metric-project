@@ -35,4 +35,6 @@ class ActorContext(BaseModel):
     trust_level: Literal["anonymous", "development", "authenticated"]
 
     def has_module(self, name: str) -> bool:
-        return self.role_code == "SYSTEM_ADMIN" or name in self.modules
+        return self.role_code == "SYSTEM_ADMIN" or (
+            self.role_code == "ADMIN" and name in self.modules
+        )

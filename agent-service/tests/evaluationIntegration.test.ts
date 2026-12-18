@@ -121,12 +121,13 @@ describe("测评与原会话路由的集成边界", () => {
     const test = fixture();
     const readOnly = await test.app.request("/sessions/chat-session?resume=false", { headers });
     expect(readOnly.status).toBe(200);
-    expect(await readOnly.json()).toMatchObject({
+    const snapshot = await readOnly.json();
+    expect(snapshot).not.toHaveProperty("executions");
+    expect(snapshot).toMatchObject({
       session_id: "chat-session",
       running: true,
       operation_id: "unfinished-operation",
       messages: [],
-      executions: [],
     });
     expect(test.resumeOpenOperations).not.toHaveBeenCalled();
 

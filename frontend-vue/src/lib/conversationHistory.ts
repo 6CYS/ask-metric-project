@@ -1,4 +1,26 @@
+import type { HistoryQuestion } from "./agentApi"
+
 type ConversationDate = string | number | null | undefined
+
+/** 与个人提问列表一致，按非空提问从 0 计数。相同问法也要按原轮次区分。 */
+export function historyTurnMessages<T extends { role: "user" | "assistant"; content: string }>(
+  messages: readonly T[],
+  selected: HistoryQuestion,
+): T[] {
+  let turn = -1
+  let start = -1
+  for (const [index, message] of messages.entries()) {
+    if (message.role !== "user") continue
+    if (start >= 0) return messages.slice(start, index)
+    if (!message.content.trim()) continue
+    turn += 1
+    if (turn !== selected.turn) continue
+    // 列表与快照不一致时不回退到其他问题或整场会话。
+    if (message.content !== selected.question) return []
+    start = index
+  }
+  return start < 0 ? [] : messages.slice(start)
+}
 
 function parseDate(value: ConversationDate): Date | null {
   if (value === null || value === undefined || value === "") return null

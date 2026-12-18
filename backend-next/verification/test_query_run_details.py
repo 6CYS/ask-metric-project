@@ -412,7 +412,11 @@ def test_log_detail_rechecks_entire_result_scope(sql_api, suffix):
     if suffix != "/sql":
         assert client.get(path).status_code == 403
     client.app.dependency_overrides[require_actor] = lambda: ACTOR.model_copy(
-        update={"modules": ("query-runs",)},
+        update={"role_code": "USER", "modules": ("query-runs",)},
+    )
+    assert client.get(path).status_code == (200 if suffix == "/sql" else 403)
+    client.app.dependency_overrides[require_actor] = lambda: ACTOR.model_copy(
+        update={"role_code": "ADMIN", "modules": ("query-runs",)},
     )
     assert client.get(path).status_code == 200
     edit_state(
@@ -443,3 +447,22 @@ def test_export_rechecks_actual_message_even_if_snapshot_is_authorized(sql_api, 
         with pytest.raises(ApplicationError) as caught:
             service.export_task_result("task-a", ACTOR)
         assert caught.value.code == "ORG_SCOPE_FORBIDDEN"
+
+
+def test_sql_parameters_keep_business_values_and_mask_credentials(sql_api):
+    client, sessions, _ = sql_api
+    with sessions.begin() as db:
+        run = db.get(QueryRun, 10)
+        run.sql_params = {
+            "org_codes": ["org-a"], "private_key": "hidden", "accessKey": "hidden",
+            "extra": [{"accessToken": "hidden", "access_key": "hidden"}],
+        }
+    response = client.get(BASE)
+    assert response.status_code == 200
+    assert "hidden" not in response.text
+    assert response.json()["sql_params"] == {
+        "org_codes": ["org-a"], "private_key": "[已脱敏]", "accessKey": "[已脱敏]",
+        "extra": [{"accessToken": "[已脱敏]", "access_key": "[已脱敏]"}],
+    }
+    with sessions() as db:
+        assert db.get(QueryRun, 10).sql_params["private_key"] == "hidden"

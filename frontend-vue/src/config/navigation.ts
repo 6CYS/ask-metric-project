@@ -2,6 +2,7 @@ import type { Component } from "vue"
 import type { AuthUser, ModuleKey, UserRole } from "@/types/api"
 import {
   Activity,
+  History,
   ClipboardCheck,
   BookOpenText,
   Library,
@@ -19,7 +20,7 @@ import {
  * “路由已经存在但导航遗漏”或桌面端、移动端文案不一致的问题。
  */
 export type NavigationItem = {
-  routeName: ModuleKey | "chat" | "users"
+  routeName: ModuleKey | "chat" | "users" | "my-history"
   href: string
   label: string
   description: string
@@ -45,9 +46,16 @@ export const navigationItems: NavigationItem[] = [
   {
     routeName: "orgs",
     href: "/orgs",
-    label: "机构别名",
+    label: "机构管理",
     description: "标准名与别名",
     icon: Building2,
+  },
+  {
+    routeName: "my-history",
+    href: "/my-history",
+    label: "我的问数记录",
+    description: "历史问题与回答",
+    icon: History,
   },
   {
     routeName: "datasets",
@@ -101,16 +109,39 @@ export const roleLabels: Record<UserRole, string> = {
 
 export const grantableModules = navigationItems.filter(
   (item): item is NavigationItem & { routeName: ModuleKey } =>
-    item.routeName !== "chat" && item.routeName !== "users",
+    item.routeName !== "chat" && item.routeName !== "my-history" && item.routeName !== "users",
 )
 
+// 基础菜单可进入不代表可以维护目录，写操作只认管理模块。
+export function canManageModule(user: AuthUser | null, name: ModuleKey) {
+  return user?.role_code === "SYSTEM_ADMIN" ||
+    (user?.role_code === "ADMIN" && user.modules?.includes(name) === true)
+}
+
+const basicRoutes = new Set(["chat", "metrics", "orgs", "my-history"])
 export function canAccess(user: AuthUser | null, name: string) {
   if (!user) return false
-  if (name === "chat") return true
+  if (basicRoutes.has(name)) return true
   if (name === "users") return user.role_code === "SYSTEM_ADMIN"
   return grantableModules.some(
-    (item) =>
-      item.routeName === name &&
-      (user.role_code === "SYSTEM_ADMIN" || user.modules?.includes(item.routeName)),
+    (item) => item.routeName === name && canManageModule(user, item.routeName),
   )
+}
+
+function menuFor(item: NavigationItem, user: AuthUser | null) {
+  if (item.routeName === "metrics" && !canManageModule(user, "metrics"))
+    return { ...item, label: "指标查看" }
+  if (item.routeName === "orgs" && !canManageModule(user, "orgs"))
+    return { ...item, label: "机构查看", description: "标准名、别名与层级" }
+  return item
+}
+
+export const basicMenus = navigationItems
+  .filter((item) => basicRoutes.has(item.routeName))
+  .map((item) => menuFor(item, null))
+
+export function visibleMenus(user: AuthUser | null) {
+  return navigationItems
+    .filter((item) => canAccess(user, item.routeName))
+    .map((item) => menuFor(item, user))
 }

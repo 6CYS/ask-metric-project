@@ -9,7 +9,7 @@ import type { BusinessKnowledgeItem } from "../src/types/api"
 const access = vi.hoisted(() => ({ modules: ["knowledge", "metrics"] }))
 vi.mock("../src/composables/useAuth", async () => {
   const { ref } = await import("vue")
-  return { useAuth: () => ({ user: ref({ role_code: "USER", modules: access.modules }) }) }
+  return { useAuth: () => ({ user: ref({ role_code: "ADMIN", modules: access.modules }) }) }
 })
 
 vi.mock("../src/components/ui/BaseModal.vue", async () => {
@@ -85,12 +85,12 @@ describe("知识与查询方案只读详情", () => {
     expect(html).toContain('href="/metrics?metric=UNKNOWN"')
     expect(html).toContain("编辑方案")
   })
-  it("只开放业务知识时显示指标名称但不提供管理跳转", async () => {
+  it("只开放业务知识时可以跳转到指标只读页", async () => {
     access.modules = ["knowledge"]
     try {
       const html = await render({ ...knowledge, metric_codes: ["A"] })
       expect(html).toContain("贷款余额")
-      expect(html).not.toContain('href="/metrics')
+      expect(html).toContain('href="/metrics?metric=A"')
     } finally {
       access.modules = ["knowledge", "metrics"]
     }
