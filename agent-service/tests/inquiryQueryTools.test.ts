@@ -20,7 +20,8 @@ import type { FieldResolution } from "../src/business-context/types.js";
 import { createInquiryQueryTools, type InquiryEvidence } from "../src/inquiry/queryTools.js";
 import { createTopicQueryTool } from "../src/inquiry/topics/tool.js";
 import { testLoanPlan, testPlanMetrics } from "./topicPlanFixture.js";
-import { inquiryPayload, inquiryResponse, inquiryToolAdmission } from "../src/inquiry/runtime.js";
+import { inquiryPayload, inquiryResponse, inquiryToolAdmission, normalizeInquiryArguments } from "../src/inquiry/runtime.js";
+import { prepareInquiryHistory } from "../src/inquiry/history.js";
 import { CONVERSATION_REPLY } from "../src/tools/turnContract.js";
 import { projectInquiryMessages } from "../src/inquiry/view.js";
 import type { InquiryAcceptedTarget } from "../src/inquiry/admission.js";
@@ -2285,6 +2286,53 @@ describe("普通追问的执行目标绑定", () => {
       expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({date_selection: expected,
         ...(expected === "exact" ? {start: "2026-07-31", end: "2026-07-31"} : {anchor_date: businessDate()})});
     }
+  });
+  it("普通沿用只把授权主查询唯一实际日移到主期间，不随最新日漂移", async () => {
+    const f = fixture();
+    const day = "2026-07-31";
+    const baseline = {version: 1 as const, ref: "previous", operationId: "previous-turn", topic: "存款",
+      sourceQuestion: "最近一期的存款？", organizations: {codes: ["3200"], names: ["3200"]},
+      time: {date_selection: "latest_snapshot", anchor_date: "2026-08-28"}};
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3, baseline};
+    f.request.originalMessage = "那同一期的余额呢？";
+    const prepare = (extra: Record<string, unknown>) => prepareInquiryHistory(f.request, [
+      {role: "user", content: baseline.sourceQuestion, timestamp: 0},
+      {role: "toolResult", toolName: "metric_query", toolCallId: "old", isError: false, content: [], timestamp: 0,
+        details: evidence({scope_id: baseline.operationId, inquiry_target_snapshot: baseline, inquiry_date: baseline.time,
+          tasks: [], complete: true, actual_dates: [day], analysis_date: day,
+          evidence_items: [{type: "fact", metric_code: "M1", org_code: "3200", date: day, value: "100"}], ...extra})},
+      {role: "user", content: f.request.originalMessage, timestamp: 1},
+    ]);
+    const change = {mode: "continue", base_ref: baseline.ref};
+    const args = {...query, target_change: change, date: day};
+    const normalize = (input: Record<string, unknown>) => normalizeInquiryArguments("metric_query", input, f.request, f.messages).args;
+    await prepare({});
+    expect(normalize(args)).toEqual({...query, target_change: {...change, mode: "update", time: {expression: day}}});
+    expect(normalize({...query, target_change: change}).target_change).toEqual({...change, mode: "update", selection: "latest"});
+    const explicit = {...args, target_change: {...change, mode: "update", selection: "latest"}};
+    expect(normalize(explicit)).toEqual(explicit);
+    for (const other of [{date: "2026-08-27"}, {org_names: ["其他机构"]}, {independent: true}])
+      expect(normalize({...args, ...other})).toEqual({...args, ...other});
+    for (const extra of [{actual_dates: [day, "2026-08-27"]}, {inquiry_scope_role: "reference"},
+      {scope_id: "older"}, {complete: false}, {inquiry_date: {date_selection: "exact", start: day, end: day}}]) {
+      await prepare(extra);
+      expect(normalize(args)).toEqual(args);
+    }
+    baseline.time.date_selection = "latest_common";
+    await prepare({});
+    expect(normalize(args)).toEqual(args);
+    expect(normalize({...query, target_change: change}).target_change).toEqual({...change, mode: "update", selection: "latest_common"});
+    baseline.time.date_selection = "latest_snapshot";
+    await prepare({});
+    await f.call("metric_search", {keywords: ["余额"]});
+    f.backend.analysisExecute.mockImplementation(payload => Promise.resolve(payload.date_selection === "exact"
+      ? evidence({analysis_date: day, actual_dates: [day],
+          evidence_items: [{type: "fact", metric_code: "M1", org_code: "3200", date: day, value: "100"}]})
+      : evidence()));
+    const result = await f.call("metric_query", normalize(args));
+    expect(result.isError).not.toBe(true);
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({date_selection: "exact", start: day, end: day});
+    expect(f.resolveDate).toHaveBeenCalledOnce();
   });
   it("跨轮最新目标与首次查询固定日互相矛盾时允许纠正目标，后续补查仍可换日期", async () => {
     const f = fixture();

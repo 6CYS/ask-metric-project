@@ -24,7 +24,8 @@ import { currentInquiryTarget } from "./target.js";
 import { visibleBusinessSkills } from "../businessSkills.js";
 
 /** 只修正唯一可确定的参数层级及本轮已核验的普通目标引用；完整校验仍由原工具执行。 */
-export function normalizeInquiryArguments(tool: string, args: Record<string, unknown>, request: Pick<AskMetricRequestContext, "operationId" | "inquiryTargetContext" | "inquiryAdmission">, messages: AgentMessage[]) {
+export function normalizeInquiryArguments(tool: string, args: Record<string, unknown>, request: Pick<AskMetricRequestContext,
+  "operationId" | "inquiryTargetContext" | "inquiryAdmission" | "previousObservationDay" | "timeOverride" | "trustedAnswers">, messages: AgentMessage[]) {
   if (!request.inquiryTargetContext || request.inquiryAdmission || !["metric_query", "metric_availability"].includes(tool)) return {args, fields: [] as string[]};
   let normalized = args;
   const fields: string[] = [];
@@ -52,9 +53,19 @@ export function normalizeInquiryArguments(tool: string, args: Record<string, unk
   if (!current && baseline && request.inquiryTargetContext.time_contract === 3 && update.mode === "continue" && update.base_ref === baseline.ref &&
       update.time === undefined && update.date === undefined && update.selection === undefined &&
       ["latest_snapshot", "latest_common"].includes(baseline.time.date_selection)) {
-    // continue 表达模型明确选择延续上一轮策略；具体日期的回指应使用 update/time。
-    normalized = {...normalized, target_change: {...update, mode: "update", selection: baseline.time.date_selection === "latest_common" ? "latest_common" : "latest"}};
-    fields.push("target_change.selection");
+    if (normalized.date === undefined) {
+      normalized = {...normalized, target_change: {...update, mode: "update", selection: baseline.time.date_selection === "latest_common" ? "latest_common" : "latest"}};
+      fields.push("target_change.selection");
+    } else if (tool === "metric_query" && normalized.method === "observe" && !normalized.independent &&
+        !request.timeOverride && !request.trustedAnswers?.length && normalized.date_calendar === undefined &&
+        Object.keys(update).every(key => key === "mode" || key === "base_ref") &&
+        (normalized.scope === undefined || normalized.scope === "named") &&
+        (normalized.org_names === undefined || JSON.stringify(normalized.org_names) === JSON.stringify(baseline.organizations.names)) &&
+        baseline.time.date_selection === "latest_snapshot" && normalized.date === request.previousObservationDay) {
+      const {date, ...rest} = normalized;
+      normalized = {...rest, target_change: {...update, mode: "update", time: {expression: date}}};
+      fields.push("target_change.time.expression");
+    }
   }
   return {args: normalized, fields};
 }

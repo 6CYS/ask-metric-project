@@ -3,7 +3,8 @@ import { businessEvidences } from "../answerEvidence.js";
 import type { AskMetricRequestContext } from "../requestContext.js";
 import { safeWorkingHistory } from "../semantic-task/contextMemory.js";
 import { preparePreviousAnswerReferences } from "./comparisonConclusions.js";
-import { sourceConditions } from "./sourceConditions.js";
+import { sourceConditions, uniformQueryDate } from "./sourceConditions.js";
+import { inquirySourceContext } from "./target.js";
 import { inquiryCatalogView } from "./view.js";
 
 type Row = Record<string, unknown>;
@@ -207,6 +208,32 @@ function compactTurn(messages: AgentMessage[]): { messages: AgentMessage[]; refe
   };
 }
 
+function rememberObservationDay(request: AskMetricRequestContext, previous: AgentMessage[]) {
+  delete request.previousObservationDay;
+  const base = request.inquiryTargetContext?.baseline;
+  if (base?.time.date_selection !== "latest_snapshot" || base.organizations.codes.length !== 1 ||
+      base.organizations.scope || base.organizations.unresolved_names?.length) return;
+  // 只接受紧邻上轮唯一的正式主查询，不从局部补查、参考对象或日期摘要猜测指代。
+  const queries = previous.filter(message => message.role === "toolResult" && !message.isError &&
+    (message.toolName === "metric_query" || message.toolName === "topic_query"));
+  const query = queries[0];
+  if (queries.length !== 1 || query?.role !== "toolResult" || query.toolName !== "metric_query") return;
+  const source: unknown = query.details;
+  if (!record(source) || source.kind !== "analysis_evidence" || source.status !== "succeeded" ||
+      source.complete !== true || !Array.isArray(source.actual_dates) || source.actual_dates.length !== 1 ||
+      !Array.isArray(source.org_codes) || source.org_codes.length !== 1 || source.org_codes[0] !== base.organizations.codes[0]) return;
+  const context = inquirySourceContext(source);
+  if (context.inquiry_target_snapshot?.ref !== base.ref || context.inquiry_target_snapshot.operationId !== base.operationId ||
+      context.inquiry_scope_role === "reference" || context.inquiry_date?.date_selection !== "latest_snapshot" ||
+      context.inquiry_date.anchor_date !== base.time.anchor_date) return;
+  const conditions = sourceConditions(source);
+  const actual = uniformQueryDate(conditions, new Set(conditions?.metric_dates.keys()));
+  if (actual?.start && actual.start === actual.end && actual.start === source.actual_dates[0] &&
+      rows(source.evidence_items).some(item => item.type === "fact" && item.org_code === base.organizations.codes[0] &&
+        item.date === actual.start && item.value !== null && item.value !== undefined))
+    request.previousObservationDay = actual.start;
+}
+
 /** 先核验最近回合的原始来源，再压缩已完成轮；本轮完整保留，历史目录大小不再决定是否失忆。 */
 export async function prepareInquiryHistory(
   request: AskMetricRequestContext,
@@ -220,6 +247,7 @@ export async function prepareInquiryHistory(
     active = checked.pop() ?? [];
   const history = checked.map(compactTurn);
   const previous = checked.at(-1) ?? [];
+  rememberObservationDay(request, previous);
   const reference = history.at(-1)?.reference;
   const answerReferences = preparePreviousAnswerReferences(request, previous, historicalAnswer(previous), rows(reference?.sources));
   if (reference) Object.assign(reference, answerReferences);
