@@ -1177,7 +1177,7 @@ async function executeWithInquiryTarget(
       return error("INQUIRY_TARGET_INVALID", "独立补查不能改变当前业务目标。");
     if (!current)
       return error("INQUIRY_TARGET_REQUIRED", "请先声明并查询本轮业务目标，再进行独立补查。");
-    if (!inquiryTargetCoverage(messages, current).complete)
+    if (!inquiryTargetCoverage(messages, current, request).complete)
       return error(
         "INQUIRY_TARGET_INCOMPLETE",
         "本轮目标尚未完成取数；日期覆盖查询不能代替核心查询，正常缺数回执也须先取得。",
@@ -1408,7 +1408,7 @@ export function inquiryRepeatedInvestigation(
   const change = input.target_change;
   if (change && (change.mode !== "continue" || change.base_ref !== target.ref || input.independent ||
     Object.keys(change).some(key => key !== "mode" && key !== "base_ref"))) return false;
-  if (input.independent && !inquiryTargetCoverage(current, target).complete) return false;
+  if (input.independent && !inquiryTargetCoverage(current, target, request).complete) return false;
 
   const orgs = target.organizations;
   if (input.scope !== undefined || input.org_names !== undefined) {
@@ -1477,7 +1477,7 @@ export function inquiryRepeatedInvestigation(
         refs.every(ref => source.metric_descriptors?.some(metric => metric.binding_ref === ref)));
       const conflictingFact = currentSources.some(source => source.evidence_items?.some(atom => atom.type === "fact" &&
         atom.date === query.date && orgs.codes.includes(atom.org_code ?? "") && metricCodes.includes(atom.metric_code ?? "")));
-      if (reportable && !conflictingFact && inquiryTargetCoverage(current, target).complete) return true;
+      if (reportable && !conflictingFact && inquiryTargetCoverage(current, target, request).complete) return true;
     }
   }
   const reusable = reusableMetadataBlockers(sources, request, refs, orgs, date, query);

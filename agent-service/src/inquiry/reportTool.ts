@@ -248,7 +248,7 @@ async function prepareInquiryReport(
     ? ((await request.turnMessages?.()) ?? []) : [];
   const target = needsTargetCoverage ? currentInquiryTarget(messages, request.operationId) : undefined;
   const {attributionRequest, chartPreference} = currentInquiryAnswerIntent(messages, request.operationId);
-  const targetCoverage = target ? inquiryTargetCoverage(messages, target) : undefined;
+  const targetCoverage = target ? inquiryTargetCoverage(messages, target, request) : undefined;
   const commonRun = targetCoverage?.common_run_ref;
   const commonRefs = targetCoverage?.common_run_refs ?? (commonRun ? [commonRun] : undefined);
   const queried = turnEvidence.filter(

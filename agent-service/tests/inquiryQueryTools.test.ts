@@ -5047,6 +5047,90 @@ describe("inquiry direct query tools", () => {
     expect(f.backend.dataAvailability).not.toHaveBeenCalled();
   });
 
+  async function observedBalance(overrides: Record<string, unknown> = {}, days?: string[]) {
+    const f = fixture();
+    const day = "2026-08-27";
+    const baseline = {
+      version: 1 as const, ref: "target:prior", operationId: "prior", topic: "余额比较",
+      sourceQuestion: "比较两日余额", organizations: { codes: ["3200"], names: ["3200"] },
+      time: { date_selection: "exact", start: days?.[0] ?? day, end: day, ...(days ? { dates: days } : {}) },
+    };
+    f.request.inquiryTargetContext = { version: 1, time_contract: 3, baseline };
+    f.request.originalMessage = "只看最近一期余额";
+    await f.call("metric_search", { keywords: ["余额"] });
+    await f.call("metric_availability", {
+      metric_refs: query.metric_refs, target_change: { mode: "continue", base_ref: baseline.ref },
+    });
+    f.resolveDate.mockResolvedValueOnce({ status: "resolved", value: { preset: "latest" } })
+      .mockResolvedValueOnce({ status: "resolved", value: { start: day, end: day } });
+    f.backend.analysisExecute.mockImplementation(payload => Promise.resolve(evidence({
+      plan: payload.plan, date_selection: payload.date_selection, complete: true,
+      tasks: [{ task_id: "t1", status: "succeeded", truncated: false, request: {
+        org_codes: ["3200"], metric_codes: ["M1"], selection: "exact", time: { start: day, end: day },
+        operation: { kind: "value" },
+      } }],
+      ...overrides,
+    })));
+    const first = await f.call("metric_query", { ...query, date: "latest" });
+    expect(first.details).toMatchObject({ kind: "analysis_evidence", status: "succeeded" });
+    return { f, day, first };
+  }
+
+  it("同一授权范围的正式观测已查到目标单日，首次交付与精确补查复用后均可交付", async () => {
+    const { f, day, first } = await observedBalance();
+    expect(first.details).toHaveProperty("resolved_query_key");
+    const report = vi.fn<BackendClient["analysisReport"]>().mockResolvedValue({
+      kind: "business_report", status: "succeeded", public_answer: "余额100元。",
+      report: { summary: "余额100元。", body_evidence: [{ paragraph: 1, evidence_refs: ["fact-1"] }] },
+    });
+    f.request.backend.analysisReport = report;
+    const answer = { body: "余额{{e2.v1}}。" };
+    const initial = await executeInquiryReport(answer, f.request);
+    const repeated = await f.call("metric_query", { ...query, date: day });
+    expect(repeated.details).toMatchObject({
+      kind: "inquiry_query_reuse", run_ref: first.details.run_ref, no_new_evidence: true,
+    });
+    const afterReuse = await executeInquiryReport(answer, f.request);
+    expect(f.backend.analysisExecute).toHaveBeenCalledOnce();
+    for (const result of [initial, afterReuse]) {
+      expect(result.details).toMatchObject({ kind: "business_report", target_coverage: { complete: true } });
+    }
+    expect(report).toHaveBeenCalledTimes(2);
+  });
+
+  const fact = evidence().evidence_items[0];
+  it.each([
+    ["异日事实", { evidence_items: [{ ...fact, date: "2026-07-31" }] }],
+    ["异机构事实", { evidence_items: [{ ...fact, org_code: "3201" }] }],
+    ["异指标事实", { evidence_items: [{ ...fact, metric_code: "M2" }] }],
+    ["口径签名已变", { metric_descriptors: [{ ...descriptor, binding_ref: "signed:changed" }] }],
+    ["仅有日期摘要", { evidence_items: [], actual_dates: ["2026-08-27"] }],
+    ["无有效值", { evidence_items: [{ ...fact, value: null }] }],
+    ["查询未完成", { complete: false }],
+    ["任务截断", { tasks: [{ status: "succeeded", truncated: true }] }],
+    ["独立参考", { inquiry_scope_role: "reference" }],
+    ["其他轮次", { scope_id: "op-2" }],
+  ] as const)("%s不能凭解析出的统计日抵扣目标", async (_label, overrides) => {
+    const { f } = await observedBalance(overrides);
+    const result = await executeInquiryReport({ body: "余额{{e2.v1}}。" }, f.request);
+    expect(result.details).toMatchObject({ error_code: "INQUIRY_TARGET_INCOMPLETE" });
+  });
+
+  it("单日观测不能补齐缺一天的多日目标", async () => {
+    const { f } = await observedBalance({}, ["2026-07-27", "2026-08-27"]);
+    const result = await executeInquiryReport({ body: "余额{{e2.v1}}。" }, f.request);
+    expect(result.details).toMatchObject({ error_code: "INQUIRY_TARGET_INCOMPLETE" });
+  });
+
+  it("同轮正式绑定与实际观测的核对不依赖日期探查和取值的先后顺序", async () => {
+    const { f, first } = await observedBalance();
+    const target = readInquiryTargetSnapshot(first.details.inquiry_target_snapshot);
+    if (!target) throw new Error("未取得观测目标");
+    const messages = [...f.messages].reverse();
+    expect(inquiryTargetCoverage(messages, target, f.request).complete).toBe(true);
+    expect(inquiryTargetCoverage(messages, target, { ...f.request, sessionId: "other" }).complete).toBe(false);
+  });
+
   it("同轮最新主目标重复取数复用原请求，不因实际统计日生成新证据", async () => {
     const f = fixture();
     f.request.inquiryTargetContext = { version: 1 };
