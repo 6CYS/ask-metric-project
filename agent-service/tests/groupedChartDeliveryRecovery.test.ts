@@ -4,7 +4,7 @@ import type { BackendClient } from "../src/backendClient.js";
 import { executeInquiryReport } from "../src/inquiry/reportTool.js";
 import { MemoryCommandBridge, testRequestContext } from "../src/tools/testUtils.js";
 
-const recoveryNotice = "分组图无法直接比较，已按可比数据分别展示。";
+const partialNotice = "分组图已按可比数据拆开，部分选定数据未能绘图。";
 
 function fixture() {
   const evidence = {
@@ -47,6 +47,7 @@ function fixture() {
       kind: "business_report",
       status: "succeeded",
       public_answer: report.summary,
+      partial_analysis: false,
       gaps: [],
       report,
     }),
@@ -121,10 +122,10 @@ describe("分组图交付局部恢复", () => {
           },
         },
       });
-      expect(result).toHaveProperty(
-        "details.public_answer",
-        `${test.report.summary}\n\n${recoveryNotice}`,
-      );
+      expect(result).toHaveProperty("details.public_answer", test.report.summary);
+      expect(result).toHaveProperty("details.report.summary", test.report.summary);
+      expect(result).toHaveProperty("details.partial_analysis", false);
+      expect(result).toHaveProperty("details.gaps", []);
       expect(test.analysisReport).toHaveBeenCalledOnce();
       expect(test.queryMetric).not.toHaveBeenCalled();
       expect(test.analysisExecute).not.toHaveBeenCalled();
@@ -133,9 +134,19 @@ describe("分组图交付局部恢复", () => {
 
   it("缺一格只展示已有完整指标比较，不补零或借用第三机构", async () => {
     const test = fixture();
-    test.input.charts[0]!.evidence_refs.pop();
+    // 仍选四点，两个日期各只有一个 M2 观测值，不能组成同日机构比较。
+    const otherDay = test.evidence.evidence_items.find((atom) => atom.ref === "M2.B");
+    if (!otherDay) throw new Error("缺少待比较的观测值");
+    otherDay.date = "2026-07-31";
     const result = await executeInquiryReport(test.input, test.request);
     expect(result).toHaveProperty("details.report.charts.length", 1);
+    expect(result).toHaveProperty("details.partial_analysis", true);
+    expect(result).toHaveProperty("details.gaps", [partialNotice]);
+    const partial = `${test.report.summary}\n\n${partialNotice}`;
+    expect(result).toHaveProperty("details.public_answer", partial);
+    expect(result).toHaveProperty("details.report.summary", partial);
+    expect(test.queryMetric).not.toHaveBeenCalled();
+    expect(test.analysisExecute).not.toHaveBeenCalled();
     expect(result).toMatchObject({
       details: {
         report: {
@@ -182,6 +193,7 @@ describe("分组图交付局部恢复", () => {
       test.request,
     );
     expect(result).toHaveProperty("details.report.charts", []);
+    expect(result).toHaveProperty("details.partial_analysis", true);
     expect(result).toHaveProperty(
       "details.public_answer",
       `${test.report.summary}\n\n所选图表与本次回答的数据范围或指标口径不一致，暂未展示。`,

@@ -20,6 +20,7 @@ import {
   findingDependencies,
 } from "../analysis/verifiedFindings.js";
 import {
+  buildReportChart,
   presentReportCharts,
   reportChartHasNarrativeEvidence,
   reportChartSchema,
@@ -52,7 +53,7 @@ const parameters = Type.Object(
         minLength: 1,
         maxLength: 24000,
         description:
-          "自然回答原问题。数值用{{e1.v1}}，单位和换算由服务端根据正式指标定义确定。用户要求原值、原单位或需引用受限指标的原始记录时，使用{{e1.v1|format=raw}}。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。“同比{{e1.v1|change}}”由服务端完整展示变动方向和幅度。只问升降用{{e1.v1|direction}}，带符号差额用{{e1.v1|signed}}。{{e1.v1|cite}}关联与回执展示一致的数值。排名计数用{{e1.j1|higher_count}}、{{e1.j1|lower_count}}、{{e1.j1|equal_count}}（相同值家数含该机构）；筛选可引用已核验结论{{e1.j1}}，名单和家数由程序生成，正文按需提供分析和建议。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
+          "自然回答原问题。数值用{{e1.v1}}，单位和换算由服务端根据正式指标定义确定。用户要求原值、原单位或需引用受限指标的原始记录时，使用{{e1.v1|format=raw}}。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。正式比较按回执方向写“同比增加{{e1.v1|magnitude}}”或“同比减少{{e1.v1|magnitude}}”，零值写持平。magnitude仅展示绝对值；表格或带符号的数值用{{e1.v1|signed}}。只问升降用{{e1.v1|direction}}。{{e1.v1|cite}}关联与回执展示一致的数值。排名计数用{{e1.j1|higher_count}}、{{e1.j1|lower_count}}、{{e1.j1|equal_count}}（相同值家数含该机构）；筛选可引用已核验结论{{e1.j1}}，名单和家数由程序生成，正文按需提供分析和建议。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
       }),
     ),
     chart: Type.Optional(reportChartSchema),
@@ -403,8 +404,8 @@ async function prepareInquiryReport(
   let usesAnalysisModifier = false;
   const summary = narrative.summary.replace(/\{\{([^{}]+)\}\}/gu, (_full, value: string) => {
     const { ref, citation, binding, format, comparison } = parseNarrativeReference(value);
-    // change 只展示正式差额的方向和幅度，原子、取数方法和格式仍按来源核验。
-    if (comparison && comparison !== "signed" && comparison !== "change") usesAnalysisModifier = true;
+    // 幅度、带符号数值和旧版完整变动短语都只控制展示，原子、取数方法和格式仍按来源核验。
+    if (comparison && !["signed", "magnitude", "change"].includes(comparison)) usesAnalysisModifier = true;
     const canonicalRef = rawRef(ref);
     if (binding) factBindings.push({ ...binding, ref: canonicalRef });
     if (format) legacyFormats.set(canonicalRef, format.kind);
@@ -843,6 +844,7 @@ export async function executeInquiryReport(
     const verifiedRefs = verifiedNarrativeRefs(report, refs, automaticCharts) ?? [];
     const charts: BusinessReportChart[] = [];
     const chartNotices = new Set<string>();
+    const gaps = Array.isArray(details.gaps) ? Array.from<unknown>(details.gaps) : [];
     if (automaticCharts) {
       const generated = await buildInquiryChart(
         usable,
@@ -851,7 +853,7 @@ export async function executeInquiryReport(
         verifiedRefs.filter((ref) => !calculationAtomRefs.has(ref)),
         signal,
       );
-      charts.push(...generated.charts);
+      charts.push(...presentReportCharts(generated.charts, details.value_presentations));
       if (generated.notice) chartNotices.add(generated.notice);
     } else {
       for (const choice of selections) {
@@ -872,26 +874,24 @@ export async function executeInquiryReport(
           details.value_presentations,
         );
         if (!generated.charts.length && choice.selection.type === "grouped_bar") {
-          // 来源与正文关联已通过；只重排本次选中的真实点，不扩取正文其他指标或机构。
-          const recovered = await buildInquiryChart(
-            usable,
-            undefined,
-            request,
-            choice.selection.evidence_refs,
-            signal,
-          );
-          if (recovered.charts.length) {
-            charts.push(...recovered.charts);
-            chartNotices.add("分组图无法直接比较，已按可比数据分别展示。");
+          // 只用原选点拆成可比的柱图或折线图，按实际展示的来源判断是否有遗漏。
+          const refs = choice.selection.evidence_refs;
+          const split = buildReportChart(usable, undefined, refs);
+          const recovered = presentReportCharts(split.charts, details.value_presentations)
+            .filter((chart) => chart.unit.trim());
+          if (recovered.length) {
+            charts.push(...recovered);
+            const shown = new Set(recovered.flatMap((chart) => chart.source_refs));
+            if (refs.some((ref) => !shown.has(ref)))
+              chartNotices.add("分组图已按可比数据拆开，部分选定数据未能绘图。");
             continue;
           }
         }
-        charts.push(...generated.charts);
+        charts.push(...presentReportCharts(generated.charts, details.value_presentations));
         if (generated.notice) chartNotices.add(generated.notice);
       }
     }
     const notice = [...chartNotices].join("\n\n");
-    const gaps = Array.isArray(details.gaps) ? Array.from<unknown>(details.gaps) : [];
     if (targetCoverage?.missing_queries.length) {
       const missing = targetCoverage.missing_queries.map(({ org_name, time }) => {
         const period =
@@ -913,9 +913,10 @@ export async function executeInquiryReport(
     details = {
       ...details,
       public_answer: publicAnswer,
-      ...(targetCoverage ? { target_coverage: targetCoverage, gaps } : {}),
+      ...(targetCoverage ? { target_coverage: targetCoverage } : {}),
       ...(timeAlternatives.length ? { time_variants: timeAlternatives } : {}),
-      ...(notice ? { partial_analysis: true, gaps: [...gaps, ...chartNotices] } : {}),
+      ...(notice ? { partial_analysis: true } : {}),
+      gaps: [...new Set([...gaps, ...chartNotices])],
       report: {
         ...report,
         charts,
@@ -942,7 +943,7 @@ export async function executeInquiryReport(
     }
     details = {
       ...details,
-      report: { ...finalReport, charts: layoutReportCharts(presentReportCharts(charts, details.value_presentations), finalReport, automaticCharts) },
+      report: { ...finalReport, charts: layoutReportCharts(charts, finalReport, automaticCharts) },
     };
     return {
       content: [{ type: "text" as const, text: details.public_answer as string }],

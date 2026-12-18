@@ -202,7 +202,7 @@ def test_current_balance_and_change_share_one_scope_in_preview_and_final(
         value_formats=[{"ref": ref, "kind": "money"} for ref in ("total", "total_mom", "personal")],
     )
     if not explicit_change and difference.startswith("-"):
-        with pytest.raises(ApplicationError, match=r"\|change"):
+        with pytest.raises(ApplicationError, match=r"\|signed"):
             report(draft, **options)
         return
     result = report(draft, **options)["report"]
@@ -761,7 +761,7 @@ def test_raw_amount_accepts_its_proven_source_scale_only():
 
 @pytest.mark.parametrize("tail", ["（即较上年同期下降约5.91%）。", "。\n\n换算后为5.91%。"])
 @pytest.mark.parametrize("kind", ["raw", "ratio"])
-def test_source_values_render_the_selected_observations_without_unproven_conversions(tail, kind):
+def test_source_values_reject_unproven_conversions_and_keep_corrected_paragraphs(tail, kind):
     source = evidence("-0.0591469949")
     ref = "total_mom"
     fact = next(atom for atom in source["evidence_items"] if atom["ref"] == ref)
@@ -775,14 +775,23 @@ def test_source_values_render_the_selected_observations_without_unproven_convers
     share = next(atom for atom in source["evidence_items"] if atom["ref"] == "personal")
     share.update(metric_name="个人存款占比", display="60%", unit="%", value_encoding="percent")
     refs = [ref, "total", "personal"]
-    result = report(
-        "指标原值为{{total_mom}}" + tail + " 同时查询存款{{total}}、占比{{personal}}。", source=source,
+    options = dict(
+        source=source,
         value_formats=[{"ref": ref, "kind": kind}, {"ref": "total", "kind": "money"},
                        {"ref": "personal", "kind": "ratio"}], value_refs=refs,
     )
+    raw = "测试机构2026-08-27的指标原值为{{total_mom|signed}}"
+    rest = "\n\n同期存款为{{total}}。\n\n个人存款占比为{{personal}}。"
+    with pytest.raises(ApplicationError) as error:
+        report(raw + tail + rest, **options)
+    assert error.value.code == "ANALYSIS_REPORT_NUMBER"
+    draft = raw + "，建议先核实增幅口径。" + rest
+    result = report(draft, **options)
     summary = result["report"]["summary"]
     assert "-0.0591469949" in summary and "5.91%" not in summary
     assert "0.01万元" in summary and "60%" in summary and "测试机构" in summary and "2026-08-27" in summary
+    assert "建议先核实增幅口径。" in summary
+    assert report(draft, preview=True, **options)["preview_text"] == summary
     assert [paragraph["evidence_refs"] for paragraph in result["report"]["body_evidence"]] == [[r] for r in refs]
 
 
@@ -796,17 +805,19 @@ def test_source_values_preserve_raw_format_in_recovery():
     assert result["report"]["body_evidence"] == [{"paragraph": 1, "evidence_refs": ["total_mom"]}]
 
 
-def test_observed_raw_value_and_business_meaning_use_signed_catalog_metadata():
+def test_observed_raw_value_preserves_the_authored_catalog_explanation_once():
     source = evidence("-0.0591469949")
     metric = next(item for item in source["metric_descriptors"] if item["code"] == "total_mom")
     fact = next(item for item in source["evidence_items"] if item["ref"] == "total_mom")
     metric.update(value_policy="source_raw_v1", description="按同一统计范围比较两个时点的余额。",
                   explanation="用于观察两期余额的变化。")
     fact.update(value_policy="source_raw_v1")
-    result = report("指标原值{{total_mom}}。请结合目录口径理解其经营含义。", source=source,
+    draft = "指标原值为{{total_mom|signed}}。" + metric["description"] + metric["explanation"]
+    result = report(draft, source=source,
                     value_formats=[{"ref": "total_mom", "kind": "raw"}], value_refs=["total_mom"])
-    assert "-0.0591469949" in result["public_answer"]
-    assert metric["description"] in result["public_answer"] and metric["explanation"] in result["public_answer"]
+    assert result["report"]["summary"] == draft.replace("{{total_mom|signed}}", "-0.0591469949")
+    for field in ("description", "explanation"):
+        assert result["public_answer"].count(metric[field]) == 1
 
 
 @pytest.mark.parametrize("mismatch", ["refs", "sections", "analysis", "raw"])

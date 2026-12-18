@@ -82,11 +82,15 @@ def filtered_source(*, with_result=True):
 
 @pytest.mark.parametrize("fallback", [False, True])
 def test_single_filter_delivers_executed_members_with_their_values(fallback):
-    result = report("没有一家达标。{{B|cite}}", source=filtered_source(), fallback=fallback)
+    # 恢复只用签发的结论，正常对照说明不需要复述达标机构。
+    draft = "没有一家达标。{{B|cite}}" if fallback else "建议核查乙行的流失原因。{{B|cite}}"
+    result = report(draft, source=filtered_source(), fallback=fallback)
     summary = result["report"]["summary"]
     assert "1家满足" in summary and "甲行" in summary and "没有一家" not in summary
     assert {row["org_name"] for row in result["rows"]} == {"甲行"}
-    assert "matched" in result["report"]["body_evidence"][0]["evidence_refs"]
+    assert "matched" in result["report"]["body_evidence"][-2]["evidence_refs"]
+    if not fallback:
+        assert summary.startswith("建议核查乙行的流失原因。")
     assert "| 甲行 |" in summary and "| 乙行 |" not in summary
 
 
@@ -111,15 +115,21 @@ def test_timeout_summary_distinguishes_filter_outcomes(outcome):
         assert "展开数据明细" not in summary
 
 
-def test_filter_explanation_does_not_expand_members_or_chart_to_all_candidates():
+@pytest.mark.parametrize("explicit", [False, True])
+def test_filter_explanation_does_not_expand_members_or_chart_to_all_candidates(explicit):
     draft = "{{matched}}\n\n可对照未入选机构的余额{{B}}进一步分析。"
-    options = dict(source=filtered_source(), explicit_comparison_values=True)
+    options = dict(source=filtered_source(), explicit_comparison_values=explicit)
     preview = report(draft, preview=True, **options)
     final = report(draft, **options)
+    delta = report(draft.split("\n\n")[1], preview=True, **options)
+    amount = "小于0.01万元" if explicit else "8元"
+    explanation = f"可对照未入选机构的余额{amount}进一步分析。"
+    assert delta["preview_text"] == explanation
+    assert explanation in preview["preview_text"]
     assert preview["body_evidence"][0]["chart_refs"] == []
     assert final["report"]["body_evidence"][0]["chart_refs"] == []
     assert {row["org_name"] for row in final["rows"]} == {"甲行"}
-    assert "可对照未入选机构的余额" in final["report"]["summary"]
+    assert explanation in final["report"]["summary"]
     assert final["report"]["body_evidence"][1]["evidence_refs"] == ["B"]
 
 
@@ -141,16 +151,22 @@ def test_filter_table_keeps_its_sources_and_only_skips_redundant_auto_charts(
     result = report("筛选结果{{matched|cite}}。", source=source, preview=preview)
     view = result if preview else result["report"]
     summary = view["preview_text" if preview else "summary"]
+    assert summary.startswith("筛选结果。")
+    assert view["body_evidence"][0]["chart_refs"] == []
+    if preview:
+        # 流式预览只渲染当前正文，完整名单在正式交付时补齐。
+        assert "| 甲行 |" not in summary
+        return
+    assert summary.count(source["observations"][0]["text"]) == 1
     assert "| 甲行 |" in summary and "| 乙行 |" not in summary
-    table = view["body_evidence"][1]
+    table = view["body_evidence"][2]
     assert table["evidence_refs"] == ["matched", "A"]
     assert table.get("chart_refs", table["evidence_refs"]) == (
         [] if multiple_conditions else ["matched", "A"]
     )
-    if not preview:
-        assert view["presentation"].get("default_result_view") == (
-            "table" if multiple_conditions else None
-        )
+    assert view["presentation"].get("default_result_view") == (
+        "table" if multiple_conditions else None
+    )
 
 
 @pytest.mark.parametrize("both_match", [False, True])
@@ -298,19 +314,29 @@ def test_supplemental_read_cannot_overwrite_a_signed_filter(monkeypatch):
         return original(service, actor, request)
 
     monkeypatch.setattr(report_fixture, "compose_analysis_report", with_supplemental)
-    result = report("没有一家达标。{{B|cite}}", source=filtered)
+    result = report("没有一家达标。{{B|cite}}", source=filtered, fallback=True)
     assert "1家满足" in result["public_answer"]
     assert "没有一家达标" not in result["public_answer"]
 
 
-def test_formatting_sections_cannot_override_a_single_filter():
+@pytest.mark.parametrize("fallback", [False, True])
+def test_formatting_sections_cannot_override_a_single_filter(fallback):
+    rejected = "没有一家达标。{{B|cite}}"
     result = report(
-        "没有一家达标。{{B|cite}}",
+        rejected if fallback else "乙行余额为{{B}}。",
         source=filtered_source(),
-        sections=[
-            {"title": "达标情况", "text": "没有一家达标。{{B|cite}}", "evidence_refs": ["B"]}
-        ],
+        fallback=fallback,
+        sections=[{
+            "title": "对照分析",
+            "text": rejected if fallback else "建议核查乙行余额变化。{{B|cite}}",
+            "evidence_refs": ["B"],
+        }],
     )
+    if not fallback:
+        assert result["report"]["sections"] == [{
+            "title": "对照分析", "text": "建议核查乙行余额变化。", "evidence_refs": ["B"],
+        }]
+        assert {row["org_code"] for row in result["rows"]} == {"A"}
     assert "1家满足" in result["public_answer"]
     assert "没有一家达标" not in result["public_answer"]
 
@@ -319,17 +345,18 @@ def test_formatting_sections_cannot_override_a_single_filter():
                                          "| 机构 | 存款 |\n|---|---|\n| 乙行 | {{B}} |"])
 def test_single_filter_can_reuse_a_rejected_members_value_in_a_separate_answer(value_text):
     source = filtered_source()
-    text = "乙行也达标。{{B|cite}}\n\n" + value_text
+    text = "建议另查乙行的客户结构。{{B|cite}}\n\n" + value_text
     result = report(text, source=source)
     summary = result["report"]["summary"]
     assert "1家满足" in summary and "分别为甲行" in summary
-    assert "乙行也达标" not in summary and "| 乙行 |" not in summary
+    assert "建议另查乙行的客户结构。" in summary
+    assert "| 乙行 |" not in summary.split("分别为甲行。")[-1]
     assert ("8元" in summary) == bool(value_text)
-    expected_orgs = {"甲行", "乙行"} if value_text else {"甲行"}
-    assert {r["org_name"] for r in result["rows"]} == expected_orgs
+    # 对照值可单独展示，只有独立查询步骤才能将它纳入结果明细。
+    assert {r["org_name"] for r in result["rows"]} == {"甲行"}
     if value_text:
-        assert "8元" in summary.split("补充取值")[1]
-        assert "B" in result["report"]["body_evidence"][-1]["evidence_refs"]
+        assert "8元" in summary.split("分别为甲行。")[0]
+        assert result["report"]["body_evidence"][1]["evidence_refs"] == ["B"]
 
 
 def test_focused_filter_keeps_missing_authorized_organizations_only_when_judgment_is_used():
@@ -378,7 +405,9 @@ def test_filter_and_independent_observation_both_answered(split, fallback):
     semantics = SimpleNamespace(resolve=lambda _: None, items={})
     service = SimpleNamespace(authorized_evidence=lambda _, ref: deepcopy(sources[ref]),
                               semantics=lambda _: semantics)
-    text = "没有一家达标。乙行存款为{{" + ("extra.B" if split else "B") + "}}。"
+    text = "乙行存款为{{" + ("extra.B" if split else "B") + "}}。"
+    if fallback:
+        text = "没有一家达标。" + text
     result = compose_analysis_report(service, object(), AnalysisReportRequest(
         run_refs=list(sources), summary=text, fallback=fallback,
     ))
@@ -394,12 +423,13 @@ def test_separate_value_of_another_same_name_bank_survives_filter_projection():
     source["org_names"] = ["同名支行", "同名支行"]
     for atom, row in zip(source["evidence_items"][:2], source["rows"], strict=True):
         atom["org_name"] = row["org_name"] = "同名支行"
-    # B 不在达标名单内，另一个取值子问明确引用了它的事实。
+    # B 不在达标名单内，仅正文引用它时不扩展筛选明细。
     result = report("另一家取值为{{B}}。", source=source)
     assert {(row["org_code"], row["metric_value"]) for row in result["rows"]} == {
-        ("A", "20元"), ("B", "8元"),
+        ("A", "20元"),
     }
-    assert "补充取值" in result["public_answer"] and "8元" in result["public_answer"]
+    assert "另一家取值为8元。" in result["public_answer"]
+    assert "补充取值" not in result["public_answer"]
 
 
 @pytest.mark.parametrize(("unit", "expected"), [(None, "20元"), ("万元", "200,000元")])
@@ -452,7 +482,8 @@ def test_filter_judgment_and_separate_signed_method_survive_together(
         "{{matched}}\n\n建议核查甲行的客户集中度。{{other|cite}}"
         if with_analysis else "没有一家达标。{{B|cite}}"
     )
-    result = report(draft, source=source, explicit_comparison_values=with_analysis)
+    result = report(draft, source=source, fallback=not with_analysis,
+                    explicit_comparison_values=with_analysis)
     assert "没有一家" not in result["public_answer"] and "1家满足" in result["public_answer"]
     assert text in result["public_answer"]
     assert all(r["status"] == "covered" for r in result["report"]["requirement_coverage"])

@@ -164,17 +164,18 @@ describe("调查模型紧凑证据视图", () => {
     const result = view(source);
     expect(result.tables[1]).toMatchObject({reference_usage: "direction_only", interpretation: expect.stringContaining("编码"),
       rows: [["e1.v2", "A", "-0.0994000000"]]});
-    expect(result.tables.slice(2)).toMatchObject([{reference_usage: "change_or_value"}, {reference_usage: "change_or_value"}]);
+    expect(result.tables.slice(2)).toMatchObject([{reference_usage: "magnitude"}, {reference_usage: "magnitude"}]);
     expect(result.findings.map(item => item.ref)).toEqual(["e1.j1", "e1.j2", "e1.j3", "e1.j4"]);
     const projected = topicEvidenceView(source, "e1", loanTopic);
     expect(projected).toHaveProperty("findings.2.display", "不良贷款比率较同期增加。");
+    expect(JSON.stringify(projected)).not.toContain("|change");
     expect(projected).toMatchObject({profiles: [{periods: [{facts: {
       ORG_PRVSN_CVR_RT_CMP_SAMEPRD: {ref: "e1.v2", value: "-0.0994000000", direction: "减少", expression: "较同期{{e1.v2|direction}}"},
       ORG_BAD_RT_CMP_SAMEPRD: {ref: "e1.v3", direction: "增加"},
-      ORG_BAD_LOAN_BAL_CMP_SAMEPRD: {ref: "e1.v4", direction: "增加", expression: "较同期{{e1.v4|change}}"},
+      ORG_BAD_LOAN_BAL_CMP_SAMEPRD: {ref: "e1.v4", direction: "增加", expression: "较同期增加{{e1.v4|magnitude}}"},
     }}]}], metric_dictionary: {
       ORG_PRVSN_CVR_RT_CMP_SAMEPRD: {reference_usage: "direction_only", interpretation: expect.stringContaining("编码")},
-      ORG_BAD_LOAN_BAL_CMP_SAMEPRD: {reference_usage: "change_or_value"},
+      ORG_BAD_LOAN_BAL_CMP_SAMEPRD: {reference_usage: "magnitude"},
     }});
   });
 

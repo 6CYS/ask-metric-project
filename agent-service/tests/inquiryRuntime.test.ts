@@ -68,6 +68,12 @@ describe("流式正文的模型输出协议", () => {
     expect(visible).toMatchObject([{function: {parameters: schema}}, {input_schema: schema}, {parameters: schema}]);
     expect(JSON.stringify(visible)).not.toContain("diagnosis");
     expect(parameters.properties).toHaveProperty("diagnosis");
+    for (const instructions of [inquirySystemPrompt("2026-10-28"), JSON.stringify(visible)]) {
+      expect(instructions).toContain("同比减少{{e1.v1|magnitude}}");
+      expect(instructions).toContain("{{e1.v1|signed}}");
+      expect(instructions).toContain("{{e1.v1|direction}}");
+      expect(instructions).not.toContain("|change");
+    }
   });
 
   it.each([false, true])("SSE=%s 保持可用动作不变，只约束输出通道", (streaming) => {

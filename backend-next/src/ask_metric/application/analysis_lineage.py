@@ -69,95 +69,6 @@ def _leading_child(parent: str, children: Collection[str], amounts: dict[str, De
     return first if (total > 0 and amounts[first] > 0 or total < 0 and amounts[first] < 0) else None
 
 
-@dataclass(frozen=True)
-class ClassifiedChange:
-    parent_code: str
-    parent_name: str
-    direction: str
-    children: tuple[tuple[str, str, str], ...]
-    leader: str | None
-
-    def describe(self, periods: list[str]) -> str:
-        movements: dict[str, list[str]] = {}
-        names = {}
-        for code, name, direction in self.children:
-            movements.setdefault(direction, []).append(name)
-            names[code] = name
-        details = []
-        if self.leader and len(movements) == 1:
-            label = "增量最大" if self.direction == "增加" else "减少金额最大"
-            details.append(names[self.leader] + label)
-            others = [name for code, name, _ in self.children if code != self.leader]
-            details.append("、".join(others) + ("也" if len(others) == 1 else "均") + self.direction)
-        else:
-            for direction in sorted(movements, key=lambda change: change != self.direction):
-                group = movements[direction]
-                qualifier = "均" if len(group) > 1 else ("也" if direction == self.direction else "则")
-                details.append("、".join(group) + qualifier + direction)
-            if self.leader:
-                label = "增量最大" if self.direction == "增加" else "减少金额最大"
-                details.append("其中" + names[self.leader] + label)
-        bases = "、".join(periods) + ("均" if len(periods) > 1 else "")
-        return (f"{self.parent_name}{bases}{self.direction}。从已查分项看，" + "，".join(details) + "。"
-                + _unexplained_change(self.direction, set(movements)))
-
-
-def classified_change_note(
-    semantics: MetricSemantics, facts: list[dict], metrics: dict[str, dict],
-    presentations: dict | None = None,
-) -> tuple[ClassifiedChange, set[str]] | None:
-    """仅概括同一比较下实际引用的直接分项；分类关系不能证明金额构成。"""
-    scopes = {(a["org_code"], a["date"], metrics[a["metric_code"]]["value_basis"]) for a in facts}
-    if len(facts) < 2 or len(scopes) != 1:
-        return None
-    by_base = {}
-    for fact in facts:
-        metric = metrics[fact["metric_code"]]
-        base = _base_code(semantics, metric)
-        if base and _can_show_change(metric) and _can_show_change(semantics.descriptor(base)):
-            if base in by_base:
-                return None
-            by_base[base] = fact
-    if len(by_base) < 2:
-        return None
-    groups: dict[str, set[str]] = {}
-    comparable_groups = []
-    for relation in semantics.discovery_relations():
-        parent = relation["parent"]
-        if parent not in by_base or relation.get("kind", "classification") not in {"classification", "composition"}:
-            continue
-        children = by_base.keys() & (set(relation["children"]) - {parent})
-        if children:
-            groups.setdefault(parent, set()).update(children)
-            # 宽泛的导航关系允许描述方向；比较大小须有同一专题拆分或已审核的分组。
-            if relation.get("origin") == "topic" or relation.get("status") == "approved":
-                comparable_groups.append(children)
-    if len(groups) != 1:
-        return None
-    parent, children = next(iter(groups.items()))
-    total = by_base[parent]
-    total_metric = metrics[total["metric_code"]]
-    total_direction = comparison_direction(Decimal(str(total["value"])))
-    movements = []
-    amounts = {}
-    refs = {total["ref"]}
-    for code, fact in by_base.items():
-        if code != parent and code not in children:
-            continue
-        metric = metrics[fact["metric_code"]]
-        amount = _change_amount(fact, metric, presentations or {})
-        if amount is not None:
-            amounts[code] = amount
-        if code != parent:
-            name = metric["base_name"]
-            direction = comparison_direction(Decimal(str(fact["value"])))
-            movements.append((code, name, direction))
-            refs.add(fact["ref"])
-    leader = _leading_child(parent, children, amounts) if children in comparable_groups else None
-    return ClassifiedChange(parent, total_metric["base_name"], total_direction,
-                            tuple(sorted(movements)), leader), refs
-
-
 def _display(atom, descriptor, unit, presentations, *, signed: bool) -> str:
     formatted = presentations.get(atom["ref"])
     if formatted is None:
@@ -212,11 +123,9 @@ class LineageEvidence:
     graph: dict
     changes: dict[str, str]
     comparison_note: str
-    org_code: str
     amounts: dict[str, Decimal]
-    leading_child: str | None
 
-    def paragraph(self, *, detail_only: bool = False) -> str:
+    def paragraph(self) -> str:
         graph = self.graph
         parent = graph["parent"]
 
@@ -233,52 +142,7 @@ class LineageEvidence:
         scope = f'{graph["date"]}，{graph["org_name"]}的'
         main = f'{parent["metric_name"]}{graph["comparison"]}{change(parent)}。'
         details = main + "分项来看，" + "，".join(parts) + "。"
-        return details if detail_only else scope + details + self.comparison_note
-
-
-def compare_lineage_periods(items: list[LineageEvidence]) -> str:
-    """同一组分项在不同基期的变动可直接比较，倍数的分母是另一分项的变动额。"""
-    if len(items) < 2:
-        return ""
-    first = items[0]
-    graph = first.graph
-    children = {node["metric_code"]: node["metric_name"] for node in graph["children"]}
-    parent = graph["parent"]["metric_code"]
-    scope = (first.org_code, graph["date"], parent)
-    periods: dict[str, tuple[str, str]] = {}
-    for item in items:
-        view = item.graph
-        leader = item.leading_child
-        if (leader is None or item.changes.keys() != first.changes.keys()
-                or (item.org_code, view["date"], view["parent"]["metric_code"]) != scope):
-            return ""
-        direction = "增量" if item.amounts[leader] > 0 else "减少金额"
-        periods[view["comparison"]] = (leader, direction)
-    if len(periods) != len(items):
-        return ""
-    opening = f'截至{graph["date"]}，在{graph["org_name"]}{graph["parent"]["metric_name"]}的已查分项中，'
-    if len(set(periods.values())) > 1:
-        return opening + "，".join(
-            f"{basis}是{children[code]}{direction}最大" for basis, (code, direction) in periods.items()
-        ) + "。"
-    leader, direction = next(iter(periods.values()))
-    conclusion = f"{children[leader]}在各比较期间的{direction}均最大。"
-    if len(children) != 2:
-        return opening + conclusion
-    other = next(code for code in children if code != leader)
-    ratios = {}
-    for item in items:
-        left, right = item.amounts[leader], item.amounts[other]
-        if not right or (left > 0) != (right > 0):
-            return opening + conclusion
-        ratio = abs(left / right)
-        ratios[item.graph["comparison"]] = format(ratio, ".1f").removesuffix(".0")
-    # 两个分项同向且跨期差距可见时才展示倍数；分母始终是另一分项的变动额。
-    if len(set(ratios.values())) == 1:
-        return opening + conclusion
-    comparisons = "，".join(f"{basis}约{value}倍" for basis, value in ratios.items())
-    return (opening + f'{children[leader]}的{direction}在各比较期间均高于{children[other]}的{direction}。'
-            f'两者的{direction}之比，{comparisons}。')
+        return scope + details + self.comparison_note
 
 
 def report_lineage_evidence(
@@ -401,9 +265,7 @@ def report_lineage_evidence(
             direction = "减少" if amounts[parent] > 0 else "增加"
             comparison_note += f'，{"、".join(opposite)}则逆向{direction}'
         comparison_note += "。"
-    return LineageEvidence(
-        graph, changes, comparison_note, anchor["org_code"], amounts, leading_child,
-    )
+    return LineageEvidence(graph, changes, comparison_note, amounts)
 
 
 def build_report_lineage(

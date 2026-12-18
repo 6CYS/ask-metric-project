@@ -158,7 +158,7 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
     const difference = formalChange && (period ? role === "difference" : !text(metric.name).endsWith("增幅"));
     if (atom.type === "fact" && difference && decimal.test(text(atom.value)) && text(atom.display)
       && (unknownScale || reason === "unknown_percentage_encoding")) directionOnly.add(ref);
-    const usage = directionOnly.has(ref) ? "direction_only" : formalChange && !unknownScale && !reason ? "change_or_value" : "value_only";
+    const usage = directionOnly.has(ref) ? "direction_only" : formalChange && !unknownScale && !reason ? "magnitude" : "value_only";
     const unconfirmedCatalogValue = !formalChange && metric.value_policy === "source_raw_v1" &&
       metric.semantic_status === "catalog_only" && !metric.source_value_encoding && !metric.source_amount_base_code &&
       !metric.analysis_hint && !metric.value_basis && !unit;

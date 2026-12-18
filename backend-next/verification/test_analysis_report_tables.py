@@ -231,7 +231,9 @@ def test_rank_filter_retains_a_nonmember_with_an_independent_observation_require
     assert {(r["org_code"], r["metric_code"]) for r in result["rows"]} == {
         ("B", "M"), ("B", "R"), ("C", "M"), ("C", "R"), ("D", "M"),
     }
-    assert "补充取值" in result["public_answer"]
+    assert "补充取值" not in result["public_answer"]
+    assert result["report"]["summary"].count("另查余额为") == 1
+    assert result["report"]["body_evidence"][1]["evidence_refs"] == [fact["ref"]]
 
 
 def test_one_ranking_shared_by_two_filter_requirements_is_not_a_separate_requirement():

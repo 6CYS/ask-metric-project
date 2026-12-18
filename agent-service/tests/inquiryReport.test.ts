@@ -832,8 +832,13 @@ describe("问数正文预览复用报告来源转换", () => {
       }],
     }, test.request);
     expect(result).toMatchObject({
-      details: { report: { charts: [{ type: "bar" }, { type: "bar" }] } },
+      details: {
+        public_answer: "已核验正文。",
+        gaps: [],
+        report: { summary: "已核验正文。", charts: [{ type: "bar" }, { type: "bar" }] },
+      },
     });
+    expect(result).not.toHaveProperty("details.partial_analysis", true);
     expect(turnMessages).toHaveBeenCalledOnce();
   });
 

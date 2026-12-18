@@ -126,6 +126,7 @@ def test_duplicate_normalization_does_not_shift_later_negative_comparison():
      "| 指标 | 差额 |\n|---|---|\n| 余额 | -10,836.59万元 |"),
     ("余额减少{{total|signed}}。", "余额减少-10,836.59万元。"),
     ("较同期{{total_mom|change}}。", "较同期减少10,836.59万元。"),
+    ("较同期减少{{total_mom|magnitude}}。", "较同期减少10,836.59万元。"),
 ])
 def test_signed_keeps_the_negative_sign_and_change_supplies_its_own_direction(body, expected):
     ref = "total" if "{{total|" in body else "total_mom"
@@ -140,7 +141,7 @@ def test_signed_keeps_the_negative_sign_and_change_supplies_its_own_direction(bo
 
 
 def test_direction_word_cannot_replace_an_explicit_negative_comparison_mode():
-    with pytest.raises(ApplicationError, match=r"\|change") as caught:
+    with pytest.raises(ApplicationError, match=r"\|signed") as caught:
         report("较上月减少{{total_mom}}。", source=evidence("-3"), explicit_comparison_values=True)
     assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
 
@@ -191,7 +192,9 @@ def test_diagnostic_marks_catalogued_amount_differences_and_leaves_the_balance_p
         if atom["type"] == "fact":
             atom["unit"] = "元"
     refs = ["total", "total_mom", "personal_mom"]
-    result = report("余额{{total}}，总额{{total_mom|change}}，个人存款{{personal_mom|change}}。",
+    draft = ("余额{{total}}，总额减少{{total_mom|magnitude}}，"
+             "个人存款增加{{personal_mom|magnitude}}。")
+    result = report(draft,
                     source=source, explicit_comparison_values=True, value_refs=refs,
                     presentation={"profile": "diagnostic"})["report"]
     assert [(mark["text"], mark["direction"]) for mark in result["presentation"]["changes"]] == [
@@ -231,10 +234,11 @@ def test_only_the_bound_change_is_marked_after_removing_a_duplicate_scope_paragr
     source = evidence("-31")
     source["metric_descriptors"][1]["unit"] = "元"
     scope = report("余额{{total}}。", source=source)["report"]["presentation"]["scope"]
-    text = scope + "\n\n较上月减少{{total_mom|signed}}，复核{{total_mom|change}}。"
+    text = scope + "\n\n较上月变动额为{{total_mom|signed}}，复核{{total_mom|change}}。"
     result = report(text, source=source)["report"]
-    assert result["summary"] == "较上月减少-31元，复核减少31元。"
+    assert result["summary"] == "较上月变动额为-31元，复核减少31元。"
     assert result["presentation"]["changes"] == [
+        {"start": result["summary"].index("-31元"), "text": "-31元", "direction": "down"},
         {"start": result["summary"].rindex("31元"), "text": "31元", "direction": "down"},
     ]
 
@@ -372,7 +376,7 @@ def test_quantity_comparison_uses_explicit_reference_before_resolving_ambiguity(
     assert "other_org_ratio" not in refs
 
 
-def test_unknown_growth_encoding_keeps_verified_comparisons_together_within_the_same_scope():
+def test_unconfirmed_growth_cannot_be_scaled_and_comparisons_keep_their_authored_scope():
     source = evidence("-30000", "50000")
     day, base = "2026-08-27", "净收入金额"
     descriptors = {m["code"]: m for m in source["metric_descriptors"]}
@@ -392,8 +396,13 @@ def test_unknown_growth_encoding_keeps_verified_comparisons_together_within_the_
     ]
     options = dict(source=source, value_formats=formats, explicit_comparison_values=True,
                    value_refs=[f["ref"] for f in formats])
-    draft = ("净收入{{total}}。较上月减少{{personal_mom}}，较同期增加{{total_mom}}。"
-             "增幅为{{personal}}，即增长3.26%。原因是投资收益增长。")
+    current = "净收入金额为{{total}}，较同期{{total_mom|change}}"
+    monthly = "较上月{{personal_mom|change}}。"
+    growth = "\n\n增幅记录为{{personal|signed}}。"
+    draft = current + "，" + monthly + growth
+    with pytest.raises(ApplicationError) as error:
+        report(draft + "即增长3.26%。", **options)
+    assert error.value.code == "ANALYSIS_REPORT_NUMBER"
     result = report(draft, **options)
     lines = result["report"]["summary"].split("\n\n")
     assert any(base in line and "较同期减少3万元" in line and "较上月增加5万元" in line for line in lines)
@@ -403,41 +412,61 @@ def test_unknown_growth_encoding_keeps_verified_comparisons_together_within_the_
     assert set(group["evidence_refs"]) == {"total", "personal_mom", "total_mom"}
     source["actual_dates"].append("2026-07-31")
     facts["personal_mom"]["date"] = "2026-07-31"
+    draft = day + "，" + current + "。\n\n2026-07-31，净收入金额" + monthly + growth
     result = report(draft, **options)
     lines = result["report"]["summary"].split("\n\n")
     assert any(day in line and "较同期减少3万元" in line and "较上月" not in line for line in lines)
     assert any("2026-07-31" in line and "较上月增加5万元" in line and "较同期" not in line for line in lines)
+    assert [item["evidence_refs"] for item in result["report"]["body_evidence"][:2]] == [
+        ["total", "total_mom"], ["personal_mom"],
+    ]
 
     # 同一机构的异期分项可以作为观察线索，不能据此确认本期原因。
-    descriptors["personal_mom"].update(base_name="利息净收入金额", source_metric_code="interest",
-                                       source_amount_base_code="interest")
+    descriptors["personal_mom"].update(
+        name="利息净收入金额较上月", base_name="利息净收入金额",
+        source_metric_code="interest", source_amount_base_code="interest",
+    )
+    facts["personal_mom"]["metric_name"] = descriptors["personal_mom"]["name"]
     source["metric_descriptors"].append(dict(
         descriptors["total"], code="interest", binding_ref="b-interest", name="利息净收入金额当日数",
         base_name="利息净收入金额", source_metric_code="interest",
     ))
     source["plan"]["steps"][0]["metric_refs"].append("b-interest")
+    draft = draft.replace("净收入金额较上月", "利息净收入金额较上月")
     split = report(draft, **options)["report"]["summary"]
     assert "利息净收入金额较上月增加5万元" in split
     assert "2026-07-31" in split and "2026-08-27" in split
     assert "原因是投资收益" not in split
 
-    # 比较基准、机构和日期都相同，才可以据两项实际差额说明同向或反向。
+    # 同期差额由数值决定方向，是否写出分析由原稿决定。
     descriptors["personal_mom"].update(value_basis="较同期", name="利息净收入金额较同期")
     facts["personal_mom"].update(date=day, value="-50000", metric_name="利息净收入金额较同期")
-    result = report(draft, **options)
+    paired = current + "，利息净收入金额较同期{{personal_mom|change}}。"
+    result = report(paired + growth, **options)
     summary = result["report"]["summary"]
-    assert "利息净收入金额较同期也减少5万元" in summary
+    assert "利息净收入金额较同期减少5万元" in summary
+    marks = result["report"]["presentation"]["changes"]
+    assert [item["direction"] for item in marks] == ["down", "down"]
     linked = next(p for p in result["report"]["body_evidence"] if "personal_mom" in p["evidence_refs"])
     assert {"total_mom", "personal_mom"} <= set(linked["evidence_refs"])
-    diagnosis = report(draft, presentation={"profile": "diagnostic"}, **options)["report"]
+    analysis = "两项同向变化，尚无法确认具体原因，建议核查收入明细。"
+    diagnosis = report(
+        growth.strip() + "\n\n" + paired + analysis,
+        presentation={"profile": "diagnostic"}, **options,
+    )["report"]
     assert "同向变化" in diagnosis["summary"] and "无法确认具体原因" in diagnosis["summary"]
+    assert diagnosis["summary"].split("\n\n")[1].endswith(analysis)
     assert "无法确认具体原因" not in summary
     assert {"total_mom", "personal_mom"} <= set(diagnosis["body_evidence"][-1]["evidence_refs"])
     facts["personal_mom"].update(value="50000")
-    assert "较同期也" not in report(draft, **options)["report"]["summary"]
+    opposite = report(paired + growth, **options)["report"]
+    assert "利息净收入金额较同期增加5万元" in opposite["summary"]
+    assert "同向变化" not in opposite["summary"]
+    assert [item["direction"] for item in opposite["presentation"]["changes"]] == ["down", "up"]
     facts["personal_mom"].update(value="-50000", date="2026-07-31")
-    summary = report(draft, **options)["report"]["summary"]
-    assert "较同期也" not in summary and "原因" not in summary
+    separate = report(draft.replace("较上月", "较同期"), **options)["report"]
+    assert "较同期也" not in separate["summary"] and "原因" not in separate["summary"]
+    assert separate["body_evidence"][1]["evidence_refs"] == ["personal_mom"]
 
 
 @pytest.mark.parametrize("with_formats", [False, True])
@@ -470,7 +499,10 @@ def test_diagnostic_keeps_separate_dates_and_only_projects_missing_drafts(with_f
     assert "减少-" not in answer and "同向变化" not in answer
     assert "较同期减少14,703.5万元" in answer and "2026-07-31" in answer
     if fallback:
-        assert "无法确认具体原因" in answer
+        assert "2026-08-27" in answer and "较同期减少18,879.12万元" in answer
+        assert "建议先核查同期明细" not in answer
+        paragraphs = result["report"]["body_evidence"]
+        assert {ref for item in paragraphs for ref in item["evidence_refs"]} == set(refs)
         return
     diagnosis = {"profile": "diagnostic"}
     preview = report(body, **options, preview=True, presentation=diagnosis)
@@ -481,7 +513,7 @@ def test_diagnostic_keeps_separate_dates_and_only_projects_missing_drafts(with_f
         ["total", "total_mom"], ["personal_mom"],
     ]
     unsigned = body.replace("personal_mom|change", "personal_mom")
-    with pytest.raises(ApplicationError, match=r"\|change"):
+    with pytest.raises(ApplicationError, match=r"\|signed"):
         report(unsigned, **options, presentation=diagnosis)
     if with_formats:
         with pytest.raises(ApplicationError) as missing:
@@ -492,9 +524,10 @@ def test_diagnostic_keeps_separate_dates_and_only_projects_missing_drafts(with_f
         single = report(balance, source=source, value_formats=money)["report"]["summary"]
         assert single.startswith("先看本行净收入金额") and "投资收益" not in single
         assert report(balance, source=source, value_formats=money, preview=True)["preview_text"] == single
-        unsupported = "投资收益下跌直接导致净收入为{{total}}。"
-        protected = report(unsupported, source=source, value_formats=money, presentation=diagnosis)
-        assert "直接导致" not in protected["report"]["summary"] and "无法确认具体原因" in protected["report"]["summary"]
+        question = balance + "投资收益是否直接导致变化，还需核实。"
+        protected = report(question, source=source, value_formats=money, presentation=diagnosis)
+        assert protected["report"]["summary"] == single + "投资收益是否直接导致变化，还需核实。"
+        assert protected["report"]["body_evidence"][0]["evidence_refs"] == ["total"]
         # 草稿逐句到达。后到的比较事实可以补充当期值，不能改写或移动已播出的句子。
         preview_text = ""
         for sequence in (["total"], ["total", "personal_mom"], ["total", "personal_mom", "total_mom"]):
@@ -543,23 +576,31 @@ def test_single_observation_date_is_displayed_consistently_in_preview_and_final(
     assert report(text, preview=True)["preview_text"] == final
 
 
-@pytest.mark.parametrize(("value", "encoding", "role", "expected"), [
-    ("-0.0043763095", "ratio", "difference", "较同期下降（比值-0.0044）"),
-    ("0.0043763095", "ratio", "difference", "较同期上升（比值0.0044）"),
-    ("0", "ratio", "difference", "较同期持平（比值0）"),
-    ("-0.0043763095", None, "difference", "较同期为原值-0.0043763095，比例口径待确认"),
-    ("-0.0043763095", "ratio", None, "较同期为比值-0.0044"),
+@pytest.mark.parametrize(("value", "encoding", "role", "expected", "direction"), [
+    ("-0.0043763095", "ratio", "difference", "比值-0.0044", "down"),
+    ("0.0043763095", "ratio", "difference", "比值0.0044", "up"),
+    ("0", "ratio", "difference", "比值0", None),
+    ("-0.0043763095", None, "difference", "原值-0.0043763095，比例口径待确认", None),
+    ("-0.0043763095", "ratio", None, "比值-0.0044", None),
 ])
-def test_observed_ratio_difference_preserves_source_scale_and_verified_direction(value, encoding, role, expected):
+def test_observed_ratio_difference_preserves_source_scale_and_verified_direction(
+    value, encoding, role, expected, direction,
+):
     source = evidence(value)
     metric = next(item for item in source["metric_descriptors"] if item["code"] == "total_mom")
     metric.update(name="不良贷款比率较同期", value_policy="source_raw_v1", quantity_kind="ratio", source_value_encoding=encoding,
                   base_name="不良贷款比率", value_basis="较同期", analysis_hint={"comparison": "yoy", "comparison_role": role})
     atom = next(item for item in source["evidence_items"] if item["ref"] == "total_mom")
     atom.update(value_policy="source_raw_v1", display=value, metric_name=metric["name"])
-    result = report("{{total_mom|signed}}。", source=source, value_refs=["total_mom"],
-                    value_formats=[{"ref": "total_mom", "kind": "ratio"}], presentation={"profile": "diagnostic"})
-    assert "不良贷款比率" + expected in result["report"]["summary"]
+    result = report(
+        "不良贷款比率较同期为{{total_mom|signed}}。", source=source, value_refs=["total_mom"],
+        value_formats=[{"ref": "total_mom", "kind": "ratio"}],
+        presentation={"profile": "diagnostic"},
+    )
+    assert result["report"]["summary"] == "不良贷款比率较同期为" + expected + "。"
+    marks = result["report"]["presentation"].get("changes", [])
+    expected_marks = [(expected, direction)] if direction else []
+    assert [(item["text"], item["direction"]) for item in marks] == expected_marks
     assert result["report"]["body_evidence"][0]["evidence_refs"] == ["total_mom"]
 
 
@@ -600,10 +641,12 @@ def test_diagnostic_direction_only_does_not_reinsert_the_amount():
     source = evidence("-31", "91")
     source["execution_mode"] = "inquiry"
     options = dict(source=source, presentation={"profile": "diagnostic"}, value_refs=["total_mom"])
-    draft = "清收直接导致存款{{total_mom|direction}}。"
+    draft = "存款较上月{{total_mom|direction}}，建议核查清收明细。"
     answer = report(draft, **options)["report"]["summary"]
-    assert "较上月减少" in answer and "无法确认具体原因" in answer
-    assert "直接导致" not in answer and "31元" not in answer
+    assert answer == "存款较上月减少，建议核查清收明细。"
+    recovered = report("清收直接导致存款{{total_mom|direction}}。", **options,
+                       fallback=True, focus_refs=["total_mom"])["report"]["summary"]
+    assert "较上月减少" in recovered and "直接导致" not in recovered and "31元" not in recovered
 
 
 def test_chart_values_require_displayed_numbers_bound_to_their_facts():
@@ -612,13 +655,14 @@ def test_chart_values_require_displayed_numbers_bound_to_their_facts():
     assert result["report"]["body_evidence"][0]["chart_refs"] == ["personal"]
 
 
-def test_diagnostic_with_verified_direction_and_no_value_refs_only_delivers_observations():
+def test_diagnostic_keeps_the_question_and_verified_direction_without_adding_a_magnitude():
     source = evidence("-31")
     finding = source["verified_findings"]["items"][0]["ref"]
-    body = "结论是清收直接导致变化。{{" + finding + "}}"
+    body = "清收是否直接导致变化，还需核实。{{" + finding + "}}"
     answer = report(body, source=source, presentation={"profile": "diagnostic"})["report"]
-    assert "直接导致" not in answer["summary"] and "较上月减少" in answer["summary"]
-    assert "无法确认具体原因" in answer["summary"] and "31元" not in answer["summary"]
+    assert answer["summary"].startswith("清收是否直接导致变化，还需核实。")
+    assert "较上月减少" in answer["summary"] and "31元" not in answer["summary"]
+    assert {finding, "total_mom"} <= set(answer["body_evidence"][0]["evidence_refs"])
 
 
 def test_topic_document_uses_the_visible_heading_after_date_normalization():
@@ -630,20 +674,21 @@ def test_topic_document_uses_the_visible_heading_after_date_normalization():
 
 
 @pytest.mark.parametrize("use_direction", [False, True])
-def test_projected_topic_document_keeps_only_supported_observations_and_a_neutral_title(use_direction):
+def test_diagnostic_topic_keeps_the_heading_and_each_paragraph_source(use_direction):
     source = evidence("-31")
     ref = source["verified_findings"]["items"][0]["ref"] if use_direction else "personal"
-    draft = "# 清收直接导致存款下跌\n\n清收直接导致变化。{{" + ref + "}}"
+    draft = "# 存款与清收分析\n\n先核对存款情况。{{" + ref + "}}\n\n建议核查明细。{{total|cite}}"
     options = dict(source=source, presentation={"document_kind": "report", "profile": "diagnostic"})
     result = report(draft, **options)["report"]
     title = result["presentation"]["document_title"]
     assert result["summary"].startswith("# " + title + "\n\n")
-    assert title.endswith("分析报告")
-    assert "清收直接导致" not in result["summary"]
-    assert "无法确认具体原因" in result["summary"]
+    assert title == "存款与清收分析"
+    assert "先核对存款情况。" in result["summary"] and "建议核查明细。" in result["summary"]
+    assert ("较上月减少" if use_direction else "60元") in result["summary"]
     assert result["body_evidence"][0]["evidence_refs"] == []
-    assert result["body_evidence"][1]["evidence_refs"]
-    assert result["summary"].startswith(report(draft, preview=True, **options)["preview_text"])
+    assert ref in result["body_evidence"][1]["evidence_refs"]
+    assert result["body_evidence"][2]["evidence_refs"] == ["total"]
+    assert result["summary"] == report(draft, preview=True, **options)["preview_text"]
 
 
 def test_recovered_document_does_not_reissue_a_requested_report_title():
@@ -665,7 +710,7 @@ def test_legacy_unsigned_negative_placeholder_requires_an_explicit_mode():
     metric = next(m for m in source["metric_descriptors"] if m["code"] == "total_mom")
     metric.update(value_policy="source_raw_v1", source_amount_base_code="total", base_name="各项存款余额")
     atom.update(value_policy="source_raw_v1")
-    with pytest.raises(ApplicationError, match=r"\|change") as caught:
+    with pytest.raises(ApplicationError, match=r"\|signed") as caught:
         report(
             "各项存款变动完全源自清收，同比增加{{total_mom}}。", source=source,
             explicit_comparison_values=True, value_formats=[{"ref": "total_mom", "kind": "money"}],
@@ -742,7 +787,7 @@ def test_confirmed_ratio_difference_uses_its_signed_direction_without_a_format_o
 
     options = dict(source=source, explicit_comparison_values=True)
     if value.startswith("-"):
-        with pytest.raises(ApplicationError, match=r"\|change") as caught:
+        with pytest.raises(ApplicationError, match=r"\|signed") as caught:
             report("不良贷款比率较同期下降{{personal_mom}}。", **options)
         assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
     draft = "不良贷款比率较同期{{personal_mom|change}}，可结合贷款规模观察。"
@@ -868,11 +913,11 @@ def test_recovery_keeps_bound_value_before_cite_when_another_fact_is_withdrawn()
     assert "60元" in result["report"]["summary"] and "91元" not in result["report"]["summary"]
 
 
-def test_diagnostic_gap_is_a_limit_and_does_not_license_a_cause():
+def test_diagnostic_keeps_the_authored_limitation_and_the_gap_with_its_source():
     source = evidence()
     source["execution_mode"] = "inquiry"
     source["evidence_items"].append({"ref": "missing", "type": "gap", "display": "同期明细未取得。"})
-    result = report("清收导致余额达到{{total}}。{{missing}}", source=source,
-                    presentation={"profile": "diagnostic"})["report"]["summary"]
-    assert "清收导致" not in result
-    assert "100元" in result and "同期明细未取得" in result and "无法确认具体原因" in result
+    draft = "余额为{{total}}。\n\n{{missing}}清收影响仍待核实。"
+    result = report(draft, source=source, presentation={"profile": "diagnostic"})["report"]
+    assert result["summary"] == "余额为100元。\n\n同期明细未取得。清收影响仍待核实。"
+    assert [item["evidence_refs"] for item in result["body_evidence"]] == [["total"], ["missing"]]

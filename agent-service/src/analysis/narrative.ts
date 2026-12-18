@@ -66,7 +66,7 @@ export function parseNarrativeReference(value: string) {
   if (!ref) throw new NarrativeReferenceError("引用缺少事实编号。");
   const coordinates: Record<string, string> = {};
   let citation = false;
-  let comparison: "change" | "direction" | "signed" | "higher_count" | "lower_count" | "equal_count" | undefined;
+  let comparison: "change" | "magnitude" | "direction" | "signed" | "higher_count" | "lower_count" | "equal_count" | undefined;
   let format: "money" | "count" | "ranking" | "ratio" | "number" | "raw" | undefined;
   let unit: "个" | "户" | "人" | "笔" | "家" | "张" | "台" | "次" | "天" | undefined;
   for (const field of fields) {
@@ -75,7 +75,7 @@ export function parseNarrativeReference(value: string) {
       comparison = field;
       continue;
     }
-    if ((field === "change" || field === "direction" || field === "signed") && !comparison && !citation) {
+    if ((field === "change" || field === "magnitude" || field === "direction" || field === "signed") && !comparison && !citation) {
       comparison = field;
       continue;
     }
@@ -101,7 +101,7 @@ export function parseNarrativeReference(value: string) {
       coordinates[key] !== undefined
     )
       throw new NarrativeReferenceError(
-        "数字引用使用{{ref}}，单位沿用正式回执；比较可用direction只展示方向、change展示方向与幅度、signed展示带符号值，已写数值用cite关联依据。",
+        "数字引用使用{{ref}}，单位沿用正式回执。正文按实际方向写“增加{{ref|magnitude}}”或“减少{{ref|magnitude}}”，带符号原值用{{ref|signed}}，只问升降用{{ref|direction}}，已写数值用{{ref|cite}}关联依据。",
       );
     coordinates[key] = content;
   }
