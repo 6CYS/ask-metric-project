@@ -51,7 +51,12 @@ function Read-State {
     if (Test-Path -LiteralPath $StateFile) {
         $records = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
         # 5.1 的 ConvertFrom-Json 将 JSON 数组作为单个对象返回，显式枚举避免嵌套数组。
-        foreach ($record in $records) { if ($null -ne $record) { Write-Output $record } }
+        foreach ($record in $records) {
+            if ($null -eq $record) { continue }
+            # PowerShell 7 会将 ISO 时间自动转为 DateTime，核对 PID 前恢复原 UTC 精度。
+            if ($record.created -is [DateTime]) { $record.created = $record.created.ToUniversalTime().ToString('o') }
+            Write-Output $record
+        }
     }
 }
 
@@ -114,6 +119,18 @@ print('后端配置格式通过（未连接数据库或模型）。')
     Invoke-Checked $VenvPython @('-') $Backend $check
     $agentCheck = 'import {loadConfig} from "./dist/config.js"; try {loadConfig();console.log("Agent 配置格式通过（未调用模型）。")} catch {console.error("Agent 配置无效，请检查 .env 的模型、预算和鉴权字段。");process.exit(1)}'
     Invoke-Checked 'node' @('--env-file=.env', '--input-type=module', '-') $Agent $agentCheck
+}
+
+function Get-LocalAgentDataDirectory {
+    # 文件模式保持原目录。数据库模式允许使用迁移后独立的状态目录，未指定时仍检查旧目录。
+    $configured = Invoke-Checked 'node' @('--env-file=.env', '--input-type=module', '-') $Agent @'
+import {resolve} from 'node:path';
+if (process.env.AGENT_SESSION_STORAGE?.trim() === 'database' && process.env.AGENT_DATA_DIR?.trim()) {
+    console.log(resolve(process.env.AGENT_DATA_DIR.trim()));
+}
+'@
+    if ($configured) { return $configured }
+    return Join-Path $Runtime 'agent'
 }
 
 function Start-ServiceProcess([string]$Name, [string]$Program, [string]$Arguments, [string]$Directory, [string]$Marker, [hashtable]$Environment) {
@@ -187,7 +204,7 @@ try {
                 }
                 Save-State $records
                 $records += Start-ServiceProcess 'agent' $node '--env-file=.env dist/server.js' $Agent 'dist/server.js' @{
-                    AGENT_SERVICE_HOST='127.0.0.1'; AGENT_SERVICE_PORT="$AgentPort"; BACKEND_BASE_URL="http://127.0.0.1:$BackendPort"; AGENT_DATA_DIR=(Join-Path $Runtime 'agent')
+                    AGENT_SERVICE_HOST='127.0.0.1'; AGENT_SERVICE_PORT="$AgentPort"; BACKEND_BASE_URL="http://127.0.0.1:$BackendPort"; AGENT_DATA_DIR=(Get-LocalAgentDataDirectory)
                 }
                 Save-State $records
                 $records += Start-ServiceProcess 'frontend' $node "node_modules/vite/bin/vite.js --host 127.0.0.1 --port $FrontendPort --strictPort" $Frontend 'node_modules/vite/bin/vite.js' @{

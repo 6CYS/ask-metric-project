@@ -61,7 +61,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-local.ps1 
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-local.ps1 -Action Start -BackendPort 18110 -AgentPort 18120 -FrontendPort 15173
 ```
 
-日志、进程记录和 Agent 会话位于 `.runtime/windows-local/`。Stop 不删除会话。环境文件或源码修改后，执行 Stop 后重新 Start；Agent 源码变更先到 `agent-service` 执行 `npm run build`。启动器不启用热重载。终端中已有同名环境变量优先于 `.env`，配置不生效时先核对环境变量。
+日志和进程记录位于 `.runtime/windows-local/`。JSONL 单机模式将会话保存在其 `agent/` 子目录，只能统计本人记录。多账号联调建议在 `agent-service/.env` 配置 `AGENT_SESSION_STORAGE=database`、加密的 `AGENT_SESSION_DATABASE_URL` 和独立的 `AGENT_DATA_DIR`（例如 `../.runtime/windows-local/agent-database`，相对 Agent 工作目录）。数据库模式下启动器沿用该目录，未指定时仍检查原目录。
+
+切换前先停写、备份源目录及目标库，参照[配置数据库持久化](配置数据库持久化.md)核对会话、测评表及历史迁移。新目录不会自动导入旧文件。切换后核对账号、会话、轮次、日志和诊断，保留原文件。回退前先停写并核对数据库新增记录，恢复原配置不会自动将新增记录同步到文件。
+
+Stop 不删除会话。环境文件或源码修改后，执行 Stop 后重新 Start，Agent 源码变更先到 `agent-service` 执行 `npm run build`。启动器不启用热重载。终端中已有同名环境变量优先于 `.env`，配置不生效时先核对环境变量。
 
 ## 4. 验收与常见问题
 
