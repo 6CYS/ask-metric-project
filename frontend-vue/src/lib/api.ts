@@ -436,7 +436,10 @@ export async function deleteMetric(metricCode: string) {
 }
 
 export function listOrgs(purpose: "view" | "management" = "management") {
-  return request<{ items: OrgItem[]; hierarchy_levels: OrganizationLevels }>(apiUrl(backendNextBase, "/api/v1/catalog/organizations" + (purpose === "view" ? "?purpose=view" : "")))
+  return request<{ items: OrgItem[]; hierarchy_levels: OrganizationLevels }>(
+    apiUrl(backendNextBase, "/api/v1/catalog/organizations" + (purpose === "view" ? "?purpose=view" : "")),
+    { cache: "no-store" },
+  )
 }
 
 export async function createOrg(payload: OrgPayload) {

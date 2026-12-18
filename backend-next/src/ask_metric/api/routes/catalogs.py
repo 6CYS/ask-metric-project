@@ -406,7 +406,7 @@ def delete_metric(
         uow.commit()
 
 
-def _visible_org_codes(
+def _queryable_org_codes(
     actor: ActorContext, permissions: ScopedOrganizationPermissionService,
 ) -> set[str]:
     try:
@@ -424,12 +424,14 @@ def list_organizations(
     purpose: Literal["management", "chat", "view"] = "management",
 ) -> OrganizationCatalogResponse:
     query = select(OrgTerm).order_by(OrgTerm.org_code)
-    # 维护机构目录不扩大问数输入框的可选范围。
+    # 只读目录展示全部启用机构，问数候选和检索仍按服务端数据授权过滤。
     if purpose == "management":
         _require_module(actor, "orgs")
     else:
-        allowed = _visible_org_codes(actor, permissions)
-        query = query.where(OrgTerm.org_code.in_(allowed), OrgTerm.enabled.is_(True))
+        allowed = _queryable_org_codes(actor, permissions)
+        query = query.where(OrgTerm.enabled.is_(True))
+        if purpose == "chat":
+            query = query.where(OrgTerm.org_code.in_(allowed))
     with uow:
         assert uow.session is not None
         organizations = list(uow.session.scalars(query))
@@ -437,6 +439,8 @@ def list_organizations(
     if purpose != "management":
         visible = {item.org_code for item in organizations}
         for row in items:
+            if purpose == "view":
+                row["can_query"] = row["org_code"] in allowed
             if row["parent_org_code"] not in visible:
                 row["parent_org_code"] = None
             row.pop("created_at")
@@ -459,7 +463,7 @@ def search_organization_catalog(
 
     编码确认要求精确性，无确定性命中时返回空，由调用方走语义链路兜底。
     """
-    allowed = _visible_org_codes(actor, permissions)
+    allowed = _queryable_org_codes(actor, permissions)
     with uow:
         items = uow.organization_catalog.list_enabled()
     result = rank_organizations(

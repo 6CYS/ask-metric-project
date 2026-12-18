@@ -324,11 +324,47 @@ def test_legacy_user_grants_are_ignored_for_reads_and_writes(accounts):
         assert client.get(url, headers=root).json()["items"] == before
     for path in ("query-runs", "metric-relationships", "metric-relationships/workbook"):
         assert client.get(prefix + path, headers=headers).status_code == 403
-    for purpose in ("view", "chat"):
-        response = client.get(prefix + "organizations?purpose=" + purpose, headers=headers)
-        assert response.status_code == 200
-        rows = response.json()["items"]
-        assert [item["org_code"] for item in rows] == ["A"]
-        assert rows[0]["parent_org_code"] is None and "updated_at" not in rows[0]
+    view = client.get(prefix + "organizations?purpose=view", headers=headers).json()["items"]
+    assert {row["org_code"]: row["can_query"] for row in view} == {HEAD_OFFICE: False, "A": True}
+    chat = client.get(prefix + "organizations?purpose=chat", headers=headers).json()["items"]
+    assert [item["org_code"] for item in chat] == ["A"]
+    assert chat[0]["parent_org_code"] is None and "updated_at" not in chat[0]
     assert repo.read("user-modules:staff") == old
     assert client.get(prefix + "query-runs", headers=login("head")).status_code == 403
+
+
+def test_organization_directory_does_not_expand_query_scope(accounts):
+    client, login, root = accounts
+    with client.app.state.sessions.begin() as db:
+        db.add_all([
+            OrgTerm(org_code="B", org_name="乙行", aliases=["乙农商"],
+                    parent_org_code=HEAD_OFFICE, hierarchy_level="3"),
+            OrgTerm(org_code="C", org_name="停用机构", enabled=False),
+            OrgTerm(org_code="D", org_name="丁行", parent_org_code="C"),
+        ])
+    url = "/api/v1/catalog/organizations"
+    assert client.get(url + "?purpose=view").status_code == 401
+    staff = login("staff")
+    view = client.get(url + "?purpose=view", headers=staff)
+    assert view.status_code == 200
+    rows = {row["org_code"]: row for row in view.json()["items"]}
+    assert set(rows) == {HEAD_OFFICE, "A", "B", "D"}
+    assert {code for code, row in rows.items() if row["can_query"]} == {"A"}
+    assert rows["B"] == {
+        "org_code": "B", "org_name": "乙行", "aliases": ["乙农商"], "enabled": True,
+        "parent_org_code": HEAD_OFFICE, "hierarchy_level": "3", "can_query": False,
+    }
+    assert rows["D"]["parent_org_code"] is None
+    chat = client.get(url + "?purpose=chat", headers=staff).json()["items"]
+    assert [row["org_code"] for row in chat] == ["A"]
+    assert chat[0]["parent_org_code"] is None and "can_query" not in chat[0]
+    search = client.get(url + "/search", params={"keyword": "乙农商"}, headers=staff)
+    assert search.json() == {"items": [], "total": 0}
+    assert client.get(url, headers=staff).status_code == 403
+    head = login("head")
+    head_view = client.get(url + "?purpose=view", headers=head).json()["items"]
+    assert {row["org_code"] for row in head_view if row["can_query"]} == set(rows)
+    assert client.get(url, headers=head).status_code == 403
+    managed = client.get(url, headers=root).json()["items"]
+    assert any(row["org_code"] == "C" and not row["enabled"] for row in managed)
+    assert all("updated_at" in row and "can_query" not in row for row in managed)

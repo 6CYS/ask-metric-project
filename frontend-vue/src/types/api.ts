@@ -176,6 +176,8 @@ export type MetricPayload = Omit<
 export type OrgItem = {
   org_code: string
   org_name: string
+  /** 只读目录由服务端标明当前账号的问数范围，管理和问答候选接口不返回。 */
+  can_query?: boolean
   parent_org_code?: string | null
   hierarchy_level?: string | null
   aliases: string[]

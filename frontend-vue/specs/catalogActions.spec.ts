@@ -175,6 +175,9 @@ it("停用机构须确认，后端层级拒绝时保留错误", async () => {
     expect(view.resource.mutationError.value).toBe("存在启用下级")
   })
   expect(html).not.toContain("删除机构")
+  expect(html).toContain("更新时间")
+  expect(html).not.toContain("问数权限")
+  expect(api.listOrgs).toHaveBeenCalledWith("management")
   expect(disable).toHaveBeenCalledExactlyOnceWith(org.org_code)
   expect(confirmation).toMatchObject({ open: true, title: "停用机构", confirmLabel: "确认停用" })
 })
@@ -189,10 +192,34 @@ it("普通用户可以查看目录，不显示或执行管理员操作", async (
   const orgs = await renderOrgs((view) => view.toggleEnabled({ ...org, enabled: false }), false)
   expect(datasets.html).toContain("隔离测试")
   expect(orgs.html).toContain("根机构")
+  expect(orgs.html).toContain("权限未确认")
+  expect(orgs.html.split("<tbody>")[1]).not.toContain("本机构可查")
   expect(datasets.html).not.toMatch(/新增数据集<|编辑数据集|停用数据集：/)
   expect(orgs.html).not.toMatch(/新增机构<|编辑机构|停用机构：/)
   expect(update).not.toHaveBeenCalled()
   expect(updateOrg).not.toHaveBeenCalled()
+})
+
+it("机构查看对全目录展示服务端问数权限，机构层级不推导授权", async () => {
+  const load = vi.spyOn(api, "listOrgs").mockResolvedValue({
+    items: [
+      { ...org, can_query: true },
+      { ...org, org_code: "A", org_name: "甲行", parent_org_code: "ROOT", can_query: false },
+      { ...org, org_code: "B", org_name: "乙行", parent_org_code: "ROOT", can_query: true },
+    ],
+    hierarchy_levels: { root: "root", legal_entity: "entity", branch: "branch" },
+  })
+  const { html } = await renderCatalog(OrgsView as Component, false)
+  expect(load).toHaveBeenCalledWith("view")
+  expect(html).toContain("问数权限")
+  expect(html).toContain("可问数机构")
+  const counts = Array.from(html.matchAll(/<dd[^>]*>\s*(\d+)/g), match => match[1])
+  expect(counts).toEqual(["3", "2", "0"])
+  const rows = html.split('data-org-code="').slice(1).map(row => row.split("</tr>")[0])
+  expect(rows[0]).toContain("本机构可查")
+  expect(rows[1]).toContain("仅可查看机构信息")
+  expect(rows[2]).toContain("可问数")
+  expect(html).not.toMatch(/显示已停用|更新时间|新增机构<|编辑机构|停用机构：/)
 })
 
 it("数据集编辑失败后取消，不能在列表误报为启用失败", async () => {

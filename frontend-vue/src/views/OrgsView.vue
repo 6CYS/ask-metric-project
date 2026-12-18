@@ -103,6 +103,11 @@ const tree = computed(() =>
   }),
 )
 const enabledCount = computed(() => resource.items.value.filter((item) => item.enabled).length)
+const queryableCount = computed(() => {
+  const items = resource.items.value
+  if (items.some((item) => typeof item.can_query !== "boolean")) return undefined
+  return items.filter((item) => item.can_query).length
+})
 const aliasCount = computed(() =>
   resource.items.value
     .filter((item) => item.enabled)
@@ -115,13 +120,14 @@ const emptyTitle = computed(() =>
 const stats = computed(() => [
   {
     icon: Building2,
-    title: "机构总数",
+    title: canManage.value ? "机构总数" : "已启用机构",
     value: resource.hasLoaded.value ? resource.items.value.length : undefined,
   },
   {
     icon: CheckCircle2,
-    title: "已启用",
-    value: resource.hasLoaded.value ? enabledCount.value : undefined,
+    title: canManage.value ? "已启用" : "可问数机构",
+    value: resource.hasLoaded.value ? (canManage.value ? enabledCount.value : queryableCount.value) : undefined,
+    hint: canManage.value ? undefined : "可查询经营数据的机构数量。其他机构仅展示名称、编号、别名和层级。",
   },
   {
     icon: Tags,
@@ -340,8 +346,11 @@ onMounted(() => resource.load())
                 <th class="table-head">标准机构名</th>
                 <th class="w-[12%] table-head">机构编号</th>
                 <th class="w-[16%] table-head">别名</th>
-                <th class="w-[9%] table-head">状态</th>
-                <th class="w-[17%] table-head">{{ canManage ? "更新时间" : "机构类型" }}</th>
+                <th v-if="canManage" class="w-[9%] table-head">状态</th>
+                <th class="table-head" :class="canManage ? 'w-[17%]' : 'w-[13%]'">
+                  {{ canManage ? "更新时间" : "机构类型" }}
+                </th>
+                <th v-if="!canManage" scope="col" class="w-44 table-head">问数权限</th>
                 <th v-if="canManage" scope="col" class="w-56 table-head text-center!">操作</th>
               </tr>
             </thead>
@@ -407,7 +416,7 @@ onMounted(() => resource.load())
                     :text="row.org.aliases.join('、') || '-'"
                   />
                 </td>
-                <td class="table-cell">
+                <td v-if="canManage" class="table-cell">
                   <BaseBadge :variant="row.org.enabled ? 'default' : 'secondary'"
                     ><CheckCircle2 class="mr-1 size-3" />{{
                       row.org.enabled ? "启用" : "停用"
@@ -418,7 +427,16 @@ onMounted(() => resource.load())
                   {{ canManage ? formatDateTime(row.org.updated_at)
                     : levelSelectOptions.find(level => level.value && level.value === row.org.hierarchy_level)?.label ?? "—" }}
                 </td>
-                <td v-if="canManage" class="table-cell">
+                <td v-if="!canManage" class="table-cell">
+                  <BaseBadge v-if="row.org.can_query === true" variant="success">
+                    {{ row.org.org_code === user?.org_code ? "本机构可查" : "可问数" }}
+                  </BaseBadge>
+                  <BaseBadge v-else-if="row.org.can_query === false" variant="secondary">
+                    仅可查看机构信息
+                  </BaseBadge>
+                  <BaseBadge v-else variant="outline">权限未确认</BaseBadge>
+                </td>
+                <td v-else class="table-cell">
                   <ManagementRowActions>
                     <BaseButton
                       variant="ghost"
