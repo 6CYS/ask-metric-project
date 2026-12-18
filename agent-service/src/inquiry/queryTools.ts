@@ -1290,9 +1290,7 @@ async function executeWithInquiryTarget(
       const resolved = selectionConflict ? targetDateResolution : undefined;
       return error(
         cause.code,
-        resolved
-          ? "期间已经解析，请保留原时间表达，只修正target_change.selection或省略它以使用解析结果。" + cause.message
-          : cause.message,
+        resolved && cause.resolvedTimeHint ? cause.resolvedTimeHint + cause.message : cause.message,
         cause.resolution ?? resolved,
         cause.code === "ANALYSIS_DATE_UNRESOLVED" || selectionConflict || cause.validationStage === "target_followup_time"
           ? ["target_change"]

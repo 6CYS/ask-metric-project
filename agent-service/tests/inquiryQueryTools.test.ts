@@ -2052,11 +2052,67 @@ describe("普通追问的执行目标绑定", () => {
     const rejected = await f.call("metric_query", {...goalQuery, target_change: {...change, selection: wrong}});
     expect(rejected.details).toMatchObject({code: "INQUIRY_TARGET_INVALID", correction_fields: ["target_change"],
       validation_stage: "target_time_selection", resolution: {status: "resolved", expression, value}});
-    expect(JSON.parse(rejected.content[0].text)).toMatchObject({resolution: {expression, value}});
+    expect(JSON.parse(rejected.content[0].text)).toMatchObject({
+      message: "指定期间与所选取数策略存在冲突。", resolution: {expression, value},
+    });
     expect(f.backend.analysisExecute).not.toHaveBeenCalled();
     const fixed = await f.call("metric_query", {...goalQuery, target_change: {...change, selection: right}});
     expect(fixed.isError, JSON.stringify(fixed.content)).not.toBe(true);
     expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({date_selection: selected});
+  });
+
+  it("跨轮固定日与最新策略冲突时只反馈冲突，允许清空旧期间后取最新", async () => {
+    const f = fixture();
+    const day = "2026-08-27";
+    const value = { start: day, end: day };
+    const baseline = {
+      version: 1 as const, ref: "prior", operationId: "previous-turn", topic: "余额",
+      sourceQuestion: "同一天的余额呢？", organizations: { codes: ["3200"], names: ["3200"] },
+      time: { ...value, date_selection: "exact" }, time_request: { expression: day },
+    };
+    f.request.inquiryTargetContext = { version: 1, time_contract: 3, baseline };
+    f.request.originalMessage = "改看余额最近有数的一期。";
+    await f.call("metric_search", { keywords: ["余额"] });
+    f.resolveDate.mockResolvedValueOnce({ status: "resolved", value });
+    const change = { mode: "update", base_ref: baseline.ref, selection: "latest" };
+    const rejected = await f.call("metric_query", {
+      ...goalQuery, target_change: { ...change, time: { expression: day } },
+    });
+    expect(rejected.isError).toBe(true);
+    expect(rejected.details).toMatchObject({
+      code: "INQUIRY_TARGET_INVALID", validation_stage: "target_time_selection", correction_fields: ["target_change"],
+    });
+    expect(rejected.details.inquiry_target_snapshot).toBeUndefined();
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+    expect(projectInquiryMessages(f.messages).at(-1)).toMatchObject({ content: rejected.content });
+    expect(JSON.parse(rejected.content[0].text)).toEqual({
+      code: "INQUIRY_TARGET_INVALID", message: "指定期间与所选取数策略存在冲突。",
+      resolution: { status: "resolved", expression: day, value },
+    });
+
+    f.resolveDate.mockResolvedValueOnce({ status: "resolved", value: { preset: "latest" } });
+    const fixed = await f.call("metric_query", { ...goalQuery, target_change: { ...change, time: null } });
+    const latest = { date_selection: "latest_snapshot", anchor_date: businessDate() };
+    expect(fixed.details).toMatchObject({
+      inquiry_date: latest, inquiry_target_snapshot: { time: latest, time_request: null },
+    });
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(1);
+  });
+
+  it("连续期间误选单日仍保留原有的策略纠正提示", async () => {
+    const f = fixture();
+    f.request.inquiryTargetContext = { version: 1, time_contract: 3 };
+    await f.call("metric_search", { keywords: ["余额"] });
+    f.resolveDate.mockResolvedValueOnce({ status: "resolved", value: { start: "2026-01-01", end: "2026-06-30" } });
+    const rejected = await f.call("metric_query", { ...goalQuery, target_change: {
+      mode: "new", topic: "余额", time: { expression: "上半年" }, selection: "exact",
+      organizations: { mode: "replace", scope: "named", names: ["3200"] },
+    } });
+    expect(JSON.parse(rejected.content[0].text)).toMatchObject({
+      message: "期间已经解析，请保留原时间表达，只修正target_change.selection或省略它以使用解析结果。" +
+        "取数策略不能缩小连续期间为单日，也不能将明确离散日期扩张成区间。",
+    });
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
   });
 
   it("新运行不能通过旧date入口跳过原期间声明", async () => {

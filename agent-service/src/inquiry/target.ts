@@ -165,6 +165,7 @@ export class InquiryTargetError extends Error {
     message: string,
     readonly validationStage?: string,
     readonly resolution?: unknown,
+    readonly resolvedTimeHint?: string,
   ) {
     super(message);
     this.name = "InquiryTargetError";
@@ -561,8 +562,8 @@ export async function resolveInquiryTarget(
   change: InquiryTargetChange,
   context: TargetResolution,
 ): Promise<InquiryTargetSnapshot> {
-  const invalid = (message: string, stage: string): never => {
-    throw new InquiryTargetError("INQUIRY_TARGET_INVALID", message, stage);
+  const invalid = (message: string, stage: string, resolvedTimeHint?: string): never => {
+    throw new InquiryTargetError("INQUIRY_TARGET_INVALID", message, stage, undefined, resolvedTimeHint);
   };
   if (!Check(inquiryTargetChangeSchema, change))
     return invalid("目标变更格式不完整。", "target_schema");
@@ -703,6 +704,7 @@ export async function resolveInquiryTarget(
       ? await context.resolveTime(change.date, change.date_calendar)
       : structuredClone(base!.time);
   const strategy = change.selection;
+  const keepPeriodHint = "期间已经解析，请保留原时间表达，只修正target_change.selection或省略它以使用解析结果。";
   if (strategy) {
     const selection = strategy === "latest" ? "latest_snapshot" : strategy;
     // 跨轮重新取最新应使用本轮业务日，之前的锚点仅属于原查询。
@@ -712,7 +714,7 @@ export async function resolveInquiryTarget(
     }
     if (isLatestSelection(selection) !== isLatestSelection(time.date_selection))
       return invalid(
-        "取数策略与原期间冲突：限定期间不能改用全局latest，期间内取最新用latest_in_range。",
+        "指定期间与所选取数策略存在冲突。",
         "target_time_selection",
       );
     if (
@@ -722,12 +724,13 @@ export async function resolveInquiryTarget(
       return invalid(
         "取数策略不能缩小连续期间为单日，也不能将明确离散日期扩张成区间。",
         "target_time_selection",
+        keepPeriodHint,
       );
     time = { ...time, date_selection: selection };
   }
   const alignment = change.organization_alignment ?? base?.time.organization_alignment;
   if (change.organization_alignment && strategy === "latest_common")
-    return invalid("整组共同日与分别取值或逐指标对齐互斥，请选择本轮日期要求。", "target_time_selection");
+    return invalid("整组共同日与分别取值或逐指标对齐互斥，请选择本轮日期要求。", "target_time_selection", keepPeriodHint);
   if (change.organization_alignment && time.date_selection === "latest_common")
     time = { ...time, date_selection: "latest_snapshot" };
   if (change.organization_alignment && base && base.operationId !== context.operationId && !hasTime &&
