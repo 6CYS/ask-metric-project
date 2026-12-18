@@ -15,7 +15,7 @@ import {
   inquirySystemPrompt,
   inquiryToolAdmission,
 } from "../src/inquiry/runtime.js";
-import { CONVERSATION_REPLY, CONVERSATION_ROUTE_CORRECTION, conversationRouteCorrectionId } from "../src/tools/turnContract.js";
+import { CONVERSATION_REPLY, CONVERSATION_ROUTE_CORRECTION, conversationRouteCorrectionId, createConversationReplyTool } from "../src/tools/turnContract.js";
 import { createPartialAnalysisTool, PARTIAL_ANALYSIS } from "../src/tools/partialAnalysis.js";
 import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
 
@@ -1051,6 +1051,38 @@ describe("连续无进展的原生工具批次", () => {
     expect(inquiryResponse({ ...next, stopReason: "toolUse" }, request, [...failed, ...catalog])).toEqual(next);
   });
 
+  it("重复日期提案经纠正仍待确认时交付期间澄清，不输出模型推测的日期", async () => {
+    const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
+    const expression = "前两个月末";
+    const args = {method: "observe", metric_refs: ["k1"], target_change: {mode: "new", time: {expression}}};
+    const details = {kind: "inquiry_query_error", status: "error", code: "ANALYSIS_DATE_UNRESOLVED",
+      validation_stage: "target_date", resolution: {status: "needs_confirmation", expression,
+        metadata: {reason: "period_expression_not_grounded"}}};
+    const messages = [...batch("a", [{args, details}]), ...batch("b", [{args, details}]), ...batch("blocked", [{args}])];
+    const next = batch("try", [{args}])[0];
+    if (next?.role !== "assistant") throw new Error("缺少重复提案");
+    const respond = () => inquiryResponse({...next, stopReason: "toolUse"}, request, messages);
+    respond();
+    expect(request.conversationReplyRecovery?.reason).toBe("route_correction");
+    messages.push({role: "toolResult", toolName: CONVERSATION_REPLY, toolCallId: conversationRouteCorrectionId(request.operationId),
+      isError: false, content: [], timestamp: 0, details: {kind: CONVERSATION_ROUTE_CORRECTION, status: "retry"}});
+    const call = respond().content[0];
+    if (call?.type !== "toolCall" || !request.conversationReplyRecovery) throw new Error("缺少收尾调用");
+    expect(request.conversationReplyRecovery.toolCallId).toBe(call.id);
+    expect(request.conversationReplyRecovery.reason).toBe("period_confirmation");
+    const tool = createConversationReplyTool();
+    const forged: unknown = await runTool(tool, call.arguments, request);
+    expect(forged).toMatchObject({isError: true});
+    request.conversationReplyRecovery.toolCallId = "tc-1";
+    const result: unknown = await runTool(tool, call.arguments, request);
+    expect(result).toMatchObject({terminate: true, details: {kind: "conversation_reply", status: "answered"}});
+    expect(JSON.stringify(result)).toContain("统计日期");
+    expect(JSON.stringify(result)).not.toContain(expression);
+    messages.push(...batch("timeout", [{args, details: {code: "BACKEND_TIMEOUT"}}]));
+    respond();
+    expect(request.conversationReplyRecovery?.reason).toBe("incomplete");
+  });
+
   it("期间与原问不符时只换取数策略不重做解析，仍可修正表达、日历和目标", () => {
     const expression = "最近一期往前六个月";
     const time = {expression, calendar: {start: "2026-02-27", end: "2026-08-27"}};
@@ -1761,8 +1793,12 @@ describe("调查预算关闭后的目标缺口恢复", () => {
       answerEvidence: () => Promise.resolve([{ ref: "e1", evidence: source }]),
     });
 
-  it("首次目标覆盖失败后转既有部分交付，不再重交必然失败的正文", async () => {
-    const messages = [...queried(), missing];
+  it.each(["调查用尽", "重复覆盖拒绝"])("%s后保留本轮重新核验的部分数据，不再重交必然失败的正文", async reason => {
+    const attempts = ["answer-1", "answer-2"].flatMap(id => [
+      {...answer, content: [{type: "toolCall" as const, id, name: "analysis_answer", arguments: {body: "待核验"}}]},
+      {...missing, toolCallId: id},
+    ]);
+    const messages = reason === "调查用尽" ? [...queried(), missing] : [...queried(1), ...attempts];
     const request = requestFor(messages);
     const response = inquiryResponse(answer, request, messages);
     expect(response.content).toEqual([
@@ -1801,7 +1837,7 @@ describe("调查预算关闭后的目标缺口恢复", () => {
         request,
       )) as AgentToolResult<Record<string, unknown>>;
       expect(report).toHaveBeenCalledWith(
-        { run_refs: ["run-current"], summary: "", sections: [], fallback: true },
+        { run_refs: ["run-current"], summary: "", sections: [], fallback: true, concise_incomplete: true },
         { signal: undefined },
       );
       expect(result).toMatchObject({

@@ -41,6 +41,7 @@ const clarificationFields = {
 } as const;
 const recoveryReplies = {
   incomplete: CONVERSATION_INCOMPLETE,
+  period_confirmation: "请确认要查询的统计日期或起止期间。如果要比较多个时点，请分别列出日期。",
   catalog_gap: "本轮检索未能确认符合所问业务口径的正式指标，暂时无法给出完整结果。请补充指标全称或业务口径。",
   catalog_unavailable: "指标检索服务暂时不可用，本次未能核实所问指标。请稍后重试。",
   no_result: "本次未取得可用结果，请稍后重试。",

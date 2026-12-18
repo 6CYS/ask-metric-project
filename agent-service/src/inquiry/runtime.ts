@@ -244,6 +244,7 @@ function inquiryAttempts(messages: AgentMessage[]) {
     deliveries = new Map<string, number>();
   const bindings = new Map<string, string>();
   const ungrounded = new Set<string>();
+  let periodConfirmation: string | undefined;
   const attemptKey = (tool: string, args: unknown, failure?: Record<string, unknown>) => {
     const input = inputRecord(args);
     const change = inputRecord(input.target_change);
@@ -282,6 +283,11 @@ function inquiryAttempts(messages: AgentMessage[]) {
       // 首次 focus 回读补出已省略的事实；执行器只在新切片回执上提供 topic_slice_key。
       if (!failed && (details.no_new_evidence !== true || details.topic_slice_key)) progress = true;
       const key = attemptKey(call.name, call.arguments, failed ? details : undefined);
+      // 重复拦截不含解析结果。仅保留最近一次正式失败要求确认的同一主期间。
+      if (failed && (details.code || details.error_code || details.status)) {
+        periodConfirmation = details.code === "ANALYSIS_DATE_UNRESOLVED" && details.validation_stage === "target_date" &&
+          inputRecord(details.resolution).status === "needs_confirmation" ? key : undefined;
+      }
       if (key !== undefined && !["analysis_answer", CONVERSATION_REPLY].includes(call.name))
         repeated.set(key, failed && repeated.get(key) !== false);
       failures.push(
@@ -298,6 +304,7 @@ function inquiryAttempts(messages: AgentMessage[]) {
     if (progress) {
       requests.clear();
       ungrounded.clear();
+      periodConfirmation = undefined;
       deliveries.clear();
       continue;
     }
@@ -312,7 +319,7 @@ function inquiryAttempts(messages: AgentMessage[]) {
       deliveryStalled = count >= MAX_ANSWER_ATTEMPTS;
     }
   }
-  return { requests, attemptKey, deliveryStalled };
+  return { requests, attemptKey, deliveryStalled, periodConfirmation };
 }
 
 export function inquiryBudgetExhausted(messages: AgentMessage[]): boolean {
@@ -733,21 +740,21 @@ export function inquiryResponse(
     (last.isError || ["error", "failed", "ARGUMENT_ERROR"].includes(String(failure.status))) &&
     !["ambiguous", "missing", "not_found", "needs_confirmation"].includes(String(failure.resolution_status));
   const actionIncomplete = investigationClosed && (investigationOnly || failedInvestigation);
-  // 调查已关闭时无法再补齐目标，交付已核验的部分事实，不重复提交必然失败的正文。
+  // 调查用尽或同一覆盖缺口已使交付收敛时，都不能再补查。仅恢复可重新核验的本轮事实。
   const targetIncomplete =
-    investigationClosed &&
+    (investigationClosed || exhausted) &&
     last?.toolName === "analysis_answer" &&
     failure.validation_stage === "prerequisite" &&
     failure.error_code === "INQUIRY_TARGET_INCOMPLETE";
   // 拒绝原请求后仍给模型一次改参数的机会；继续整批原样重试才纠正路线。
   // 不按工具名封禁，混合批中新输入及取得进展后的重试仍走正常准入。
   let repeatingFailure = false;
+  let confirmPeriod = false;
   if (!exhausted && !investigationClosed && investigationOnly && saved.length > MAX_ANSWER_ATTEMPTS) {
     const attempts = inquiryAttempts(messages);
-    repeatingFailure = calls.every(call => {
-      const key = attempts.attemptKey(call.name, call.arguments);
-      return key !== undefined && (attempts.requests.get(key)?.failures ?? 0) > MAX_ANSWER_ATTEMPTS;
-    });
+    const keys = calls.map(call => attempts.attemptKey(call.name, call.arguments));
+    repeatingFailure = keys.every(key => key !== undefined && (attempts.requests.get(key)?.failures ?? 0) > MAX_ANSWER_ATTEMPTS);
+    confirmPeriod = repeatingFailure && !!attempts.periodConfirmation && keys.every(key => key === attempts.periodConfirmation);
   }
   if (!exhausted && !investigationClosed &&
       (repeatingFailure || repeatsCandidateSearch(calls, saved, request.operationId)) &&
@@ -783,6 +790,8 @@ export function inquiryResponse(
       stopReason: "toolUse",
     };
   }
+  if (confirmPeriod && !request.inquiryAdmission && !request.timeOverride && !hasInquiryEvidence(messages))
+    return recoveryReply(message, request, "period_confirmation");
   if (exhausted || actionIncomplete || repeatingFailure) return recoveryReply(message, request, "incomplete");
   if (calls.length) return message;
   const body = message.content
