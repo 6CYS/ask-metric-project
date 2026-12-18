@@ -5209,7 +5209,7 @@ describe("inquiry direct query tools", () => {
     expect(f.backend.dataAvailability).not.toHaveBeenCalled();
   });
 
-  async function observedBalance(overrides: Record<string, unknown> = {}, days?: string[]) {
+  async function observedBalance(overrides: Record<string, unknown> = {}, days?: string[], probe = true) {
     const f = fixture();
     const day = "2026-08-27";
     const baseline = {
@@ -5220,9 +5220,8 @@ describe("inquiry direct query tools", () => {
     f.request.inquiryTargetContext = { version: 1, time_contract: 3, baseline };
     f.request.originalMessage = "只看最近一期余额";
     await f.call("metric_search", { keywords: ["余额"] });
-    await f.call("metric_availability", {
-      metric_refs: query.metric_refs, target_change: { mode: "continue", base_ref: baseline.ref },
-    });
+    const target_change = {mode: "continue", base_ref: baseline.ref};
+    if (probe) await f.call("metric_availability", {metric_refs: query.metric_refs, target_change});
     f.resolveDate.mockResolvedValueOnce({ status: "resolved", value: { preset: "latest" } })
       .mockResolvedValueOnce({ status: "resolved", value: { start: day, end: day } });
     f.backend.analysisExecute.mockImplementation(payload => Promise.resolve(evidence({
@@ -5233,20 +5232,20 @@ describe("inquiry direct query tools", () => {
       } }],
       ...overrides,
     })));
-    const first = await f.call("metric_query", { ...query, date: "latest" });
+    const first = await f.call("metric_query", { ...query, date: "latest", ...(!probe ? {target_change} : {}) });
     expect(first.details).toMatchObject({ kind: "analysis_evidence", status: "succeeded" });
     return { f, day, first };
   }
 
-  it("同一授权范围的正式观测已查到目标单日，首次交付与精确补查复用后均可交付", async () => {
-    const { f, day, first } = await observedBalance();
+  it.each([true, false])("同一授权范围的正式观测已查到目标单日，首次交付与精确补查复用后均可交付（日期探查=%s）", async probe => {
+    const { f, day, first } = await observedBalance({}, undefined, probe);
     expect(first.details).toHaveProperty("resolved_query_key");
     const report = vi.fn<BackendClient["analysisReport"]>().mockResolvedValue({
       kind: "business_report", status: "succeeded", public_answer: "余额100元。",
       report: { summary: "余额100元。", body_evidence: [{ paragraph: 1, evidence_refs: ["fact-1"] }] },
     });
     f.request.backend.analysisReport = report;
-    const answer = { body: "余额{{e2.v1}}。" };
+    const answer = { body: probe ? "余额{{e2.v1}}。" : "余额{{e1.v1}}。" };
     const initial = await executeInquiryReport(answer, f.request);
     const repeated = await f.call("metric_query", { ...query, date: day });
     expect(repeated.details).toMatchObject({
@@ -5273,9 +5272,26 @@ describe("inquiry direct query tools", () => {
     ["独立参考", { inquiry_scope_role: "reference" }],
     ["其他轮次", { scope_id: "op-2" }],
   ] as const)("%s不能凭解析出的统计日抵扣目标", async (_label, overrides) => {
-    const { f } = await observedBalance(overrides);
-    const result = await executeInquiryReport({ body: "余额{{e2.v1}}。" }, f.request);
-    expect(result.details).toMatchObject({ error_code: "INQUIRY_TARGET_INCOMPLETE" });
+    for (const probe of [true, false]) {
+      const { f } = await observedBalance(overrides, undefined, probe);
+      const result = await executeInquiryReport({ body: probe ? "余额{{e2.v1}}。" : "余额{{e1.v1}}。" }, f.request);
+      expect(result.details).toMatchObject({ error_code: "INQUIRY_TARGET_INCOMPLETE" });
+    }
+  });
+
+  it("直接观测须匹配原计划、当前会话、授权范围和解析后的运行身份", async () => {
+    const { f, first } = await observedBalance({}, undefined, false);
+    const target = readInquiryTargetSnapshot(first.details.inquiry_target_snapshot);
+    if (!target) throw new Error("未取得观测目标");
+    const other = {...target, organizations: {...target.organizations, scope_fingerprint: "changed"}};
+    expect(inquiryTargetCoverage(f.messages, other, f.request).complete).toBe(false);
+    expect(inquiryTargetCoverage(f.messages, target, {...f.request, sessionId: "other"}).complete).toBe(false);
+    const replaced = (extra: Record<string, unknown>) => f.messages.map(message =>
+      message.role === "toolResult" && message.toolName === "metric_query"
+        ? {...message, details: {...first.details, ...extra}} : message);
+    for (const extra of [{resolved_query_key: "other"}, {plan: {steps: [{method: "observe", metric_refs: ["other"]}]}},
+      {result_reused: true}, {inquiry_scope: {codes: ["3201"], names: ["3201"]}}])
+      expect(inquiryTargetCoverage(replaced(extra), target, f.request).complete).toBe(false);
   });
 
   it("单日观测不能补齐缺一天的多日目标", async () => {

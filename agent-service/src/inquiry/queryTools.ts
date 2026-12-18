@@ -36,6 +36,7 @@ import { hasInputEvidence } from "../business-context/inputEvidence.js";
 import { currentTurnMessages } from "../tools/turnContract.js";
 import {queryResultStatus} from "../queryResultStatus.js";
 import type { InquiryAcceptedTarget } from "./admission.js";
+import { queryIdentity, rankingLimit } from "./queryIdentity.js";
 import { availabilityScopeKey, isLatestRecordedDate, reusableAvailability } from "./availabilityReuse.js";
 import {
   inquiryAttributionSource,
@@ -179,7 +180,7 @@ const queryParameters = Type.Object(
   },
   { additionalProperties: false },
 );
-type QueryInput = Static<typeof queryParameters>;
+export type QueryInput = Static<typeof queryParameters>;
 
 /** 普通取值允许直接提交目录全名或别名。整批确认后再注册引用，避免只查到部分指标。 */
 async function resolveObservationTerms(input: QueryInput, request: AskMetricRequestContext, signal?: AbortSignal) {
@@ -634,8 +635,6 @@ async function conversationId(request: AskMetricRequestContext, signal?: AbortSi
   }
   return conversation;
 }
-const rankingLimit = (input: QueryInput, orgs: ResolvedOrganizations) =>
-  input.top_n ?? Math.min(orgs.codes.length, 100);
 const STEP_METRIC_LIMIT = 12;
 const PLAN_REQUIREMENT_LIMIT = 8;
 function chunks<T>(values: T[], size: number): T[][] {
@@ -643,41 +642,6 @@ function chunks<T>(values: T[], size: number): T[][] {
     values.slice(index * size, (index + 1) * size),
   );
 }
-function queryIdentity(
-  request: AskMetricRequestContext,
-  refs: string[],
-  orgs: ResolvedOrganizations,
-  date: QueryDate,
-  input: QueryInput,
-  independentFilterSteps?: AnalysisPlan["steps"],
-) {
-  // 目的说明不改变查询；集合排序后生成稳定键，后端仍校验真实请求与幂等键的一致性。
-  return createHash("sha256")
-    .update(
-      JSON.stringify({
-        actor: request.actor.id,
-        session: request.sessionId,
-        operation: request.operationId,
-        ...(input.target_ref ? { target: input.target_ref } : {}),
-        metrics: [...refs].sort(),
-        orgs: [...orgs.codes].sort(),
-        ...(orgs.unresolved_names?.length ? { unresolved_orgs: [...orgs.unresolved_names].sort() } : {}),
-        scope: orgs.scope ?? null,
-        fingerprint: orgs.scope_fingerprint ?? null,
-        date,
-        method: input.method,
-        comparisons: [...(input.comparisons ?? [])].sort(),
-        ...(input.method === "filter" ? { criteria: input.criteria } : {}),
-        ...(input.rank_by ? {rank_by: input.rank_by, rank_limit: input.top_n, rank_position: input.position ?? "top"} : {}),
-        ...(independentFilterSteps ? {filter_groups: independentFilterSteps.map(step => step.criteria)} : {}),
-        position: input.method === "ranking" ? (input.position ?? "top") : null,
-        top_n: input.method === "ranking" ? rankingLimit(input, orgs) : null,
-        relation_id: input.relation_id ?? null,
-      }),
-    )
-    .digest("hex");
-}
-
 function reusableMetadataBlockers(
   sources: EvidenceReference[], request: AskMetricRequestContext, refs: string[],
   orgs: ResolvedOrganizations, date: QueryDate, input: QueryInput,

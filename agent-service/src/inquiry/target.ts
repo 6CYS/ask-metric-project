@@ -5,6 +5,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ResolvedOrganizations } from "../business-context/types.js";
 import { sourceConditions, uniformQueryDate, type QueryDate } from "./sourceConditions.js";
 import { availabilityScopeKey, isLatestRecordedDate } from "./availabilityReuse.js";
+import { queryIdentity } from "./queryIdentity.js";
 import type { AskMetricRequestContext } from "../requestContext.js";
 import { queryResultStatus } from "../queryResultStatus.js";
 import { isCalendarDate } from "../tools/shared.js";
@@ -369,7 +370,9 @@ export function inquiryTargetCoverage(
   const singleDay = target.time.date_selection === "exact" && !targetDates && target.time.start === target.time.end
     ? target.time.start : undefined;
   const declaredScopes = new Set<string>();
-  const observations: Array<{ source: AnalysisEvidence; scope: ResolvedOrganizations }> = [];
+  const observedMetrics = new Set<string>();
+  let probed = false;
+  const observations: Array<{ source: AnalysisEvidence; scope: ResolvedOrganizations; key: string }> = [];
   const requiredMetrics = new Set<string>();
   const factsByDay = new Map<string, Map<string, Set<string>>>();
   const sameTarget = (origin?: InquiryTargetSnapshot) =>
@@ -385,7 +388,10 @@ export function inquiryTargetCoverage(
       if (details?.status === "succeeded" && !details.inquiry_scope_role && details.execution_turn_id === target.operationId &&
           sameTarget(origin)) {
         if (latest) availability.push(details);
-        if (singleDay && details.availability_scope_key) declaredScopes.add(details.availability_scope_key);
+        if (singleDay) {
+          probed = true;
+          if (details.availability_scope_key) declaredScopes.add(details.availability_scope_key);
+        }
         for (const code of details.request?.metric_codes ?? []) requiredMetrics.add(code);
       }
       continue;
@@ -470,9 +476,11 @@ export function inquiryTargetCoverage(
       }
       const primary = message.toolName === "metric_query" && sameTarget(origin ?? containerTarget) &&
         !receipt.inquiry_scope_role && (!receipt.scope_id || receipt.scope_id === target.operationId);
-      if (primary && singleDay && receipt.resolved_query_key && receipt.complete === true && !receipt.result_reused &&
-          receipt.inquiry_scope && receipt.plan?.steps.length && receipt.plan.steps.every(step => step.method === "observe")) {
-        observations.push({ source: receipt, scope: receipt.inquiry_scope });
+      if (primary && singleDay && !receipt.result_reused && time.date_selection === "latest_snapshot" &&
+          receipt.plan?.steps.length && receipt.plan.steps.every(step => step.method === "observe")) {
+        for (const metric of receipt.metric_descriptors ?? []) observedMetrics.add(metric.code);
+        if (receipt.resolved_query_key && receipt.complete === true && receipt.inquiry_scope)
+          observations.push({source: receipt, scope: receipt.inquiry_scope, key: receipt.resolved_query_key});
       }
       if (primary && latest) {
         const metrics = new Set((receipt.metric_descriptors ?? []).map(metric => metric.code));
@@ -488,17 +496,25 @@ export function inquiryTargetCoverage(
       for (const code of codes) covered.add(code);
     }
   }
-  // 日期探查和取数的先后不限。复用键只定位原运行，仍须核对本轮授权范围、正式绑定和实际单日事实。
-  if (singleDay && request && declaredScopes.size) {
-    for (const { source, scope } of observations) {
+  // 有日期探查时保留其正式范围约束；直接取数时，由原计划和实际日复算同一运行的复用身份。
+  if (singleDay && request) {
+    if (!probed) for (const code of observedMetrics) requiredMetrics.add(code);
+    for (const { source, scope, key } of observations) {
       const bindings = source.metric_descriptors.map(metric => metric.binding_ref);
-      if (!declaredScopes.has(availabilityScopeKey(request, bindings, scope)) ||
-          queryResultStatus(source).status !== "completed") continue;
+      if (queryResultStatus(source).status !== "completed") continue;
       const codes = new Set(source.metric_descriptors.map(metric => metric.code));
       const actual = uniformQueryDate(sourceConditions(source), codes);
-      if (actual && coversTargetPeriod(target.time, actual, false)) {
-        collectExactDayFacts(factsByDay, singleDay, source, scope.codes, codes);
+      if (!actual || !coversTargetPeriod(target.time, actual, false)) continue;
+      if (probed) {
+        if (!declaredScopes.has(availabilityScopeKey(request, bindings, scope))) continue;
+      } else {
+        const planned = new Set(source.plan.steps.flatMap(step => step.metric_refs));
+        if (planned.size !== bindings.length || new Set(bindings).size !== planned.size ||
+            !bindings.every(ref => ref && planned.has(ref)) || scope.unresolved_names?.length ||
+            availabilityScopeKey(request, bindings, scope) !== availabilityScopeKey(request, bindings, target.organizations) ||
+            queryIdentity(request, bindings, scope, actual, {method: "observe"}) !== key) continue;
       }
+      collectExactDayFacts(factsByDay, singleDay, source, scope.codes, codes);
     }
   }
   // 全轮已声明的指标均须有同日实值，后续缩小探查范围不能抹去较早声明的指标。
