@@ -1980,6 +1980,64 @@ describe("普通追问的执行目标绑定", () => {
     }
     expect(f.backend.analysisExecute).toHaveBeenCalledTimes(2);
   });
+  it.each(["new", "update"])("探明最新日后可用 %s 声明趋势期间，首次正式查空后仍锁定原范围", async mode => {
+    const f = fixture();
+    f.request.inquiryTargetContext = { version: 1, time_contract: 3 };
+    f.request.originalMessage = "以最近有数的一期为准往前看六个月的余额变化";
+    await f.call("metric_search", {keywords: ["余额"]});
+    const availability = f.backend.dataAvailability.getMockImplementation();
+    if (!availability) throw new Error("缺少日期查询");
+    f.backend.dataAvailability.mockImplementationOnce(async spec => {
+      const result = await availability(spec);
+      return {...result, mode: "overview", groups: result.groups.map(group => ({...group, scope: "any"}))};
+    });
+    const organizations = {mode: "replace", scope: "named", names: ["3200"]};
+    f.resolveDate.mockResolvedValueOnce({status: "resolved", value: {preset: "latest"}});
+    const probe = await f.call("metric_availability", {metric_refs: ["k1"], target_change: {
+      mode: "new", topic: "余额日期", time: {expression: "最新"}, organizations,
+    }});
+    const base_ref = readInquiryTargetSnapshot(probe.details.inquiry_target_snapshot)?.ref;
+    expect(base_ref).toBeDefined();
+    const calendar = {start: "2025-10-29", end: "2026-04-29"};
+    f.resolveDate.mockResolvedValue({status: "resolved", value: calendar});
+    const time = {expression: "往前看六个月", calendar};
+    const change = {mode, topic: "余额趋势", time, ...(mode === "new" ? {organizations} : {base_ref})};
+    const trend = {...goalQuery, method: "trend"};
+    const swapped = await f.call("metric_query", {...trend, target_change: {...change,
+      organizations: {...organizations, names: ["3201"]}}});
+    expect(swapped.details.code).toBe("INQUIRY_TARGET_CHANGED");
+    f.resolveDate.mockResolvedValueOnce({status: "resolved", value: {...calendar, end: "2026-04-28"}});
+    const earlier = await f.call("metric_query", {...trend, target_change: change});
+    expect(earlier.details.code).toBe("INQUIRY_TARGET_CHANGED");
+    f.backend.analysisExecute.mockResolvedValue(evidence({query_count: 0, evidence_items: [], data_availability: "empty"}));
+    const result = await f.call("metric_query", {...trend, target_change: change});
+    expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+    expect(result.details.inquiry_target_snapshot).toMatchObject({topic: "余额趋势", time: calendar});
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject(calendar);
+    f.resolveDate.mockResolvedValue({status: "resolved", value: {preset: "latest"}});
+    const shrink = await f.call("metric_query", {...goalQuery, target_change: {mode: "update", base_ref, time: null, selection: "latest"}});
+    expect(shrink.details.code).toBe("INQUIRY_TARGET_CHANGED");
+    expect(f.backend.analysisExecute).toHaveBeenCalledOnce();
+  });
+  it.each(["latest", "latest_in_range"].flatMap(selection => [true, false].map(currentRef => ({selection, currentRef}))))(
+    "跨轮沿用旧日探查后允许显式选择 $selection，局部日期不改主目标（本轮引用=$currentRef）", async ({selection, currentRef}) => {
+    const {baseline} = await declared();
+    const f = fixture();
+    f.request.operationId = "op-2";
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3, baseline};
+    f.request.originalMessage = "那就只看最近有数的一天";
+    await f.call("metric_search", {keywords: ["余额"]});
+    const probe = await f.call("metric_availability", {metric_refs: ["k1"], target_change: {mode: "continue", base_ref: baseline.ref}});
+    const base_ref = currentRef ? readInquiryTargetSnapshot(probe.details.inquiry_target_snapshot)?.ref : baseline.ref;
+    if (selection === "latest") f.resolveDate.mockResolvedValueOnce({status: "resolved", value: {preset: "latest"}});
+    const latest = await f.call("metric_query", {...goalQuery, target_change: {
+      mode: "update", base_ref, ...(selection === "latest" ? {time: null} : {}), selection,
+    }});
+    expect(latest.details.inquiry_target_snapshot).toMatchObject({time: selection === "latest"
+      ? {date_selection: "latest_snapshot"} : {date_selection: selection, start: "2026-07-31", end: "2026-07-31"}});
+    const local = await f.call("metric_query", {...goalQuery, date: "2026-07-31"});
+    expect(local.details).toMatchObject({inquiry_date: {date_selection: "exact"}, inquiry_target_snapshot: latest.details.inquiry_target_snapshot});
+  });
   it("同轮更新目标前尚未成功取数时可纠正首次误填的统计日", async () => {
     const f = fixture();
     f.request.inquiryTargetContext = {version:1};

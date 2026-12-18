@@ -36,7 +36,7 @@ import { hasInputEvidence } from "../business-context/inputEvidence.js";
 import { currentTurnMessages } from "../tools/turnContract.js";
 import {queryResultStatus} from "../queryResultStatus.js";
 import type { InquiryAcceptedTarget } from "./admission.js";
-import { availabilityScopeKey, reusableAvailability } from "./availabilityReuse.js";
+import { availabilityScopeKey, isLatestRecordedDate, reusableAvailability } from "./availabilityReuse.js";
 import {
   inquiryAttributionSource,
   inquiryTargetChangeSchema,
@@ -1142,11 +1142,30 @@ function reused(source: EvidenceReference, primary = false, requestedMetricCodes
   };
 }
 
+function exploredTrendEnd(
+  request: AskMetricRequestContext, messages: AgentMessage[], refs: string[], target: InquiryTargetSnapshot, anchor?: string,
+) {
+  const {time, organizations} = target;
+  const end = time.end;
+  if (!anchor || !time.start || !end || time.start >= end ||
+      !["available_in_range", "all_in_range"].includes(time.date_selection)) return false;
+  const bindings = catalogBindingState(request);
+  const signatures = refs.flatMap(ref => bindings[ref] ?? bindings[`code:${ref}`] ?? []);
+  if (!refs.length || signatures.length !== refs.length) return false;
+  const scopeKey = availabilityScopeKey(request, signatures, organizations);
+  return messages.some(message => {
+    if (message.role !== "toolResult" || message.toolName !== "metric_availability") return false;
+    const data = record(message.details), metrics = strings(record(data.request).metric_codes);
+    return data.availability_scope_key === scopeKey &&
+      isLatestRecordedDate(data, end, anchor, organizations.codes, metrics);
+  });
+}
+
 /** 声明与结果同回执提交；失败和缺数不撤回用户本轮已经改变的查询条件。 */
 async function executeWithInquiryTarget(
   input: Pick<
     QueryInput,
-    "target_change" | "independent" | "date" | "date_calendar" | "scope" | "org_names"
+    "target_change" | "independent" | "date" | "date_calendar" | "scope" | "org_names" | "metric_refs"
   > & { method?: QueryInput["method"] },
   request: AskMetricRequestContext,
   signal: AbortSignal | undefined,
@@ -1169,7 +1188,7 @@ async function executeWithInquiryTarget(
   const messages = (await request.turnMessages?.()) ?? [];
   const current = currentInquiryTarget(messages, request.operationId);
   // 失败的声明可以纠正；已有取数时，补查不替换原目标及其历史来源。
-  const established = current && currentInquiryTarget(
+  let established = current && currentInquiryTarget(
     messages.filter(message => message.role !== "toolResult" || !message.isError), request.operationId,
   );
   if (input.independent) {
@@ -1278,7 +1297,26 @@ async function executeWithInquiryTarget(
         JSON.stringify([[...value.organizations.codes].sort(), value.organizations.scope]);
       // 按最新策略取过数后，归因引用按上轮真实统计日查证，日期仍须与引用一致。
       const anchored = change.attribution_refs?.length && isLatestSelection(established.time.date_selection);
-      if (scope(established) !== scope(target) || (!anchored && !coversTargetPeriod(established.time, target.time, false)))
+      const sameScope = scope(established) === scope(target);
+      const samePeriod = coversTargetPeriod(established.time, target.time, false);
+      if (sameScope && input.method && !input.date && !request.timeOverride && !change.attribution_refs?.length &&
+          request.inquiryTargetContext.time_contract === 3 && change.mode !== "continue" &&
+          established.time.date_selection !== "latest_common" && !established.time.organization_alignment &&
+          !samePeriod &&
+          !established.organizations.unresolved_names?.length && !target.organizations.unresolved_names?.length) {
+        // 日期探查只确定对象。首次正式取数可按探明的最近日展开趋势，或显式修订跨轮沿用的期间。
+        const accepted = currentTurnMessages(messages).filter(message => message.role === "toolResult").filter(message => !message.isError);
+        const probeOnly = !accepted.some(message => message.toolName === "metric_query" || message.toolName === "topic_query");
+        const prior = request.inquiryTargetContext.baseline;
+        const inherited = change.mode === "update" && prior && prior.ref === established.parentRef &&
+          coversTargetPeriod(prior.time, established.time, false);
+        const revised = inherited && ((change.time !== undefined && isLatestSelection(target.time.date_selection)) ||
+          coversTargetPeriod(target.time, established.time, false));
+        const expanded = input.method === "trend" && established.time.date_selection === "latest_snapshot" &&
+          exploredTrendEnd(request, accepted, input.metric_refs, target, established.time.anchor_date);
+        if (probeOnly && (revised || expanded)) established = undefined;
+      }
+      if (!sameScope || (established && !anchored && !samePeriod))
         throw new InquiryTargetError(
           "INQUIRY_TARGET_CHANGED",
           "本轮主目标的机构和期间已确定；局部取数用scope/org_names/date，目标之外的参考机构用independent。",
