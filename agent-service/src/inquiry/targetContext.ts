@@ -50,7 +50,7 @@ function questionMetricReferences(request: AskMetricRequestContext, question: st
   const existing = cached.get(question);
   if (existing) return existing;
   const pending = (async () => {
-    const result = await request.backend.matchMetricQuestion(question, { signal });
+    const result = await request.backend.matchMetricQuestion(question, { signal, includeFuzzyCandidates: false });
     if (!Array.isArray(result.mentions) || result.status === "temporary_error") return [];
     const matches = new Map<string, string>();
     for (const { text, resolution } of result.mentions) {

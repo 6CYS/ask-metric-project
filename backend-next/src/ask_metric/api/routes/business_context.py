@@ -216,11 +216,14 @@ def metric_mentions(
     payload: MetricMentionsRequest,
     actor: Annotated[ActorContext, Depends(require_actor)],
     uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)],
+    include_fuzzy_candidates: bool = True,
 ) -> dict:
     """对完整原文匹配启用目录，不调用模型、不执行指标 SQL。取数权限仍在执行层校验。"""
     with uow:
         items = uow.metric_catalog.list_enabled()
-    return {"mentions": metric_candidate_index(items).mentions(payload.question)}
+    return {"mentions": metric_candidate_index(items).mentions(
+        payload.question, include_fuzzy_candidates=include_fuzzy_candidates,
+    )}
 
 
 def _authorized_organization_items(
@@ -423,6 +426,7 @@ def resolve_field(
     actor: Annotated[ActorContext, Depends(require_actor)],
     uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)],
     permissions: Annotated[ScopedOrganizationPermissionService, Depends(get_overview_permissions)],
+    include_source_calendar: bool = True,
 ) -> dict:
     if payload.entity == "date":
         if len(payload.raw_values) != 1:
@@ -436,9 +440,8 @@ def resolve_field(
                 if payload.model_value is not None else None
             ),
         )
-        if payload.source_question:
-            # 模型换算被采纳的表达不再用旧词法重扫裁定：source_calendar 直接复用
-            # 已采纳结果；确定性命中的表达维持原文词法对账。
+        # 目标日期已解析时可省去整句扫描。失败时保留原问日历供纠正。
+        if payload.source_question and (include_source_calendar or result["status"] != "resolved"):
             adopted = result.get("value") if result.get("metadata", {}).get(
                 "resolution_source") == "model" else None
             result["metadata"] = {**result.get("metadata", {}),

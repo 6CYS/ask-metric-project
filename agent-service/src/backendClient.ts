@@ -436,10 +436,11 @@ export class BackendClient {
     return this.request(`/api/v1/analysis/evidence/${encodeURIComponent(runRef)}?conversation_id=${encodeURIComponent(conversationId)}`, {}, options);
   }
 
-  resolveBusinessField(entity: string, rawValues: string[], options?: CallOptions, referenceYear?: number,
+  resolveBusinessField(entity: string, rawValues: string[], options?: CallOptions & { includeSourceCalendar?: boolean }, referenceYear?: number,
     semanticSource?: {business_date: string; source_question: string},
     modelValue?: import("./business-context/types.js").DateModelValue | null): Promise<import("./business-context/types.js").FieldResolution> {
-    return this.request("/api/v1/business-context/resolve-field", {
+    const query = options?.includeSourceCalendar === false ? "?include_source_calendar=false" : "";
+    return this.request(`/api/v1/business-context/resolve-field${query}`, {
       method: "POST", body: JSON.stringify({entity, raw_values: rawValues, ...(referenceYear !== undefined ? {reference_year: referenceYear} : {}), ...semanticSource,
         // 模型随原文提交的日期换算；缺省或宽松校验未通过时省略，由服务端确定性解析兜底。
         ...(modelValue ? {model_value: modelValue} : {})}),
@@ -479,8 +480,9 @@ export class BackendClient {
     }, options);
   }
 
-  matchMetricQuestion(question: string, options?: CallOptions): Promise<import("./business-context/metricMentions.js").MetricMentions> {
-    return this.request("/api/v1/business-context/metric-mentions", {
+  matchMetricQuestion(question: string, options?: CallOptions & { includeFuzzyCandidates?: boolean }): Promise<import("./business-context/metricMentions.js").MetricMentions> {
+    const query = options?.includeFuzzyCandidates === false ? "?include_fuzzy_candidates=false" : "";
+    return this.request(`/api/v1/business-context/metric-mentions${query}`, {
       method: "POST", body: JSON.stringify({question}),
     }, options);
   }

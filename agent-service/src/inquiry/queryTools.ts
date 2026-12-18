@@ -1195,7 +1195,7 @@ async function executeWithInquiryTarget(
     const resolution = await request.backend.resolveBusinessField(
       "date",
       [value],
-      { signal },
+      { signal, includeSourceCalendar: false },
       undefined,
       {
         business_date: businessDate(),
