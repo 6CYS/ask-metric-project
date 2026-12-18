@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -21,6 +21,9 @@ import { TEST_ACTOR } from "../src/tools/testUtils.js";
 import { DIAGNOSTIC_NAMESPACE } from "../src/inquiryDiagnostics.js";
 import { DatabaseSessionStore } from "../src/databaseSessions.js";
 import { createDiagnosticRoutes } from "../src/diagnosticRoutes.js";
+import { auditCreatorAddress, creatorSnapshot } from "../src/auditOwnership.js";
+import { importNativeSession } from "../src/sessionImport.js";
+import type { SessionDatabase } from "../src/sessionDatabase.js";
 
 const answer = "仅授权后可见的分析结论";
 let directory: string, store: NativeSessionStore, host: HarnessHost, app: ReturnType<typeof createApp>;
@@ -122,7 +125,7 @@ async function fixture(
   return session.metadata;
 }
 
-it("共享库单轮诊断按会话归属读取，只有全行日志账号能跨用户，删除后不可见", async () => {
+it("缺少创建快照的旧会话不向其他分行管理员开放，删除后全行管理员也不可见", async () => {
   // 在内存库执行实际的会话关联和筛选，不能让查询桩预先决定可见性。
   const db = new DatabaseSync(":memory:");
   const shared = new DatabaseSessionStore(directory, {
@@ -138,14 +141,16 @@ it("共享库单轮诊断按会话归属读取，只有全行日志账号能跨�
   });
   try {
     db.exec(`
-      CREATE TABLE agent_sessions (session_id TEXT, owner_user_id TEXT, deleted INTEGER);
+      CREATE TABLE agent_sessions (session_id TEXT, owner_user_id TEXT, deleted INTEGER, title TEXT, created_ms INTEGER, modified_ms INTEGER, current_operation_id TEXT);
+      CREATE TABLE app_users (id TEXT, username TEXT, display_name TEXT, org_code TEXT);
+      CREATE TABLE org_terms (org_code TEXT, org_name TEXT);
       CREATE TABLE agent_session_records (session_id TEXT, kind TEXT, namespace_name TEXT, address_key TEXT, data_json TEXT);
-      INSERT INTO agent_sessions VALUES ('s1', 'owner', 0);
+      INSERT INTO agent_sessions VALUES ('s1', 'owner', 0, 'test', 1, 2, null);
     `);
     db.prepare("INSERT INTO agent_session_records VALUES ('s1','value',?,'round/r1',?)").run(
       DIAGNOSTIC_NAMESPACE,
       JSON.stringify({ value: {
-        session_id: "s1", request_id: "r1", schema_version: 1, events: [],
+        session_id: "s1", request_id: "r1", schema_version: 1, events: [], started_at:1, capture_status:"finalized", outcome:"failed",
         expires_at: Date.now() + 60000, capture_warnings: [], summary: {},
       } }),
     );
@@ -153,22 +158,114 @@ it("共享库单轮诊断按会话归属读取，只有全行日志账号能跨�
     const actor = { ...TEST_ACTOR, id: "owner", role_code: "ADMIN", modules: ["query-runs"], can_query_all_organizations: false };
     api.use("*", async (c, next) => { c.set("user", actor); await next(); });
     api.route("/diagnostics", createDiagnosticRoutes(host, shared));
+    const listRounds = async () => (await api.request("/diagnostics/rounds/list?range=all")).json();
+    expect(await listRounds()).toMatchObject({total:1,items:[{session_id:"s1",request_id:"r1",question:null}]});
     const read = (round = "r1") => api.request(`/diagnostics/s1/rounds/${round}`);
     expect(await (await read()).json()).toMatchObject({ session_id: "s1", request_id: "r1" });
     const missing = await read("missing");
     expect(missing.status).toBe(404);
     actor.id = "other";
+    expect(await listRounds()).toMatchObject({total:0});
     const denied = await read();
     expect(denied.status).toBe(404);
     expect(await denied.json()).toEqual(await missing.json());
     actor.can_query_all_organizations = true;
+    expect(await listRounds()).toMatchObject({total:1});
     expect(await (await read()).json()).toMatchObject({ session_id: "s1", request_id: "r1" });
     actor.modules = [];
     expect((await read()).status).toBe(403);
     actor.modules = ["query-runs"];
     db.exec("UPDATE agent_sessions SET deleted = 1");
+    expect(await listRounds()).toMatchObject({total:0});
     expect((await read()).status).toBe(404);
   } finally {
+    await shared.close();
+  }
+});
+
+it("共享会话以创建机构授权，筛选与人数覆盖所有页，审计不授予个人会话权限", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE agent_sessions (session_id TEXT PRIMARY KEY, owner_user_id TEXT, created_ms INTEGER, modified_ms INTEGER,
+      next_seq INTEGER, stats_json TEXT, title TEXT, deleted INTEGER, lease_token INTEGER, lease_until_ms INTEGER,
+      event_seq INTEGER, current_operation_id TEXT);
+    CREATE TABLE agent_legacy_sessions (session_id TEXT);
+    CREATE TABLE agent_session_records (session_id TEXT, record_id TEXT, kind TEXT, seq INTEGER, address_hash TEXT,
+      namespace_name TEXT, address_key TEXT, data_json TEXT, PRIMARY KEY(session_id,record_id));
+    CREATE TABLE app_users (id TEXT, username TEXT, display_name TEXT, org_code TEXT);
+    CREATE TABLE org_terms (org_code TEXT, org_name TEXT);
+    INSERT INTO app_users VALUES ('transferred','transferred','已调岗','B');
+  `);
+  function args(values: readonly unknown[]) {
+    return values.map(v => {
+      if (v === null || typeof v === "string" || typeof v === "number") return v;
+      throw new Error("未知 SQL 参数");
+    });
+  }
+  const database: SessionDatabase = {
+    query: (sql, params = []) => Promise.resolve(db.prepare(sql.replace(/ FOR UPDATE$/u, "")).all(...args(params))),
+    execute: (sql, params = []) => { db.prepare(sql).run(...args(params)); return Promise.resolve(); },
+    transaction: run => run(database),
+    now: () => Promise.resolve(Date.now()),
+    close: () => Promise.resolve(db.close()),
+  };
+  const shared = new DatabaseSessionStore(directory, database);
+  const config = loadConfig({ AGENT_DATA_DIR: directory, AGENT_MODEL_API_KEY: "unused",
+    AGENT_MODEL_BASE_URL: "https://unused.invalid", AGENT_MODEL_NAME: "isolated" });
+  const auditHost = new HarnessHost(config, () => { throw new Error("审计不运行模型"); }, shared, []);
+  async function seed(owner: string, org: string, creator = owner) {
+    const file = await fixture(["completed"], 0, owner);
+    const session = await store.open(TEST_ACTOR.id, file);
+    const person = { ...TEST_ACTOR, id: creator, org_code: org, org_name: org };
+    await session.setValue(auditCreatorAddress, creatorSnapshot(person, file.createdAt), ctx);
+    await session.setValue(value("askmetric", "request/r1"), {
+      operationId: "op-0", lane: "main", createdAt: file.createdAt,
+      timings_ms: { drive_total: 880, model: [700], tools: [] },
+    }, ctx);
+    await session.setValue(value(DIAGNOSTIC_NAMESPACE, "round/r1"), {
+      session_id: file.id, request_id: "r1", schema_version: 1, events: [], started_at: file.createdAt,
+      capture_status: "finalized", outcome: "failed", expires_at: Date.now() + 60000, capture_warnings: [], summary: {},
+    }, ctx);
+    await store.release(TEST_ACTOR.id, file.id);
+    const raw = await readFile(file.path, "utf8");
+    expect(await importNativeSession(database, owner, raw, file.createdAt)).toBe("imported");
+    expect(await importNativeSession(database, owner, raw, file.createdAt)).toBe("unchanged");
+    return file.id;
+  }
+  try {
+    const first = await seed("transferred", "A");
+    await seed("transferred", "A");
+    await seed("second", "A");
+    const other = await seed("transferred", "B");
+    const mismatch = await seed("foreign", "A", "forged");
+    const evaluation = await seed("second", "A");
+    vi.spyOn(evaluations, "listSessionIds").mockImplementation(id => Promise.resolve(id === "second" ? [evaluation] : []));
+    app = createApp(config, auditHost, shared, evaluations);
+    const admin = { ...TEST_ACTOR, id: "admin", org_code: "A", role_code: "ADMIN",
+      can_query_all_organizations: false, modules: ["query-runs"] };
+    me.mockResolvedValue(admin);
+    const page = await (await get("?page_size=1&page=2")).json();
+    expect(page).toMatchObject({ scope: "organization", page: 2, total: 3, stats: { users: 2, rounds: 3, average_duration_ms: 880 },
+      facets: { organizations: [{ value: "A", count: 3 }] } });
+    expect(await (await get("/"+first)).json()).toMatchObject({ rounds: [{ duration_ms: 880 }] });
+    expect(await list("org_code=B")).toMatchObject({ total: 0, stats: { users: 0 } });
+    expect(await list("user_id=transferred")).toMatchObject({ total: 2, stats: { users: 1 } });
+    expect(await (await get("/diagnostics/rounds/list?kind=all")).json()).toMatchObject({ total: 3 });
+    for (const id of [first, other, mismatch, evaluation]) {
+      const status = id === first ? 200 : 404;
+      for (const path of ["/"+id, "/diagnostics/"+id, "/diagnostics/"+id+"/rounds/r1", "/diagnostics/"+id+"/export?format=json&requests=r1"])
+        expect((await get(path)).status, path).toBe(status);
+    }
+    expect(await auditHost.readSession(admin, first, () => Promise.resolve(true))).toBeUndefined();
+    me.mockResolvedValue({ ...admin, role_code: "SYSTEM_ADMIN", can_query_all_organizations: true });
+    expect(await list()).toMatchObject({ scope: "platform", total: 5, stats: { users: 3 } });
+    me.mockResolvedValue({ ...admin, modules: [] });
+    expect((await get("/"+first)).status).toBe(403);
+    me.mockResolvedValue({ ...admin, role_code: "USER" });
+    expect((await get()).status).toBe(403);
+    expect((await get("/diagnostics/"+first+"/export")).status).toBe(403);
+  } finally {
+    await auditHost.close();
     await shared.close();
   }
 });
@@ -260,7 +357,7 @@ describe("文件模式问数日志列表", () => {
     const scan = vi.spyOn(store, "list");
     const result = await list("page_size=1");
     expect(scan).toHaveBeenCalledTimes(1);
-    expect(result.stats).toEqual({ sessions: 2, rounds: 3, failed_rounds: 1, average_duration_ms: 4000 / 3 });
+    expect(result.stats).toEqual({ sessions: 2, users: 1, rounds: 3, failed_rounds: 1, average_duration_ms: 4000 / 3 });
     expect(result.items).toHaveLength(1);
     expect(result.items[0]).toMatchObject({
       session_id: a.id, round_count: 2, failed_count: 1, last_question: "问题1", status: "success", matched_text: null,
@@ -409,4 +506,146 @@ it("个人问数只读本人问题，不能继承旧管理授权，记录不触�
   me.mockResolvedValue({ ...TEST_ACTOR, id: "other-owner", role_code: "SYSTEM_ADMIN", can_query_all_organizations: true });
   expect(await (await app.request(route + "?user_id=user-1", { headers })).json()).toEqual({ items: [] });
   expect((await app.request(path, { headers })).status).toBe(404);
+});
+
+describe("按问题轮次排查", () => {
+  async function samples() {
+    const file = await fixture([
+      "completed",
+      "completed",
+      "failed",
+      "completed",
+      "completed",
+      "completed",
+      "completed",
+      "completed",
+    ]);
+    const native = await store.open(TEST_ACTOR.id, file);
+    for (let i = 0; i < 8; i++) {
+      await native.setValue(
+        value("askmetric", "request/r" + i),
+        { operationId: "op-" + i, createdAt: Date.now() + i },
+        ctx,
+      );
+      await native.setValue(
+        value(DIAGNOSTIC_NAMESPACE, "round/r" + i),
+        {
+          session_id: file.id,
+          request_id: "r" + i,
+          operation_id: "op-" + i,
+          schema_version: 1,
+          started_at: Date.now() + i * 1000,
+          expires_at: Date.now() + 60000,
+          duration_ms: i === 3 ? 60000 : 1000,
+          has_anomaly: [1, 2, 5, 6].includes(i),
+          capture_status: "finalized",
+          outcome: i === 2 ? "failed" : i === 5 ? "cancelled" : "completed",
+          failure_stage: i === 2 ? "query.task.failed" : null,
+          error_code: i === 6 ? "INQUIRY_FORBIDDEN" : null,
+          delivery_result: {
+            status: i === 4 ? "no_data" : i === 7 ? "partial" : "complete",
+            failed_queries: i === 7 ? 1 : 0,
+            unfinished_queries: 0,
+          },
+          events: [],
+          capture_warnings: [],
+          summary: {},
+        },
+        ctx,
+      );
+    }
+    await store.release(TEST_ACTOR.id, file.id);
+    return file;
+  }
+  const rounds = async (params = "") => {
+    const res = await get("/diagnostics/rounds/list?" + params);
+    expect(res.status).toBe(200);
+    return await res.json();
+  };
+  it("一轮一行，按轮次筛选排序后分页，统计覆盖整个筛选范围", async () => {
+    await samples();
+    const result = await rounds("page_size=2&order=asc");
+    expect(result).toMatchObject({
+      total: 4,
+      stats: { failed: 1, anomalies: 2, slow: 1, sessions: 1 },
+      items: [
+        { request_id: "r1", status: "success", question: "问题1", round_number: 2 },
+        { request_id: "r2", status: "failed", stages: ["query"] },
+      ],
+    });
+    expect(await rounds("page_size=2&page=2&order=asc")).toMatchObject({
+      total: 4,
+      items: [{ request_id: "r3" }, { request_id: "r7" }],
+    });
+    expect(await rounds("search=问题2")).toMatchObject({ total: 1, items: [{ request_id: "r2" }] });
+    expect(await rounds("search=r3&kind=slow&status=success&duration=60")).toMatchObject({
+      total: 1,
+    });
+    expect(await rounds("stage=query&status=failed")).toMatchObject({ total: 1 });
+    expect(await rounds("kind=all")).toMatchObject({ total: 8 });
+    expect(await rounds("org_code=other")).toMatchObject({ total: 0 });
+    expect((await get("/diagnostics/rounds/list?kind=bad")).status).toBe(400);
+  });
+  it("同一会话超过详情页上限后仍能搜索更早的请求，分页不截断", async () => {
+    const file = await fixture(["completed"]);
+    const native = await store.open(TEST_ACTOR.id, file);
+    const now = Date.now();
+    for (let i = 0; i < 101; i++)
+      await native.setValue(
+        value(DIAGNOSTIC_NAMESPACE, "round/key-" + i),
+        {
+          session_id: file.id,
+          request_id: "key-" + i,
+          operation_id: "op-" + i,
+          schema_version: 1,
+          started_at: now + i,
+          expires_at: now + 60000,
+          has_anomaly: true,
+          capture_status: "finalized",
+          outcome: "failed",
+          events: [],
+          capture_warnings: [],
+          summary: {},
+        },
+        ctx,
+      );
+    await store.release(TEST_ACTOR.id, file.id);
+    expect(await rounds("page=11")).toMatchObject({
+      total: 101,
+      stats: { failed: 101, sessions: 1 },
+      items: [{ request_id: "key-0" }],
+    });
+    expect(await rounds("search=key-0")).toMatchObject({
+      total: 1,
+      items: [{ request_id: "key-0", question: null }],
+    });
+  });
+  it("授权独立，普通用户不能读取；过期、错配的诊断不能借用别轮问题", async () => {
+    const file = await samples();
+    const native = await store.open(TEST_ACTOR.id, file);
+    for (const key of ["mismatch", "expired"])
+      await native.setValue(
+        value(DIAGNOSTIC_NAMESPACE, "round/" + key),
+        {
+          session_id: file.id,
+          request_id: key === "mismatch" ? "r1" : key,
+          operation_id: "op-1",
+          schema_version: 1,
+          started_at: Date.now(),
+          expires_at: Date.now() + 60000 * (key === "expired" ? -1 : 1),
+          duration_ms: 1000,
+          has_anomaly: true,
+          capture_status: "finalized",
+          outcome: "failed",
+          events: [],
+          capture_warnings: [],
+          summary: {},
+        },
+        ctx,
+      );
+    await store.release(TEST_ACTOR.id, file.id);
+    expect(await rounds()).toMatchObject({ total: 4 });
+    me.mockResolvedValue({ ...TEST_ACTOR, role_code: "USER", modules: [] });
+    expect((await get("/diagnostics/rounds/list")).status).toBe(403);
+  });
 });

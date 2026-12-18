@@ -51,7 +51,7 @@ async function renderLogAt(path: string) {
   const list = vi.spyOn(api, "listQueryLogSessions").mockRejectedValue(offline)
   const logs = vi.spyOn(api, "getQueryLogSession").mockRejectedValue(offline)
   const diagnostics = vi.spyOn(api, "getDiagnosticSession").mockRejectedValue(offline)
-  const diagnosticList = vi.spyOn(api, "listDiagnosticSessions").mockRejectedValue(offline)
+  const diagnosticList = vi.spyOn(api, "listDiagnosticRounds").mockRejectedValue(offline)
   await renderToString(createSSRApp(QueryRunsView as Component).use(router))
   return { list, logs, diagnostics, diagnosticList }
 }
@@ -74,6 +74,7 @@ describe("问数日志的会话详情只响应日志页地址", () => {
   it("诊断链接仍打开指定的诊断会话", async () => {
     const { diagnosticList, diagnostics } = await renderLogAt("/query-runs?view=diagnostics&diagnosticSession=s2")
     expect(diagnosticList).toHaveBeenCalledOnce()
+    expect(diagnosticList).toHaveBeenCalledWith(expect.objectContaining({kind:"attention",page:"1"}),expect.any(AbortSignal))
     expect(diagnostics).toHaveBeenCalledWith("s2", expect.any(AbortSignal))
   })
 })

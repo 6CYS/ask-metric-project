@@ -27,6 +27,7 @@ export interface LogRound {
   number: number
   question: string
   answers: string[]
+  attachments?: {row_count?:number; truncated?:boolean}[]
   started_at: number | null
   ended_at: number | null
   duration_ms: number | null
@@ -60,6 +61,7 @@ export interface LogSessionItem extends Omit<LogSession, "rounds"> {
   matched_text: string | null
 }
 export interface LogSessionList {
+  scope?: "platform" | "organization" | "personal"
   facets?: import("./auditOwnership").AuditFacets
   items: LogSessionItem[]
   total: number
@@ -68,6 +70,7 @@ export interface LogSessionList {
   stats: {
     sessions: number
     rounds: number
+    users?: number
     failed_rounds: number
     average_duration_ms: number | null
   }

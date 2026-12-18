@@ -11,6 +11,7 @@ import {
   type Session,
   type StoredValue,
 } from "@earendil-works/pi-agent-core";
+import { businessEvidences } from "./answerEvidence.js";
 import { queryLogTrace } from "./queryLogTrace.js";
 import { modelUsage } from "./modelUsage.js";
 import { Hono } from "hono";
@@ -24,8 +25,8 @@ import { NativeSemanticTaskStore } from "./semantic-task/store.js";
 import { terminalDisplayStatus, type ExecutionDisplayStatus } from "./executionPresentation.js";
 import { deliveryRevisions, regressionGroup, regressionName, regressionPreview, type RevisionNote } from "./logReview.js";
 import { EvaluationError, evaluationIdentity, evaluationRecord, evaluationVersion } from "./evaluation/store.js";
-import { canReadAllLogs, auditOwner, auditSessionRows, localAuditOwner, type AuditOwner } from "./auditOwnership.js";
-import { auditCatalog, auditFacets, auditSince, matchesOwner, byActivity } from "./auditCatalog.js";
+import { canReadAllLogs, auditOwner, auditScope, auditSessionRows, localAuditOwner, type AuditOwner } from "./auditOwnership.js";
+import { auditCatalog, auditDuration, auditFacets, auditSince, matchesOwner, byActivity } from "./auditCatalog.js";
 import { createDiagnosticReader } from "./diagnosticRoutes.js";
 import { hasModule } from "./moduleAccess.js";
 import { diagnosticExecutionAnomaly } from "./diagnosticPresentation.js";
@@ -60,6 +61,7 @@ export interface LogRound {
   model: string | null;
   error_code: string | null;
   task_ids: string[];
+  attachments?: ReturnType<typeof logAttachments>;
   steps: LogStep[];
   query_started: boolean;
   access_restricted: boolean;
@@ -202,6 +204,53 @@ function groupTurns(messages: ProjectedMessage[]) {
   return turns;
 }
 
+// 仅保留历史重授权后可展示的结果字段，未选中及失败的工具回执不作为答案展示。
+function logAttachments(messages: ProjectedMessage[]) {
+  return messages.flatMap((message) => {
+    if (
+      message.role !== "tool" ||
+      message.is_error ||
+      object(message.details)?.answer_selected === false
+    )
+      return [];
+    return businessEvidences(message.details).flatMap((evidence) => {
+      const data = object(evidence);
+      if (
+        !data ||
+        evidence.status !== "succeeded" ||
+        data.answer_selected === false ||
+        !["business_report", "metric_ask", "metric_read", "metric_query_structured"].includes(
+          evidence.kind,
+        )
+      )
+        return [];
+      const report = evidence.kind === "business_report" ? object(data.report) : undefined;
+      if (!report && !Array.isArray(data.rows)) return [];
+      return [
+        {
+          kind: evidence.kind,
+          status: evidence.status,
+          columns: data.columns,
+          rows: data.rows,
+          row_count: evidence.row_count,
+          truncated: data.truncated,
+          gaps: data.gaps,
+          ...(report
+            ? {
+                report: {
+                  summary: report.summary,
+                  sections: report.sections,
+                  presentation: report.presentation,
+                  charts: report.charts,
+                },
+              }
+            : {}),
+        },
+      ];
+    });
+  });
+}
+
 function answersOf(turn: ProjectedMessage[]) {
   return [...new Set(turn.flatMap(message =>
     message.role === "assistant" && message.text.trim() ? [message.text] : [],
@@ -236,8 +285,7 @@ function logTurns(
       : execution?.capture_complete && execution.ended_at === null ? "running" : "unknown";
     const startedAt = result?.startedAt ?? request?.value.createdAt ?? user?.timestamp ?? null;
     const endedAt = result?.endedAt ?? null;
-    const elapsed = duration(request?.value.timings_ms?.drive_total) ??
-      (startedAt !== null && endedAt !== null ? duration(endedAt - startedAt) : null);
+    const elapsed = auditDuration(request?.value.timings_ms?.drive_total, startedAt, endedAt);
     return { user, raw, visible, operationId, result, request, status, startedAt, endedAt, elapsed };
   });
 }
@@ -258,6 +306,7 @@ export function projectLogRounds(
       ("clickAnswers" in prompt.message || "displayText" in prompt.message);
     const receipt = receiptContext(visible);
     const answers = answersOf(visible);
+    const attachments = !receipt.restricted && status === "success" && answers.length ? logAttachments(visible) : [];
     const assistants = raw.filter(
       (entry) => entry.type === "message" && entry.message.role === "assistant",
     );
@@ -379,6 +428,7 @@ export function projectLogRounds(
       number: index + 1,
       question: user?.role === "user" ? user.text : "",
       answers,
+      ...(attachments.length ? {attachments} : {}),
       started_at: startedAt,
       ended_at: endedAt,
       duration_ms: elapsed,
@@ -407,6 +457,21 @@ function inRange(session: ListSession, since: number, errors: boolean) {
     (!errors || session.rounds.some((round) => round.status === "failed"));
 }
 
+function logStats(sessions: Pick<ListSession, "owner" | "rounds">[]) {
+  const rounds = sessions.flatMap(session => session.rounds);
+  const measured = rounds.flatMap(round => {
+    const ms = duration(round.duration_ms);
+    return ms === null ? [] : [ms];
+  });
+  return {
+    sessions: sessions.length,
+    users: new Set(sessions.flatMap(s => s.owner ? [s.owner.user_id] : [])).size,
+    rounds: rounds.length,
+    failed_rounds: rounds.filter(round => round.status === "failed").length,
+    average_duration_ms: measured.length ? measured.reduce((sum, ms) => sum + ms, 0) / measured.length : null,
+  };
+}
+
 export function filterLogSessions(
   sessions: ListSession[],
   options: { search: string; range: string; errors: boolean; page: number; pageSize: number; order?: string },
@@ -425,8 +490,6 @@ export function filterLogSessions(
         ].some((text) => text.toLocaleLowerCase().includes(query)),
     )
     .sort(byActivity(options.order));
-  const rounds = filtered.flatMap((session) => session.rounds),
-    measured = rounds.filter((round) => round.duration_ms !== null);
   const page = Math.min(options.page, Math.max(1, Math.ceil(filtered.length / options.pageSize)));
   return {
     items: filtered.slice((page - 1) * options.pageSize, page * options.pageSize).map((session) => {
@@ -447,14 +510,7 @@ export function filterLogSessions(
     total: filtered.length,
     page,
     page_size: options.pageSize,
-    stats: {
-      sessions: filtered.length,
-      rounds: rounds.length,
-      failed_rounds: rounds.filter((round) => round.status === "failed").length,
-      average_duration_ms: measured.length
-        ? measured.reduce((sum, round) => sum + (round.duration_ms ?? 0), 0) / measured.length
-        : null,
-    },
+    stats: logStats(filtered),
   };
 }
 
@@ -564,9 +620,7 @@ export function createQueryLogReader(
     id: string,
     token: string,
   ): Promise<LogSession | undefined> => {
-    const ownRows = store.cluster ? await auditSessionRows(store.cluster.database, actor, id) : [];
-    if (store.cluster && !ownRows.length) return undefined;
-    const native = await host.readAuditSession(actor, id, async (session) => {
+    const native = await host.readAuditSession(actor, id, async (session, owner) => {
       const { entries, results, metas, requests } = await readLogRecords(session);
       const messages = await redact(
         projectEntries(entries, results),
@@ -575,7 +629,7 @@ export function createQueryLogReader(
       );
       const rounds = projectLogRounds(entries, messages, metas, results, requests, canReadAllLogs(actor));
       return {
-        owner: ownRows[0] ? auditOwner(ownRows[0]) : await localAuditOwner(session, actor),
+        owner: owner ?? await localAuditOwner(session, actor),
         session_id: id,
         title: (await session.getName(BACKGROUND_CONTEXT)) ?? "问数会话",
         created_at: session.metadata.createdAt,
@@ -697,16 +751,14 @@ export function createQueryLogRoutes(
         await countAnomalies(selected);
         selected = selected.filter(item => item.failed_count || counts.get(item.session_id));
       }
-      const measured = selected.flatMap(i=>i.rounds).filter(r=>r.duration_ms !== null);
       const selectedPage = Math.min(page,Math.max(1,Math.ceil(selected.length/size)));
       const pageItems = selected.slice((selectedPage - 1) * size, selectedPage * size);
       await countAnomalies(pageItems);
       return c.json({items:pageItems.map(({rounds,...item})=>{void rounds;return {...item, ...marker(item.session_id),
         last_question: verified.get(item.session_id)?.rounds.at(-1)?.question ?? item.last_question,
         matched_text: verified.get(item.session_id)?.rounds.flatMap(r=>[r.question,...r.answers]).find(t=>t.toLowerCase().includes(search.trim().toLowerCase())) ?? null,
-        legacy:false}}),total:selected.length,page:selectedPage,page_size:size,facets,
-        stats:{sessions:selected.length,rounds:selected.reduce((s,i)=>s+i.round_count,0),failed_rounds:selected.reduce((s,i)=>s+i.failed_count,0),
-          average_duration_ms:measured.length?measured.reduce((s,r)=>s+(r.duration_ms??0),0)/measured.length:null}});
+        legacy:false}}),total:selected.length,page:selectedPage,page_size:size,facets,scope:auditScope(actor),
+        stats: logStats(selected) });
     }
     const excluded = new Set((await evaluations?.listSessionIds(actor.id)) ?? []);
     const files = (await store.list(actor.id)).filter(file => !excluded.has(file.id));
@@ -747,7 +799,7 @@ export function createQueryLogRoutes(
       : sessions;
     const result = filterLogSessions(selected, { search, range, errors, page, pageSize: size, order }, now);
     await countAnomalies(result.items);
-    return c.json({ ...result, items: result.items.map(item => ({ ...item, ...marker(item.session_id) })),
+    return c.json({ ...result, scope: "personal", items: result.items.map(item => ({ ...item, ...marker(item.session_id) })),
       ...(canReadAllLogs(actor) ? { facets: auditFacets([...owners.values()], ownerFilter) } : {}) });
   });
   async function authorizedLog(actor: BackendUser, id:string, token:string) {

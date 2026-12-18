@@ -71,6 +71,7 @@ export interface DiagnosticRound {
   }
 }
 export interface DiagnosticDetail extends DiagnosticRound {
+  signals?: Pick<DiagnosticListItem, "flags" | "stages" | "attention">
   context_trace?: Record<string, number | string | boolean | null>
   context?: {trace?: import("./queryLogs").LogTrace & {steps: import("./queryLogs").LogStep[]};round_number:number|null; question:string|null; history:{round_number:number;question:string;answer_excerpt:string;request_id:string|null}[];history_status:string;question_truncated:boolean;history_truncated:boolean}
   explanation?: {
@@ -124,4 +125,28 @@ export interface DiagnosticSessionList {
 export interface DiagnosticSessionDetail extends DiagnosticSession {
   rounds: DiagnosticRound[]
   missing_rounds: { request_id: string; started_at: number }[]
+}
+
+export interface DiagnosticListItem {
+  session_id: string
+  request_id: string
+  operation_id: string
+  owner: import("./auditOwnership").AuditOwner
+  question: string | null
+  round_number: number | null
+  started_at: number
+  duration_ms: number | null
+  flags: string[]
+  stages: string[]
+  attention: boolean
+  status: import("./queryLogs").LogStatus
+  delivery: "complete" | "partial" | "no_answer" | "no_data" | null
+}
+export interface DiagnosticRoundList {
+  items: DiagnosticListItem[]
+  page: number
+  page_size: number
+  total: number
+  facets: import("./auditOwnership").AuditFacets
+  stats: {failed:number;anomalies:number;slow:number;sessions:number;slow_ms:number}
 }

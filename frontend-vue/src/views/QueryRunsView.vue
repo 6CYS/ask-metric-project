@@ -10,7 +10,7 @@ import {
   ChevronRight,
   CircleX,
   Clock3,
-  ListChecks,
+  Users,
   MessageCircle,
   MessagesSquare,
   MessageSquareText,
@@ -20,6 +20,7 @@ import {
 } from "@lucide/vue"
 import PageHeader from "@/components/PageHeader.vue"
 import AppShell from "@/components/AppShell.vue"
+import DiagnosticRoundTable from "@/components/query-logs/DiagnosticRoundTable.vue"
 import AuditOwnershipFilters from "@/components/query-logs/AuditOwnershipFilters.vue"
 import AuditSessionDrawer from "@/components/query-logs/AuditSessionDrawer.vue"
 import BaseAlert from "@/components/ui/BaseAlert.vue"
@@ -30,12 +31,21 @@ import BaseSwitch from "@/components/ui/BaseSwitch.vue"
 import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import LoadingSkeleton from "@/components/ui/LoadingSkeleton.vue"
 import { useAuth } from "@/composables/useAuth"
-import { listQueryLogSessions, listDiagnosticSessions } from "@/lib/agentApi"
-import { dateOptions, diagnosticOptions, logOptions, presentSession } from "@/lib/auditSessions"
+import { listQueryLogSessions, listDiagnosticRounds } from "@/lib/agentApi"
+import {
+  dateOptions,
+  durationOptions,
+  issueOptions,
+  stageOptions,
+  resultOptions,
+  logOptions,
+  presentSession,
+  usageStat,
+} from "@/lib/auditSessions"
 import { logDate, logStatusText } from "@/lib/queryLogPresentation"
 import { keepReadingPosition } from "@/lib/readingPosition"
 import type { LogSessionList } from "@/types/queryLogs"
-import type { DiagnosticSessionList } from "@/types/inquiryDiagnostics"
+import type { DiagnosticRoundList } from "@/types/inquiryDiagnostics"
 import "@/styles/queryLogs.css"
 import "@/styles/auditSessions.css"
 
@@ -44,7 +54,9 @@ const route = useRoute(),
 const auth = useAuth()
 const admin = computed(() => canAccess(auth.user.value, "query-runs"))
 // KeepAlive 会保留日志页，聊天页的 session 和搜索参数不能触发日志查询或详情抽屉。
-const logQuery = computed(() => route.name === "query-runs" && admin.value ? route.query : undefined)
+const logQuery = computed(() =>
+  route.name === "query-runs" && admin.value ? route.query : undefined,
+)
 const diagnostic = computed(() => logQuery.value?.view === "diagnostics")
 const text = (key: string) => {
   const value = logQuery.value?.[key]
@@ -53,12 +65,29 @@ const text = (key: string) => {
 // 共用筛选条件，同时识别旧诊断页面的独立链接。
 const filterValue = (key: string, previous: string) =>
   (diagnostic.value && text(previous)) || text(key)
+const diagnosticFilters = computed(() => {
+  const old = text("diagnosticStatus")
+  const preset = new Map([
+    ["anomaly", "anomaly"],
+    ["recovered", "anomaly"],
+    ["normal", "normal"],
+  ])
+  return {
+    kind:
+      text("kind") ||
+      preset.get(old) ||
+      (["running", "cancelled", "unknown", "waiting_user"].includes(old) ? "all" : "attention"),
+    status: old === "recovered" ? "success" : preset.get(old) ? "all" : old || "all",
+    stage: text("stage") || "all",
+    duration: text("duration") || "0",
+  }
+})
 const filters = computed(() => {
   const range = filterValue("range", "diagnosticRange")
   return {
     search: filterValue("q", "diagnosticSearch"),
     range: dateOptions.find((item) => item.value === range)?.value ?? ("7d" as const),
-    status: text(diagnostic.value ? "diagnosticStatus" : "status") || "all",
+    status: diagnostic.value ? diagnosticFilters.value.status : text("status") || "all",
     org_code: filterValue("org_code", "diagnosticOrg"),
     org_search: filterValue("org_search", "diagnosticOrgSearch"),
     user_id: filterValue("user_id", "diagnosticUser"),
@@ -69,63 +98,54 @@ const filters = computed(() => {
   }
 })
 const search = ref(filters.value.search)
-const searchHint = computed(() => (diagnostic.value ? "搜索会话名称" : "搜索会话或对话内容"))
+const searchHint = computed(() => (diagnostic.value ? "搜索问题或请求 ID" : "搜索会话或对话内容"))
 const page = ref<HTMLElement>()
 const logs = ref<LogSessionList>()
-const diagnostics = ref<DiagnosticSessionList>()
+const diagnostics = ref<DiagnosticRoundList>()
 const hasProcessCounts = ref(true)
 const loading = ref(false),
   error = ref("")
-const cursors = ref<string[]>([])
-const pageNumber = computed(() =>
-  diagnostic.value ? cursors.value.length + 1 : (logs.value?.page ?? 1),
-)
-const logPages = computed(() =>
-  Math.max(1, Math.ceil((logs.value?.total ?? 0) / (logs.value?.page_size || 10))),
-)
-const hasNext = computed(() =>
-  diagnostic.value ? Boolean(diagnostics.value?.next_cursor) : pageNumber.value < logPages.value,
-)
 const result = computed(() => (diagnostic.value ? diagnostics.value : logs.value))
+const pageNumber = computed(() => result.value?.page ?? 1)
+const pages = computed(() =>
+  Math.max(1, Math.ceil((result.value?.total ?? 0) / (result.value?.page_size || 10))),
+)
+const hasNext = computed(() => pageNumber.value < pages.value)
 const facets = computed(() => result.value?.facets)
 const selected = computed(() => (diagnostic.value ? text("diagnosticSession") : text("session")))
-const rows = computed(() => {
-  const items = (result.value?.items ?? []).map(presentSession)
-  // 旧版服务不接受时间排序。仅当结果完整时才在本地排序，不能把本页当全量。
-  if (!hasNext.value && pageNumber.value === 1) {
-    items.sort((a, b) => (filters.value.order === "asc" ? a.time - b.time : b.time - a.time))
-  }
-  return items
-})
-const warningCount = computed(
-  () => diagnostics.value?.anomaly_sessions ?? rows.value.filter((r) => r.issues).length,
-)
+const rows = computed(() => (logs.value?.items ?? []).map(presentSession))
 const stats = computed(() => {
   if (diagnostic.value) {
-    const count = (key: "rounds" | "issues") =>
-      result.value ? rows.value.reduce((sum, row) => sum + (row[key] ?? 0), 0) : undefined
+    const d = diagnostics.value?.stats
     return [
-      { icon: MessagesSquare, title: "本页会话", value: result.value?.items.length },
-      { icon: ListChecks, title: "本页诊断轮次", value: count("rounds") },
+      {
+        icon: CircleX,
+        title: "执行失败",
+        value: d?.failed,
+        tone: d?.failed ? ("danger" as const) : undefined,
+      },
       {
         icon: TriangleAlert,
-        title: "本页过程异常轮次",
-        value: count("issues"),
-        tone: count("issues") ? ("warning" as const) : undefined,
+        title: "过程异常",
+        value: d?.anomalies,
+        tone: d?.anomalies ? ("warning" as const) : undefined,
+        hint: "按筛选范围统计轮次。一轮可能同时出现多种问题，已完成的问答也可能有过程异常。",
       },
+      {
+        icon: Clock3,
+        title: "响应过慢",
+        value: d?.slow,
+        hint: d ? "整轮耗时达到 " + d.slow_ms / 1000 + " 秒，仅作排查提示。" : undefined,
+      },
+      { icon: MessagesSquare, title: "涉及会话", value: d?.sessions },
     ]
   }
   const s = logs.value?.stats,
     ms = s?.average_duration_ms
   return [
-    { icon: MessagesSquare, title: "会话数", value: s?.sessions },
-    { icon: MessageCircle, title: "问答轮数", value: s?.rounds },
-    {
-      icon: CircleX,
-      title: "失败轮数",
-      value: s?.failed_rounds,
-      tone: s?.failed_rounds ? ("danger" as const) : undefined,
-    },
+    { icon: MessagesSquare, title: "会话总数", value: s?.sessions },
+    { icon: MessageCircle, title: "问答总轮数", value: s?.rounds },
+    { icon: Users, ...usageStat(logs.value) },
     {
       icon: Clock3,
       title: "平均响应耗时",
@@ -194,6 +214,9 @@ function clearFilters() {
     range: undefined,
     status: undefined,
     diagnosticStatus: undefined,
+    kind: undefined,
+    stage: undefined,
+    duration: undefined,
     errors: undefined,
     issues: undefined,
     org_code: undefined,
@@ -203,7 +226,13 @@ function clearFilters() {
   })
 }
 function setStatus(value: string) {
-  if (diagnostic.value) change({ diagnosticStatus: value })
+  if (diagnostic.value)
+    change({
+      diagnosticStatus: value,
+      kind: ["running", "waiting_user", "cancelled", "unknown"].includes(value)
+        ? "all"
+        : diagnosticFilters.value.kind,
+    })
   else
     change({
       status: value === "has_failure" ? undefined : value,
@@ -211,7 +240,7 @@ function setStatus(value: string) {
     })
 }
 let trigger: HTMLElement | null = null
-function openSession(id: string, event: MouseEvent) {
+function openSession(id: string, event: MouseEvent, request?: string) {
   const target = event.currentTarget as HTMLElement
   trigger = target.querySelector("button")
   void router
@@ -222,7 +251,7 @@ function openSession(id: string, event: MouseEvent) {
         diagnosticSession: diagnostic.value ? id : undefined,
         round: undefined,
         tab: undefined,
-        diagnosticRound: undefined,
+        diagnosticRound: request,
       },
     })
     .catch(navigationError)
@@ -249,10 +278,10 @@ function restoreFocus(event: Event) {
   }
 }
 function movePage(step: number) {
-  if (!diagnostic.value) return change({ page: String(pageNumber.value + step) })
-  if (step < 0) cursors.value.pop()
-  else if (diagnostics.value?.next_cursor) cursors.value.push(diagnostics.value.next_cursor)
-  return load()
+  change({ page: String(pageNumber.value + step) })
+}
+function toggleOrder() {
+  change({ order: filters.value.order === "desc" ? "asc" : undefined })
 }
 let controller: AbortController | undefined
 async function load(refresh = false) {
@@ -268,14 +297,12 @@ async function load(refresh = false) {
   const { errors, issues, status, search, ...common } = filters.value
   try {
     if (diagnostic.value) {
-      const response = await listDiagnosticSessions(
+      const response = await listDiagnosticRounds(
         {
           ...common,
-          session_name: search.trim(),
-          username: common.user_search,
-          cursor: cursors.value[cursors.value.length - 1] || "",
-          status: issues && status === "all" ? "anomaly" : status,
-          anomalies_only: String(issues),
+          ...diagnosticFilters.value,
+          search: search.trim(),
+          page: text("page") || "1",
         },
         signal,
       )
@@ -336,11 +363,13 @@ watch(
 )
 watch(
   () =>
-    logQuery.value && JSON.stringify([
+    logQuery.value &&
+    JSON.stringify([
       auth.user.value?.id,
       admin.value,
       diagnostic.value,
       filters.value,
+      diagnostic.value && diagnosticFilters.value,
       text("page"),
     ]),
   (key) => {
@@ -349,7 +378,6 @@ watch(
       controller?.abort()
       return
     }
-    cursors.value = []
     return load()
   },
   { immediate: true },
@@ -370,21 +398,11 @@ onBeforeUnmount(() => {
           </button>
           <button v-if="admin" type="button" :aria-pressed="diagnostic" @click="switchView(true)">
             运行诊断
-            <BaseTooltip
-              v-if="warningCount"
-              :content="
-                (diagnostics?.anomaly_sessions == null ? '本页' : '当前筛选中') +
-                warningCount +
-                ' 个会话有过程异常'
-              "
-            >
-              <span class="audit-count">{{ warningCount }}</span>
-            </BaseTooltip>
           </button>
         </div>
       </PageHeader>
-      <div class="audit-toolbar list-toolbar">
-        <BaseSearch v-model="search" :label="searchHint" :maxlength="diagnostic ? 255 : 4000" />
+      <div class="audit-toolbar list-toolbar" :class="{ 'audit-filter-rounds': diagnostic }">
+        <BaseSearch v-model="search" :label="searchHint" :maxlength="4000" />
         <div class="audit-date">
           <CalendarDays />
           <BaseSelect
@@ -394,11 +412,42 @@ onBeforeUnmount(() => {
             @update:model-value="change({ range: $event })"
           />
         </div>
+        <template v-if="diagnostic">
+          <BaseSelect
+            class="audit-kind"
+            aria-label="异常类型"
+            :model-value="diagnosticFilters.kind"
+            :options="issueOptions"
+            @update:model-value="
+              change({
+                kind: $event,
+                diagnosticStatus: undefined,
+                stage: ['all', 'normal', 'denied'].includes($event)
+                  ? undefined
+                  : diagnosticFilters.stage,
+              })
+            "
+          />
+          <BaseSelect
+            class="audit-stage"
+            aria-label="发生环节"
+            :model-value="diagnosticFilters.stage"
+            :options="stageOptions"
+            @update:model-value="change({ stage: $event })"
+          />
+          <BaseSelect
+            class="audit-duration"
+            aria-label="耗时下限"
+            :model-value="diagnosticFilters.duration"
+            :options="durationOptions"
+            @update:model-value="change({ duration: $event })"
+          />
+        </template>
         <BaseSelect
           class="audit-status"
           aria-label="执行状态"
           :model-value="filters.errors ? 'has_failure' : filters.status"
-          :options="diagnostic ? diagnosticOptions : logOptions"
+          :options="diagnostic ? resultOptions : logOptions"
           content-width="13rem"
           @update:model-value="setStatus"
         />
@@ -411,8 +460,9 @@ onBeforeUnmount(() => {
           @select="setOwner"
         />
         <BaseSwitch
+          v-if="!diagnostic"
           class="list-switch"
-          :label="admin && (diagnostic || hasProcessCounts) ? '仅看异常' : '仅看失败'"
+          :label="admin && hasProcessCounts ? '仅看异常' : '仅看失败'"
           :model-value="filters.issues"
           @update:model-value="change({ issues: $event ? 'true' : undefined })"
         />
@@ -436,7 +486,14 @@ onBeforeUnmount(() => {
       </BaseAlert>
       <LoadingSkeleton v-if="loading && !result" variant="table" />
       <div v-else-if="result" :aria-busy="loading" class="audit-list">
-        <table :aria-label="diagnostic ? '运行诊断' : '会话日志'" :class="{ 'audit-admin': admin }">
+        <DiagnosticRoundTable
+          v-if="diagnostic && diagnostics"
+          :items="diagnostics.items"
+          :order="filters.order"
+          @sort="toggleOrder"
+          @select="(row, event) => openSession(row.session_id, event, row.request_id)"
+        />
+        <table v-else aria-label="会话日志" :class="{ 'audit-admin': admin }">
           <thead>
             <tr>
               <th>会话主题</th>
@@ -446,17 +503,13 @@ onBeforeUnmount(() => {
                   ><span>所属机构</span></BaseTooltip
                 >
               </th>
-              <th class="audit-number">{{ diagnostic ? "轮次" : "轮数" }}</th>
-              <th v-if="diagnostic" class="audit-issues">过程异常</th>
+              <th class="audit-number">轮数</th>
               <th class="audit-final">最后状态</th>
               <th
                 class="audit-time"
                 :aria-sort="filters.order === 'asc' ? 'ascending' : 'descending'"
               >
-                <button
-                  type="button"
-                  @click="change({ order: filters.order === 'desc' ? 'asc' : undefined })"
-                >
+                <button type="button" @click="toggleOrder">
                   最近活动<ArrowUp v-if="filters.order === 'asc'" /><ArrowDown v-else />
                 </button>
               </th>
@@ -468,14 +521,13 @@ onBeforeUnmount(() => {
               <td>
                 <div class="audit-topic">
                   <MessageSquareText />
-                  <BaseTooltip :content="[row.title, row.caption].filter(Boolean).join('\n')">
+                  <BaseTooltip :content="row.title">
                     <button type="button">
-                      <span>{{ row.title }}</span
-                      ><small v-if="row.caption">{{ row.caption }}</small>
+                      <span>{{ row.title }}</span>
                     </button>
                   </BaseTooltip>
                   <BaseTooltip
-                    v-if="!diagnostic && (row.issues || row.failed) && row.status !== 'failed'"
+                    v-if="(row.issues || row.failed) && row.status !== 'failed'"
                     :content="row.failed ? '含失败轮次' : '有过程异常'"
                   >
                     <span
@@ -497,10 +549,6 @@ onBeforeUnmount(() => {
                 >
               </td>
               <td class="audit-number">{{ row.rounds }}</td>
-              <td v-if="diagnostic" class="audit-issues">
-                <span v-if="row.issues" class="audit-count"><TriangleAlert />{{ row.issues }}</span
-                ><span v-else class="am-muted">—</span>
-              </td>
               <td>
                 <span class="am-badge" :class="'is-' + row.status">{{
                   logStatusText[row.status]
@@ -511,10 +559,21 @@ onBeforeUnmount(() => {
             </tr>
           </tbody>
         </table>
-        <div v-if="!rows.length" class="audit-empty">
-          <SearchX />没有符合条件的会话<BaseButton variant="link" @click="clearFilters"
-            >清空筛选</BaseButton
-          >
+        <div v-if="!result.items.length" class="audit-empty">
+          <SearchX />{{ diagnostic ? "没有符合条件的诊断轮次" : "没有符合条件的会话" }}
+          <BaseButton
+            v-if="diagnostic && diagnosticFilters.kind !== 'all'"
+            variant="link"
+            @click="
+              change({
+                kind: 'all',
+                diagnosticStatus: undefined,
+                stage: undefined,
+                duration: undefined,
+              })
+            "
+            >查看全部轮次</BaseButton
+          ><BaseButton variant="link" @click="clearFilters">清空筛选</BaseButton>
         </div>
       </div>
       <div v-if="!loading && (pageNumber > 1 || hasNext)" class="audit-pagination">
@@ -527,9 +586,7 @@ onBeforeUnmount(() => {
           @click="movePage(-1)"
           ><ChevronLeft
         /></BaseButton>
-        <span
-          >{{ pageNumber }}<template v-if="!diagnostic"> / {{ logPages }}</template></span
-        >
+        <span>{{ pageNumber }} / {{ pages }}</span>
         <BaseButton
           size="icon"
           variant="outline"
@@ -541,6 +598,7 @@ onBeforeUnmount(() => {
       </div>
       <AuditSessionDrawer
         :session-id="selected"
+        :search="diagnostic ? '' : filters.search"
         :admin="admin"
         :can-evaluate="canAccess(auth.user.value, 'evaluations')"
         :diagnostic="diagnostic"

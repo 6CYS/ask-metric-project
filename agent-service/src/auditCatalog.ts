@@ -53,6 +53,15 @@ export const auditSince = (range: string, now = Date.now()) => {
 };
 const object = (v: unknown): Record<string, unknown> =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+
+/** 列表和详情均优先使用本轮实际驱动耗时，旧记录才由起止时间计算。 */
+export function auditDuration(measured: unknown, start: unknown, end: unknown): number | null {
+  if (typeof measured === "number" && Number.isFinite(measured) && measured >= 0) return measured;
+  if (typeof start !== "number" || typeof end !== "number") return null;
+  const elapsed = end - start;
+  return Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : null;
+}
+
 /** 列表仅扫描目录、请求和 operation 元数据，不打开会话、更不全量投影回答正文。 */
 export async function auditCatalog(
   db: SessionSql,
@@ -74,8 +83,8 @@ export async function auditCatalog(
     );
     // 旧轮次可能没有 request 关联；只读用户条目身份和顺序用于计数，不取正文。
     const users = await db.query(
-      `SELECT session_id, record_id, seq FROM agent_session_records WHERE session_id IN (${ids.map(() => "?").join(",")}) AND kind = 'entry' AND data_json LIKE ? ORDER BY seq`,
-      [...ids, '%"role":"user"%'],
+      `SELECT session_id, record_id, seq FROM agent_session_records WHERE session_id IN (${ids.map(() => "?").join(",")}) AND kind = 'entry' AND JSON_EXTRACT(data_json, '$.message.role') = 'user' ORDER BY seq`,
+      ids,
     );
     for (const row of batch) {
       const id = String(row.session_id),
@@ -113,7 +122,7 @@ export async function auditCatalog(
             : row.current_operation_id === op
               ? "running"
               : "unknown";
-          const elapsed = object(request?.value.execution).total_ms;
+          const elapsed = object(request?.value.timings_ms).drive_total;
           const prompts = object(meta?.intent).promptEntryIds;
           const prompt = sessionUsers.find(
             (u) =>
@@ -125,12 +134,7 @@ export async function auditCatalog(
             request_id: request?.id ?? null,
             started_at: start,
             order: prompt ? Number(prompt.seq) : Number.MAX_SAFE_INTEGER,
-            duration_ms:
-              typeof elapsed === "number"
-                ? elapsed
-                : terminal && Number(terminal.endedAt) >= start
-                  ? Number(terminal.endedAt) - start
-                  : null,
+            duration_ms: auditDuration(elapsed, terminal?.startedAt ?? request?.value.createdAt, terminal?.endedAt),
             status,
             question:
               typeof request?.value.originalMessage === "string"

@@ -151,7 +151,7 @@ export function createApp(
   if (evaluations) app.route("/evaluations", createEvaluationRoutes(evaluations, readLog));
   else app.all("/evaluations/*", c => c.json({code: "EVALUATION_UNAVAILABLE", detail: "测评存储暂不可用，请联系管理员检查"}, 503));
 
-  app.route("/query-logs/diagnostics", createDiagnosticRoutes(host, store, readLog));
+  app.route("/query-logs/diagnostics", createDiagnosticRoutes(host, store, readLog, evaluations));
   app.route("/query-logs", createQueryLogRoutes(config, host, store, redactLog, legacyMessagesWithVerifiableAnswers, evaluations));
 
   app.post("/sessions", async (c) => {

@@ -333,9 +333,9 @@ export function getQueryLogSession(id: string, signal?: AbortSignal) {
   return request<import("@/types/queryLogs").LogSession>(`/query-logs/${encodeURIComponent(id)}`, { cache: "no-store", signal })
 }
 
-export function listDiagnosticSessions(filters: Record<string, string>, signal?: AbortSignal) {
+export function listDiagnosticRounds(filters: Record<string, string>, signal?: AbortSignal) {
   const params = new URLSearchParams(filters)
-  return request<import("@/types/inquiryDiagnostics").DiagnosticSessionList>(`/query-logs/diagnostics?${params}`, { cache: "no-store", signal })
+  return request<import("@/types/inquiryDiagnostics").DiagnosticRoundList>(`/query-logs/diagnostics/rounds/list?${params}`, { cache: "no-store", signal })
 }
 
 export function getDiagnosticSession(id: string, signal?: AbortSignal) {

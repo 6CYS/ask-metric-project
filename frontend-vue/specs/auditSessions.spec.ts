@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest"
-import { presentSession } from "../src/lib/auditSessions"
+import { createSSRApp, type Component } from "vue"
+import { renderToString } from "vue/server-renderer"
+import { Users } from "@lucide/vue"
+import PageHeader from "../src/components/PageHeader.vue"
+import { presentSession, usageStat } from "../src/lib/auditSessions"
 import type { LogSessionItem } from "../src/types/queryLogs"
 import type { DiagnosticSessionList } from "../src/types/inquiryDiagnostics"
 
@@ -17,13 +21,27 @@ const row: LogSessionItem = {
 }
 
 describe("日志列表展示", () => {
-  it("不重复标题，保留独立的追问和命中内容", () => {
-    expect(presentSession(row).caption).toBe("")
-    expect(presentSession({ ...row, round_count: 2, last_question: "本周趋势 " }).caption).toBe("")
-    expect(presentSession({ ...row, round_count: 2, last_question: "按月呢？" }).caption).toBe(
-      "按月呢？",
-    )
-    expect(presentSession({ ...row, matched_text: "命中答案" }).caption).toBe("命中答案")
+  it("使用人数按实际范围显示小字，零人时也能区分本机构和全行", async () => {
+    const stats = { users: 0, sessions: 0, rounds: 0, failed_rounds: 0, average_duration_ms: null }
+    const render = (scope: "platform" | "organization" | "personal") =>
+      renderToString(createSSRApp(PageHeader as Component, {
+        title: "问数日志",
+        stats: [{ icon: Users, ...usageStat({ scope, stats }) }],
+      }))
+    expect(await render("organization")).toContain("0<small>仅统计本机构</small>")
+    expect(await render("platform")).not.toContain("仅统计")
+    expect(await render("personal")).toContain("仅统计本人")
+    expect(usageStat({ stats }).unit).toBe("")
+  })
+  it("单轮、多轮和搜索结果都只展示会话标题", () => {
+    for (const item of [
+      row,
+      { ...row, round_count: 2, last_question: "按月呢？" },
+      { ...row, matched_text: "命中答案" },
+    ]) {
+      expect(presentSession(item).title).toBe("本周趋势")
+      expect(presentSession(item)).not.toHaveProperty("caption")
+    }
   })
   it("过程异常、历史失败与最终状态互不替代", () => {
     expect(presentSession({ ...row, anomaly_count: 1 })).toMatchObject({

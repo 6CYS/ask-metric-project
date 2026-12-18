@@ -130,6 +130,23 @@ describe("正式报告改写与回归题", () => {
       expect(JSON.stringify(item)).not.toContain("revision_notes");
     expect(details.report.revision_notes).toHaveLength(5);
   });
+  it("会话回顾仅带回可用的正式展示附件，排除未选用结果、受限结果和内部字段", () => {
+    const projected = (extra: Record<string, unknown>) =>
+      rounds(
+        true,
+        "req",
+        projectEntries(entries).map((m) =>
+          m.role === "tool"
+            ? { ...m, details: { ...details, columns: ["列"], rows: [{ 列: 2 }], ...extra } }
+            : m,
+        ),
+      )[0];
+    const visible = projected({});
+    expect(visible?.attachments).toMatchObject([{ rows: [{ 列: 2 }] }]);
+    expect(JSON.stringify(visible?.attachments)).not.toContain("revision_notes");
+    expect(projected({ answer_selected: false })?.attachments).toBeUndefined();
+    expect(projected({ history_redacted: true })?.attachments).toBeUndefined();
+  });
   it("受限、终稿不匹配和调用身份不符均不展示", () => {
     const visible = projectEntries(entries);
     expect(

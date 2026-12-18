@@ -6,6 +6,15 @@ import type { SessionSql, SqlRow } from "./sessionDatabase.js";
 export const auditCreatorAddress = value<CreatorSnapshot>("askmetric.audit.v1", "creator");
 export const canReadAllLogs = (actor: BackendUser) =>
   hasModule(actor, "query-runs") && actor.can_query_all_organizations === true;
+
+/** 仅限管理端只读审计。业务取数、修订原稿和个人会话继续使用各自的授权。 */
+export function auditScope(actor: BackendUser) {
+  if (!hasModule(actor, "query-runs")) return "none";
+  if (actor.role_code === "SYSTEM_ADMIN" || canReadAllLogs(actor)) return "platform";
+  return actor.can_query_all_organizations === false && actor.org_code?.trim()
+    ? "organization"
+    : "personal";
+}
 export interface CreatorSnapshot {
   version: 1;
   user_id: string;
@@ -99,17 +108,19 @@ export async function auditSessionRows(
   actor: BackendUser,
   sessionId?: string,
 ): Promise<SqlRow[]> {
+  const scope = auditScope(actor);
+  if (scope === "none") return [];
   const where = ["s.deleted = 0"],
     params: unknown[] = [auditCreatorAddress.namespace, auditCreatorAddress.key];
-  if (!canReadAllLogs(actor)) {
+  if (scope === "personal") {
     where.push("s.owner_user_id = ?");
     params.push(actor.id);
   }
-  if (sessionId) {
+  if (sessionId !== undefined) {
     where.push("s.session_id = ?");
     params.push(sessionId);
   }
-  const rows = await db.query(
+  const candidates = await db.query(
     `SELECT s.session_id, s.owner_user_id, s.title, s.created_ms, s.modified_ms, s.current_operation_id,
     u.username AS owner_username, u.display_name AS owner_display_name, u.org_code AS owner_org_code, o.org_name AS owner_org_name,
     r.data_json AS creator_json FROM agent_sessions s
@@ -118,6 +129,13 @@ export async function auditSessionRows(
     WHERE ${where.join(" AND ")} ORDER BY s.created_ms, s.session_id`,
     params,
   );
+  // 账号可能已经调岗。只有创建时与 owner 一致的快照能授予跨账号访问，
+  // 不能把展示用的当前机构、机构名称或前端的筛选值当作授权依据。
+  const rows = scope === "organization" ? candidates.filter((row) => {
+    const creator = readCreator(row.creator_json, String(row.owner_user_id));
+    if (creator?.org_code) return creator.org_code === actor.org_code;
+    return row.owner_user_id === actor.id && !row.creator_json;
+  }) : candidates;
   // 快照缺机构名称时，按历史正式机构码补目录，不连接到人员当前机构。
   const codes = [
     ...new Set(

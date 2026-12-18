@@ -3,6 +3,8 @@ import { computed, onBeforeUnmount, ref, watch, toRef } from "vue"
 import { ChevronRight } from "@lucide/vue"
 import { TabsRoot, TabsList, TabsTrigger, TabsContent } from "reka-ui"
 import DiagnosticIssues from "./DiagnosticIssues.vue"
+import {stageOptions} from "@/lib/auditSessions"
+import {diagnosticExecutionAnomaly} from "@/lib/diagnosticPresentation"
 import { diagnosticReason, diagnosticStage } from "@/lib/diagnosticReasons"
 import { isDiagnosticFailure } from "@/lib/diagnosticIssues"
 import ReportRevisions from "./ReportRevisions.vue"
@@ -24,6 +26,7 @@ const props = defineProps<{
   original?: LogRound
   selectedNumber: number
 }>()
+const emit = defineEmits<{ loaded:[round:DiagnosticDetail] }>()
 const selectedId = toRef(props, "sessionId"),
   selectedRequest = toRef(props, "requestId")
 const detail = ref<DiagnosticDetail>()
@@ -285,7 +288,11 @@ async function loadRound() {
       selectedRequest.value,
       controller.signal,
     )
-    if (!controller.signal.aborted) detail.value = record
+    if (!controller.signal.aborted) {
+      if(record.session_id!==selectedId.value || record.request_id!==selectedRequest.value)throw new Error("诊断记录与所选轮次不符")
+      detail.value=record
+      emit("loaded",record)
+    }
   } catch (cause) {
     if (!controller.signal.aborted) {
       if (cause instanceof AgentApiError && [401, 403, 404].includes(cause.status))
@@ -331,6 +338,10 @@ defineExpose({ refresh: loadRound, detailBusy })
           >{{ detail.node_id }} ·
           {{ detail.capture_level === "detailed" ? "详细记录" : "正常摘要" }}</span
         >
+        <p v-if="detail.signals?.flags.includes('slow')">本轮耗时 {{logDuration(detail.duration_ms)}}，达到慢响应提示线。可在「调用与耗时」查看分项。</p>
+        <p v-if="detail.signals?.stages.length">异常环节 · {{detail.signals.stages.map(s=>stageOptions.find(o=>o.value===s)?.label??"其他环节").join("、")}}</p>
+        <p v-if="detail.assessment?.issues[0]">{{detail.assessment.issues[0].explanation}}</p>
+        <p v-else-if="diagnosticExecutionAnomaly(detail)">检测到过程异常，具体原因待核查。</p>
         <p v-if="!detail.assessment && failureEvidence">{{ failureEvidence }}</p>
         <BaseDisclosure v-if="detail.assessment" class="mt-1 text-xs text-muted-foreground">
           <template #trigger>交付记录</template>

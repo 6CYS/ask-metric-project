@@ -83,7 +83,7 @@ async function save() {
     @update:open="!$event && close()"
   >
     <BaseAlert v-if="error" variant="destructive" title="操作未完成">{{ error }}</BaseAlert>
-    <p v-if="receipt" role="status">已加入 {{ receipt }}，可在测评中心的问题集里查看。</p>
+    <p v-if="receipt" role="status">已加入 {{ receipt }}，<RouterLink class="ml-2 underline" :to="{name:'evaluations',query:{tab:'datasets'}}" @click="close">前往测评中心查看问题集</RouterLink></p>
     <form v-else-if="preview" class="space-y-4" id="log-regression-form" @submit.prevent="save">
       <label class="form-field"
         >保存至<BaseSelect

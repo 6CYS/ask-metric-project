@@ -68,7 +68,7 @@ export const navigationItems: NavigationItem[] = [
     routeName: "query-runs",
     href: "/query-runs",
     label: "问数日志",
-    description: "会话与运行轨迹",
+    description: "会话记录与异常排查",
     icon: Activity,
   },
   {
