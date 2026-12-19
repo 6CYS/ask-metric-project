@@ -58,6 +58,36 @@ describe("预览与正式正文的连续展示", () => {
     expect(html).not.toContain("data-provisional-answer")
   })
 
+  it("正式报告已有缺数说明时，空表不再追加更换查询范围的建议", async () => {
+    const summary = "指定日期缺少余额，请向财务部门补充同日数据。"
+    const html = await render({
+      response: {
+        ...response,
+        answer: summary,
+        analysis_report: { ...response.analysis_report, summary, partial: true },
+        result: { type: "metric_query", table: { columns: ["metric_value"], rows: [] } },
+      },
+    })
+    expect(html).toContain(summary)
+    expect(html).toContain("样例范围")
+    expect(html).toContain("复制回答")
+    expect(html).not.toContain("当前条件下暂未查询到数据")
+    expect(html).not.toContain("扩大时间范围")
+  })
+
+  it("普通查询空表保留缺数说明及可选时间口径指引", async () => {
+    const empty = {
+      ...response,
+      analysis_report: undefined,
+      intent: "metric_query",
+      answer: "",
+      result: { type: "metric_query", table: { columns: ["metric_value"], rows: [] } },
+    }
+    expect(await render({ response: empty })).toContain("当前条件下暂未查询到数据")
+    const timeVariants = [{ label: "上期", start: "2026-07-31", end: "2026-07-31" }]
+    expect(await render({ response: { ...empty, time_variants: timeVariants } })).toContain("切换下方备选口径")
+  })
+
   it("旧结构化报告保留摘要标题和独立分析区块", async () => {
     const html = await render({ response: { ...response, analysis_report: {
       ...response.analysis_report, body_mode: undefined,

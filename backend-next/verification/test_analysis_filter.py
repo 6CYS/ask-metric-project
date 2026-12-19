@@ -67,6 +67,8 @@ def test_filter_by_currency_and_ratio_produces_one_grounded_intersection():
     assert row["covered_org_codes"] == ["A", "B", "C"] and row["missing_org_codes"] == []
     assert set(row["fact_refs"]) == {"M-A-0", "M-B-1", "M-C-2", "R-A-0", "R-B-1", "R-C-2"}
     assert all(text in row["text"] for text in [str(DAY), "300亿元", "1.8%", "甲行"])
+    assert all(text in row["count_text"] for text in [str(DAY), "300亿元", "1.8%", "1家满足"])
+    assert "甲行" not in row["count_text"]
 
 
 @pytest.mark.parametrize(("op", "expected"), [("lt", ["B"]), ("lte", ["A", "B"]),
@@ -75,6 +77,7 @@ def test_filter_strict_boundary_and_missing_are_separate(op, expected):
     rows, gaps = execute([{**RISK, "operator": op}], {"R": [("A", "0.018"), ("B", "0.0179")]})
     assert rows[0]["matched_org_codes"] == expected
     assert rows[0]["count"] == len(expected) and rows[0]["missing_org_codes"] == ["C"]
+    assert "1家数据缺失" in rows[0]["count_text"]
     assert gaps
 
 

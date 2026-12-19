@@ -130,13 +130,48 @@ describe("计算工具按已有事实提供", () => {
   });
   const visible = (messages: AgentMessage[]) => inquiryPayload({tools}, messages).tools;
 
-  it("没有事实或只有不同正式指标的单点时隐藏计算，查询与读取仍开放", () => {
+  it("查空也使用非空正文，解释判断边界和后续要求，其他状态保留原有取证能力", () => {
+    const answer = createInquiryAnswerTool();
+    const empty = source([], {rows: [], row_count: 0, execution_mode: "inquiry", plan: {steps: [{method: "observe"}]},
+      query_execution: {status: "completed"}, data_availability: {status: "no_values"}});
+    const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
+    function projected(...details: unknown[]) {
+      const payload = inquiryPayload({tools: [{name: answer.name, parameters: answer.parameters}]},
+        details.map(item => receipt(item)), true, "native", request);
+      return payload.tools;
+    }
+    const plain = projected(empty, {...empty, run_ref: "another", data_availability: {status: "no_records"}});
+    expect(plain).toMatchObject([{parameters: {required: ["body"]}}]);
+    expect(plain).toHaveProperty("0.description", expect.not.stringContaining("charts"));
+    expect(plain).toHaveProperty("0.parameters.properties.body.minLength", 1);
+    expect(plain).toHaveProperty("0.parameters.properties.body.description", expect.stringMatching(/判断.*岗位.*资料.*用途/));
+    expect(plain).toHaveProperty("0.parameters.properties.body.description", expect.stringMatching(/只查数.*不附建议/));
+    expect(plain).not.toHaveProperty("0.parameters.properties.missing_inputs");
+    expect(plain).not.toHaveProperty("0.parameters.properties.charts");
+    for (const other of [
+      source([fact("f1")], {run_ref: "another"}), {...empty, query_execution: {status: "failed"}},
+      {...empty, topic_execution: {completed: true}}, {...empty, plan: {steps: [{method: "filter"}]}},
+      {...empty, execution_turn_id: "previous"},
+    ]) {
+      expect(projected(empty, other)).toMatchObject([{parameters: {required: ["body"],
+        properties: {body: answer.parameters.properties.body, charts: answer.parameters.properties.charts}}}]);
+    }
+  });
+
+  it("同日同口径金额可跨指标测算，空结果或跨日期的不同指标不提供计算", () => {
     expect(visible([])).toEqual(tools.slice(0, 2));
     const one = source([fact("a")]);
     const other = source([fact("b", {metric_code: "M2"})], {
       run_ref: "run-2", metric_descriptors: [{code: "M2", binding_ref: "signed:M2:v1", unit: "元"}],
     });
-    expect(visible([receipt(one), receipt(other)])).toEqual([tools[0], tools[1], tools[3]]);
+    expect(visible([receipt(one), receipt(other)])).toEqual(tools);
+    expect(visible([receipt(one), receipt({...other,
+      evidence_items: [fact("c", {metric_code: "M2", date: "2026-06-30"})],
+    })])).toEqual([tools[0], tools[1], tools[3]]);
+    expect(visible([receipt(one), receipt({...other,
+      metric_descriptors: [{code: "M2", binding_ref: "signed:M2:v1", unit: "%", value_encoding: "percent"}],
+      evidence_items: [fact("d", {metric_code: "M2", unit: "%"})],
+    })])).toEqual([tools[0], tools[1], tools[3]]);
     expect(visible([receipt(source([], {row_count: 0}))])).toEqual([tools[0], tools[1], tools[3]]);
   });
 
@@ -934,6 +969,27 @@ describe("连续无进展的原生工具批次", () => {
     expect(inquiryResponse({...next, stopReason: "toolUse"}, request, messages)).toEqual(next);
   });
 
+  it("已有取数且重复调查已进入路线纠正时先交付，核验指出缺项后仍能补查", () => {
+    const tools = ["metric_query", "metric_availability", "analysis_answer", CONVERSATION_REPLY].map(name => ({name}));
+    const source = {kind: "analysis_evidence", status: "succeeded", execution_turn_id: "op-1",
+      run_ref: "run-current", row_count: 0, evidence_items: []};
+    const repeated = {name: "metric_availability", args: {page: 1}, failed: false,
+      details: {kind: "data_availability", status: "succeeded", no_new_evidence: true}};
+    const messages: AgentMessage[] = [...batch("query", [{failed: false, details: source}]),
+      ...batch("first", [repeated]), ...batch("again", [repeated])];
+    expect(inquiryPayload({tools}, messages).tools).toEqual(tools.slice(0, 3));
+    messages.push({role: "toolResult", toolName: CONVERSATION_REPLY,
+      toolCallId: conversationRouteCorrectionId("op-1"), isError: false, content: [],
+      timestamp: 0, details: {kind: CONVERSATION_ROUTE_CORRECTION, status: "retry"}});
+    expect(inquiryPayload({tools}, messages).tools).toEqual([tools[2]]);
+    messages.push(...batch("answer", [{name: "analysis_answer", details: {
+      kind: "analysis_answer", status: "ARGUMENT_ERROR", validation_stage: "prerequisite",
+      error_code: "INQUIRY_TARGET_INCOMPLETE",
+    }}]));
+    expect(inquiryPayload({tools}, messages).tools).toEqual(tools.slice(0, 3));
+    expect(inquiryBudgetExhausted(messages)).toBe(false);
+  });
+
   it("局部重复计算只拒绝原输入，正常取数及修正引用仍进入工具执行", () => {
     const args = { current_ref: "e1.v1", base_ref: "e1.v2" };
     const failure = {
@@ -1051,13 +1107,17 @@ describe("连续无进展的原生工具批次", () => {
     expect(inquiryResponse({ ...next, stopReason: "toolUse" }, request, [...failed, ...catalog])).toEqual(next);
   });
 
-  it("重复日期提案经纠正仍待确认时交付期间澄清，不输出模型推测的日期", async () => {
-    const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
-    const expression = "前两个月末";
+  it.each([
+    {question: "查前两个月末的余额", expression: "前两个月末", mismatch: false},
+    {question: "以最近有数据的一期为准，往前看六个月", expression: "2月27日至8月27日", mismatch: true},
+    {question: "查上个月月末，也就是上上个月月末的余额", expression: "上个月月末和上上个月月末", mismatch: true},
+  ])("重复期间错误区分原文不符与实际待确认，保留模型纠正和澄清机会：$question", async ({question, expression, mismatch}) => {
+    const request = testRequestContext(new BackendClient("https://backend.test.invalid", "test-token", 100),
+      new MemoryCommandBridge(), {originalMessage: question});
     const args = {method: "observe", metric_refs: ["k1"], target_change: {mode: "new", time: {expression}}};
     const details = {kind: "inquiry_query_error", status: "error", code: "ANALYSIS_DATE_UNRESOLVED",
       validation_stage: "target_date", resolution: {status: "needs_confirmation", expression,
-        metadata: {reason: "period_expression_not_grounded"}}};
+        ...(mismatch ? {metadata: {reason: "period_expression_not_grounded"}} : {})}};
     const messages = [...batch("a", [{args, details}]), ...batch("b", [{args, details}]), ...batch("blocked", [{args}])];
     const next = batch("try", [{args}])[0];
     if (next?.role !== "assistant") throw new Error("缺少重复提案");
@@ -1066,21 +1126,99 @@ describe("连续无进展的原生工具批次", () => {
     expect(request.conversationReplyRecovery?.reason).toBe("route_correction");
     messages.push({role: "toolResult", toolName: CONVERSATION_REPLY, toolCallId: conversationRouteCorrectionId(request.operationId),
       isError: false, content: [], timestamp: 0, details: {kind: CONVERSATION_ROUTE_CORRECTION, status: "retry"}});
+    const clarify = {reply_type: "clarification", missing: ["period"]};
+    expect(inquiryToolAdmission(messages, CONVERSATION_REPLY, clarify)).toBeUndefined();
+    if (mismatch) expect(inquiryToolAdmission(messages, "metric_query", {...args,
+      target_change: {mode: "new", time: {expression: question}}})).toBeUndefined();
     const call = respond().content[0];
     if (call?.type !== "toolCall" || !request.conversationReplyRecovery) throw new Error("缺少收尾调用");
     expect(request.conversationReplyRecovery.toolCallId).toBe(call.id);
-    expect(request.conversationReplyRecovery.reason).toBe("period_confirmation");
+    expect(request.conversationReplyRecovery.reason).toBe(mismatch ? "period_unresolved" : "period_confirmation");
     const tool = createConversationReplyTool();
     const forged: unknown = await runTool(tool, call.arguments, request);
     expect(forged).toMatchObject({isError: true});
     request.conversationReplyRecovery.toolCallId = "tc-1";
     const result: unknown = await runTool(tool, call.arguments, request);
-    expect(result).toMatchObject({terminate: true, details: {kind: "conversation_reply", status: "answered"}});
-    expect(JSON.stringify(result)).toContain("统计日期");
+    if (mismatch) {
+      expect(result).toMatchObject({terminate: true, details: {kind: "runtime_delivery", outcome: "incomplete",
+        error_code: "ANALYSIS_DATE_UNRESOLVED"}});
+      expect(result).toHaveProperty("details.public_answer", expect.stringContaining("未能核实"));
+      expect(JSON.stringify(result)).not.toContain("请确认");
+    } else {
+      expect(result).toMatchObject({terminate: true, details: {kind: "conversation_reply", status: "answered"}});
+      expect(JSON.stringify(result)).toContain("统计日期");
+    }
     expect(JSON.stringify(result)).not.toContain(expression);
     messages.push(...batch("timeout", [{args, details: {code: "BACKEND_TIMEOUT"}}]));
     respond();
     expect(request.conversationReplyRecovery?.reason).toBe("incomplete");
+  });
+
+  it.each(["unsupported_expression", "invalid_calendar"])("期间纠正后仍重复失败时转向确认，保留其他调查：%s", reason => {
+    const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
+    const args = {metric_refs: ["k1"], target_change: {mode: "new", time: {expression: "上月末和前月末"}}};
+    const details = {kind: "inquiry_query_error", status: "error", code: "ANALYSIS_DATE_UNRESOLVED",
+      validation_stage: "target_date", resolution: {status: "invalid", metadata: {reason}}};
+    const messages = [...batch("a", [{args, details}]), ...batch("b", [{args, details}]), ...batch("blocked", [{args}])];
+    const propose = (name: string) => {
+      const next = batch("try", [{name, args}])[0];
+      if (next?.role !== "assistant") throw new Error("缺少下一次提案");
+      return inquiryResponse({...next, stopReason: "toolUse"}, request, messages).content;
+    };
+    propose("metric_query");
+    expect(request.conversationReplyRecovery?.reason).toBe("route_correction");
+    messages.push({role: "toolResult", toolName: CONVERSATION_REPLY, toolCallId: conversationRouteCorrectionId(request.operationId),
+      content: [], timestamp: 0, isError: false, details: {kind: CONVERSATION_ROUTE_CORRECTION, status: "retry"}});
+    expect(propose("metric_availability")).toMatchObject([{name: "metric_availability"}]);
+    propose("metric_query");
+    expect(request.conversationReplyRecovery?.reason).toBe("period_confirmation");
+  });
+
+  it("完整覆盖只剩一个日期，重复筛选相同范围后据实收尾，其他对象仍可查", async () => {
+    const name = "metric_availability", day = "2026-02-28";
+    const args = {metric_refs: ["k1"], target_change: {mode: "update", base_ref: "previous"}};
+    const full = {kind: "data_availability", status: "succeeded", execution_turn_id: "op-1",
+      availability_key: "source", availability_scope_key: "scope", mode: "overview", page: 1, page_size: 12,
+      request: {dimension: "dates", org_codes: ["A"], metric_codes: ["M1"], match: "any"},
+      org_names: ["甲行"], org_count: 1, metric_names: ["余额"], metric_count: 1, notice: "仅日期覆盖",
+      groups: [{date_count: 1, earliest: day, latest: day, dates: [day], has_more: false}]};
+    const messages = batch("source", [{name, args, failed: false, details: full}]);
+    const request = testRequestContext({} as BackendClient, new MemoryCommandBridge(), {
+      inquiryTargetContext: {version: 1, time_contract: 3}, turnMessages: () => Promise.resolve(messages),
+    });
+    for (const start of ["2025-01-01", "2026-01-01"]) {
+      const range = {start, end: day};
+      messages.push(...batch(start, [{name, args: {...args, ...range}, failed: false, details: {...full,
+        request: {...full.request, ...range}, availability_key: start, availability_source_key: "source",
+        reused: true, no_new_evidence: true}}]));
+    }
+    const propose = (metric: string) => {
+      const proposal = batch("next", [{name, args: {...args, metric_refs: [metric], start: "2024-12-01", end: day}}])[0];
+      if (proposal?.role !== "assistant") throw new Error("缺少下一次提案");
+      return inquiryResponse({...proposal, stopReason: "toolUse"}, request, messages).content;
+    };
+    expect(propose("k2")).toMatchObject([{name}]);
+    expect(propose("k1")).toMatchObject([{name: CONVERSATION_REPLY}]);
+    if (!request.conversationReplyRecovery) throw new Error("缺少覆盖收尾");
+    request.conversationReplyRecovery.toolCallId = "tc-1";
+    const result: unknown = await runTool(createConversationReplyTool(), {reply_type: "runtime_recovery"}, request);
+    expect(result).toMatchObject({terminate: true, details: {status: "answered"}});
+    expect(result).toHaveProperty("details.answer", expect.stringContaining(day));
+    const explain = {reply_type: "business_explanation", answer: "未经查询的金额为123元。"};
+    const reply: unknown = await runTool(createConversationReplyTool(), explain, request);
+    expect(reply).toHaveProperty("details.answer", expect.stringContaining(day));
+    expect(JSON.stringify(reply)).not.toContain("123元");
+    full.groups[0]!.has_more = true;
+    expect(propose("k1")).toMatchObject([{name}]);
+    expect(await runTool(createConversationReplyTool(), explain, request)).toMatchObject({isError: true});
+  });
+
+  it("按条件提交顺序发起澄清，已给出机构时只需补期间", async () => {
+    const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
+    const clarify = (missing: string[]) => runTool(createConversationReplyTool(), {reply_type: "clarification", missing}, request);
+    expect(await clarify(["organization", "period"])).toHaveProperty("details.answer", expect.stringMatching(/先.*机构.*再.*期间.*补齐后再查/));
+    expect(await clarify(["period"])).toHaveProperty("details.answer", "请确认查询日期或期间。");
+    expect(await clarify(["period"])).toHaveProperty("details.answer", expect.not.stringContaining("机构"));
   });
 
   it("期间与原问不符时只换取数策略不重做解析，仍可修正表达、日历和目标", () => {
@@ -1726,12 +1864,19 @@ describe("连续无进展的原生工具批次", () => {
 });
 
 describe("调查预算关闭后的目标缺口恢复", () => {
+  const time = { date_selection: "exact", start: "2026-08-27", end: "2026-08-27" };
+  const target = {
+    version: 1, ref: "target-1", operationId: "op-1", topic: "余额", sourceQuestion: "两行余额",
+    organizations: { codes: ["A", "B"], names: ["甲机构", "乙机构"] }, time,
+  };
   const source = {
     kind: "analysis_evidence",
     status: "succeeded",
     execution_turn_id: "op-1",
     run_ref: "run-current",
     org_codes: ["A"],
+    inquiry_date: time,
+    inquiry_target_snapshot: target,
     tasks: [],
     evidence_items: [],
   };
@@ -1789,6 +1934,7 @@ describe("调查预算关闭后的目标缺口恢复", () => {
   const requestFor = (messages: AgentMessage[]) =>
     testRequestContext(backend(), new MemoryCommandBridge(), {
       executionFlow: "inquiry_v1",
+      inquiryTargetContext: {version: 1},
       turnMessages: () => Promise.resolve(messages),
       answerEvidence: () => Promise.resolve([{ ref: "e1", evidence: source }]),
     });
@@ -1828,7 +1974,7 @@ describe("调查预算关闭后的目标缺口恢复", () => {
       status: "succeeded",
       public_answer: "甲机构余额为 100 元。",
       report: { summary: "甲机构余额为 100 元。", sections: [] },
-      gaps: ["乙机构该日暂无数据。"],
+      gaps: [],
     });
     try {
       const result = (await runTool(
@@ -1849,11 +1995,47 @@ describe("调查预算关闭后的目标缺口恢复", () => {
         },
       });
       expect(result.details.public_answer).toContain("100 元");
-      expect(result.details.public_answer).toContain("乙机构该日暂无数据");
+      expect(result.details.target_coverage).toMatchObject({covered_org_codes: ["A"],
+        missing_queries: [{org_code: "B", time}]});
+      const gap = "尚未完成乙机构（2026-08-27）的查询";
+      expect(result.details.public_answer).toContain(gap);
+      expect(result.details).toHaveProperty("report.summary", expect.stringContaining(gap));
+      expect(result.details.public_answer).not.toContain("暂无数据");
       expect(result.details.public_answer).toContain("原问题尚未完整分析");
       expect(result.details.public_answer).not.toContain("未经核验的归因");
       const delivered = [...messages, receipt(PARTIAL_ANALYSIS, result.details)];
       expect(inquiryRecoveryAvailable(delivered, request.operationId)).toBe(false);
+    } finally {
+      report.mockRestore();
+    }
+  });
+
+  it.each(["失败", "正常查空"])("部分交付按乙机构的实际回执区分%s与未完成范围", async state => {
+    const failed = state === "失败";
+    const second = {
+      ...source, status: failed ? "failed" : "succeeded", run_ref: "run-second", org_codes: ["B"],
+      query_key: "query-B", requested_metric_codes: ["balance"], requested_metric_names: ["余额"], row_count: 0,
+    };
+    const messages = [...queried(1), receipt("metric_query", second, failed)];
+    const request = requestFor(messages);
+    if (!failed) request.answerEvidence = () => Promise.resolve([{ref: "e1", evidence: source}, {ref: "e2", evidence: second}]);
+    const report = vi.spyOn(request.backend, "analysisReport").mockResolvedValue({
+      kind: "business_report", status: "succeeded", public_answer: "已取得的结果见数据明细。",
+      report: {summary: "已取得的结果见数据明细。", sections: []}, gaps: [],
+    });
+    try {
+      const result: unknown = await runTool(createPartialAnalysisTool(), {reason: "action_incomplete"}, request);
+      expect(result).toHaveProperty("details.target_coverage.missing_org_codes", failed ? ["B"] : []);
+      if (failed) {
+        expect(report.mock.calls[0]?.[0]).toMatchObject({
+          run_refs: ["run-current"], planning_gaps: ["余额的查询未完成，暂无法确认这些指标的结果。"],
+        });
+        expect(result).toHaveProperty("details.public_answer", expect.stringContaining("尚未完成乙机构"));
+        expect(JSON.stringify(result)).not.toContain("暂无数据");
+      } else {
+        expect(report.mock.calls[0]?.[0]).toMatchObject({run_refs: ["run-current", "run-second"]});
+        expect(JSON.stringify(result)).not.toContain("尚未完成乙机构");
+      }
     } finally {
       report.mockRestore();
     }

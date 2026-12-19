@@ -2,8 +2,9 @@
 
 import pytest
 from test_analysis_filter import ranked_source
-from test_analysis_report_claims import institution_evidence, report
+from test_analysis_report_claims import evidence, institution_evidence, report
 
+from ask_metric.application.analysis_execution import _with_ranking_counts
 from ask_metric.core.errors import ApplicationError
 
 
@@ -32,6 +33,150 @@ def ranking_source():
     return source
 
 
+def ranked_amounts():
+    source = ranking_source()
+    source["plan"]["steps"][0]["top_n"] = 1
+    source["org_codes"].append("O3")
+    source["org_names"].append("缺数行")
+    source["tasks"] = [{
+        "status": "succeeded", "truncated": False, "task_id": "test",
+        "request": {"metric_codes": ["total_mom"], "org_codes": source["org_codes"],
+                    "time": {"start": "2026-08-27", "end": "2026-08-27"}},
+    }]
+    metric = next(m for m in source["metric_descriptors"] if m["code"] == "total_mom")
+    metric["unit"] = "元"
+    for field in ("observations", "evidence_items"):
+        source[field] = [x for x in source[field] if x["ref"] != "rank-2"]
+        for row in source[field]:
+            if row["ref"] == "rank-1":
+                # 旧回执已有家数，回读仍须从完整参评原值补算中位数。
+                row["higher_count"] = 1
+            if row.get("fact_id"):
+                row.update(unit="元", step_ids=["s1"],
+                           value="10000" if row["org_code"] == "O1" else "40000")
+    return source
+
+
+@pytest.mark.parametrize("preview", [True, False])
+def test_ranking_statistics_exclude_missing_values_and_keep_peers_outside_top_n(preview):
+    source = _with_ranking_counts(ranked_amounts())
+    body = ("同日中位数{{rank-1|median}}，本行减中位数{{rank-1|difference_from_median}}，"
+            "均值{{rank-1|mean}}，本行减均值{{rank-1|difference_from_mean}}。"
+            "其余机构均值{{rank-1|mean_excluding_self}}，"
+            "本行减该均值{{rank-1|difference_from_mean_excluding_self|signed}}。")
+    result = report(body, source=source, preview=preview)
+    text = result["preview_text"] if preview else result["report"]["summary"]
+    assert text == ("同日中位数2.5万元，本行减中位数-1.5万元，均值2.5万元，本行减均值-1.5万元。"
+                    "其余机构均值4万元，本行减该均值-3万元。")
+    with pytest.raises(ApplicationError):
+        report("同日中位数{{other_mom|median}}。", source=source, preview=preview)
+    with pytest.raises(ApplicationError):
+        report("同日中位数{{rank-1|median}}亿元。", source=source, preview=preview)
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_rank_differences_allow_signed_or_absolute_presentation_only(preview):
+    source = _with_ranking_counts(ranked_amounts())
+    body = (
+        "低于中位数{{rank-1|difference_from_median|magnitude}}万元，"
+        "相对均值{{rank-1|difference_from_mean|signed}}，"
+        "低于其余机构均值{{rank-1|difference_from_mean_excluding_self|magnitude}}。"
+    )
+    result = report(body, source=source, preview=preview)
+    text = result["preview_text"] if preview else result["report"]["summary"]
+    assert text == "低于中位数1.5万元，相对均值-1.5万元，低于其余机构均值3万元。"
+    for field in ("mean|signed", "mean_excluding_self|signed", "median|magnitude",
+                  "higher_count|magnitude", "difference_from_mean|magnitude|signed"):
+        with pytest.raises(ApplicationError):
+            report("{{rank-1|" + field + "}}", source=source, preview=preview)
+
+
+def test_small_rank_difference_preserves_original_display_precision_in_magnitude():
+    source = ranked_amounts()
+    next(a for a in source["evidence_items"] if a["ref"] == "other_mom")["value"] = "10001"
+    body = "低于均值{{rank-1|difference_from_mean|magnitude}}。"
+    result = report(body, source=_with_ranking_counts(source))
+    assert result["report"]["summary"] == "低于均值小于0.01万元。"
+    body = "低于其余机构均值{{rank-1|difference_from_mean_excluding_self|magnitude}}。"
+    result = report(body, source=_with_ranking_counts(source))
+    assert result["report"]["summary"] == "低于其余机构均值小于0.01万元。"
+
+
+def test_ranking_without_other_observations_cannot_quote_other_mean():
+    source = ranked_amounts()
+    other = next(row for row in source["evidence_items"] if row["ref"] == "other_mom")
+    source["evidence_items"].remove(other)
+    source["observations"][0]["comparison_fact_refs"].remove(other["fact_id"])
+    rank = next(row for row in source["evidence_items"] if row["ref"] == "rank-1")
+    rank["input_refs"].remove(other["ref"])
+    checked = _with_ranking_counts(source)
+    row = checked["observations"][0]
+    assert row["mean"] == "1万元"
+    assert "mean_excluding_self" not in row and "difference_from_mean_excluding_self" not in row
+    with pytest.raises(ApplicationError):
+        report("其他机构平均{{rank-1|mean_excluding_self}}。", source=checked)
+
+
+def test_ratio_median_uses_unrounded_inputs_and_difference_in_percentage_points():
+    source = ranked_amounts()
+    metric = next(m for m in source["metric_descriptors"] if m["code"] == "total_mom")
+    metric.update(unit="%", value_encoding="ratio", value_basis="当日数")
+    for atom in source["evidence_items"]:
+        if atom.get("fact_id"):
+            atom.update(unit="%", value="0.01225" if atom["org_code"] == "O1" else "0.02445")
+    result = _with_ranking_counts(source)
+    row = result["observations"][0]
+    assert row["median"] == "1.84%" and row["difference_from_median"] == "-0.61个百分点"
+    assert "mean" not in row and "mean_excluding_self" not in row
+    text = "同业中位数{{rank-1|median}}%，差值{{rank-1|difference_from_median}}个百分点。"
+    rendered = report(text, source=result)["report"]["summary"]
+    assert rendered == "同业中位数1.84%，差值-0.61个百分点。"
+    absolute = "低于中位数{{rank-1|difference_from_median|magnitude}}个百分点。"
+    assert report(absolute, source=result)["report"]["summary"] == "低于中位数0.61个百分点。"
+
+
+def test_odd_group_uses_actual_middle_value_and_keeps_ties():
+    source = ranked_amounts()
+    other = next(row for row in source["evidence_items"] if row["ref"] == "other_mom")
+    source["evidence_items"].append(dict(other, org_code="O3", ref="third", fact_id="third"))
+    source["observations"][0]["comparison_fact_refs"].append("third")
+    rank = next(row for row in source["evidence_items"] if row["ref"] == "rank-1")
+    rank["input_refs"].append("third")
+    row = _with_ranking_counts(source)["observations"][0]
+    assert row["median"] == "4万元" and row["mean"] == "3万元"
+    assert row["difference_from_median"] == "-3万元"
+    assert row["higher_count"] == 2
+    # 本行也与其中一家并列时，只剔除本行，仍保留另一家同值机构。
+    other["value"] = "10000"
+    row = _with_ranking_counts(source)["observations"][0]
+    assert row["mean"] == "2万元" and row["mean_excluding_self"] == "2.5万元"
+    assert row["difference_from_mean_excluding_self"] == "-1.5万元"
+
+
+@pytest.mark.parametrize("issue", ["truncated", "missing_peer", "mixed_unit", "raw", "partial"])
+def test_rechecked_ranking_does_not_reuse_outdated_statistics(issue):
+    source = _with_ranking_counts(ranked_amounts())
+    assert source["observations"][0]["median"] == "2.5万元"
+    other = next(row for row in source["evidence_items"] if row["ref"] == "other_mom")
+    if issue == "truncated":
+        source["tasks"][0]["truncated"] = True
+    elif issue == "missing_peer":
+        source["evidence_items"].remove(other)
+    elif issue == "mixed_unit":
+        other["unit"] = "万元"
+    elif issue == "raw":
+        other["value_policy"] = "source_raw_v1"
+    else:
+        source["observations"][0]["comparison_fact_refs"].remove(other["fact_id"])
+        rank = next(a for a in source["evidence_items"] if a["ref"] == "rank-1")
+        rank["input_refs"].remove(other["ref"])
+    checked = _with_ranking_counts(source)
+    fields = {"median", "mean", "difference_from_mean", "difference_from_median",
+              "mean_excluding_self", "difference_from_mean_excluding_self"}
+    for item in checked["observations"] + checked["evidence_items"]:
+        assert not fields & item.keys()
+
+
 def table(first_rank="1", first_ref="total_mom", header="排名（后序）"):
     return (
         f"| {header} | 机构 | 各项存款余额较上月 |\n"
@@ -46,6 +191,47 @@ def test_verified_ranking_table_preserves_ordinals_and_includes_rank_evidence():
     assert "| 1 | 测试甲农村商业银行 | -3.25亿元 |" in result["report"]["summary"]
     refs = set(result["report"]["body_evidence"][0]["evidence_refs"])
     assert {"rank-1", "rank-2", "total_mom", "other_mom"} <= refs
+
+
+def test_text_list_numbers_are_not_ranks_and_cannot_authorize_amounts():
+    source = evidence()
+    source["execution_mode"] = "inquiry"
+    checklist = (
+        "余额{{total}}，请向经办部门索取资料。\n\n"
+        "| 序号 | 资料 | 用途 |\n|---|---|---|\n"
+        "| 1 | 期初明细 | 同期核对 |\n| 2 | 业务台账 | 核对汇总范围 |"
+    )
+    result = report(checklist, source=source)
+    assert "期初明细" in result["public_answer"] and "业务台账" in result["public_answer"]
+    assert not result["partial_analysis"]
+    more = checklist + "\n| 3 | 余额999元 | 测算 |"
+    partial = report(more, source=source)
+    assert partial["partial_analysis"] and "999元" not in partial["public_answer"]
+    assert "业务台账" in partial["public_answer"] and "期初明细" in partial["public_answer"]
+    assert "经办部门" in partial["public_answer"] and "未核实" in partial["public_answer"]
+    for header in ("名次", "排名", "余额"):
+        with pytest.raises(ApplicationError):
+            report(checklist.replace("序号", header), source=source)
+
+
+@pytest.mark.parametrize("amount", ["320万元", "320 万元", "320.00万元"])
+def test_checklist_can_refer_to_question_amount_without_reporting_it_as_a_fact(amount):
+    source = evidence()
+    source["execution_mode"] = "inquiry"
+    source["plan"]["requirements"][0]["question"] = f"计划调整{amount}预算，先核对什么？"
+    body = ("已查余额{{total}}，请核对以下资料。\n\n"
+            "|资料|用途|\n|---|---|\n"
+            "|调整320万元预算对应的审批单|核对适用范围|\n"
+            "|320万元|未经查证的金额|\n"
+            "|调整20万元预算的材料|仅尾数相同|\n"
+            "|调整320亿元预算的材料|单位不同|\n"
+            "|明细表|确认期间|")
+    result = report(body, source=source)
+    summary = result["report"]["summary"]
+    assert "审批单" in summary and "提问金额" in summary and "明细表" in summary
+    assert "20万" not in summary and "亿元" not in summary
+    assert "未经查证" not in summary and "尾数" not in summary and "单位不同" not in summary
+    assert result["report"]["body_evidence"][1]["evidence_refs"] == []
 
 
 def cited_table(**kwargs):

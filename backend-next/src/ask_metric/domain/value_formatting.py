@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ask_metric.core.errors import ApplicationError
+from ask_metric.domain.metric_value_semantics import catalog_comparison_role
 from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
 
 CountUnit = Literal["个", "户", "人", "笔", "家", "张", "台", "次", "天"]
@@ -120,7 +121,9 @@ def format_value(atom: dict, metric: dict, spec: ValueFormat | None, *, user_dis
                 atom.get("name") == "difference" or atom.get("comparison_role") == "difference"
             )
             hint = metric.get("analysis_hint") or {}
-            absolute_difference = difference or atom.get("comparison_role") == "difference" or hint.get("comparison_role") == "difference"
+            role = (atom.get("comparison_role") or hint.get("comparison_role")
+                    or catalog_comparison_role(atom, metric))
+            absolute_difference = difference or role == "difference"
             percent_unit = "个百分点" if (absolute_difference if user_display else difference and not raw) else "%"
             if (user_display or not raw) and encoding == "ratio":
                 result = _display(value * 100, 2, percent_unit)

@@ -5,12 +5,20 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+RANK_COUNT_FIELDS = ("higher_count", "lower_count", "equal_count")
+RANK_VALUE_FIELDS = (
+    "median", "difference_from_median", "mean", "difference_from_mean",
+    "mean_excluding_self", "difference_from_mean_excluding_self",
+)
+
 # 捕获整个数值词元，避免把非法符号、科学计数或错误分组的尾部当作合法值。
 _NUMBER = r"[+-]*\d(?:[\d.,，eE/+-]*\d)?"
 QUANTITY_UNIT_PATTERN = (
     r"(?:个百分点|万亿元|亿元|万元|元|[%％]|名|户|笔|倍|家|位|个|人|张|台|次|天)"
 )
 QUANTITY_PATTERN = rf"{_NUMBER}[ \t]*{QUANTITY_UNIT_PATTERN}"
+# 简写仅供识别提问中的金额指代，不能用来匹配正式取值。
+QUANTITY_OR_SHORT_AMOUNT = rf"{_NUMBER}[ \t]*(?:{QUANTITY_UNIT_PATTERN}|[万亿])"
 
 
 @dataclass(frozen=True)

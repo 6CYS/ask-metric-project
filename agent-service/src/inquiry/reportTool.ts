@@ -1,10 +1,11 @@
 import type { AnswerPreviewForm, AnswerStreamPreview } from "../answerStream.js";
 import { selectReportSources } from "../analysis/reportSources.js";
-import { emptyCurrentRun, inquiryBatchGaps, inquirySourceGaps, markPartialAnalysisReport } from "../tools/partialAnalysis.js";
+import { emptyCurrentRun, inquiryBatchGaps, inquirySourceGaps, inquiryTargetGaps, markPartialAnalysisReport } from "../tools/partialAnalysis.js";
 import { Type, type Static } from "@earendil-works/pi-ai";
 import type { AgentHarnessTool, AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AskMetricRequestContext } from "../requestContext.js";
 import { BackendApiError } from "../backendClient.js";
+import { queryResultStatus } from "../queryResultStatus.js";
 import { isCurrentAnalysisEvidence, type EvidenceReference } from "../answerEvidence.js";
 import type { AnalysisEvidence } from "../analysis/tools.js";
 import {
@@ -48,12 +49,14 @@ const parameters = Type.Object(
       description: "用户要求专题报告时设置。body首行写# 加纯文本标题，空行后填写报告内容并引用真实依据。",
     })),
     diagnosis: Type.Optional(Type.String({minLength: 1, maxLength: 24000})),
+    // 旧会话仍可能单独提交补数建议，新请求统一使用 body。
+    missing_inputs: Type.Optional(Type.String({maxLength: 1000})),
     body: Type.Optional(
       Type.String({
         minLength: 1,
         maxLength: 24000,
         description:
-          "自然回答原问题。数值用{{e1.v1}}，单位和换算由服务端根据正式指标定义确定。用户要求原值、原单位或需引用受限指标的原始记录时，使用{{e1.v1|format=raw}}。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。正式比较按回执方向写“同比增加{{e1.v1|magnitude}}”或“同比减少{{e1.v1|magnitude}}”，零值写持平。magnitude仅展示绝对值；表格或带符号的数值用{{e1.v1|signed}}。只问升降用{{e1.v1|direction}}。{{e1.v1|cite}}关联与回执展示一致的数值。排名计数用{{e1.j1|higher_count}}、{{e1.j1|lower_count}}、{{e1.j1|equal_count}}（相同值家数含该机构）；筛选可引用已核验结论{{e1.j1}}，名单和家数由程序生成，正文按需提供分析和建议。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
+          "自然回答原问题。数值用{{e1.v1}}，单位和换算由服务端根据正式指标定义确定。用户要求原值、原单位或需引用受限指标的原始记录时，使用{{e1.v1|format=raw}}。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。正式比较按回执方向写“同比增加{{e1.v1|magnitude}}”或“同比减少{{e1.v1|magnitude}}”，零值写持平。magnitude仅展示绝对值；表格或带符号的数值用{{e1.v1|signed}}。只问升降用{{e1.v1|direction}}。{{e1.v1|cite}}只关联出处，页面不显示数值。排名行{{e1.j1|higher_count}}为严格高于本行的家数，lower_count为低于本行，equal_count为同值含本行，三者合计才是有数家数。median为中位数，mean为含本行均值，mean_excluding_self为剔除本行均值。相应差额用difference_from_median、difference_from_mean、difference_from_mean_excluding_self（本行减参照，已说明高低可加|magnitude）；筛选可引用已核验结论{{e1.j1}}，名单和家数由程序生成，正文按需提供分析和建议。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
       }),
     ),
     chart: Type.Optional(reportChartSchema),
@@ -71,6 +74,20 @@ const parameters = Type.Object(
 type Source = EvidenceReference & {
   evidence: AnalysisEvidence & { time_variants?: TimeAlternative[] };
 };
+
+/** 模型可见参数和实际提交共用这一条件，缺数范围仍由后端重新核实。 */
+export function onlyEmptyObservations(items: readonly EvidenceReference[], operationId: string): boolean {
+  const runs = items.filter(({evidence}) => evidence.kind === "analysis_evidence");
+  return runs.length > 0 && runs.every(({evidence}) => {
+    const source = evidence as Partial<AnalysisEvidence> & {execution_mode?: string; has_fact_conflicts?: boolean};
+    const steps = source.plan?.steps;
+    const result = queryResultStatus(evidence);
+    return emptyCurrentRun(evidence, operationId) && !source.result_reused && !source.has_fact_conflicts &&
+      source.execution_mode === "inquiry" && !("topic_execution" in source) &&
+      Array.isArray(steps) && steps.length > 0 && steps.every(step => step.method === "observe") &&
+      result.status === "completed" && ["no_values", "no_records"].includes(result.data_status);
+  });
+}
 
 /** 把本轮查询已接纳的追问坐标绑定到同一轮已取到的正式差额。 */
 function attributionParentRefs(messages: readonly AgentMessage[], sources: Source[], operationId: string) {
@@ -234,7 +251,14 @@ async function prepareInquiryReport(
   if (input.body !== undefined && input.diagnosis !== undefined && input.body !== input.diagnosis)
     throw new NarrativeReferenceError("两份正文不同，请用body重新提交一份完整回答。");
   const body = input.body ?? input.diagnosis;
-  if (!body?.trim())
+  // 模型偶尔将工具信封写进正文参数。预览和正式提交共用入口，只拒绝协议标记，不解析或执行其中的参数。
+  if (body && /<\/?(?:[｜|]DSML[｜|]|tool_calls?\b|analysis_chart\b|invoke\s+name\s*=)/iu.test(body))
+    throw new NarrativeReferenceError("正文含工具标签。保留已有分析，图表用 charts 和已有引用提交，正文只写给用户的内容。");
+  const turnEvidence = (await request.answerEvidence?.()) ?? [];
+  const empty = !topicalReport && !input.chart && !input.charts?.length &&
+    onlyEmptyObservations(turnEvidence, request.operationId);
+  const legacyAdvice = empty && !preview && body === undefined && input.missing_inputs !== undefined;
+  if (!legacyAdvice && !body?.trim())
     throw new BackendApiError(422, "请提交完整回答正文。", "ANALYSIS_REPORT_SUMMARY");
   if (input.chart && input.charts !== undefined)
     throw new BackendApiError(
@@ -242,7 +266,6 @@ async function prepareInquiryReport(
       "请使用charts或兼容的chart参数之一提交图表。",
       "ANALYSIS_REPORT_FORMAT",
     );
-  const turnEvidence = (await request.answerEvidence?.()) ?? [];
   const needsTargetCoverage = Boolean(request.inquiryTargetContext && !request.inquiryAdmission);
   const messages = !preview || needsTargetCoverage || topicalReport
     ? ((await request.turnMessages?.()) ?? []) : [];
@@ -294,7 +317,7 @@ async function prepareInquiryReport(
     ),
   );
   const rawRef = (ref: string) => aliases.get(ref) ?? ref;
-  const narrative = normalizeReportNarrative({ body });
+  const narrative = body === undefined ? {summary: "", sections: []} : normalizeReportNarrative({ body });
   if (topicalReport && !preview && !fallback && !reportHeading(narrative.summary))
     throw new NarrativeReferenceError("专题报告首行使用“# 标题”，换行后填写报告正文。");
   let refs = [...new Set(narrativeEvidenceRefs(narrative.summary).map(rawRef))];
@@ -372,11 +395,10 @@ async function prepareInquiryReport(
   const selectedCalculations = calculations.filter((item) =>
     item.evidence.evidence_items.some((atom) => referenced.has(atom.ref)),
   );
-  selectedCalculations.forEach((item) =>
-    item.evidence.evidence_items.forEach((atom) => {
-      if (referenced.has(atom.ref)) atom.input_refs.forEach((ref) => referenced.add(ref));
-    }),
-  );
+  // 后端按整份计算回执重验来源，正文仍只引用选中的测算项。
+  for (const item of selectedCalculations)
+    for (const atom of item.evidence.evidence_items)
+      for (const ref of atom.input_refs) referenced.add(ref);
   const {
     sources: usable,
     runRefs,
@@ -387,7 +409,7 @@ async function prepareInquiryReport(
   if (!refs.length && ((topicalReport && !fallback) || (reuseOnly && !gapRefs.length) || preview))
     throw new BackendApiError(
       422,
-      "请用正文中的真实引用明确本次关注的指标；数字使用{{e1.v1}}，已写数值紧随{{e1.v1|cite}}关联依据。",
+      "请用真实引用明确本次关注的指标。将正文中手写的数值和单位替换为{{e1.v1}}等回执引用。cite不显示数值，不能用它替换金额。",
       "ANALYSIS_REPORT_REFERENCE",
       { reason: "missing_body_reference" },
     );
@@ -398,9 +420,6 @@ async function prepareInquiryReport(
     date: string;
   }> = [];
   const legacyFormats = new Map<string, string>();
-  const fallbackTokens = new Set<string>();
-  let hasDirection = false;
-  let hasCitation = false;
   let usesAnalysisModifier = false;
   const summary = narrative.summary.replace(/\{\{([^{}]+)\}\}/gu, (_full, value: string) => {
     const { ref, citation, binding, format, comparison } = parseNarrativeReference(value);
@@ -410,17 +429,8 @@ async function prepareInquiryReport(
     if (binding) factBindings.push({ ...binding, ref: canonicalRef });
     if (format) legacyFormats.set(canonicalRef, format.kind);
     const modifier = citation ? "cite" : comparison;
-    const token = `{{${canonicalRef}${modifier ? "|" + modifier : ""}}}`;
-    if (fallback) {
-      const atom = known.get(canonicalRef);
-      if (!atom) return "〔引用不可核验〕";
-      fallbackTokens.add(token);
-      if (citation) hasCitation = true;
-      if (comparison === "direction" || (!modifier && "judgment_kind" in atom &&
-          (atom.judgment_kind === "comparison_direction" || atom.judgment_kind === "baseline_divergence")))
-        hasDirection = true;
-    }
-    return token;
+    // 局部恢复保留引用边界，后端据此隔离错行。无效引用不参与来源选择。
+    return `{{${canonicalRef}${modifier ? "|" + modifier : ""}}}`;
   });
   const directObservation = !usesAnalysisModifier
     && !unknownDraftRefs.length && !selectedCalculations.length && refs.every(ref => {
@@ -459,7 +469,7 @@ async function prepareInquiryReport(
     return !fallback && requested === "ranking" && atom && "judgment_kind" in atom && atom.judgment_kind === "ranking"
       ? [{ref, kind: "ranking"}] : [];
   });
-  const diagnostic = Boolean(attributionRequest) || input.body === undefined && (!target || topicalReport);
+  const diagnostic = !empty && (Boolean(attributionRequest) || input.body === undefined && (!target || topicalReport));
   const attributed = Boolean(attributionRequest) && diagnostic && !fallback && !topicalReport;
   const parentRefs = attributed ? attributionParentRefs(messages, usable, request.operationId) : [];
   const wantsLineage = !explicitSelections || lineageRefs.size > 0;
@@ -471,9 +481,10 @@ async function prepareInquiryReport(
     usable.some(({evidence}) => evidence.inquiry_scope_role !== "reference" &&
       evidence.evidence_items?.some(atom => atom.ref === legacyRef && atom.type === "fact"))
     ? legacyRef : undefined;
-  if (diagnostic && directObservation && !refs.length && !gapRefs.length)
-    throw new BackendApiError(422, "请引用本轮已核验的观察值说明变化。", "ANALYSIS_REPORT_REFERENCE",
-      {reason: "missing_body_reference"});
+  if (!fallback && diagnostic && directObservation && !refs.length && !gapRefs.length)
+    throw new BackendApiError(422,
+      "正文没有事实引用。用回执里的实际引用替换手写数字，例如{{e1.v1}}。上文数值先用analysis_read核验，未计算的比例请省略或用analysis_calculate计算。",
+      "ANALYSIS_REPORT_REFERENCE", {reason: "missing_draft_reference"});
   // 混合调查中的个别原值或未知比例只限制该项的展示；其余已核验事实仍可组织自然分析。
   const rawOnly = refs.length > 0 && refs.every(ref => formats.some(format => format.ref === ref &&
     (format.kind === "raw" && rawFacts.has(ref) || format.kind === "ratio" && rawFacts.has(ref) && !rawFacts.get(ref)?.source_value_encoding)));
@@ -564,10 +575,7 @@ async function prepareInquiryReport(
     focus_refs: reuseOnly ? focusRefs : fallbackFocus,
     ...(!preview && parentRefs.length ? {attribution_refs: parentRefs} : {}),
     ...(!preview && lineageRef ? {lineage_ref: lineageRef} : {}),
-    // 旧 cite 可紧随手写金额。保留邻接关系供后端复核，恢复正文只从签发事实重建。
-    summary: !fallback || preserveValidConclusions || hasCitation
-      ? summary
-      : hasDirection ? [...fallbackTokens].join("\n") : "",
+    summary,
     fact_bindings: factBindings,
     explicit_comparison_values: true,
     ...(valueOnly ? {value_refs: refs} : {}),
@@ -591,6 +599,8 @@ async function prepareInquiryReport(
       : {}),
     ...(availability.length ? { availability_requests: availability } : {}),
     ...(planningGaps.length ? { planning_gaps: planningGaps } : {}),
+    ...(!preview && (!fallback || preserveValidConclusions) && input.missing_inputs?.trim()
+      ? {missing_inputs: input.missing_inputs.trim()} : {}),
   };
   return {
     payload,
@@ -802,7 +812,7 @@ export async function executeInquiryReport(
     );
     let details = await request.backend.analysisReport(
       fallback
-        ? preserveValidConclusions
+        ? preserveValidConclusions && (refs.length > 0 || payload.missing_inputs)
           ? {
               ...payload,
               fact_bindings: payload.fact_bindings.filter(({ref}) =>
@@ -892,18 +902,7 @@ export async function executeInquiryReport(
       }
     }
     const notice = [...chartNotices].join("\n\n");
-    if (targetCoverage?.missing_queries.length) {
-      const missing = targetCoverage.missing_queries.map(({ org_name, time }) => {
-        const period =
-          time.date_selection === "latest_common" ? `截至${time.anchor_date}的最近共同统计日` :
-          time.date_selection === "latest_snapshot"
-            ? `截至${time.anchor_date}的最新可用数据`
-            : (time.dates?.join("、") ??
-              (time.start === time.end ? time.start : `${time.start}至${time.end}`));
-        return `${org_name}（${period}）`;
-      });
-      gaps.push(`尚未完成${missing.join("、")}的查询，当前结果仅代表已查询部分。`);
-    }
+    gaps.push(...inquiryTargetGaps(targetCoverage));
     const reportSummary =
       typeof report.summary === "string" ? report.summary : details.public_answer;
     let publicAnswer = details.public_answer;
@@ -998,7 +997,8 @@ export async function executeInquiryReport(
         ...(error instanceof BackendApiError &&
           error.code === "ANALYSIS_REPORT_REFERENCE" &&
           typeof error.details === "object" && error.details !== null &&
-          "reason" in error.details && error.details.reason === "unknown_draft_reference"
+          "reason" in error.details && (error.details.reason === "unknown_draft_reference" ||
+            error.details.reason === "missing_draft_reference")
           ? { draft_reference_error: true,
               ...("empty_draft_run_ref" in error.details && typeof error.details.empty_draft_run_ref === "string"
                 ? {empty_draft_run_ref: error.details.empty_draft_run_ref} : {}) } : {}),

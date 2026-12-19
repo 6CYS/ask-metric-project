@@ -318,8 +318,8 @@ async function copyAnswer() {
       <span v-if="response.metric_definition.unit">· {{ response.metric_definition.unit }}</span>
     </div>
 
-    <div v-if="showDataDetails && answerStreamComplete && response.result?.table" :style="reportBlockStyle('data')" class="flex min-w-0 flex-col gap-2">
-      <h3 data-answer-pdf v-if="analysisReport && !narrativeReport && hasResultRows" class="font-semibold">{{ reportLabel('data', '关键数据') }}</h3>
+    <div v-if="showDataDetails && answerStreamComplete && response.result?.table && (hasResultRows || !analysisReport)" :style="reportBlockStyle('data')" class="flex min-w-0 flex-col gap-2">
+      <h3 data-answer-pdf v-if="analysisReport && !narrativeReport" class="font-semibold">{{ reportLabel('data', '关键数据') }}</h3>
       <div v-if="hasChartView" class="flex flex-wrap justify-end gap-1" role="group" aria-label="结果展示方式">
         <BaseButton size="sm" :variant="resultMode === 'table' ? 'secondary' : 'ghost'" class="h-7" @click="selectResultView('table')"><Table2 />表格</BaseButton>
         <BaseButton v-for="view in chartViews" :key="view" size="sm" :variant="resultMode === view ? 'secondary' : 'ghost'" class="h-7" @click="selectResultView(view)"><ChartColumn />{{ resultViewLabel(view) }}</BaseButton>

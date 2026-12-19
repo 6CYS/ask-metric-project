@@ -59,6 +59,25 @@ const response = (metric: string, title: string) => ({
 });
 
 describe("已核验预览图表", () => {
+  it.each([
+    '<analysis_chart>\n<invoke name="analysis_chart">\n</invoke>\n</analysis_chart>',
+    '<｜DSML｜tool_calls>\n<｜DSML｜invoke name="analysis_chart">\n<｜DSML｜parameter name="type">bar',
+  ])("误入正文的图表协议不能预览或签发，已有事实可在纠正后展示 %s", async markup => {
+    const test = fixture();
+    const body = first + "\n\n" + markup;
+    test.analysisReport.mockImplementation(payload => Promise.resolve(payload.preview
+      ? response("M1", "规模")
+      : {kind: "business_report", status: "succeeded",
+        public_answer: "已核实的规模。", report: {summary: "已核实的规模。"}}));
+    expect(await test.preview(body, test.request)).toBeUndefined();
+    expect(await executeInquiryReport({body}, test.request)).toMatchObject({
+      details: {status: "ARGUMENT_ERROR", error_code: "ANALYSIS_REPORT_FORMAT", retryable: true},
+    });
+    expect(test.analysisReport).not.toHaveBeenCalled();
+    await executeInquiryReport({body: first, charts: []}, test.request);
+    expect(test.analysisReport.mock.calls[0]?.[0].summary).toContain("{{M1.A}}");
+  });
+
   it("当前查询的自然前言要等同段来源到达后再发布", async () => {
     const test = fixture(true);
     test.analysisReport.mockResolvedValue({
@@ -105,18 +124,23 @@ describe("已核验预览图表", () => {
     expect(test.analysisReport.mock.calls.map(([input]) => input.summary)).toEqual([summary, summary]);
   });
 
-  it("方向恢复只传来源占位符，去掉不可信草稿", async () => {
+  it.each([true, false])("方向恢复仅按局部核验模式提交原稿，不发布未核验阈值：%s", async (preserve) => {
     const test = fixture(true);
     test.analysisReport.mockResolvedValue({
-      kind: "business_report", status: "succeeded", public_answer: "已核验变化。",
-      report: {summary: "已核验变化。", body_evidence: [{paragraph: 1, evidence_refs: ["M1.A", "M1.B"]}]},
+      kind: "business_report", status: "succeeded", public_answer: "已核验变化。", partial_analysis: true,
+      report: {summary: "已核验变化。", body_evidence: [
+        {paragraph: 1, evidence_refs: ["M1.A", "M1.B", "judgment.B"], chart_refs: []},
+      ]},
     });
-    await executeInquiryReport({body: "未经核验的阈值999元。甲较同期{{e1.v1|direction}}，乙{{e1.j2}}。"}, test.request, undefined, true);
+    const body = "未经核验的阈值999元。\n\n甲较同期{{e1.v1|direction}}，乙{{e1.j2}}。";
+    const result = await executeInquiryReport({body}, test.request, undefined, true, undefined, preserve);
     const payload = test.analysisReport.mock.calls[0]?.[0];
-    expect(payload?.summary).toMatch(/\{\{M1\.A\|direction\}\}/u);
-    expect(payload?.summary).toContain("{{judgment.B}}");
-    expect(payload?.summary).not.toMatch(/999|未经核验/u);
-    expect(payload).toHaveProperty("fallback", true);
+    expect(payload).toMatchObject(preserve ? {
+      fallback: true, preserve_valid_conclusions: true,
+      summary: "未经核验的阈值999元。\n\n甲较同期{{M1.A|direction}}，乙{{judgment.B}}。",
+    } : {fallback: true, concise_incomplete: true, summary: "", sections: [], fact_bindings: []});
+    expect(result).toHaveProperty("details.public_answer", expect.not.stringMatching(/999|未经核验/u));
+    expect(result).toHaveProperty("details.report.charts", []);
   });
 
   it("旧出处格式恢复时由后端辨别有数值的引用，未知来源单独剔除", async () => {
@@ -126,13 +150,17 @@ describe("已核验预览图表", () => {
       report: {summary: "重新核验后取得的事实。", body_evidence: []},
     });
     const result = await executeInquiryReport({
-      body: "未经核验的归因。甲变动为1.2500元{{e1.v1|cite}}，乙的方向见{{e1.v2|cite}}，未知{{e9.v1}}。",
-    }, test.request, undefined, true);
+      body: "甲变动为1.2500元{{e1.v1|cite}}，乙的方向见{{e1.v2|cite}}。\n\n未经核验的归因。未知{{e9.v1}}。",
+    }, test.request, undefined, true, undefined, true);
     const payload = test.analysisReport.mock.calls[0]?.[0];
+    expect(payload).toMatchObject({
+      fallback: true, preserve_valid_conclusions: true, focus_refs: ["M1.A", "M1.B"], run_refs: ["run"],
+    });
     expect(payload?.summary).toContain("1.2500元{{M1.A|cite}}");
     expect(payload?.summary).toContain("{{M1.B|cite}}");
-    expect(payload?.summary).not.toContain("e9.v1");
-    expect(result).toHaveProperty("details.public_answer", expect.not.stringContaining("未经核验的归因"));
+    // 未知引用留在原段供后端隔离，不能加入核验范围或进入公开正文。
+    expect(payload?.summary).toContain("未知{{e9.v1}}");
+    expect(result).toHaveProperty("details.public_answer", "重新核验后取得的事实。");
   });
 
   it("金额再次显式展示或已选图时保留数值图", async () => {

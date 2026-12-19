@@ -937,11 +937,16 @@ def resolved_metric_codes(mentions: list[dict]) -> set[str]:
 
 def conflicting_metric_references(
     question: str, selected_codes: list[str], catalog: list[MetricCatalogItem],
+    *, include_fuzzy_candidates: bool = True,
 ) -> list[tuple[MetricCatalogItem, MetricCatalogItem]]:
     """校验明确完整名称被另一指标短名称/别名替代的冲突，不承担工具选择或编码替换。"""
     index = metric_candidate_index(catalog)
-    mentions = [mention for mention in index.mentions(question)
-                if mention["resolution"]["status"] == "resolved"]
+    mentions = [
+        mention for mention in index.mentions(
+            question, include_fuzzy_candidates=include_fuzzy_candidates,
+        )
+        if mention["resolution"]["status"] == "resolved"
+    ]
     explicit = resolved_metric_codes(mentions)
     conflicts = []
     for item in catalog:

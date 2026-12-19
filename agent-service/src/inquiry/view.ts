@@ -92,7 +92,9 @@ export function commonDateGapRefs(evidence: Row): Map<string, string> {
 }
 
 /** 只改变模型读取形式；原子身份、权限、原始精度及审计记录仍由原回执维护。 */
-export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object {
+export function inquiryEvidenceView(
+  evidence: Row, evidenceRef: string, focus?: {org_code: string; metric_codes: string[]},
+): object {
   const scope = pick(evidence, ["kind", "status", "run_ref", "scope_id", "frame_id", "execution_turn_id", "actual_dates", "analysis_date",
     "date_selection", "organization_alignment", "common_date_status", "requested_start", "requested_end", "checked_on", "row_count", "gaps", "limitations",
     "source_notice", "snapshot_notice", "defaults_applied", "plan"]);
@@ -151,6 +153,14 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
       : ["较上月", "较同期", "较年初"].includes(text(metric.value_basis));
     const reason = unavailable.get(ref);
     const raw = (atom.value_policy ?? metric.value_policy) === "source_raw_v1";
+    // 已登记的比较口径可展示幅度，不扩展可推导方向的判断范围。
+    const catalogBasis = text(metric.value_basis);
+    const catalogPeriod = catalogBasis.replace(/(?:增幅|增量)$/u, "");
+    const catalogRole = catalogBasis.endsWith("增幅")
+      || catalogBasis === catalogPeriod && text(metric.name).endsWith("增幅") ? "rate" : "difference";
+    const catalogMagnitude = !period && !raw && (!role || role === catalogRole)
+      && ["较上月", "较同期", "较年初", "较上季"].includes(catalogPeriod)
+      && ["元", "万元", "亿元", "%", "％"].includes(unit);
     const unknownScale = raw && !["ratio", "percent"].includes(text(metric.source_value_encoding))
       && !metric.source_amount_base_code;
     if (unknownScale) unknownRawScale.add(ref);
@@ -158,7 +168,8 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
     const difference = formalChange && (period ? role === "difference" : !text(metric.name).endsWith("增幅"));
     if (atom.type === "fact" && difference && decimal.test(text(atom.value)) && text(atom.display)
       && (unknownScale || reason === "unknown_percentage_encoding")) directionOnly.add(ref);
-    const usage = directionOnly.has(ref) ? "direction_only" : formalChange && !unknownScale && !reason ? "magnitude" : "value_only";
+    const usage = directionOnly.has(ref) ? "direction_only"
+      : (formalChange || catalogMagnitude) && !unknownScale && !reason ? "magnitude" : "value_only";
     const unconfirmedCatalogValue = !formalChange && metric.value_policy === "source_raw_v1" &&
       metric.semantic_status === "catalog_only" && !metric.source_value_encoding && !metric.source_amount_base_code &&
       !metric.analysis_hint && !metric.value_basis && !unit;
@@ -219,7 +230,8 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
       }
       return {ref: aliases.get(text(atom.ref)) ?? text(atom.ref),
         ...pick(atom, ["judgment_kind", "display", "rank", "position", "org_code", "date", "step_ids",
-          "higher_count", "lower_count", "equal_count"]),
+          "higher_count", "lower_count", "equal_count", "median", "difference_from_median", "mean", "difference_from_mean",
+          "mean_excluding_self", "difference_from_mean_excluding_self"]),
         ...(subject ? {metric_code: subject.metric_code} : pick(atom, ["metric_code"])),
         input_refs: (subject ? [text(subject.ref)] : refs).map(ref => aliases.get(ref) ?? ref)};
     });
@@ -242,11 +254,36 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
       ...pick(task.data_availability,["row_count","value_count","null_value_count"])} : {}),
     ...(record(task.request) ? {request: pick(task.request, ["metric_codes", "org_codes", "time", "selection", "operation"])} : {}),
   })));
-  const boundary = record(evidence.verified_findings) ? text(evidence.verified_findings.boundary) : "";
+  let boundary = record(evidence.verified_findings) ? text(evidence.verified_findings.boundary) : "";
+  if (codes.length > 1 && evidence.execution_mode === "inquiry")
+    boundary += "结果只含本次授权范围。不能声称已计入无权机构，缺报不补零、不排名。只问合计时不列名单。";
+  if (rankingOrder.size)
+    boundary += "排名统计直接用findings对应行的ref（如{{e1.j1|mean}}），不能用金额引用或按展示行重算。差额为本行减参照，负值表示低于，正值表示高于，直接用带符号的差额，无需direction。";
   const followupCodes = new Set(rows(evidence.followup_metrics).map(metric => text(metric.code)));
   // 后续指标是目录入口而非已查询数值；仅发送本回执注册过的短引用描述。
   const followupMetrics = rows(evidence.candidate_map).filter(metric => followupCodes.has(text(metric.code))).map(compactInquiryMetric);
   const recovery = [...new Set([...missing.values()].map(metric => unavailableRecovery(metric.reason, metric.data_status)))];
+  const projection = {organizations, tables: [...tables.values()], unavailable_metrics: [...missing.values()], findings, calculations};
+  // 先用完整证据签发别名，再按已核验的排名行缩小展示。统计范围仍是原榜参评集合。
+  if (focus && rankingOrder.size) {
+    const selected = findings.filter((f: Row) => f.judgment_kind === "ranking" &&
+      f.org_code === focus.org_code && focus.metric_codes.includes(text(f.metric_code)));
+    if (selected.length) {
+      const refs = new Set(selected.flatMap(f => f.input_refs));
+      projection.findings = selected;
+      const name = organizations[focus.org_code];
+      projection.organizations = name ? {[focus.org_code]: name} : {};
+      projection.tables = projection.tables.flatMap(table => {
+        const rows = table.rows.filter(row => row[0] && refs.has(row[0]));
+        return rows.length ? [{...table, rows}] : [];
+      });
+      projection.calculations = [];
+      projection.unavailable_metrics = projection.unavailable_metrics.filter(item => focus.metric_codes.includes(item.metric_code));
+      recovery.push("只展示所选机构已签发的排名行。统计按原榜同日有数机构计算，未展示不代表缺数。");
+    } else {
+      recovery.push("原榜未找到对应机构和指标的排名行，已返回原有明细，不根据局部结果推算名次。");
+    }
+  }
   if ([...tables.values()].some(table => table.measurement_period === "unconfirmed"))
     recovery.push("measurement_period=unconfirmed 表示只核实了报表日和指标值，是否为期间累计尚未确认。普通查值可直接回答；报表所属季度可按日期确定。回答期间发生额须有覆盖该期间的正式指标，或用起算口径一致的累计值减去该期间开始前的期末基数。缺少依据时说明所问期间的金额无法确定。");
   if (evidence.common_date_status === "missing" || evidence.common_date_status === "unverified")
@@ -273,8 +310,7 @@ export function inquiryEvidenceView(evidence: Row, evidenceRef: string): object 
     result_completeness:evidence.result_completeness ?? (evidence.complete === true ? "complete" : evidence.complete === false ? "partial" : "unknown"),
     query_execution: queryExecution, ...(boundary ? {finding_boundary: boundary} : {}),
     ...(recovery.length ? {recovery} : {}),
-    evidence_ref: evidenceRef, organizations, tables: [...tables.values()], unavailable_metrics: [...missing.values()],
-    findings, calculations,
+    evidence_ref: evidenceRef, ...projection,
     ...(followupMetrics.length ? {followup_metrics: followupMetrics} : {})};
 }
 

@@ -34,6 +34,96 @@ function fixture() {
 }
 
 describe("已查结果的受控计算", () => {
+  const formulas = [{expression: "a/b", display: "percent"}, {expression: "a-b", display: "decimal"}];
+  const calculation = {bindings: {a: "e1.v1", b: "e1.v2"}, formulas};
+  const measured = {...result, inputs: {a: result.inputs.current, b: result.inputs.base},
+    evidence_items: formulas.map(({expression}, index) => ({
+      ref: "calculation.calc.formula_" + (index + 1), type: "calculation", name: "formula_" + (index + 1),
+      formula: expression, input_refs: ["run-1.f1", "run-1.f2"],
+      ...(index ? {value: "20", unit: "元", display: "20元"} : {value: "1.2", unit: "%", display: "120%"}),
+    }))};
+
+  it("原值是否严格为零随测算引用传递，不向模型暴露原始小数", async () => {
+    const test = fixture();
+    test.analysisCalculate.mockResolvedValue({...measured, evidence_items: [
+      measured.evidence_items[0],
+      {...measured.evidence_items[1], value: "-0.0001", display: "负值，绝对值小于0.01万元", is_zero: false},
+    ]});
+    const output = await runTool(tool(), calculation, test.request) as ToolResult;
+    expect(JSON.parse(output.content[0].text)).toMatchObject({calculations: [
+      {ref: "e2.v1"}, {ref: "e2.v2", formula: "a-b", is_zero: false, display: "负值，绝对值小于0.01万元"},
+    ]});
+    expect(output.content[0].text).not.toContain("-0.0001");
+  });
+
+  it("同批多项测算使用本轮原始事实，复用原引用并可用于报告", async () => {
+    const test = fixture();
+    test.analysisCalculate.mockResolvedValue(measured);
+    const first = await runTool(tool(), calculation, test.request) as ToolResult;
+    expect(test.analysisCalculate).toHaveBeenCalledWith(expect.objectContaining({
+      run_refs: ["run-1"], bindings: {a: "run-1.f1", b: "run-1.f2"}, formulas,
+    }), expect.any(String), expect.anything());
+    expect(JSON.parse(first.content[0].text)).toMatchObject({calculations: [
+      {ref: "e2.v1", display: "120%"}, {ref: "e2.v2", display: "20元"},
+    ]});
+    test.request.answerEvidence = () => Promise.resolve([{ref: "e1", evidence: source}, {ref: "e2", evidence: first.details}]);
+    const again = await runTool(tool(), calculation, test.request) as ToolResult;
+    expect(again.details).toMatchObject({no_new_evidence: true});
+    expect(JSON.parse(again.content[0].text)).toMatchObject({calculations: [{ref: "e2.v1"}, {ref: "e2.v2"}]});
+    expect(test.analysisCalculate).toHaveBeenCalledOnce();
+    await runTool(createInquiryReportTool(), {body: "测算差额{{e2.v2}}。"}, test.request);
+    expect(test.analysisReport).toHaveBeenCalledWith(expect.objectContaining({
+      summary: "测算差额{{calculation.calc.formula_2}}。", calculation_refs: [measured.calculation_ref],
+    }), expect.anything());
+  });
+
+  it("后续测算引用本轮已签发的公式，按原始绑定展开，不使用展示值", async () => {
+    const test = fixture();
+    const previous = {...measured, execution_turn_id: "op-1", evidence_items: [{
+      ...measured.evidence_items[0], formula: "a/b", bindings: {a: "run-1.f1", b: "run-1.f2"},
+    }]};
+    const active = {...source, evidence_items: [...source.evidence_items, {ref: "run-1.f3", type: "fact"}]};
+    test.request.answerEvidence = () => Promise.resolve([{ref: "e1", evidence: active}, {ref: "e2", evidence: previous}]);
+    const next = {bindings: {a: "e1.v3", b: "e2.v1"}, formulas: [{expression: "a*b", display: "decimal"}]};
+    const formula = "a*(v1/v2)";
+    test.analysisCalculate.mockResolvedValueOnce({...result, inputs: {
+      a: {...result.inputs.current, ref: "run-1.f3"}, v1: result.inputs.current, v2: result.inputs.base,
+    }, evidence_items: [{...result.evidence_items[0], name: "formula_1", formula,
+      input_refs: ["run-1.f3", "run-1.f1", "run-1.f2"]}]});
+    const reply = await runTool(tool(), next, test.request) as ToolResult;
+    expect(reply.details.status).toBe("succeeded");
+    expect(test.analysisCalculate).toHaveBeenCalledWith(expect.objectContaining({
+      bindings: {a: "run-1.f3", v1: "run-1.f1", v2: "run-1.f2"},
+      formulas: [{expression: formula, display: "decimal"}],
+    }), expect.any(String), expect.anything());
+    previous.execution_turn_id = "prior-turn";
+    expect(await runTool(tool(), next, test.request)).toMatchObject({isError: true});
+    expect(test.analysisCalculate).toHaveBeenCalledOnce();
+  });
+
+  it("拒绝混用两种参数、未授权事实及把派生值当作原始事实", async () => {
+    const test = fixture();
+    test.request.answerEvidence = () => Promise.resolve([{ref: "e1", evidence: {...source,
+      evidence_items: [...source.evidence_items, {ref: "run-1.c", type: "calculation"}]}}]);
+    for (const args of [{...calculation, current_ref: "e1.v1", base_ref: "e1.v2"},
+      ...["e2.v2", "e1.v3"].map(b => ({...calculation, bindings: {a: "e1.v1", b}}))]) {
+      expect(await runTool(tool(), args, test.request)).toMatchObject({isError: true});
+    }
+    expect(test.analysisCalculate).not.toHaveBeenCalled();
+  });
+
+  it("不接受调换输入、错配公式、伪布尔标记或缺少测算项的返回结果", async () => {
+    const test = fixture();
+    for (const response of [{...measured, inputs: {a: measured.inputs.b, b: measured.inputs.a}},
+      {...measured, evidence_items: measured.evidence_items.map(item => ({...item, formula: "b/a"}))},
+      {...measured, evidence_items: measured.evidence_items.map(item => ({...item, is_zero: "false"}))},
+      {...measured, evidence_items: measured.evidence_items.slice(1)}]) {
+      test.analysisCalculate.mockResolvedValueOnce(response);
+      expect(await runTool(tool(), calculation, test.request)).toMatchObject({isError: true});
+    }
+    expect(test.analysisCalculate).toHaveBeenCalledTimes(4);
+  });
+
   it.each(["current", "stale", "foreign"] as const)("超时恢复仅重验绑定本轮有效来源的计算：%s", async mode => {
     const test = fixture();
     const current = {...source, result_reused: false, execution_turn_id: "op-1"};
@@ -85,7 +175,8 @@ describe("已查结果的受控计算", () => {
     const delivered: unknown = await runTool(createInquiryAnswerTool(), {body: "差额{{e2.v1}}。"}, test.request);
     expect(delivered).toMatchObject({terminate: true, details: {kind: "business_report"}});
     expect(test.analysisReport).toHaveBeenLastCalledWith(expect.objectContaining({
-      fallback: true, summary: "", run_refs: ["run-1"], context_run_refs: ["run-1"],
+      fallback: true, preserve_valid_conclusions: true, summary: "差额{{calculation.calc.difference}}。",
+      run_refs: ["run-1"], context_run_refs: ["run-1"],
       focus_refs: ["calculation.calc.difference"], calculation_refs: [{task_id: "task", calculation_id: "calc"}],
     }), expect.anything());
     expect(test.analysisCalculate).toHaveBeenCalledOnce();

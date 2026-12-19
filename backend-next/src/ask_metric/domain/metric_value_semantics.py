@@ -5,8 +5,27 @@ from collections.abc import Collection
 from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
 
 COMPARISON_PERIODS = {"较同期": "yoy", "较上月": "mom", "较年初": "ytd"}
-# 正式金额差额还包括季度口径；通用分析步骤支持的比较方法仍按其既有契约。
-AMOUNT_DIFFERENCE_PERIODS = {**COMPARISON_PERIODS, "较上季": "qoq"}
+# 正式目录还包括季度口径，通用分析步骤支持的比较方法仍按其既有契约。
+CATALOG_PERIODS = {**COMPARISON_PERIODS, "较上季": "qoq"}
+AMOUNT_DIFFERENCE_PERIODS = CATALOG_PERIODS
+
+
+def catalog_comparison_role(atom: dict, metric: dict) -> str | None:
+    """仅为已有正式事实解释展示单位，不从指标名推断比较基期或签发新判断。"""
+    hint = metric.get("analysis_hint") or {}
+    if (atom.get("type") != "fact" or atom.get("comparison") or hint.get("comparison")
+            or atom.get("value_policy", metric.get("value_policy")) == "source_raw_v1"
+            or is_ordinal_metric(metric)):
+        return None
+    basis = metric.get("value_basis") or ""
+    period = basis[:-2] if basis.endswith(("增幅", "增量")) else basis
+    if period not in CATALOG_PERIODS:
+        return None
+    # 旧目录有的只登记基期，增幅身份仍取正式指标定义。
+    rate = basis.endswith("增幅") or basis == period and metric.get("name", "").endswith("增幅")
+    role = "rate" if rate else "difference"
+    declared = atom.get("comparison_role") or hint.get("comparison_role")
+    return role if not declared or declared == role else None
 
 
 def is_raw_amount_base(metric: dict) -> bool:

@@ -130,8 +130,6 @@ export interface AskMetricRequestContext {
   inquiryAdmission?: import("./inquiry/admission.js").InquiryAdmission;
   /** 普通问数声明的入场基线；与可信点击分开冻结，旧请求缺省不自动升级。 */
   inquiryTargetContext?: import("./inquiry/target.js").InquiryTargetContext;
-  /** 仅本次历史复核有效，不能从“最新”的锚点推算上次实际日。 */
-  previousObservationDay?: string;
   frames?: import("./business-context/types.js").FrameStore;
   businessResults?: Pick<
     import("./business-context/store.js").NativeBusinessResultStore,

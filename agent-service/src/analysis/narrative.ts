@@ -66,12 +66,23 @@ export function parseNarrativeReference(value: string) {
   if (!ref) throw new NarrativeReferenceError("引用缺少事实编号。");
   const coordinates: Record<string, string> = {};
   let citation = false;
-  let comparison: "change" | "magnitude" | "direction" | "signed" | "higher_count" | "lower_count" | "equal_count" | undefined;
+  let comparison: "change" | "magnitude" | "direction" | "signed" | "higher_count" | "lower_count" | "equal_count"
+    | "median" | "difference_from_median" | "mean" | "difference_from_mean"
+    | "mean_excluding_self" | "difference_from_mean_excluding_self"
+    | `difference_from_${"median" | "mean" | "mean_excluding_self"}|${"signed" | "magnitude"}` | undefined;
   let format: "money" | "count" | "ranking" | "ratio" | "number" | "raw" | undefined;
   let unit: "个" | "户" | "人" | "笔" | "家" | "张" | "台" | "次" | "天" | undefined;
   for (const field of fields) {
-    if (field === "higher_count" || field === "lower_count" || field === "equal_count") {
-      if (fields.length !== 1) throw new NarrativeReferenceError("排名比较家数须单独引用，已含单位。");
+    if (field === "higher_count" || field === "lower_count" || field === "equal_count"
+        || field === "median" || field === "difference_from_median" || field === "mean" || field === "difference_from_mean"
+        || field === "mean_excluding_self" || field === "difference_from_mean_excluding_self") {
+      const modifier = fields[1];
+      if ((field === "difference_from_median" || field === "difference_from_mean" || field === "difference_from_mean_excluding_self")
+          && fields.length === 2 && (modifier === "signed" || modifier === "magnitude")) {
+        comparison = `${field}|${modifier}`;
+        break;
+      }
+      if (fields.length !== 1) throw new NarrativeReferenceError("排名统计须单独引用，只有差额可附加 signed 或 magnitude。");
       comparison = field;
       continue;
     }

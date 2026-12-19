@@ -56,6 +56,73 @@ function fixture(prior = baseline) {
 }
 
 describe("普通问数目标变更", () => {
+  it("改口后只给待核实的原词，保留独立的精确命中，不绑定待确认候选", async () => {
+    const question = "换成交易金额和费用，看成本变化。";
+    const unresolved = {text: "交易金额", resolution: {status: "needs_confirmation",
+      candidates: [{code: "MAYBE", value: "交易金额增幅"}]}};
+    const matchMetricQuestion = vi.fn((q: string) => Promise.resolve({
+      mentions: q === question ? [
+        unresolved, unresolved,
+        {text: "费用", resolution: {status: "ambiguous"}},
+        {text: "成本", resolution: {status: "resolved", value: {codes: ["C"]}, metadata: {match: "exact"}}},
+      ] : [{text: "存款余额", resolution: {status: "needs_confirmation"}}],
+    }));
+    const analysisBindMetrics = vi.fn(() => Promise.resolve({items: [
+      {code: "C", name: "成本", binding_ref: "signed-C"},
+    ]}));
+    const request = testRequestContext({
+      resolveBusinessField: (_field: string, codes: string[]) => Promise.resolve({status: "resolved", value: {codes}}),
+      matchMetricQuestion, analysisBindMetrics,
+    } as unknown as BackendClient, new MemoryCommandBridge(), {
+      originalMessage: question, inquiryTargetContext: {version: 1, baseline},
+    });
+    const context = await inquiryTargetReference(request, []);
+    expect(JSON.parse(context.split("\n").pop() ?? "") as unknown).toMatchObject({
+      current_target: null, previous_target: {ref: baseline.ref},
+      metric_terms_to_verify: ["交易金额", "费用"], current_question_metrics: [{code: "C"}],
+    });
+    expect(context).not.toContain("MAYBE");
+    expect(analysisBindMetrics).toHaveBeenCalledExactlyOnceWith(["C"], {signal: undefined, includeComparisons: true});
+    expect(await inquiryTargetReference(request, [])).toBe(context);
+    expect(matchMetricQuestion).toHaveBeenCalledTimes(2);
+  });
+
+  it("命中原问里的短名称时保留正式定义供核对限定条件，不擅自改选口径", async () => {
+    const description = "统计期末在册笔数，来源为业务明细表。";
+    const request = testRequestContext({
+      matchMetricQuestion: () => Promise.resolve({mentions: [
+        {text: "贷款笔数", resolution: {status: "resolved", value: {codes: ["N"]}, metadata: {match: "exact"}}},
+      ]}),
+      analysisBindMetrics: () => Promise.resolve({items: [
+        {code: "N", binding_ref: "signed-N", name: "贷款笔数", description},
+      ]}),
+    } as unknown as BackendClient, new MemoryCommandBridge(), {
+      originalMessage: "台账口径的贷款笔数", inquiryTargetContext: {version: 1},
+    });
+    const context = await inquiryTargetReference(request, []);
+    expect(JSON.parse(context.split("\n").pop() ?? "") as unknown).toMatchObject({
+      current_question_metrics: [{text: "贷款笔数", binding_ref: "N", description}],
+    });
+    expect(context).not.toContain("signed-N");
+  });
+
+  it("仅有待确认项也保留原词，不把候选当作已核实的查询引用", async () => {
+    const analysisBindMetrics = vi.fn();
+    const request = testRequestContext({
+      matchMetricQuestion: () => Promise.resolve({mentions: [
+        {text: "业务规模", resolution: {status: "needs_confirmation", metadata: {issue: "missing_value_basis"}}},
+      ]}),
+      analysisBindMetrics,
+    } as unknown as BackendClient, new MemoryCommandBridge(), {
+      originalMessage: "看看业务规模", inquiryTargetContext: {version: 1},
+    });
+    const context = await inquiryTargetReference(request, []);
+    expect(JSON.parse(context.split("\n").pop() ?? "") as unknown).toEqual({
+      current_target: null, metric_terms_to_verify: ["业务规模"],
+    });
+    expect(analysisBindMetrics).not.toHaveBeenCalled();
+  });
+
   it.each([
     {code: "ORG_PSON_DEDMDPT_BAL_CMP_SAMEPRD_INCRRNG", basis: "较同期增幅", encoding: "ratio"},
     {code: "ORG_PSON_DEDMDPT_BAL_CMPRPVSQRT_INCRRNG", basis: "较上季增幅", encoding: null},

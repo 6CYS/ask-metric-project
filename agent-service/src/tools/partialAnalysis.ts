@@ -1,6 +1,7 @@
 import {selectReportSources} from "../analysis/reportSources.js";
 import type {AnalysisEvidence} from "../analysis/tools.js";
 import type {InquiryEvidence} from "../inquiry/queryTools.js";
+import {currentInquiryTarget, inquiryTargetCoverage, type InquiryTargetCoverage} from "../inquiry/target.js";
 import {isInquiryCalculation} from "../inquiry/calculationTool.js";
 import type {EvidenceReference} from "../answerEvidence.js";
 import {Type} from "@earendil-works/pi-ai";
@@ -97,6 +98,21 @@ export function inquirySourceGaps(sources: readonly EvidenceReference[]): string
   }
   if (missing.size) gaps.add(`指标${[...missing].join("、")}的正式目录引用不可用，本轮未查这些指标。`);
   return [...gaps];
+}
+
+/** 已知目标未完成查询和正式查空分别说明，不能从已交付的运行反推完整范围。 */
+export function inquiryTargetGaps(coverage?: InquiryTargetCoverage): string[] {
+  if (!coverage?.missing_queries.length) return [];
+  const missing = coverage.missing_queries.map(({ org_name, time }) => {
+    const period =
+      time.date_selection === "latest_common" ? `截至${time.anchor_date}的最近共同统计日` :
+      time.date_selection === "latest_snapshot"
+        ? `截至${time.anchor_date}的最新可用数据`
+        : (time.dates?.join("、") ??
+          (time.start === time.end ? time.start : `${time.start}至${time.end}`));
+    return `${org_name}（${period}）`;
+  });
+  return [`尚未完成${missing.join("、")}的查询，当前结果仅代表已查询部分。`];
 }
 
 /** 只有本轮明确签发的空运行能在没有有效草稿引用时单独交付缺口。 */
@@ -227,7 +243,16 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
             ...(gaps.length ? { planning_gaps: gaps } : {}),
           }, {signal: context.abortSignal});
           if (details.kind !== "business_report" || details.status !== "succeeded" || typeof details.public_answer !== "string") throw new Error("INVALID_ANALYSIS_REPORT");
-          const partial = markPartialAnalysisReport(details, input.reason);
+          // 后端只收到已取数的运行。鉴权通过后按本轮正式回执补齐尚未完成的机构和期间。
+          const target = request.executionFlow === "inquiry_v1" && input.reason === "action_incomplete" &&
+            request.inquiryTargetContext && !request.inquiryAdmission
+            ? currentInquiryTarget(messages, request.operationId) : undefined;
+          const coverage = target && inquiryTargetCoverage(messages, target, request);
+          const partial = markPartialAnalysisReport(coverage ? {
+            ...details,
+            target_coverage: coverage,
+            gaps: [...(Array.isArray(details.gaps) ? Array.from<unknown>(details.gaps) : []), ...inquiryTargetGaps(coverage)],
+          } : details, input.reason);
           return {content: [{type: "text", text: partial.public_answer as string}], details: partial, terminate: true};
         }
         const reports: Array<Record<string, unknown>> = [];

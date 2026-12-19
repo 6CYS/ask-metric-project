@@ -132,8 +132,15 @@ def _aggregate(kind: str, *args: Quantity) -> Quantity:
     return Quantity(decimal_value(value), args[0].units)
 
 
-def evaluate_expression(spec: CalculationExpression, bindings: dict[str, Quantity]) -> dict:
+def evaluate_expression(
+    spec: CalculationExpression, bindings: dict[str, Quantity], *, amount_unit: str | None = None,
+) -> dict:
     """只开放纯数学节点；不开放属性、索引、赋值、循环、幂或任意函数。"""
+    def divide(a: Quantity, b: Quantity) -> Quantity:
+        if amount_unit and b.value < 0:
+            raise CalculationError("金额测算分母须为正。若比较减量幅度，请明确用 abs 取绝对值。")
+        return a.combine(b, "div")
+
     functions = {
         kind: (lambda *args, kind=kind: _aggregate(kind, *args))
         for kind in AGGREGATE_FUNCTIONS
@@ -178,6 +185,8 @@ def evaluate_expression(spec: CalculationExpression, bindings: dict[str, Quantit
                 ):
                     raise CalculationError("表达式函数或参数不受支持。")
             if isinstance(node, ast.Constant):
+                if amount_unit:
+                    raise CalculationError("金额测算仅使用已绑定事实，不能填写常数。")
                 # 公式仅接受 0、1 这类结构常数；用户系数须带原句单独绑定。
                 literal = ast.get_source_segment(spec.expression, node)
                 if literal not in {"0", "1"}:
@@ -191,7 +200,7 @@ def evaluate_expression(spec: CalculationExpression, bindings: dict[str, Quantit
                 ast.Add: lambda a, b: a.combine(b, "add"),
                 ast.Sub: lambda a, b: a.combine(b, "sub"),
                 ast.Mult: lambda a, b: a.combine(b, "mul"),
-                ast.Div: lambda a, b: a.combine(b, "div"),
+                ast.Div: divide,
                 ast.USub: lambda a: Quantity(-a.value, a.units),
                 ast.UAdd: lambda a: a,
             },
@@ -211,6 +220,8 @@ def evaluate_expression(spec: CalculationExpression, bindings: dict[str, Quantit
                 raise CalculationError("未知单位不能跨指标运算或生成复合量纲，请先确认正式关系。")
             if spec.display == "percent" and result.units:
                 raise CalculationError("只有无量纲比值才能展示为百分比。")
+            if amount_unit and spec.display == "decimal" and result.units != ((amount_unit, 1),):
+                raise CalculationError("测算结果须为同单位金额，比值请使用 percent 展示。")
             display_value = raw * 100 if spec.display == "percent" else raw
             rounded = display_value.quantize(Decimal(1).scaleb(-spec.decimal_places))
             if not rounded:

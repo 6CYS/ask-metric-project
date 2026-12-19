@@ -107,7 +107,7 @@ function harness(sources = [{ ref: "e1", evidence: source() }]) {
     originalMessage: "哪些机构的利润下降",
     answerEvidence: () => Promise.resolve(sources),
   });
-  return { request, analysisReport, analysisExecute, queryMetric };
+  return { request, analysisReport, analysisExecute, queryMetric, reportResponse };
 }
 
 const failedAnswer: AgentMessage = {
@@ -166,6 +166,7 @@ describe("已执行查询方案的结构报告", () => {
     expect(unverified.details).toHaveProperty("error_code", "ANALYSIS_REPORT_REFERENCE");
     const noRefs = await executeInquiryReport({...input, [field]: "# 专题\n\n没有引用。"}, test.request);
     expect(noRefs.details).toHaveProperty("error_code", "ANALYSIS_REPORT_REFERENCE");
+    expect(noRefs.content).toHaveProperty("0.text", expect.stringMatching(/替换.*cite不显示数值/));
     const noTitle = await executeInquiryReport({...input, [field]: "专题情况{{e1.v1}}。"}, test.request);
     expect(noTitle.details).toHaveProperty("error_code", "ANALYSIS_REPORT_FORMAT");
   });
@@ -543,6 +544,102 @@ describe("报告收尾复用主目标实际执行覆盖", () => {
       details: { public_answer: "目标日期没有数据。" },
     });
     expect(test.analysisReport).toHaveBeenCalledOnce();
+  });
+
+  const empty = {...source(), execution_mode: "inquiry", row_count: 0, evidence_items: [],
+    query_execution: {status: "completed"}, data_availability: {status: "no_records"}};
+  it("归因稿没有引用时先指明修正方式，再失败只交本轮事实给后端复核", async () => {
+    const query = queryReceipt(["A", "B"]);
+    query.message.details = {...query.evidence, inquiry_target_snapshot: target,
+      inquiry_attribution_request: "为什么下降"};
+    const test = withQueries([query]);
+    const submit = () => runTool(createInquiryAnswerTool(), {body: "缺口来自其他项目。"}, test.request);
+    const first: unknown = await submit();
+    expect(first).toHaveProperty("content.0.text", expect.stringContaining("{{e1.v1"));
+    expect(first).toMatchObject({details: {error_code: "ANALYSIS_REPORT_REFERENCE", draft_reference_error: true}});
+    if (!first || typeof first !== "object" || !("details" in first)) throw new Error("缺少纠错回执");
+    expect(test.analysisReport).not.toHaveBeenCalled();
+    test.request.turnMessages = () => Promise.resolve([query.message, {
+      role: "toolResult", toolName: "analysis_answer", toolCallId: "first", timestamp: 1,
+      isError: true, content: [], details: first.details,
+    }]);
+    await submit();
+    expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({
+      run_refs: [query.evidence.run_ref], fallback: true, summary: "", sections: [], fact_bindings: [],
+    });
+    expect(test.analysisExecute).not.toHaveBeenCalled();
+  });
+
+  it("要求说明原因但本轮均查空时，正文可说明无法归因的理由，不要求引用不存在的事实", async () => {
+    const query = queryReceipt(["A", "B"]);
+    Object.assign(query.evidence, {execution_mode: "inquiry", evidence_items: [], row_count: 0,
+      query_execution: empty.query_execution, data_availability: empty.data_availability});
+    query.message.details = {...query.evidence, inquiry_target_snapshot: target,
+      inquiry_attribution_request: "解释变化原因，并说明怎么核对"};
+    const test = withQueries([query]);
+    const body = "缺少同期基数，无法判断变动来自哪个分项。\n请财务部门提供同期间明细，核对分项变化。";
+    const result = await executeInquiryReport({body}, test.request);
+    expect(result.terminate).toBe(true);
+    expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({
+      run_refs: [query.evidence.run_ref], summary: body, fact_bindings: [],
+    });
+    expect(test.analysisReport.mock.calls[0]?.[0]).not.toHaveProperty("missing_inputs");
+  });
+
+  it.each(["请财务部门补充同日费用明细。", ""])("兼容旧请求单独提交补数建议 %j，原查询仍由后端核验", async advice => {
+    const test = harness([{ref: "e1", evidence: empty}]);
+    const result: unknown = await runTool(createInquiryAnswerTool(), {missing_inputs: advice}, test.request);
+    expect(result).toHaveProperty("terminate", true);
+    expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({
+      run_refs: ["run-1"], summary: "", sections: [], fact_bindings: [],
+      ...(advice ? {missing_inputs: advice} : {}),
+    });
+  });
+
+  it("补数建议不能替代有值、历史或未完成查询的正文，也不能绕过来源要求", async () => {
+    for (const evidence of [
+      [], [empty, source("run-2")], [{...empty, execution_turn_id: "old"}],
+      [{...empty, query_execution: {status: "partial"}}], [{...empty, topic_execution: {completed: true}}],
+      [{...empty, plan: {...empty.plan, steps: empty.plan.steps.map(step => ({...step, method: "filter"}))}}],
+      [{...empty, has_fact_conflicts: true}],
+    ]) {
+      const test = harness(evidence.map((item, index) => ({ref: `e${index + 1}`, evidence: item})));
+      const result = await executeInquiryReport({missing_inputs: ""}, test.request);
+      expect(result.details).toHaveProperty("status", "ARGUMENT_ERROR");
+      expect(test.analysisReport).not.toHaveBeenCalled();
+    }
+  });
+
+  it("普通取数全部查空仍要覆盖主目标，不能只查一家就替另一家交付缺数", async () => {
+    const query = queryReceipt(["A"]);
+    Object.assign(query.evidence, {execution_mode: "inquiry", evidence_items: [], row_count: 0,
+      query_execution: empty.query_execution, data_availability: empty.data_availability});
+    query.message.details = {...query.evidence, inquiry_target_snapshot: target};
+    const test = withQueries([query]);
+    const result = await executeInquiryReport({missing_inputs: ""}, test.request);
+    expect(result.details).toHaveProperty("error_code", "INQUIRY_TARGET_INCOMPLETE");
+    expect(test.analysisReport).not.toHaveBeenCalled();
+  });
+
+  it("正常查空时把独立补数建议交给后端核实，不并入数值正文", async () => {
+    const query = queryReceipt(["A", "B"]);
+    query.evidence.evidence_items = [];
+    query.message.details = {...query.evidence, row_count: 0, inquiry_target_snapshot: target};
+    const test = withQueries([query]);
+    const advice = "建议向财务部门核实同期收入和费用，确认取值范围。";
+    await runTool(createInquiryAnswerTool(), {body: "目标日期没有数据。", missing_inputs: advice}, test.request);
+    expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({missing_inputs: advice});
+  });
+
+  it("查空正文引用修正失败时，独立补数建议仍随原来源交由后端核验", async () => {
+    const test = harness([{ref: "e1", evidence: {...source(), evidence_items: [], analysis_date: ""}}]);
+    test.request.turnMessages = () => Promise.resolve([failedAnswer]);
+    const advice = "向财务部门核实同一统计日的收入与费用明细。";
+    await runTool(createInquiryAnswerTool(), {body: "没有数据{{e1.v1}}。", missing_inputs: advice}, test.request);
+    expect(test.analysisReport).toHaveBeenCalledOnce();
+    expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({
+      run_refs: ["run-1"], fallback: true, preserve_valid_conclusions: true, missing_inputs: advice,
+    });
   });
 
   it("最近共同日不拼两个单项的日期，补齐整组后只使用整组来源", async () => {
@@ -1204,11 +1301,16 @@ describe("普通调查的事实回答出口", () => {
     const evidence = source();
     test.request.answerEvidence = () => Promise.resolve([{ref: "e1", evidence: {
       ...evidence, evidence_items: [...evidence.evidence_items, {ref: "run-1.j1", type: "observation",
-        judgment_kind: "ranking", higher_count: 2, input_refs: evidence.evidence_items.map(atom => atom.ref)}],
+        judgment_kind: "ranking", higher_count: 2, median: "2万元", difference_from_median: "-1万元",
+        mean_excluding_self: "3万元", difference_from_mean_excluding_self: "-2万元",
+        input_refs: evidence.evidence_items.map(atom => atom.ref)}],
     }}]);
-    await runTool(createInquiryReportTool(), {body: "比这家机构高的有{{e1.j1|higher_count}}。"}, test.request);
+    const body = "比这家机构高的有{{e1.j1|higher_count}}。中位数{{e1.j1|median}}，"
+      + "低于中位数{{e1.j1|difference_from_median|magnitude}}，差值{{e1.j1|difference_from_median|signed}}。"
+      + "其他机构均值{{e1.j1|mean_excluding_self}}，差值{{e1.j1|difference_from_mean_excluding_self|signed}}。";
+    await runTool(createInquiryReportTool(), {body}, test.request);
     expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({
-      summary: "比这家机构高的有{{run-1.j1|higher_count}}。",
+      summary: body.replaceAll("e1.j1", "run-1.j1"),
     });
   });
 
@@ -1670,7 +1772,7 @@ describe("普通调查的事实回答出口", () => {
   });
 
   it.each(["current", "mixed", "reuse"])(
-    "%s有数据的正文修正仍失败时交付后端事实兜底，保留原来源和追问范围",
+    "%s正文修正仍失败时提交原稿局部核验，只交付后端保留的结论和图表依据",
     async (mode) => {
       const sources = [
         { ref: "e1", evidence: source("run-1", mode === "reuse" ? "old-op" : "op-1") },
@@ -1696,12 +1798,19 @@ describe("普通调查的事实回答出口", () => {
             },
           },
         ]);
-      test.analysisReport.mockRejectedValueOnce(
-        new BackendApiError(422, "草稿数字无依据", "ANALYSIS_REPORT_NUMBER"),
-      );
+      const verified = "甲行-5.00元，乙行-3.25元。\n\n部分内容未核实，已省略。";
+      test.analysisReport
+        .mockRejectedValueOnce(new BackendApiError(422, "草稿数字无依据", "ANALYSIS_REPORT_NUMBER"))
+        .mockResolvedValueOnce({
+          ...test.reportResponse, public_answer: verified, partial_analysis: true,
+          report: {
+            ...test.reportResponse.report, summary: verified,
+            body_evidence: [{ paragraph: 1, evidence_refs: ["run-1.f1", "run-1.f2"] }],
+          },
+        });
       const result: unknown = await runTool(
         createInquiryAnswerTool(),
-        { body: "甲行{{e1.v1}}，乙行{{e1.v2}}。未核验阈值999元。" },
+        { body: "甲行{{e1.v1}}，乙行{{e1.v2}}。\n\n未核验阈值999元。" },
         test.request,
       );
       expect(result).toMatchObject({
@@ -1719,20 +1828,14 @@ describe("普通调查的事实回答出口", () => {
         run_refs: ["run-1"],
         context_run_refs: mode === "reuse" ? ["run-1"] : [],
         focus_refs: ["run-1.f1", "run-1.f2"],
-        summary: "",
+        summary: "甲行{{run-1.f1}}，乙行{{run-1.f2}}。\n\n未核验阈值999元。",
         sections: [],
         fact_bindings: [],
         fallback: true,
+        preserve_valid_conclusions: true,
       });
-      expect(result).toHaveProperty("details.public_answer", expect.stringContaining(answer));
-      expect(result).toHaveProperty(
-        "details.public_answer",
-        expect.stringContaining("未能完成分析回答"),
-      );
-      expect(result).toHaveProperty(
-        "details.report.summary",
-        expect.stringContaining("未能完成分析回答"),
-      );
+      expect(result).toHaveProperty("details.public_answer", verified);
+      expect(result).toHaveProperty("details.report.summary", verified);
       expect(result).toHaveProperty("details.report.charts[0].source_refs", [
         "run-1.f1",
         "run-1.f2",
@@ -2001,6 +2104,18 @@ describe("普通调查的事实回答出口", () => {
       });
     },
   );
+
+  it("局部恢复保留坏引用的结构，按原位置核验，不把占位文字当成有效正文", async () => {
+    const test = harness();
+    await executeInquiryReport(
+      {body: "已核实{{e1.v1}}。\n\n待核实{{unknown.f1}}和{{e1.v1}}。"},
+      test.request, undefined, true, undefined, true,
+    );
+    expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({
+      summary: "已核实{{run-1.f1}}。\n\n待核实{{unknown.f1}}和{{run-1.f1}}。",
+      focus_refs: ["run-1.f1"], preserve_valid_conclusions: true,
+    });
+  });
 
   it.each(["body", "chart"])("事实兜底分别处理%s的未知引用，不能将其作为事实展示", async (selection) => {
     const test = harness();

@@ -28,9 +28,11 @@ type ComparisonMetricReference = MetricReference & {
 };
 type QuestionMetric = MetricReference & {
   text: string;
+  description?: string;
   comparisons?: Array<MetricReference & { period: "yoy" | "mom" | "ytd" }>;
 };
-const questionMetrics = new WeakMap<AskMetricRequestContext, Map<string, Promise<QuestionMetric[]>>>();
+type QuestionMetrics = { matched: QuestionMetric[]; unresolved: string[] };
+const questionMetrics = new WeakMap<AskMetricRequestContext, Map<string, Promise<QuestionMetrics>>>();
 
 /** 自动绑定没有独立回执，使用稳定编码并保留该指标自己的单位、取值口径和编码。 */
 function questionMetricReference({code, name, unit, value_basis, value_encoding, source_value_encoding, value_policy}: MetricReference): MetricReference {
@@ -43,25 +45,30 @@ function questionMetricReference({code, name, unit, value_basis, value_encoding,
 
 /** 原文匹配只提供正式候选，是否查询仍取决于用户的要求与排除条件。 */
 function questionMetricReferences(request: AskMetricRequestContext, question: string, signal?: AbortSignal) {
+  const metrics: QuestionMetrics = { matched: [], unresolved: [] };
   if (!question.trim() || typeof request.backend.matchMetricQuestion !== "function")
-    return Promise.resolve([]);
-  const cached = questionMetrics.get(request) ?? new Map<string, Promise<QuestionMetric[]>>();
+    return Promise.resolve(metrics);
+  const cached = questionMetrics.get(request) ?? new Map<string, Promise<QuestionMetrics>>();
   questionMetrics.set(request, cached);
   const existing = cached.get(question);
   if (existing) return existing;
   const pending = (async () => {
     const result = await request.backend.matchMetricQuestion(question, { signal, includeFuzzyCandidates: false });
-    if (!Array.isArray(result.mentions) || result.status === "temporary_error") return [];
+    if (!Array.isArray(result.mentions) || result.status === "temporary_error") return metrics;
     const matches = new Map<string, string>();
     for (const { text, resolution } of result.mentions) {
       const codes = (resolution.value as { codes?: string[] } | undefined)?.codes;
       if (resolution.status === "resolved" && resolution.metadata?.match === "exact" && codes?.length === 1)
         matches.set(codes[0]!, text);
+      // 待确认的原词只用于核对口径，不能为候选签发取数引用。
+      if ((resolution.status === "ambiguous" || resolution.status === "needs_confirmation") &&
+          text && metrics.unresolved.length < PLAN_METRIC_LIMIT && !metrics.unresolved.includes(text))
+        metrics.unresolved.push(text);
       if (matches.size >= PLAN_METRIC_LIMIT) break;
     }
-    if (!matches.size) return [];
+    if (!matches.size) return metrics;
     const bound = await request.backend.analysisBindMetrics([...matches.keys()], { signal, includeComparisons: true });
-    if (!Array.isArray(bound.items)) return [];
+    if (!Array.isArray(bound.items)) return metrics;
     const items = bound.items.filter((item: unknown) =>
       !!item && typeof item === "object" && "code" in item
         && typeof item.code === "string" && matches.has(item.code),
@@ -77,19 +84,23 @@ function questionMetricReferences(request: AskMetricRequestContext, question: st
     );
     const view = catalogBindingView(request, items) as MetricReference[];
     catalogBindingView(request, comparisons);
-    return view.flatMap(metric => {
+    metrics.matched = view.flatMap(metric => {
       if (!metric.code || !metric.name || !metric.binding_ref) return [];
       const text = matches.get(metric.code);
       const related = comparisons.filter(item => item.base_metric_code === metric.code).map(item => ({
         period: item.comparison_period, ...questionMetricReference(item),
       }));
+      // 精确命中只覆盖原问片段，主项定义里的数据来源仍需与原问限定核对。
       return text === undefined ? [] : [{ text, ...questionMetricReference(metric),
+        ...("description" in metric && typeof metric.description === "string" && metric.description
+          ? { description: metric.description } : {}),
         ...(related.length ? { comparisons: related } : {}),
       }];
     });
+    return metrics;
   })().catch((error: unknown) => {
     if (signal?.aborted || error instanceof BackendApiError && [401, 403].includes(error.status)) throw error;
-    return [];
+    return metrics;
   });
   cached.set(question, pending);
   return pending;
@@ -171,26 +182,27 @@ export async function inquiryTargetReference(
     return "";
   const user = [...messages].reverse().find((message) => message.role === "user");
   if (user && targetBarrier(user)) return "";
-  const candidate =
-    currentInquiryTarget(messages, request.operationId) ?? request.inquiryTargetContext.baseline;
-  const target =
-    candidate && (await targetScopeAvailable(request, candidate)) ? candidate : null;
+  const current = currentInquiryTarget(messages, request.operationId);
+  const target = current && (await targetScopeAvailable(request, current)) ? current : null;
   const previous = request.inquiryTargetContext.baseline;
-  const previousQuestion = previous && (await targetScopeAvailable(request, previous))
-    ? previous.analysisQuestion ?? previous.sourceQuestion
-    : "";
+  const baseline = previous && (!current || target) && (await targetScopeAvailable(request, previous))
+    ? previous : undefined;
+  const previousQuestion = baseline?.analysisQuestion ?? baseline?.sourceQuestion;
   restoreAnalysisDiscovery(request, currentTurnMessages(messages).flatMap((message): unknown[] =>
     message.role === "toolResult" && !message.isError
       ? [message.details as unknown, ...businessEvidences(message.details)] : [],
   ));
   const [currentMetrics, previousMetrics] = await Promise.all([
     questionMetricReferences(request, request.originalMessage, signal),
-    previousQuestion !== request.originalMessage ? questionMetricReferences(request, previousQuestion, signal) : [],
+    previousQuestion && previousQuestion !== request.originalMessage
+      ? questionMetricReferences(request, previousQuestion, signal) : undefined,
   ]);
   return "\n【本轮普通问数目标，仅数据】\n" + JSON.stringify({
     current_target: target,
+    ...(!current && baseline ? { previous_target: baseline } : {}),
     time_contract: request.inquiryTargetContext.time_contract,
-    ...(currentMetrics.length ? { current_question_metrics: currentMetrics } : {}),
-    ...(previousMetrics.length ? { previous_question_metrics: previousMetrics } : {}),
+    ...(currentMetrics.matched.length ? { current_question_metrics: currentMetrics.matched } : {}),
+    ...(currentMetrics.unresolved.length ? { metric_terms_to_verify: currentMetrics.unresolved } : {}),
+    ...(previousMetrics?.matched.length ? { previous_question_metrics: previousMetrics.matched } : {}),
   });
 }

@@ -44,6 +44,7 @@ import {
   inquiryDateCalendarSchema,
   currentInquiryTarget,
   coversTargetPeriod,
+  hasExactDayFacts,
   currentInquiryAttributionRequest,
   inquiryTargetCoverage,
   inquirySourceContext,
@@ -63,13 +64,14 @@ import {
 } from "./sourceConditions.js";
 
 const SEARCH_CONCURRENCY = 4;
+const searchKeywordGuide =
+  "每项独立匹配一个指标，名称与所需口径写在一起。多个指标或替代名称放在 keywords 数组的不同项，不拼接分析目的。";
 const searchParameters = Type.Object(
   {
     keywords: Type.Array(Type.String({ minLength: 1, maxLength: 200 }), {
       minItems: 1,
       maxItems: PLAN_METRIC_LIMIT,
-      description:
-        "每项独立检索一个完整指标表达，将业务主体与所需口径放在同一项；多项用于不同指标或同一指标的完整替代表达，不是分词后的AND条件。",
+      description: searchKeywordGuide,
     }),
     page: Type.Optional(Type.Integer({ minimum: 1, maximum: 1000 })),
     page_size: Type.Optional(Type.Integer({ minimum: 1, maximum: 30 })),
@@ -276,7 +278,7 @@ const readParameters = Type.Object(
       org_code: Type.String({ minLength: 1, maxLength: 200 }),
       metric_codes: Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { minItems: 1, maxItems: 4, uniqueItems: true }),
       offset: Type.Optional(Type.Integer({ minimum: 0 })),
-    }, { additionalProperties: false, description: "仅用于本轮主题投影省略的事实，指定一家机构和至多4个指标，按50行分页回读已有来源，不重新查询。" })),
+    }, { additionalProperties: false, description: "指定一家机构和至多4个指标，回读原榜排名行及统计，或读取本轮主题省略明细。offset仅用于主题分页。" })),
   },
   { additionalProperties: false },
 );
@@ -351,9 +353,9 @@ function comparisonReferences(items: readonly ComparisonConclusion[]) {
 function dateResolutionMessage(resolution: FieldResolution): string {
   switch (resolution.metadata?.reason) {
     case "unsupported_expression":
-      return "本次日期表达未能解析。只摘录原问题中的时间条件，保留全部日期、范围及先后关系；比较方式、机构和筛选门槛分别放入业务参数。原文要求最近一期时，只摘录表示最近的时间表达。各自最新用latest，要求各项同日有值用latest_common；有界期间须保留上下界，必要时附日历换算，不能改查全局最新。时点互相矛盾时请用户确认。";
+      return "日期未解析。保留原时间条件。仅取最近一期用target_change.time=null和target_change.selection=latest。区间依赖实际数据时先用metric_availability核实边界，连续趋势在target_change.time.calendar只填start和end，仅明确的离散日才列dates。时点矛盾或日历上不成立时用clarification确认。";
     case "invalid_calendar":
-      return "日期的日历值不合法，请核对并修正原日期；日期换算不能替代非法日历，不能改查latest。";
+      return "日期在日历上不成立。若原话就是这个期间，请用clarification请用户确认期间；若摘录有误则按原话修正，不得改查latest或替代日期。";
     case "incomplete_range":
       return "日期区间缺少边界，请从已有上下文补齐原期间，仍不明确时澄清缺失边界；不能用单个日期或latest代替原区间。";
     default:
@@ -1062,7 +1064,12 @@ async function acceptedMetricRefs(
     serviceError,
   };
 }
-function reused(source: EvidenceReference, primary = false, requestedMetricCodes?: string[], metadataBlockers?: InquiryMetadataBlocker[]) {
+function reused(source: EvidenceReference, {primary, requestedMetricCodes, metadataBlockers, focus}: {
+  primary?: boolean;
+  requestedMetricCodes?: string[] | undefined;
+  metadataBlockers?: InquiryMetadataBlocker[] | undefined;
+  focus?: Static<typeof readParameters>["focus"];
+} = {}) {
   const topicCompleted = record(record(source.evidence).topic_execution).completed === true;
   const sourceMetricCodes = (source.evidence as AnalysisEvidence).metric_descriptors.map(
     (metric) => metric.code,
@@ -1091,7 +1098,7 @@ function reused(source: EvidenceReference, primary = false, requestedMetricCodes
                   "所需指标已包含在本轮已有来源中，本次未重新取数或返回新表体；使用前面的profiles及事实引用交付。仅省略的明细使用analysis_read的focus分页读取，重复无focus读取不会得到更多事实。",
               }
             : {
-                ...inquiryEvidenceView({ ...source.evidence }, source.ref),
+                ...inquiryEvidenceView({ ...source.evidence }, source.ref, focus),
                 ...reuse,
               },
         ),
@@ -1106,7 +1113,7 @@ function reused(source: EvidenceReference, primary = false, requestedMetricCodes
   };
 }
 
-function exploredTrendEnd(
+function verifiedRangeEnd(
   request: AskMetricRequestContext, messages: AgentMessage[], refs: string[], target: InquiryTargetSnapshot, anchor?: string,
 ) {
   const {time, organizations} = target;
@@ -1117,9 +1124,23 @@ function exploredTrendEnd(
   const signatures = refs.flatMap(ref => bindings[ref] ?? bindings[`code:${ref}`] ?? []);
   if (!refs.length || signatures.length !== refs.length) return false;
   const scopeKey = availabilityScopeKey(request, signatures, organizations);
+  const day = {date_selection: "exact", start: end, end};
   return messages.some(message => {
-    if (message.role !== "toolResult" || message.toolName !== "metric_availability") return false;
-    const data = record(message.details), metrics = strings(record(data.request).metric_codes);
+    if (message.role !== "toolResult" || message.isError) return false;
+    const data = record(message.details);
+    if (message.toolName === "metric_query") {
+      // 趋势只有一个点时无法形成走势，但成功查到的实值仍可证明区间终点。
+      if (!successful(data) || data.execution_turn_id !== request.operationId || data.inquiry_scope_role ||
+          queryResultStatus(data).status !== "completed") return false;
+      const method = data.plan?.steps[0]?.method;
+      if (method !== "trend" && !(method === "observe" && data.complete === true)) return false;
+      if (data.resolved_query_key !== queryIdentity(request, signatures, organizations, day, {method})) return false;
+      const metrics = data.metric_descriptors;
+      return metrics.length === signatures.length && metrics.every(metric => signatures.includes(metric.binding_ref)) &&
+        hasExactDayFacts(data, end, organizations.codes, metrics.map(metric => metric.code));
+    }
+    if (message.toolName !== "metric_availability") return false;
+    const metrics = strings(record(data.request).metric_codes);
     return data.availability_scope_key === scopeKey &&
       isLatestRecordedDate(data, end, anchor, organizations.codes, metrics);
   });
@@ -1151,10 +1172,13 @@ async function executeWithInquiryTarget(
   if (!request.inquiryTargetContext || request.inquiryAdmission) return execute();
   const messages = (await request.turnMessages?.()) ?? [];
   const current = currentInquiryTarget(messages, request.operationId);
-  // 失败的声明可以纠正；已有取数时，补查不替换原目标及其历史来源。
-  let established = current && currentInquiryTarget(
-    messages.filter(message => message.role !== "toolResult" || !message.isError), request.operationId,
-  );
+  const accepted = currentTurnMessages(messages).filter(message => message.role === "toolResult")
+    .filter(message => !message.isError && record(message.details).status !== "failed");
+  // 日期探查只能确认授权对象。正式取数（包括正常查空）才确定本轮要交付的期间。
+  const queries = accepted.filter(message => message.toolName !== "metric_availability");
+  const established = current && currentInquiryTarget(queries, request.operationId);
+  // 探查后已修正的期间即使暂时执行失败，也应作为下一次重试的条件。
+  const declared = established ?? (currentInquiryTarget(accepted, request.operationId) && current);
   if (input.independent) {
     if (input.target_change)
       return error("INQUIRY_TARGET_INVALID", "独立补查不能改变当前业务目标。");
@@ -1168,6 +1192,7 @@ async function executeWithInquiryTarget(
     return execute();
   }
   let target: InquiryTargetSnapshot;
+  let snapshot: InquiryTargetSnapshot | undefined;
   let timeAlternative: TimeAlternative | undefined;
   let targetDateResolution: (FieldResolution & {expression: string}) | undefined;
   const resolveTime = async (
@@ -1209,6 +1234,15 @@ async function executeWithInquiryTarget(
     return date;
   };
   const change = input.target_change ?? (current ? { mode: "continue" as const, base_ref: current.ref } : undefined);
+  // 日期探查本身只按 start/end 查覆盖。边界依赖数据时先核验机构与指标，不能让临时策略成为正式期间。
+  const discovery = !input.method && !current && !request.timeOverride && request.inquiryTargetContext.time_contract === 3 &&
+    change?.mode === "new" && !change.date && !change.date_calendar && !change.time?.calendar &&
+    ((!change.time && !change.selection) || currentTurnMessages(messages).some(message => {
+      if (message.role !== "toolResult" || !message.isError) return false;
+      const failure = record(message.details), resolution = record(failure.resolution);
+      return failure.validation_stage === "target_date" && failure.code === "ANALYSIS_DATE_UNRESOLVED" &&
+        resolution.expression === change.time?.expression && record(resolution.metadata).reason === "unsupported_expression";
+    }));
   const base = change?.base_ref === current?.ref ? current : request.inquiryTargetContext.baseline;
   const crossTurnLatest = !current && !request.timeOverride && request.inquiryTargetContext.time_contract === 3 &&
     change && change.mode !== "new" && base && change.base_ref === base.ref && isLatestSelection(base.time.date_selection);
@@ -1224,7 +1258,9 @@ async function executeWithInquiryTarget(
         "上轮按最新策略查询，本轮请用target_change.mode=update声明期间：指上次那一期时，time.expression填历史来源中与所问对象对应的实际统计日；有多个候选且指向不明时先澄清。沿用取最新的规则则在target_change.selection中填latest或latest_common。",
         "target_followup_time");
     }
-    target = await resolveInquiryTarget(change, {
+    target = await resolveInquiryTarget(discovery
+      ? {...change, time: null, selection: change.selection === "latest_common" ? "latest_common" : "latest"}
+      : change, {
       ...(base ? { baseline: base } : {}),
       operationId: request.operationId,
       sourceQuestion: request.originalMessage || current?.sourceQuestion || "",
@@ -1256,35 +1292,25 @@ async function executeWithInquiryTarget(
           ? { record_selection: target.time.date_selection }
           : {}),
       })!;
-    if (established) {
+    if (declared) {
       const scope = (value: InquiryTargetSnapshot) =>
         JSON.stringify([[...value.organizations.codes].sort(), value.organizations.scope]);
-      // 按最新策略取过数后，归因引用按上轮真实统计日查证，日期仍须与引用一致。
-      const anchored = change.attribution_refs?.length && isLatestSelection(established.time.date_selection);
-      const sameScope = scope(established) === scope(target);
-      const samePeriod = coversTargetPeriod(established.time, target.time, false);
-      if (sameScope && input.method && !input.date && !request.timeOverride && !change.attribution_refs?.length &&
-          request.inquiryTargetContext.time_contract === 3 && change.mode !== "continue" &&
-          established.time.date_selection !== "latest_common" && !established.time.organization_alignment &&
-          !samePeriod &&
-          !established.organizations.unresolved_names?.length && !target.organizations.unresolved_names?.length) {
-        // 日期探查只确定对象。首次正式取数可按探明的最近日展开趋势，或显式修订跨轮沿用的期间。
-        const accepted = currentTurnMessages(messages).filter(message => message.role === "toolResult").filter(message => !message.isError);
-        const probeOnly = !accepted.some(message => message.toolName === "metric_query" || message.toolName === "topic_query");
-        const prior = request.inquiryTargetContext.baseline;
-        const inherited = change.mode === "update" && prior && prior.ref === established.parentRef &&
-          coversTargetPeriod(prior.time, established.time, false);
-        const revised = inherited && ((change.time !== undefined && isLatestSelection(target.time.date_selection)) ||
-          coversTargetPeriod(target.time, established.time, false));
-        const expanded = input.method === "trend" && established.time.date_selection === "latest_snapshot" &&
-          exploredTrendEnd(request, accepted, input.metric_refs, target, established.time.anchor_date);
-        if (probeOnly && (revised || expanded)) established = undefined;
-      }
-      if (!sameScope || (established && !anchored && !samePeriod))
-        throw new InquiryTargetError(
-          "INQUIRY_TARGET_CHANGED",
-          "本轮主目标的机构和期间已确定；局部取数用scope/org_names/date，目标之外的参考机构用independent。",
-        );
+      if (scope(declared) !== scope(target))
+        throw new InquiryTargetError("INQUIRY_TARGET_CHANGED", "本轮机构范围已确定，其他机构请独立补查。");
+      const previous = declared.time;
+      const anchored = change.attribution_refs?.length && isLatestSelection(previous.date_selection);
+      if (!anchored && !coversTargetPeriod(previous, target.time, false)) {
+        const protectedPeriod = request.timeOverride || request.inquiryTargetContext.time_contract !== 3 ||
+          previous.date_selection === "latest_common" || previous.organization_alignment ||
+          declared.organizations.unresolved_names?.length || target.organizations.unresolved_names?.length;
+        // 展开最新一期的历史范围必须仍以该期为终点。其他已取数期间只能局部补查。
+        const expandsLatest = previous.date_selection === "latest_snapshot" && target.time.start !== target.time.end;
+        if (!input.method || input.date || protectedPeriod || change.mode === "continue" ||
+            (expandsLatest ? !verifiedRangeEnd(request, established ? queries : accepted, input.metric_refs, target, previous.anchor_date) : established))
+          throw new InquiryTargetError("INQUIRY_TARGET_CHANGED", input.method
+            ? "主目标期间已确定。仅补查其他期间时省略 target_change，用本次取数的 date 指定期间。"
+            : "主目标期间已确定。查看日期覆盖时省略 target_change，限定区间用 start 和 end，查看全部日期则两者都省略。");
+      } else snapshot = declared;
     }
   } catch (cause) {
     if (cause instanceof InquiryTargetError) {
@@ -1333,7 +1359,8 @@ async function executeWithInquiryTarget(
           "INQUIRY_TARGET_SCOPE_CHANGED",
           "本次机构超出主目标范围。用户改变对象时通过target_change替换或追加；仅作目标之外参考的取数使用independent。",
         );
-      const queryTime = input.date !== undefined && !request.timeOverride
+      const queryTime = input.date !== undefined && !request.timeOverride &&
+        !(input.date === "latest" && !input.date_calendar && isLatestSelection(target.time.date_selection))
         ? await resolveTime(input.date, input.date_calendar)
         : target.time;
       // 首次执行不能把不同的统计期写成同一主目标；先纠正声明，后续可按其他日期补查。
@@ -1373,10 +1400,11 @@ async function executeWithInquiryTarget(
     }
   }
   // 与历史结论矛盾的机构或日期尚未成为本轮有效目标，允许模型纠正选择。
-  if (record(result.details).code === "INQUIRY_ATTRIBUTION_SCOPE") return result;
+  if (discovery || record(result.details).code === "INQUIRY_ATTRIBUTION_SCOPE") return result;
   const declaration = input.target_change?.attribution_request;
   const attribution = inquiryAttributionSource(declaration, request.originalMessage);
   const ungroundedLegacyRequest = typeof declaration === "string" && !attribution;
+  const failed = ("isError" in result && result.isError) || record(result.details).status === "failed";
   return {
     ...result,
     ...(ungroundedLegacyRequest && record(result.details).status === "succeeded" ? {content: [...result.content, {
@@ -1384,7 +1412,7 @@ async function executeWithInquiryTarget(
       text: "本次取数已保留。旧式归因摘录未对应本轮原话；若用户确实追问变化原因，请在后续查询的target_change中声明attribution_request=true。只问数值时直接回答。",
     }]} : {}),
     details: {
-      ...record(result.details), inquiry_target_snapshot: established ?? target,
+      ...record(result.details), inquiry_target_snapshot: snapshot ?? (failed && established ? established : target),
       ...(attribution ? { inquiry_attribution_request: attribution } : {}),
       ...(input.target_change?.chart_preference ? { inquiry_chart_preference: input.target_change.chart_preference } : {}),
     },
@@ -1502,7 +1530,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
     label: "检索业务指标",
     parameters: searchParameters,
     description:
-      "按业务目标检索正式指标，返回名称、定义、原值口径、可用方法与k引用。已有符合业务目标与口径的正式候选即可metric_query，无需翻完目录；exact仅表示名称、编码或别名匹配，不代表口径适用。同一对象存在不同业务口径且用户条件不足以区分时，使用已有候选澄清，不必穷尽目录；重复检索不会补全候选中缺失的定义。仅候选不足且has_more=true时继续分页，has_more=false时该关键词没有下一页；缺少其他目标指标时可另行检索。合理的完整替代表达合并到一次检索，不把同义词拼成一个关键词反复组合。没有新增候选或可核验目录线索时，简短说明本次未找到可回答的指标，不穷举换词或扩大页大小；不能据此断言整个目录不存在该指标。semantic_suggestions只有推荐含义，须再按名称或编码检索取得正式引用；semantic_retrieval.status=disabled表示未启用推荐，不是需要重试的故障。",
+      "按业务目标检索正式指标，返回名称、定义、原值口径、可用方法与k引用。已有符合业务目标与口径的正式候选即可metric_query，无需翻完目录；exact仅表示名称、编码或别名匹配，不代表口径适用。同一对象存在不同业务口径且用户条件不足以区分时，使用已有候选澄清，不必穷尽目录；重复检索不会补全候选中缺失的定义。仅候选不足且has_more=true时继续分页，has_more=false时该关键词没有下一页；缺少其他目标指标时可另行检索。没有新增候选或可核验目录线索时，简短说明本次未找到可回答的指标，不穷举换词或扩大页大小；不能据此断言整个目录不存在该指标。semantic_suggestions只有推荐含义，须再按名称或编码检索取得正式引用；semantic_retrieval.status=disabled表示未启用推荐，不是需要重试的故障。",
     execute: async (_id, input, _update, request, _invocation, context) => {
       context.abortSignal?.throwIfAborted();
       const messages = (await request.turnMessages?.()) ?? [];
@@ -1592,7 +1620,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
         if (semantic.status === "disabled") result.semantic_retrieval = { ...semantic,
           notice: "名称和别名检索已完成；语义推荐未启用，不是需要重试的故障。按已有候选和目录线索决定取数或交付，不能据此断言整个目录不存在相关指标。" };
         if (result.total === 0 && result.has_more === false && catalogPaginationReusable(result)) result.search_notice =
-          "该关键词的名称和别名检索已完成，未找到正式匹配。合理替代表达可合并检索；没有新候选或可核验目录线索时，简短说明本次未找到可回答的指标，不继续穷举换词。";
+          `该关键词未找到正式匹配。${searchKeywordGuide}没有新候选或目录线索时，简短说明本次未找到可回答的指标，不穷举换词。`;
       }
       const reused = boundResults.every(result => result.reused === true);
       const repeatedCandidatePage = repeatedFirstPages > 0 && repeatedFirstPages === boundResults.length;
@@ -2148,7 +2176,8 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           const initialSources = [...new Set([...(topicReuse?.sources ?? []), ...metadataReuse.sources])];
           const batches = chunks(refs.filter(ref => !topicReuse?.refs.includes(ref) && !metadataReuse.refs.includes(ref)), PLAN_METRIC_LIMIT);
           if (!batches.length && initialSources.length === 1)
-            return reused(initialSources[0]!, !input.independent, [...metricCodes], metadataReuse.blockers.get(initialSources[0]!.ref));
+            return reused(initialSources[0]!, {primary: !input.independent,
+              requestedMetricCodes: [...metricCodes], metadataBlockers: metadataReuse.blockers.get(initialSources[0]!.ref)});
           const received: EvidenceReference[] = [...initialSources];
           const results: InquiryEvidence[] = [];
           let reusedSubset = false;
@@ -2346,11 +2375,8 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           }
           if (batches.length === 1 && !initialSources.length) {
             if (!results.length)
-              return reused(
-                received[0]!,
-                !input.independent,
-                reusedSubset ? [...metricCodes] : undefined,
-              );
+              return reused(received[0]!, {primary: !input.independent,
+                requestedMetricCodes: reusedSubset ? [...metricCodes] : undefined});
             return {
               content: [
                 {
@@ -2436,7 +2462,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
     label: "查看指标数据日期",
     parameters: availabilityParameters,
     description:
-      "指定日期没有数据或需要确认哪天有记录时，用正式k引用查看日期覆盖。target_change、target_ref与independent边界同metric_query：已接纳目标的指标与机构由宿主绑定，覆盖查询本身不算目标已完成取数。默认不填start/end，返回所选指标与授权机构的全部已有日期范围、最早/最新日期及分页。仅查特定区间时成对填写start/end，局部区间为空不能推断整体没有数据。覆盖查询不改变原问数日期，发现其他日期不能静默替换用户条件。有记录不等于数值有效或连续覆盖。",
+      "用正式指标引用发现实际日期。首次探查期间未定可在target_change声明新主题与机构，省略time和selection；已接纳目标由宿主绑定。默认查全部已有日期范围、最早/最新日期及分页，局部区间成对填start/end。仅查覆盖不算取数，不得用其他日期替换用户条件。记录不代表数值有效或连续，局部查空不能推断整体缺数。",
     execute: async (_id, input, _update, request, _invocation, context) => {
       context.abortSignal?.throwIfAborted();
       const result = await executeWithInquiryTarget(
@@ -2606,7 +2632,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
     label: "读取已有查询结果",
     parameters: readParameters,
     description:
-      "读取当前会话分支中真实出现过的run_ref，重新核验权限并返回本轮e引用。复述、作图或在原回答上追加分析时均可使用。补充回答可将回读事实与本轮新查询一同交付；不能读取另一会话或猜测run_ref。本轮主题省略的明细可用focus指定机构编码和指标编码分页读取，已展示事实直接复用。",
+      "按当前会话分支已有run_ref重新核验权限，返回本轮e引用，可与新查询一同交付。原榜排名、严格高低家数和统计可用focus指定机构和指标回读，无需重查或筛选。本轮主题省略明细可用focus分页读取。已展示事实直接复用。",
     execute: async (_id, input, _update, request, _invocation, context) => {
       const runRef = String(input.run_ref);
       const messages = (await request.turnMessages?.()) ?? [];
@@ -2633,8 +2659,11 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
         (item) => successful(item.evidence) && item.evidence.run_ref === runRef,
       );
       if (existing && input.focus) {
+        if (records(record(existing.evidence).evidence_items).some(atom => atom.judgment_kind === "ranking")
+            && !record(existing.evidence).topic_execution)
+          return reused(existing, {focus: input.focus});
         if (record(record(existing.evidence).topic_execution).completed !== true)
-          return error("TOPIC_READ_SOURCE_REQUIRED", "focus用于本轮已完成主题的省略明细；其他来源按原方式读取。");
+          return error("TOPIC_READ_SOURCE_REQUIRED", "focus用于已有排名或已完成主题的省略明细；其他来源按原方式读取。");
         const focus = input.focus;
         const key = JSON.stringify([runRef, focus.org_code, [...focus.metric_codes].sort(), focus.offset ?? 0]);
         const messages = (await request.turnMessages?.()) ?? [];
@@ -2708,7 +2737,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
         content: [
           {
             type: "text",
-            text: JSON.stringify(inquiryEvidenceView({ ...details }, `e${current.length + 1}`)),
+            text: JSON.stringify(inquiryEvidenceView({ ...details }, `e${current.length + 1}`, input.focus)),
           },
         ],
         details,

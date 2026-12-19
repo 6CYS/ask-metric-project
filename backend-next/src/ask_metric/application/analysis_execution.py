@@ -41,6 +41,7 @@ from ask_metric.application.query_result_status import (
     query_execution_status,
     result_completeness,
 )
+from ask_metric.application.report_quantities import RANK_COUNT_FIELDS, RANK_VALUE_FIELDS
 from ask_metric.application.requests import IncomingRequest
 from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.analysis_methods import AnalysisPlan
@@ -57,7 +58,12 @@ from ask_metric.domain.metric_value_semantics import (
 )
 from ask_metric.domain.organization_scope import OrganizationScopeSpec
 from ask_metric.domain.query_execution import MAX_ORG_CODES, MAX_TARGET_DATES
-from ask_metric.domain.value_presentation import display_number, source_difference_value
+from ask_metric.domain.value_formatting import format_value
+from ask_metric.domain.value_presentation import (
+    MONEY_UNIT_SCALES,
+    display_number,
+    source_difference_value,
+)
 from ask_metric.infrastructure.db.models import ChatConversation, ChatMessage
 
 
@@ -1928,24 +1934,76 @@ def _with_calculated_percent_encoding(evidence, state):
     ]}
 
 
+def _ranking_statistics(metric: dict, group: list[dict], values: list[Decimal]) -> dict[str, dict]:
+    """按整组有数机构的原值算分布。各行比率缺少权重，不给出均值冒充合并比率。"""
+    unit = metric.get("unit")
+    encoding = metric.get("value_encoding")
+    ratio = (
+        unit in {"%", "％"} and encoding in {"percent", "ratio"}
+        and metric.get("value_basis") == "当日数"
+        and not (metric.get("analysis_hint") or {}).get("comparison_role")
+    )
+    if (unit not in MONEY_UNIT_SCALES and not ratio
+            or metric.get("value_policy") == "source_raw_v1"
+            or any(f.get("unit") != unit or f.get("value_policy") == "source_raw_v1"
+                   or f.get("metadata_version") != metric.get("metadata_version")
+                   or f.get("value_encoding", encoding) != encoding
+                   for f in group)):
+        return {}
+
+    def display(value: Decimal, *, difference: bool = False) -> str:
+        if ratio:
+            return display_number(str(value), metric, difference=difference)
+        shown = format_value({"type": "calculation", "unit": unit, "value": value}, {}, None)
+        return shown["display"] if shown else display_number(str(value), metric)
+
+    with localcontext() as ctx:
+        ctx.prec = max(60, max(v.adjusted() for v in values)
+                       - min(int(v.as_tuple().exponent) for v in values) + 12)
+        n = len(values)
+        median = (values[(n - 1) // 2] + values[n // 2]) / 2
+        benchmarks = {"median": median}
+        total = None if ratio else sum(values, Decimal(0))
+        if total is not None:
+            benchmarks["mean"] = total / n
+        displays = {key: display(value) for key, value in benchmarks.items()}
+        result = {}
+        for fact in group:
+            value = Decimal(fact["value"])
+            stats = displays.copy()
+            for key, benchmark in benchmarks.items():
+                stats[f"difference_from_{key}"] = display(value - benchmark, difference=True)
+            if total is not None and n > 1:
+                # 每家机构在完整样本中只出现一次，剔除本行仍保留同值的其他机构。
+                others = (total - value) / (n - 1)
+                stats["mean_excluding_self"] = display(others)
+                stats["difference_from_mean_excluding_self"] = display(
+                    value - others, difference=True,
+                )
+            result[fact["fact_id"]] = stats
+        return result
+
+
 def _with_ranking_counts(evidence):
-    """用已签发排名的原始比较集合计算严格大小与同值家数，兼容历史回执。"""
-    rankings = [o for o in evidence.get("observations", []) if o["type"] == "ranking"
-                and o.get("metric") and o.get("comparison_fact_refs") and o.get("fact_refs")
-                and "higher_count" not in o]
+    """用已签发排名的完整比较集合核算，历史回读不直接采用缓存的展示值。"""
+    rankings = [o for o in evidence.get("observations", []) if o["type"] == "ranking"]
     if not rankings:
         return evidence
     atoms = {a["ref"]: a for a in evidence["evidence_items"]}
     facts = {a["fact_id"]: a for a in atoms.values() if a.get("fact_id") and a["type"] == "fact"}
+    metrics = {m["code"]: m for m in evidence.get("metric_descriptors", [])}
     distributions: dict[
-        tuple[str, str, tuple[str, ...]], tuple[list[Decimal], set[str]] | None
+        tuple[str, str, str, tuple[str, ...]],
+        tuple[list[Decimal], set[str], dict[str, dict]] | None,
     ] = {}
     counts = {}
     for row in rankings:
-        key = (row["metric"], row["date"], tuple(row["comparison_fact_refs"]))
+        if not row.get("metric") or not row.get("comparison_fact_refs") or not row.get("fact_refs"):
+            continue
+        key = (row.get("step_id"), row["metric"], row["date"], tuple(row["comparison_fact_refs"]))
         atom = atoms.get(row["ref"], {})
         if key not in distributions:
-            metric, day, ids = key
+            step, metric, day, ids = key
             group = [facts[i] for i in ids if i in facts]
             # 旧记录只有在该日指标的查询完整且原值能逐行还原时才补签比较。
             tasks = []
@@ -1958,22 +2016,34 @@ def _with_ranking_counts(evidence):
                     tasks.append(task)
             target = set(evidence.get("org_codes", []))
             requested = {org for t in tasks for org in t["request"].get("org_codes", [])}
+            members = {
+                f["fact_id"] for f in facts.values()
+                if step in (f.get("step_ids") or []) and f["metric_code"] == metric
+                and f["date"] == day and f.get("value") is not None and f.get("role") != "base"
+            }
             if (target and target <= requested
                     and all(t.get("status") == "succeeded" and t.get("truncated") is False
                             for t in tasks)
                     and len(group) == len(ids) == len({f["org_code"] for f in group})
+                    and {f["org_code"] for f in group} <= target
+                    and (not members or members == set(ids))
                     and all(f["metric_code"] == metric and f["date"] == day for f in group)):
                 try:
                     values = [Decimal(f["value"]) for f in group]
                 except (InvalidOperation, ValueError, TypeError):
                     values = []
                 if values and all(v.is_finite() for v in values):
-                    distributions[key] = sorted(values), {f["ref"] for f in group}
+                    values.sort()
+                    stats = (
+                        _ranking_statistics(metrics.get(metric, {}), group, values)
+                        if members else {}
+                    )
+                    distributions[key] = values, {f["ref"] for f in group}, stats
             distributions.setdefault(key, None)
         distribution = distributions[key]
         if not distribution or len(row["fact_refs"]) != 1:
             continue
-        values, refs = distribution
+        values, refs, stats = distribution
         fact = facts.get(row["fact_refs"][0], {})
         if (atom.get("judgment_kind") != "ranking" or set(atom.get("input_refs", [])) != refs
                 or fact.get("ref") not in refs or fact["org_code"] != row["org_code"]):
@@ -1981,12 +2051,19 @@ def _with_ranking_counts(evidence):
         value = Decimal(fact["value"])
         lo, hi = bisect_left(values, value), bisect_right(values, value)
         counts[row["ref"]] = {"higher_count": len(values) - hi, "lower_count": lo,
-                              "equal_count": hi - lo}
-    if not counts:
-        return evidence
+                              "equal_count": hi - lo, **stats.get(fact["fact_id"], {})}
+    rank_refs = {row["ref"] for row in rankings}
+
+    def refreshed(item: dict) -> dict:
+        if item["ref"] not in rank_refs:
+            return item
+        cleaned = item.copy()
+        for field in (*RANK_COUNT_FIELDS, *RANK_VALUE_FIELDS):
+            cleaned.pop(field, None)
+        return {**cleaned, **counts.get(item["ref"], {})}
+
     return {**evidence, **{
-        field: [{**item, **counts[item["ref"]]} if item["ref"] in counts else item
-                for item in evidence[field]]
+        field: [refreshed(item) for item in evidence[field]]
         for field in ("observations", "evidence_items")
     }}
 

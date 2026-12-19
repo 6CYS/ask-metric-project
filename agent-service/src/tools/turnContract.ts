@@ -5,6 +5,8 @@ import {publicTextProblem, receiptDelivery, readRuntimeDelivery} from "../runtim
 import {receiptRole} from "../runtime/control.js";
 import {missingCatalogDefinitionAnswer} from "../runtime/queryDefinitions.js";
 import {analysisCandidates} from "../analysis/bindings.js";
+import {isCalendarDate} from "./shared.js";
+import type {AvailabilityResult} from "../backendClient.js";
 
 export const CONVERSATION_REPLY = "respond_without_business_action";
 export const CONVERSATION_INCOMPLETE = "本次未能完成回答，请稍后重试。";
@@ -49,7 +51,7 @@ const recoveryReplies = {
 } as const;
 export type ConversationRecovery = {
   toolCallId: string;
-  reason: keyof typeof recoveryReplies | "route_correction" | "clarification";
+  reason: keyof typeof recoveryReplies | "route_correction" | "clarification" | "period_unresolved" | "date_coverage";
 };
 
 const pendingClarificationFields = {
@@ -69,7 +71,7 @@ const replyParameters = Type.Object({
   ], {description: "只有整轮没有业务请求时才用前四类。需要用户补充条件用clarification；已检索无适用资料用catalog_gap；已读正式资料的解释用business_explanation。仅要求原样导出上一条回答为PDF时用export_previous_pdf，不传正文或标识。runtime_recovery由服务端使用。"}),
   missing: Type.Optional(Type.Array(Type.Union([
     Type.Literal("metric"), Type.Literal("organization"), Type.Literal("period"), Type.Literal("definition"),
-  ]), {minItems: 1, maxItems: 4, description: "仅用于clarification，列出真正需要用户补充的条件。"})),
+  ]), {minItems: 1, maxItems: 4, description: "仅用于clarification。分步提供时按约定顺序列出尚缺条件，后续只问未给出的部分。"})),
   metric_choices: Type.Optional(Type.Array(Type.String({minLength: 1, maxLength: 128}), {
     minItems: 2, maxItems: 4,
     description: "仅用于clarification。多个指标或口径待选择时，传入本轮正式候选的binding_ref，由服务端显示名称。",
@@ -133,6 +135,29 @@ function previousAnswerRequestId(messages: AgentMessage[], currentRequestId: str
   return user.requestId;
 }
 
+/** 只说明单一对象的完整日期覆盖。局部、分页和跨轮记录不能证明没有其他日期。 */
+export function singleRecordedDay(messages: readonly AgentMessage[], operationId: string): string | undefined {
+  const last = currentTurnMessages(messages).filter(message => message.role === "toolResult" &&
+    message.toolName !== CONVERSATION_REPLY).at(-1);
+  if (last?.role !== "toolResult" || last.toolName !== "metric_availability" || last.isError) return;
+  const latest = last.details as {availability_key?: string; availability_source_key?: string} | undefined;
+  const key = latest?.availability_source_key ?? latest?.availability_key;
+  if (!key) return;
+  for (const message of currentTurnMessages(messages)) {
+    if (message.role !== "toolResult" || message.toolName !== "metric_availability" || message.isError) continue;
+    const source = message.details as AvailabilityResult & {kind?: string; execution_turn_id?: string;
+      availability_key?: string; complete?: boolean; reused?: boolean} | undefined;
+    if (source?.availability_key !== key || source.reused || source.kind !== "data_availability" ||
+        source.execution_turn_id !== operationId || source.status !== "succeeded" || source.complete === false ||
+        source.request?.dimension !== "dates" || source.request.start || source.request.end || source.page !== 1 ||
+        source.has_more || source.org_count !== 1 || source.metric_count !== 1 || source.groups?.length !== 1) continue;
+    const group = source.groups[0];
+    const day = group?.dates?.[0];
+    if (day && isCalendarDate(day) && group.has_more === false && group.date_count === 1 &&
+        group.dates.length === 1 && group.earliest === day && group.latest === day) return day;
+  }
+}
+
 export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequestContext, typeof replyParameters> {
   return {name: CONVERSATION_REPLY, label: "普通对话回答",
     description: "交付无需取数的普通回复或有依据的业务说明。整轮仅寒暄、致谢、询问助手能力或提出无关指令时，只传reply_type。夹带无关指令的业务问题仍使用业务工具处理，包括复述已授权的查询事实。需要用户补充条件时用clarification和missing。读到正式目录定义、业务知识或已授权任务状态后可用business_explanation和answer。已检索但无法确认适用资料时用catalog_gap。已有查询结果（含零行）通过正式证据交付。",
@@ -156,7 +181,9 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
           const candidate = candidates.find(item => item.binding_ref === ref);
           return candidate && !publicTextProblem(candidate.name) ? [candidate.name] : [];
         }))];
-        const question = `请确认本次查询的${fields.join("、")}。`;
+        const question = fields.length > 1
+          ? `可以分步提供。请先确认${fields[0]}，再提供${fields.slice(1).join("、")}。等条件补齐后再查询。`
+          : `请确认${fields[0]}。`;
         const answer = choices.length > 1 ? `${question} 已找到这些候选指标：${choices.join("、")}。` : question;
         return delivery(answer, request);
       }
@@ -168,10 +195,14 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
         if (recovery.reason === "route_correction") {
           // 这条回执仅指导同一轮继续使用工具，不构成交付或新的调查证据。
           return {
-            content: [{type: "text", text: "这一步只需调用工具。依据本轮原问题、已授权上下文和现有回执处理业务要求，静默略过无关子请求。已有本轮取数回执用analysis_answer交付，历史结果先授权回读。相同失败参数不再提交；确有新条件才补查，所问条件需要用户确认时用普通回复工具澄清。解释口径先读取正式资料。整轮只有闲聊或无关请求时选择对应的普通回复类型。"}],
+            content: [{type: "text", text: "这一步只需调用工具。依据本轮原问题、已授权上下文和现有回执处理业务要求，静默略过无关子请求。已有本轮取数回执用analysis_answer交付，历史结果先授权回读。相同失败参数不再提交，按原话修正不符的条件，原意仍不明确时用普通回复工具澄清。解释口径先读取正式资料。整轮只有闲聊或无关请求时选择对应的普通回复类型。"}],
             details: {kind: CONVERSATION_ROUTE_CORRECTION, status: "retry", no_new_evidence: true},
           };
         }
+        if (recovery.reason === "date_coverage")
+          return coverageReply(await request.turnMessages?.() ?? [], request) ?? incompleteReply(request, CONVERSATION_INCOMPLETE);
+        if (recovery.reason === "period_unresolved")
+          return incompleteReply(request, "本次未能核实查询期间，取数未完成。可以按原问题重试。", "ANALYSIS_DATE_UNRESOLVED");
         if (recovery.reason === "clarification") {
           const fields = new Set(request.inquiryAdmission?.targets.flatMap(target =>
             target.pending.map(item => pendingClarificationFields[item.field])));
@@ -202,13 +233,37 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
         return replyNeedsEvidence("请先检索正式指标或业务知识，再根据实际检索结果说明缺口。");
       }
       if (!turnReceipts.some(businessReplySource) || !params.answer?.trim())
-        return replyNeedsEvidence("业务说明需要本轮读取的正式资料。请读取对应资料，或在缺少查询条件时选择澄清。");
+        return coverageReply(messages, request) ??
+          replyNeedsEvidence("业务说明需要本轮读取的正式资料。请读取对应资料，或在缺少查询条件时选择澄清。");
       const answer = missingCatalogDefinitionAnswer(turnReceipts, params.answer) ?? params.answer.trim();
       const problem = publicTextProblem(answer);
       if (problem) return replyNeedsEvidence(`${problem}。请根据正式资料说明，业务目标使用对应工具执行。`);
       return delivery(answer, request);
     },
   };
+}
+
+export function incompleteReply(request: AskMetricRequestContext, answer: string, errorCode?: string) {
+  return {
+    content: [{ type: "text" as const, text: answer }],
+    terminate: true,
+    details: {
+      kind: "runtime_delivery",
+      version: 1,
+      operation_id: request.operationId,
+      status: "delivered",
+      outcome: "incomplete",
+      source_call_ids: [],
+      public_answer: answer,
+      ...(errorCode ? { error_code: errorCode } : {}),
+      history_sources: { tasks: [], organizationScopes: [] },
+    },
+  };
+}
+
+function coverageReply(messages: readonly AgentMessage[], request: AskMetricRequestContext) {
+  const day = singleRecordedDay(messages, request.operationId);
+  return day ? delivery(`所查机构的该指标只有 ${day} 这一天有记录，没有更早或更晚的记录。仅凭日期覆盖无法确认指标值。`, request) : undefined;
 }
 
 function delivery(answer: string, request: AskMetricRequestContext) {

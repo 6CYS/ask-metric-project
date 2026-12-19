@@ -21,7 +21,7 @@ export const inquiryDateCalendarSchema = Type.Object(
     dates: Type.Optional(
       Type.Array(Type.String({ minLength: 1, maxLength: 64 }), {
         maxItems: 100,
-        description: "各月末或多个明确日期须逐一列出YYYY-MM-DD；月内最后有数据的日期不能替代自然月末。",
+        description: "仅明确指定各月末或并列日期时逐一列出YYYY-MM-DD，首尾须等于start和end。普通月度走势只填起止，不列dates。月内最后有数日不能替代自然月末。",
       }),
     ),
   },
@@ -121,7 +121,7 @@ export const inquiryTargetChangeSchema = Type.Object(
         ],
         {
           description:
-            "仅放在target_change.selection，不放在工具顶层。取数策略不改变time的原期间；各项分别取最新用latest；单指标在最近有数日按有效机构排名、筛选也用latest，说明未参评机构。只有用户明确要求本次全部机构、全部指标统一一个统计日才用latest_common。普通跨机构比较按指标对齐；分别查看声明organization_alignment=independent。限定期间内取最新使用latest_in_range。未填时采用期间解析结果。",
+            "只填target_change.selection。最近有数或最近可比期用latest，按指标对齐同日有效样本，适用于排名、筛选、报数机构统计，说明未纳入范围。只有明确要求全部机构和指标均有值才用latest_common。分别查看用organization_alignment=independent。限定期间取最新用latest_in_range，不能改变time的原期间。未填时采用期间解析结果。",
         },
       ),
     ),
@@ -339,6 +339,13 @@ function collectExactDayFacts(
   byDay.set(day, observed);
 }
 
+export function hasExactDayFacts(evidence: AnalysisEvidence, day: string, orgs: string[], metrics: string[]): boolean {
+  const observed = new Map<string, Map<string, Set<string>>>();
+  collectExactDayFacts(observed, day, evidence, orgs, new Set(metrics));
+  return orgs.length > 0 && metrics.length > 0 &&
+    orgs.every(org => metrics.every(metric => observed.get(day)?.get(org)?.has(metric)));
+}
+
 export function coversTargetPeriod(requested: QueryDate, executed: Partial<QueryDate>, referenceOnly: boolean): boolean {
   if (executed.start !== requested.start || executed.end !== requested.end) return false;
   if (executed.date_selection !== requested.date_selection) {
@@ -369,10 +376,13 @@ export function inquiryTargetCoverage(
   const availability: unknown[] = [];
   const singleDay = target.time.date_selection === "exact" && !targetDates && target.time.start === target.time.end
     ? target.time.start : undefined;
-  const declaredScopes = new Set<string>();
+  const probes = new Map<string | undefined, string[]>();
   const observedMetrics = new Set<string>();
-  let probed = false;
-  const observations: Array<{ source: AnalysisEvidence; scope: ResolvedOrganizations; key: string }> = [];
+  const observations = new Map<string, {
+    scope: ResolvedOrganizations;
+    bindings: Map<string, string>;
+    sources: AnalysisEvidence[];
+  }>();
   const requiredMetrics = new Set<string>();
   const factsByDay = new Map<string, Map<string, Set<string>>>();
   const sameTarget = (origin?: InquiryTargetSnapshot) =>
@@ -388,10 +398,7 @@ export function inquiryTargetCoverage(
       if (details?.status === "succeeded" && !details.inquiry_scope_role && details.execution_turn_id === target.operationId &&
           sameTarget(origin)) {
         if (latest) availability.push(details);
-        if (singleDay) {
-          probed = true;
-          if (details.availability_scope_key) declaredScopes.add(details.availability_scope_key);
-        }
+        if (singleDay) probes.set(details.availability_scope_key, details.request?.metric_codes ?? []);
         for (const code of details.request?.metric_codes ?? []) requiredMetrics.add(code);
       }
       continue;
@@ -451,9 +458,7 @@ export function inquiryTargetCoverage(
             target.organizations.codes.every(code => receipt.org_codes.includes(code))) {
           const dates = receipt.actual_dates ?? [];
           const day = dates.length === 1 && receipt.complete === true ? dates[0] : undefined;
-          const observed = new Map<string, Map<string, Set<string>>>();
-          if (day) collectExactDayFacts(observed, day, receipt, target.organizations.codes, new Set(metrics));
-          const completeDay = day && target.organizations.codes.every(org => metrics.every(metric => observed.get(day)?.get(org)?.has(metric)));
+          const completeDay = day && hasExactDayFacts(receipt, day, target.organizations.codes, metrics);
           commonRuns.push({ref: receipt.run_ref, metrics, ...(completeDay ? {day} : {})});
         }
         continue;
@@ -476,11 +481,25 @@ export function inquiryTargetCoverage(
       }
       const primary = message.toolName === "metric_query" && sameTarget(origin ?? containerTarget) &&
         !receipt.inquiry_scope_role && (!receipt.scope_id || receipt.scope_id === target.operationId);
-      if (primary && singleDay && !receipt.result_reused && time.date_selection === "latest_snapshot" &&
+      if (primary && singleDay && request && !receipt.result_reused && time.date_selection === "latest_snapshot" &&
           receipt.plan?.steps.length && receipt.plan.steps.every(step => step.method === "observe")) {
-        for (const metric of receipt.metric_descriptors ?? []) observedMetrics.add(metric.code);
-        if (receipt.resolved_query_key && receipt.complete === true && receipt.inquiry_scope)
-          observations.push({source: receipt, scope: receipt.inquiry_scope, key: receipt.resolved_query_key});
+        const observed = new Set((receipt.metric_descriptors ?? []).map(metric => metric.code));
+        for (const code of observed) observedMetrics.add(code);
+        const scope = receipt.inquiry_scope;
+        if (!observed.size || !scope || scope.unresolved_names?.length || receipt.complete !== true || !receipt.resolved_query_key ||
+            queryResultStatus(receipt).status !== "completed") continue;
+        const actual = uniformQueryDate(sourceConditions(receipt), observed);
+        if (!actual || !coversTargetPeriod(target.time, actual, false)) continue;
+        const bindings = receipt.metric_descriptors.map(metric => metric.binding_ref);
+        const planned = new Set(receipt.plan.steps.flatMap(step => step.metric_refs));
+        if (planned.size !== bindings.length || new Set(bindings).size !== planned.size ||
+            !bindings.every(ref => ref && planned.has(ref)) ||
+            queryIdentity(request, bindings, scope, actual, {method: "observe"}) !== receipt.resolved_query_key) continue;
+        const key = availabilityScopeKey(request, [], scope);
+        const group = observations.get(key) ?? {scope, bindings: new Map<string, string>(), sources: []};
+        for (const metric of receipt.metric_descriptors) group.bindings.set(metric.code, metric.binding_ref);
+        group.sources.push(receipt);
+        observations.set(key, group);
       }
       if (primary && latest) {
         const metrics = new Set((receipt.metric_descriptors ?? []).map(metric => metric.code));
@@ -496,25 +515,24 @@ export function inquiryTargetCoverage(
       for (const code of codes) covered.add(code);
     }
   }
-  // 有日期探查时保留其正式范围约束；直接取数时，由原计划和实际日复算同一运行的复用身份。
-  if (singleDay && request) {
-    if (!probed) for (const code of observedMetrics) requiredMetrics.add(code);
-    for (const { source, scope, key } of observations) {
-      const bindings = source.metric_descriptors.map(metric => metric.binding_ref);
-      if (queryResultStatus(source).status !== "completed") continue;
-      const codes = new Set(source.metric_descriptors.map(metric => metric.code));
-      const actual = uniformQueryDate(sourceConditions(source), codes);
-      if (!actual || !coversTargetPeriod(target.time, actual, false)) continue;
-      if (probed) {
-        if (!declaredScopes.has(availabilityScopeKey(request, bindings, scope))) continue;
-      } else {
-        const planned = new Set(source.plan.steps.flatMap(step => step.metric_refs));
-        if (planned.size !== bindings.length || new Set(bindings).size !== planned.size ||
-            !bindings.every(ref => ref && planned.has(ref)) || scope.unresolved_names?.length ||
-            availabilityScopeKey(request, bindings, scope) !== availabilityScopeKey(request, bindings, target.organizations) ||
-            queryIdentity(request, bindings, scope, actual, {method: "observe"}) !== key) continue;
+  // 日期探查与正式取数可以分批。按原探查的指标组合核对签名，事实仍逐机构、逐指标累计。
+  if (singleDay && request && observations.size) {
+    if (!probes.size) for (const code of observedMetrics) requiredMetrics.add(code);
+    for (const [key, {scope, bindings, sources}] of observations) {
+      const expected = probes.size ? {...target.organizations, codes: scope.codes} : target.organizations;
+      if (!scope.codes.every(code => target.organizations.codes.includes(code)) ||
+          key !== availabilityScopeKey(request, [], expected)) continue;
+      const verified = new Set<string>();
+      for (const [signature, codes] of probes) {
+        const refs = codes.flatMap(code => bindings.get(code) ?? []);
+        if (refs.length === codes.length && availabilityScopeKey(request, refs, scope) === signature)
+          for (const code of codes) verified.add(code);
       }
-      collectExactDayFacts(factsByDay, singleDay, source, scope.codes, codes);
+      for (const source of sources) {
+        const codes = new Set(source.metric_descriptors.filter(metric => !probes.size ||
+          (verified.has(metric.code) && bindings.get(metric.code) === metric.binding_ref)).map(metric => metric.code));
+        collectExactDayFacts(factsByDay, singleDay, source, scope.codes, codes);
+      }
     }
   }
   // 全轮已声明的指标均须有同日实值，后续缩小探查范围不能抹去较早声明的指标。

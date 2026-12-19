@@ -806,7 +806,8 @@ describe("普通问数目标的原生分支与恢复", () => {
     issueCurrentTarget = true;
     const result = await host.runPrompt(session, input(), deps);
     expect(result.ok).toBe(true);
-    expect(prompts[0]).toMatchObject({ current_target: { ref: "prior" } });
+    expect(prompts[0]).toMatchObject({ current_target: null, previous_target: { ref: "prior" } });
+    expect(prompts[1]).not.toHaveProperty("previous_target");
     expect(prompts[1]).toMatchObject({
       current_target: { ref: "current", organizations: { codes: ["O3"] } },
     });
@@ -822,7 +823,7 @@ describe("普通问数目标的原生分支与恢复", () => {
       }),
     );
     await host.runPrompt(session, input(), deps);
-    expect(prompts[0]).toMatchObject({ current_target: { ref: "prior" } });
+    expect(prompts[0]).toMatchObject({ current_target: null, previous_target: { ref: "prior" } });
     expect(prompts[1]).toEqual({ current_target: null, time_contract: 3 });
   });
 
@@ -836,7 +837,7 @@ describe("普通问数目标的原生分支与恢复", () => {
     await host.resumeOpenOperations(session, deps);
     expect(requests.at(-1)?.operationId).toBe(admitted.operationId);
     expect(requests.at(-1)?.inquiryTargetContext).toMatchObject({ baseline: { ref: "prior" } });
-    expect(prompts.at(-1)).toMatchObject({ current_target: { ref: "prior" } });
+    expect(prompts.at(-1)).toMatchObject({ current_target: null, previous_target: { ref: "prior" } });
   });
 
   it("执行期间模型与工具观察同一活动上下文，正式结束后清理", async () => {

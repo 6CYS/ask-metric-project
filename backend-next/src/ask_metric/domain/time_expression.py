@@ -190,12 +190,29 @@ def parse_time_expression(
     if value in {"本季度", "本季"}:
         start_month = ((today.month - 1) // 3) * 3 + 1
         return LogicalTimeRange(start=date(today.year, start_month, 1), end=today)
-    if value in {"上季度", "上季"}:
+    if value in {"上季度", "上个季度", "上季"}:
         current_quarter_start_month = ((today.month - 1) // 3) * 3 + 1
         current_quarter_start = date(today.year, current_quarter_start_month, 1)
         end = current_quarter_start - timedelta(days=1)
         start_month = ((end.month - 1) // 3) * 3 + 1
         return LogicalTimeRange(start=date(end.year, start_month, 1), end=end)
+    ordinal = re.fullmatch(
+        rf"(?P<parent>上个?季度|本季度|{CALENDAR_PERIOD_PATTERN})(?:内)?的?"
+        rf"第(?P<ordinal>{_CALENDAR_MONTH_TOKEN})个?月(?P<month_end>末)?",
+        value,
+    )
+    if ordinal:
+        # 序号相对所属期间计算，不能跨到下一期间，也不能用模型日期替换越界序号。
+        parent = parse_time_expression(
+            ordinal["parent"], today=today, reference_year=reference_year
+        )
+        index = _parse_calendar_month(ordinal["ordinal"])
+        span = 6 if ordinal["parent"].endswith("半年") else 3
+        if parent.start is None or index > span:
+            raise SemanticValidationError(["time"], "Month ordinal outside the calendar period")
+        return _month_range(
+            parent.start.year, parent.start.month + index - 1, month_end=bool(ordinal["month_end"])
+        )
     calendar_period = re.fullmatch(CALENDAR_PERIOD_PATTERN, value)
     if calendar_period:
         default_year = (

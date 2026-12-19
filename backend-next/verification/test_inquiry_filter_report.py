@@ -94,6 +94,23 @@ def test_single_filter_delivers_executed_members_with_their_values(fallback):
     assert "| 甲行 |" in summary and "| 乙行 |" not in summary
 
 
+@pytest.mark.parametrize("body", [
+    "{{matched}}", "请留意缺失数据。{{matched|cite}}", "甲行余额为{{A}}。",
+])
+def test_filter_members_appear_once_when_detail_is_visible(body):
+    source = filtered_source()
+    source["observations"][0]["count_text"] = "具备完整数据的2家机构中，1家满足存款余额超过10元。"
+    result = report(body, source=source)
+    summary = result["report"]["summary"]
+    assert summary.count("甲行") == 1 and summary.count("20元") == 1
+    assert summary.count("1家满足存款余额超过10元") == 1
+    assert {r["org_code"] for r in result["rows"]} == {"A"}
+    if "|cite" in body:
+        assert "请留意缺失数据" in summary
+    compact = report("", source=source, fallback=True, fallback_summary=True)
+    assert "甲行" in compact["report"]["summary"] and "| 机构 |" not in compact["report"]["summary"]
+
+
 @pytest.mark.parametrize("outcome", ["matched", "no_match", "unverified"])
 def test_timeout_summary_distinguishes_filter_outcomes(outcome):
     source = filtered_source(with_result=outcome != "unverified")
@@ -167,6 +184,31 @@ def test_filter_table_keeps_its_sources_and_only_skips_redundant_auto_charts(
     assert view["presentation"].get("default_result_view") == (
         "table" if multiple_conditions else None
     )
+
+
+@pytest.mark.parametrize("judgment", ["{{matched}}", "{{matched|cite}}", ""])
+def test_displayed_matched_values_need_no_second_table(judgment):
+    source = filtered_source()
+    source["gaps"] = ["丙行缺少同日数据。"]
+    source["complete"] = False
+    draft = f"{judgment}甲行余额为{{{{A}}}}，建议跟踪后续变化。"
+    result = report(draft, source=source)
+    summary = result["report"]["summary"]
+    assert summary.count("20元") == 1
+    assert summary.count(source["observations"][0]["text"]) == 1
+    assert "建议跟踪后续变化" in summary and "丙行缺少同日数据" in summary
+    assert "| 机构 |" not in summary
+    assert [row["org_name"] for row in result["rows"]] == ["甲行"]
+
+
+def test_partly_displayed_match_still_includes_the_full_signed_table():
+    source = filtered_source()
+    source["observations"][0].update(matched_org_codes=["A", "B"], count=2)
+    source["evidence_items"][1].update(value="18", display="18元")
+    source["rows"][1]["metric_value"] = "18元"
+    result = report("甲行余额为{{A}}，另可对照乙行。{{B|cite}}", source=source)
+    assert "| 甲行 | 20元 |" in result["public_answer"]
+    assert "| 乙行 | 18元 |" in result["public_answer"]
 
 
 @pytest.mark.parametrize("both_match", [False, True])

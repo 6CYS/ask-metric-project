@@ -494,7 +494,8 @@ def fact_narrative(
                     "current-base": "取值差额",
                     "(current-base)/base": "相对差异率",
                 }.get(atom.get("formula"))
-                if operation and len(input_refs) == 2 and all(
+                # 自定义测算的变量可与比较同名，输入列表顺序不能代表被比较方和基准方。
+                if operation and not atom.get("bindings") and len(input_refs) == 2 and all(
                     ref in atoms and atoms[ref].get("type") == "fact" for ref in input_refs
                 ):
                     current, base = [atoms[ref] for ref in input_refs]
