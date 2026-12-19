@@ -238,7 +238,7 @@ SSE 事件：`accepted`（含快照）、`snapshot`、`tool_start`、`tool_end`�
 `returned` 只表示工具返回，业务是否成功仍看正式回执；准入拒绝或参数校验失败不记录执行耗时。
 这些日志只保留参数摘要，不记录工具结果或异常正文；模型等待和浏览器渲染不计入工具耗时。
 
-回答流式开关 `AGENT_ANSWER_STREAMING` 默认 `false`；启用此体验需设置 `true` 并重启 Agent。开启时，提问流与重连观察流增加
+本机配置的回答流式开关 `AGENT_ANSWER_STREAMING` 默认 `false`。数据库配置模式按本轮运行快照的 `answerStreaming` 生效，启动默认值不再二次拦截。开启时，提问流与重连观察流增加
 `answer_delta`（`call_seq`、`mode: text/reply`、累计 `text`）与 `answer_reset`（同调用撤回）；
 仅向请求头声明 `X-Agent-Answer-Streaming: v1` 的新前端发送，旧页面继续原事件序列。
 模型通过 `analysis_answer.body` 提交的完整段落复用报告接口核验权限、来源、数值和单位后展示，不发送原始事实引用。

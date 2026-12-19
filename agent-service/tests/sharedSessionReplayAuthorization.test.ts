@@ -63,6 +63,7 @@ async function replay(
   switched: boolean,
   running: boolean,
   denied: boolean,
+  streaming = { enabled: true, v1: true },
 ) {
   vi.spyOn(BackendClient.prototype, "getMe").mockResolvedValue(TEST_ACTOR);
   vi.spyOn(BackendClient.prototype, "getTask").mockImplementation(() => {
@@ -93,6 +94,8 @@ async function replay(
     retain: () => () => {},
     releaseIdle: async () => {},
     releaseView,
+    // 只读历史快照没有活动请求或持久化的耗时记录。
+    requestExecutions: () => Promise.resolve([]),
     viewSession: vi.fn().mockResolvedValueOnce(initial).mockResolvedValue(latest),
   } as unknown as HarnessHost;
   // 事件读取后会话已进入下一轮，模拟两个独立实例间的真实读取顺序。
@@ -106,14 +109,14 @@ async function replay(
     },
   } as unknown as NativeSessionStore;
   const app = createApp(
-    loadConfig({ AGENT_MODEL_API_KEY: "unused", AGENT_ANSWER_STREAMING: "true" }),
+    loadConfig({ AGENT_MODEL_API_KEY: "unused", AGENT_ANSWER_STREAMING: String(streaming.enabled) }),
     host,
     store,
   );
   const response = await app.request("/sessions/session-1/stream", {
     headers: {
       Authorization: "Bearer isolated",
-      "X-Agent-Answer-Streaming": "v1",
+      ...(streaming.v1 ? { "X-Agent-Answer-Streaming": "v1" } : {}),
     },
   });
   return { text: await response.text(), releaseView, initial, latest };
@@ -122,6 +125,18 @@ async function replay(
 afterEach(() => vi.restoreAllMocks());
 
 describe("共享会话重放只授权事件所属回合", () => {
+  it("重连节点启动时关闭正文流，已发布的同轮增量仍只重放给声明 v1 的客户端", async () => {
+    const modern = await replay("answer_delta", false, false, false, { enabled: false, v1: true });
+    expect(modern.text).toContain("event: answer_delta");
+    expect(modern.text).toContain(protectedText);
+    expect(modern.text).toContain("event: run_terminal");
+
+    const legacy = await replay("answer_delta", false, false, false, { enabled: false, v1: false });
+    expect(legacy.text).not.toContain("event: answer_delta");
+    expect(legacy.text).not.toContain(protectedText);
+    expect(legacy.text).toContain("event: run_terminal");
+  });
+
   for (const type of ["answer_delta", "message_done"] as const) {
     it.each([true, false])(
       `${type}取出后新轮running=%s，不能借新轮证据重放已失权的旧正文`,

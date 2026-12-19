@@ -83,7 +83,7 @@ const update: HarnessEvent = {
 };
 
 // 路由使用真实 Hono SSE 与投影器；原生宿主和报告校验是独立边界，不调用模型或业务服务。
-function fixture(snapshotAnswer = false) {
+function fixture(snapshotAnswer = false, startupStreaming = true) {
   const storedResults: OperationResultRecord[] = [];
   const backend = new BackendClient("https://unused.invalid", "previous-token", 1000);
   const request = testRequestContext(backend, new MemoryCommandBridge(), {
@@ -155,7 +155,7 @@ function fixture(snapshotAnswer = false) {
     AGENT_MODEL_API_KEY: "unused",
     AGENT_MODEL_BASE_URL: "https://unused.invalid",
     AGENT_MODEL_NAME: "isolated",
-    AGENT_ANSWER_STREAMING: "true",
+    AGENT_ANSWER_STREAMING: String(startupStreaming),
   });
   const app = createApp(config, host, {} as NativeSessionStore);
   const emit = async (event: HarnessEvent) => {
@@ -239,6 +239,27 @@ afterEach(() => {
 });
 
 describe("正文 SSE 的观察边界", () => {
+  it.each(["GET", "POST"] as const)("%s 跟随当前轮次的流式模式，启动默认关闭时也能提前显示已核验段落", async method => {
+    const test = fixture(false, false);
+    const response = await test.open(method);
+    let text = "";
+    const decoder = new TextDecoder();
+    if (!response.body) throw new Error("缺少 SSE 响应流");
+    const consumed = response.body.pipeTo(new WritableStream<Uint8Array>({
+      write(chunk) { text += decoder.decode(chunk, {stream: true}); },
+    }));
+    try {
+      await test.emit(update);
+      await vi.waitFor(() => expect(text).toContain("event: answer_delta"));
+      expect(text).toContain("已核验的公开正文");
+      expect(text).not.toContain(planningText);
+      expect(text).not.toContain("event: run_terminal");
+    } finally {
+      await test.finish();
+      await consumed;
+    }
+  });
+
   it.each(["GET", "POST"] as const)("%s 的限流终态与历史使用相同的安全错误分类", async method => {
     const test = fixture();
     test.snapshot.transcript.push({id: "user", parentId: null, seq: 1, timestamp: 0, type: "message",
@@ -383,7 +404,7 @@ describe("正文 SSE 的观察边界", () => {
   });
 
   it("详情与重连快照提供同一活动正文身份，即使工具已开始而原生快照不再含正文", async () => {
-    const test = fixture();
+    const test = fixture(false, false);
     expect(await (await test.detail()).json()).toMatchObject({
       operation_id: "op-1",
       answer_stream: { call_seq: 1, mode: "text" },

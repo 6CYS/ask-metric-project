@@ -205,7 +205,7 @@ export function createApp(
       created_at: hosted.createdAt,
       running: !hosted.readOnlyReason && Boolean(info.current),
       operation_id: hosted.readOnlyReason ? null : info.current?.id ?? null,
-      answer_stream: answerStreamIdentity(hosted, info.current?.id, config.answerStreaming),
+      answer_stream: answerStreamIdentity(hosted, info.current?.id),
       model_wait: activeModelWait(hosted, info.current?.id),
       ...(hosted.readOnlyReason ? {legacy: true, read_only_reason: hosted.readOnlyReason} : {}),
       messages,
@@ -282,7 +282,8 @@ export function createApp(
       question: (id, version) => new NativeSemanticTaskStore(historyView.session).question(id, version),
     };
     const authorize = createHistoryAuthorizer(backend, questionReader);
-    const answerStreaming = config.answerStreaming && c.req.header("X-Agent-Answer-Streaming") === "v1";
+    // 运行配置已由宿主按本轮快照写入流式模式。重连只协商客户端能力，跨节点也沿用原操作的发布结果。
+    const answerStreaming = c.req.header("X-Agent-Answer-Streaming") === "v1";
     return streamSSE(c, async (stream) => {
       const release = host.retain(sessionId);
       try {
@@ -526,7 +527,7 @@ export function createApp(
     const sessionId = hosted.sessionId;
     const operationId = admitted.operationId;
     // 旧 V3 页面把未知事件误当成 tool_end；支持声明避免灰度期间改变旧页面行为。
-    const answerStreaming = config.answerStreaming && c.req.header("X-Agent-Answer-Streaming") === "v1";
+    const answerStreaming = c.req.header("X-Agent-Answer-Streaming") === "v1";
     // 标题派生自首个问题：原生 setName，列表/详情同源读取
     const currentName = await hosted.session.getName(BACKGROUND_CONTEXT);
     if (input.message && (!currentName || currentName === "问数会话")) {
@@ -656,7 +657,7 @@ function activeAnswerStream(hosted: HostedSession, operationId: string | undefin
     ? request.answerStream : undefined;
 }
 
-function answerStreamIdentity(hosted: HostedSession, operationId: string | undefined, enabled: boolean | undefined) {
+function answerStreamIdentity(hosted: HostedSession, operationId: string | undefined, enabled = true) {
   const stream = enabled ? activeAnswerStream(hosted, operationId) : undefined;
   return stream && stream.mode !== "none" ? {call_seq: stream.callSeq, mode: stream.mode} : null;
 }
