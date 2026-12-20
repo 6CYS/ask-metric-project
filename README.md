@@ -9,6 +9,7 @@ Ask Metric 是面向行内 GoldenDB/MySQL 应用库与只读数据湖的智能�
 | `frontend-vue/` | Vue 3 前端，提供登录、智能问数、智能助手、指标与机构管理、查询记录、模型与 SQL 配置、准确率管理等页面 |
 | `backend-next/` | FastAPI 后端，提供认证、权限、会话任务、语义解析、模板查询、目录同步、配置管理和审计能力 |
 | `agent-service/` | Node/TypeScript 智能助手服务，基于 pi agent harness（pi-ai + pi-agent-core）；agent 工具只调用后端受治理接口并透传用户令牌 |
+| [scene-service/](scene-service/README.md) | 独立的 FastAPI 场景服务，提供驾驶舱问答、追问和个人会话的协议适配，复用 Agent 与后端权限 |
 | `deploy/package/` | Linux x86_64/aarch64 无 Docker 离线构建、安装、升级、健康检查和回滚工具 |
 | `docs/` | 对外接口和系统对接文档 |
 

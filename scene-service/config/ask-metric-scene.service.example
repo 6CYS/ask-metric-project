@@ -1,0 +1,15 @@
+[Unit]
+Description=Ask Metric scene service
+After=network-online.target
+
+[Service]
+Type=simple
+User=ask-metric
+WorkingDirectory=/opt/ask-metric/scene-service
+EnvironmentFile=/etc/ask-metric/scene.env
+ExecStart=/bin/bash /opt/ask-metric/scene-service/scripts/start_api.sh
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
