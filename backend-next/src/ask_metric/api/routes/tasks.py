@@ -114,7 +114,10 @@ def get_basic_query_status(
 
 
 class AgentQueryContextRequest(BaseModel):
-    session_id: UUID
+    # 与 Agent 创建的场景会话编号一致。保留前缀，避免相同后缀串用查询上下文。
+    session_id: UUID | Annotated[
+        str, Field(pattern=r"^scn_[a-z][a-z0-9-]{0,31}_[0-9a-f]{32}$")
+    ]
 
 
 @router.post("/agent-query-contexts")
