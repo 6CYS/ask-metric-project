@@ -1,0 +1,7 @@
+fastapi==0.139.0
+httpx==0.28.1
+httpx-sse==0.4.3
+pydantic==2.10.6
+PyYAML==6.0.3
+uvicorn==0.51.0
+nacos-sdk-python==2.0.11

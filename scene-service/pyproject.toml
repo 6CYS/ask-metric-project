@@ -1,0 +1,20 @@
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+files = ["app"]
+
+# Nacos SDK 2.0.11 未发布 py.typed，SDK 以外的代码仍严格检查。
+[[tool.mypy.overrides]]
+module = "v2.nacos"
+ignore_missing_imports = true
