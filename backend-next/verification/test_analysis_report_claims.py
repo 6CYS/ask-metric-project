@@ -14,15 +14,6 @@ from ask_metric.application.verified_findings import (
 from ask_metric.core.errors import ApplicationError
 
 
-def observation(text, *refs, relation=None, measure="value"):
-    note = {"text": text, "evidence_refs": list(refs)}
-    if relation:
-        note["comparisons"] = [
-            {"input_refs": list(refs), "measure": measure, "relation": relation}
-        ]
-    return note
-
-
 def evidence(comparison="3", personal_comparison=None):
     metrics = [
         ("total", "各项存款余额当日数", "100", None),
@@ -95,8 +86,7 @@ def evidence(comparison="3", personal_comparison=None):
 def report(
     body, *, source=None, sections=None, fallback=False, fallback_summary=False, organizations=(), bindings=None,
     explicit_comparison_values=False, value_formats=(), value_refs=(), focus_refs=(), presentation=None, preview=False,
-    concise_incomplete=False, requested_org_codes=(), interpretations=None,
-    required_observations=(),
+    preserve_valid_conclusions=False,
 ):
     source = source or evidence()
     semantics = SimpleNamespace(
@@ -124,10 +114,7 @@ def report(
             sections=sections or [],
             fallback=fallback,
             fallback_summary=fallback_summary,
-            concise_incomplete=concise_incomplete,
-            requested_org_codes=list(requested_org_codes),
-            required_observations=list(required_observations),
-            interpretations=interpretations,
+            preserve_valid_conclusions=preserve_valid_conclusions,
             explicit_comparison_values=explicit_comparison_values,
             value_formats=list(value_formats),
             value_refs=list(value_refs), focus_refs=list(focus_refs), presentation=presentation, preview=preview,
@@ -171,6 +158,37 @@ def deposit_change_source(difference, personal_day="2026-07-31"):
     return source
 
 
+@pytest.mark.parametrize("diagnostic", [False, True])
+@pytest.mark.parametrize(("mode", "expected"), [("direction", "减少"), ("change", "减少3万元")])
+def test_comparison_keeps_the_analysis_and_next_step_in_preview_and_final(
+    mode, expected, diagnostic,
+):
+    draft = "存款较上月{{total_mom|" + mode + "}}，建议先核查到期续存情况。"
+    options = dict(
+        source=deposit_change_source("-30000"), explicit_comparison_values=True,
+        presentation={"profile": "diagnostic"} if diagnostic else None,
+    )
+    preview = report(draft, preview=True, **options)["preview_text"]
+    final = report(draft, **options)["report"]
+    assert preview == f"存款较上月{expected}，建议先核查到期续存情况。"
+    assert final["summary"].startswith(preview)
+    assert final["body_evidence"][0]["evidence_refs"] == ["total_mom"]
+    if mode == "direction":
+        assert final["body_evidence"][0]["chart_refs"] == []
+        assert "3万元" not in final["summary"]
+
+
+def test_format_only_the_referenced_fact_and_keep_literal_thresholds_exact():
+    draft = "存款为{{total}}。下限为1元，分组线为5亿元。"
+    options = dict(
+        source=deposit_change_source("30000"), explicit_comparison_values=True,
+        value_formats=[{"ref": "total", "kind": "money"}],
+    )
+    expected = "存款为100万元。下限为1元，分组线为5亿元。"
+    assert report(draft, preview=True, **options)["preview_text"] == expected
+    assert report(draft, **options)["report"]["summary"] == expected
+
+
 @pytest.mark.parametrize(("difference", "direction"), [("30000", "增加"), ("-30000", "减少")])
 @pytest.mark.parametrize("explicit_change", [False, True])
 def test_current_balance_and_change_share_one_scope_in_preview_and_final(
@@ -185,6 +203,10 @@ def test_current_balance_and_change_share_one_scope_in_preview_and_final(
         source=deposit_change_source(difference), explicit_comparison_values=True,
         value_formats=[{"ref": ref, "kind": "money"} for ref in ("total", "total_mom", "personal")],
     )
+    if not explicit_change and difference.startswith("-"):
+        with pytest.raises(ApplicationError, match=r"\|signed"):
+            report(draft, **options)
+        return
     result = report(draft, **options)["report"]
     sentences = result["summary"].split("。")
     assert any("100万元" in s and "较上月" in s and direction + "3万元" in s for s in sentences)
@@ -195,7 +217,7 @@ def test_current_balance_and_change_share_one_scope_in_preview_and_final(
     assert report(draft, preview=True, **options)["preview_text"] == result["summary"]
 
 
-def test_adjacent_balance_paragraphs_share_scope_until_a_new_heading():
+def test_adjacent_balance_paragraphs_keep_the_original_headings_and_scope():
     total = "各项存款余额为{{total}}，较上月增加{{total_mom}}。"
     personal = "个人存款余额为{{personal}}，较上月增加{{personal_mom}}。"
     body = "\n\n".join([total, personal, "**分项回顾**", personal])
@@ -208,7 +230,7 @@ def test_adjacent_balance_paragraphs_share_scope_until_a_new_heading():
     summary = report(body, **options)["report"]["summary"]
     before_heading, after_heading = summary.split("**分项回顾**")
     for scope in ("2026-08-27", "测试机构"):
-        assert before_heading.count(scope) == after_heading.count(scope) == 1
+        assert scope not in before_heading and scope not in after_heading
     assert "各项存款余额" in before_heading and "个人存款余额" in before_heading
     assert "100万元" in before_heading and "60万元" in before_heading and "60万元" in after_heading
     assert report(body, preview=True, **options)["preview_text"] == summary
@@ -230,7 +252,7 @@ def test_change_with_a_different_scope_or_source_keeps_its_own_subject(different
         metric = next(m for m in source["metric_descriptors"] if m["code"] == "total_mom")
         metric.update(source_metric_code="other_source", source_amount_base_code="other_source")
     result = report(
-        "各项存款余额为{{total}}，较上月增加{{total_mom}}。", source=source,
+        "各项存款余额为{{total}}，另看" + qualifier + "较上月{{total_mom|change}}。", source=source,
         explicit_comparison_values=True,
         value_formats=[{"ref": ref, "kind": "money"} for ref in ("total", "total_mom")],
     )
@@ -287,13 +309,13 @@ def test_negative_comparison_keeps_valid_absolute_amount_expression(body, value)
 @pytest.mark.parametrize(
     "body,expected",
     [
-        ("较上月减少约{{total_mom}}。", "较上月减少约3元。"),
-        ("较上月减少约 **{{total_mom}}**。", "较上月减少约 **3元**。"),
-        ("较上月减少约为{{total_mom}}。", "较上月减少约为3元。"),
-        ("较上月减少了{{total_mom}}。", "较上月减少了3元。"),
+        ("较上月减少约{{total_mom}}。", "较上月减少约-3元。"),
+        ("较上月减少约 **{{total_mom}}**。", "较上月减少约 **-3元**。"),
+        ("较上月减少约为{{total_mom}}。", "较上月减少约为-3元。"),
+        ("较上月减少了{{total_mom}}。", "较上月减少了-3元。"),
     ],
 )
-def test_negative_comparison_connectors_render_absolute_amount(body, expected):
+def test_legacy_reference_keeps_its_sign_regardless_of_connectors(body, expected):
     result = report(body, source=evidence(comparison="-3"))
     assert result["report"]["summary"] == expected
 
@@ -411,10 +433,10 @@ def test_fallback_does_not_choose_between_conflicting_facts_with_same_identity()
     assert caught.value.code == "ANALYSIS_REPORT_REFERENCE"
 
 
-@pytest.mark.parametrize("direction", ["降", "减"])
-def test_existing_short_direction_words_keep_correct_negative_comparison(direction):
+@pytest.mark.parametrize("direction", ["降", "减", "下滑"])
+def test_direction_words_do_not_change_the_source_sign(direction):
     result = report(f"各项存款较上月{direction}" + "{{total_mom}}。", source=evidence("-3"))
-    assert f"较上月{direction}3元" in result["public_answer"]
+    assert f"较上月{direction}-3元" in result["public_answer"]
 
 
 def test_verified_literal_and_reference_have_same_coverage_and_completion():
@@ -567,7 +589,7 @@ def test_natural_narrative_still_rejects_unknown_references(body):
 def test_cited_comparison_judgment_and_displayed_balance_retain_their_evidence():
     finding = evidence()["verified_findings"]["items"][0]["ref"]
     result = report("存款较上月有所增长{{" + finding + "|cite}}，当前余额为{{total}}。")
-    assert "各项存款余额较上月增加" in result["report"]["summary"]
+    assert "存款较上月有所增长" in result["report"]["summary"]
     assert "100元" in result["report"]["summary"] and "3元" not in result["report"]["summary"]
     assert set(result["report"]["body_evidence"][0]["evidence_refs"]) >= {
         finding, "total_mom", "total",
@@ -741,7 +763,7 @@ def test_raw_amount_accepts_its_proven_source_scale_only():
 
 @pytest.mark.parametrize("tail", ["（即较上年同期下降约5.91%）。", "。\n\n换算后为5.91%。"])
 @pytest.mark.parametrize("kind", ["raw", "ratio"])
-def test_source_values_render_the_selected_observations_without_unproven_conversions(tail, kind):
+def test_source_values_reject_unproven_conversions_and_keep_corrected_paragraphs(tail, kind):
     source = evidence("-0.0591469949")
     ref = "total_mom"
     fact = next(atom for atom in source["evidence_items"] if atom["ref"] == ref)
@@ -755,14 +777,23 @@ def test_source_values_render_the_selected_observations_without_unproven_convers
     share = next(atom for atom in source["evidence_items"] if atom["ref"] == "personal")
     share.update(metric_name="个人存款占比", display="60%", unit="%", value_encoding="percent")
     refs = [ref, "total", "personal"]
-    result = report(
-        "指标原值为{{total_mom}}" + tail + " 同时查询存款{{total}}、占比{{personal}}。", source=source,
+    options = dict(
+        source=source,
         value_formats=[{"ref": ref, "kind": kind}, {"ref": "total", "kind": "money"},
                        {"ref": "personal", "kind": "ratio"}], value_refs=refs,
     )
+    raw = "测试机构2026-08-27的指标原值为{{total_mom|signed}}"
+    rest = "\n\n同期存款为{{total}}。\n\n个人存款占比为{{personal}}。"
+    with pytest.raises(ApplicationError) as error:
+        report(raw + tail + rest, **options)
+    assert error.value.code == "ANALYSIS_REPORT_NUMBER"
+    draft = raw + "，建议先核实增幅口径。" + rest
+    result = report(draft, **options)
     summary = result["report"]["summary"]
     assert "-0.0591469949" in summary and "5.91%" not in summary
     assert "0.01万元" in summary and "60%" in summary and "测试机构" in summary and "2026-08-27" in summary
+    assert "建议先核实增幅口径。" in summary
+    assert report(draft, preview=True, **options)["preview_text"] == summary
     assert [paragraph["evidence_refs"] for paragraph in result["report"]["body_evidence"]] == [[r] for r in refs]
 
 
@@ -776,17 +807,19 @@ def test_source_values_preserve_raw_format_in_recovery():
     assert result["report"]["body_evidence"] == [{"paragraph": 1, "evidence_refs": ["total_mom"]}]
 
 
-def test_observed_raw_value_and_business_meaning_use_signed_catalog_metadata():
+def test_observed_raw_value_preserves_the_authored_catalog_explanation_once():
     source = evidence("-0.0591469949")
     metric = next(item for item in source["metric_descriptors"] if item["code"] == "total_mom")
     fact = next(item for item in source["evidence_items"] if item["ref"] == "total_mom")
     metric.update(value_policy="source_raw_v1", description="按同一统计范围比较两个时点的余额。",
                   explanation="用于观察两期余额的变化。")
     fact.update(value_policy="source_raw_v1")
-    result = report("指标原值{{total_mom}}。请结合目录口径理解其经营含义。", source=source,
+    draft = "指标原值为{{total_mom|signed}}。" + metric["description"] + metric["explanation"]
+    result = report(draft, source=source,
                     value_formats=[{"ref": "total_mom", "kind": "raw"}], value_refs=["total_mom"])
-    assert "-0.0591469949" in result["public_answer"]
-    assert metric["description"] in result["public_answer"] and metric["explanation"] in result["public_answer"]
+    assert result["report"]["summary"] == draft.replace("{{total_mom|signed}}", "-0.0591469949")
+    for field in ("description", "explanation"):
+        assert result["public_answer"].count(metric[field]) == 1
 
 
 @pytest.mark.parametrize("mismatch", ["refs", "sections", "analysis", "raw"])
@@ -818,244 +851,3 @@ def test_unconfirmed_ratio_precision_is_preserved_in_normal_narrative_and_known_
     assert expected in result["report"]["summary"]
     if encoding is None:
         assert result["value_presentations"]["total_mom"]["rounded"] is False
-
-
-def test_target_codes_narrow_coverage_without_adding_auxiliary_or_unknown_organizations():
-    from test_inquiry_report_claims import paired
-
-    source = paired()
-    source["plan"]["requirements"][0]["question"] = "我行各项存款余额是多少？"
-    options = dict(
-        source=source, explicit_comparison_values=True, requested_org_codes=["O1", "OUTSIDE"],
-    )
-    complete = report("甲机构各项存款余额{{total}}。", **options)
-    assert not complete["partial_analysis"]
-    assert complete["report"]["requirement_coverage"][0]["status"] == "covered"
-    wrong = report("乙机构各项存款余额{{second_total}}。", **options)
-    assert wrong["partial_analysis"] and "甲机构" in str(wrong["gaps"])
-    assert "OUTSIDE" not in str(wrong)
-
-
-def test_legacy_organization_scope_accepts_one_issued_measure_per_requested_organization():
-    from test_inquiry_report_claims import paired
-
-    source = paired()
-    source["plan"]["requirements"][0]["question"] = (
-        "甲机构各项存款余额、乙机构个人存款余额分别是多少？"
-    )
-    source["evidence_items"] = [
-        atom for atom in source["evidence_items"] if atom["ref"] in {"total", "second_personal"}
-    ]
-    complete = report(
-        "甲机构各项存款余额{{total}}，乙机构个人存款余额{{second_personal}}。",
-        source=source, explicit_comparison_values=True, requested_org_codes=["O1", "O2"],
-    )
-    assert not complete["partial_analysis"]
-
-
-@pytest.mark.parametrize("body,missing", [
-    ("甲机构各项存款余额{{total}}，乙机构个人存款余额{{second_personal}}。", set()),
-    ("甲机构个人存款余额{{personal}}，乙机构各项存款余额{{second_total}}。", {"O1", "O2"}),
-    ("甲机构各项存款余额{{total}}。", {"O2"}),
-    ("乙机构个人存款余额{{second_personal}}。", {"O1"}),
-])
-def test_required_measures_are_bound_to_their_requested_organizations(body, missing):
-    from test_inquiry_report_claims import paired
-
-    source = paired()
-    source["plan"]["requirements"][0]["question"] = (
-        "甲机构各项存款余额、乙机构个人存款余额分别是多少？"
-    )
-    required = [
-        {"metric_code": "total", "org_codes": ["O1"]},
-        {"metric_code": "personal", "org_codes": ["O2"]},
-    ]
-    result = report(body, source=source, explicit_comparison_values=True,
-                    required_observations=required)
-    assert result["partial_analysis"] is bool(missing)
-    expected = "facts_only" if missing else "covered"
-    assert result["report"]["requirement_coverage"][0]["status"] == expected
-    labels = {"O1": "甲机构的各项存款余额", "O2": "乙机构的个人存款余额"}
-    gaps = "、".join(result["gaps"])
-    assert {code for code, label in labels.items() if label in gaps} == missing
-
-
-@pytest.mark.parametrize("remaining", [{"second_total"}, {"second_total", "personal"}])
-def test_no_requested_fact_cannot_be_satisfied_by_auxiliary_facts(remaining):
-    from test_inquiry_report_claims import paired
-
-    source = paired()
-    source["plan"]["requirements"][0]["question"] = "我行各项存款余额是多少？"
-    source["evidence_items"] = [a for a in source["evidence_items"] if a["ref"] in remaining]
-    wrong = report(
-        "乙机构各项存款余额{{second_total}}。",
-        source=source, explicit_comparison_values=True, requested_org_codes=["O1"],
-    )
-    assert wrong["partial_analysis"] and "甲机构" in str(wrong["gaps"])
-
-
-def test_separate_targets_do_not_inherit_other_requirements_organizations():
-    from test_inquiry_report_claims import paired
-
-    source = paired()
-    source["plan"]["requirements"] = [
-        {"id": "q1", "question": "甲机构各项存款余额"},
-        {"id": "q2", "question": "乙机构个人存款余额"},
-    ]
-    source["plan"]["steps"] = [
-        {"id": "s1", "method": "observe", "answers": ["q1"],
-         "metric_refs": ["total", "total_mom", "corporate"]},
-        {"id": "s2", "method": "observe", "answers": ["q2"],
-         "metric_refs": ["personal", "personal_mom"]},
-    ]
-    complete = report(
-        "甲机构各项存款余额{{total}}，乙机构个人存款余额{{second_personal}}。",
-        source=source, explicit_comparison_values=True, requested_org_codes=["O1", "O2"],
-    )
-    assert not complete["partial_analysis"]
-    assert all(q["status"] == "covered" for q in complete["report"]["requirement_coverage"])
-
-
-@pytest.mark.parametrize("question", [
-    "甲乙存款各多少？", "按上次口径对照", "不要公司户，只看合计和个人",
-])
-def test_declared_coordinates_require_each_cell_even_if_both_organizations_have_one(question):
-    from test_inquiry_report_claims import paired
-
-    source = paired()
-    source["plan"]["requirements"][0]["question"] = question
-    required = [
-        {"metric_code": code, "org_codes": ["O1", "O2"], "dates": ["2026-08-27"]}
-        for code in ("total", "personal")
-    ]
-    options = dict(source=source, explicit_comparison_values=True, required_observations=required)
-    body = "甲机构{{total}}，乙机构{{second_personal}}。"
-    complete = report(body + "甲机构{{personal}}，乙机构{{second_total}}。", **options)
-    assert complete["report"]["requirement_coverage"][0]["status"] == "covered"
-    assert not complete["partial_analysis"]
-    for partial_source in [False, True]:
-        if partial_source:
-            source["evidence_items"] = [
-                item for item in source["evidence_items"]
-                if item["ref"] in {"total", "second_personal"}
-            ]
-        incomplete = report(body, **options)
-        assert incomplete["partial_analysis"]
-        assert incomplete["report"]["requirement_coverage"][0]["status"] != "covered"
-        assert all(name in str(incomplete["gaps"]) for name in ("甲机构", "乙机构"))
-
-
-def test_comparison_scope_cannot_be_met_by_current_value_or_other_period():
-    from datetime import date
-    from unittest.mock import Mock
-
-    from test_inquiry_analysis import request, setup_service
-    from test_metric_comparison_bindings import bind, metric
-
-    from ask_metric.domain.query_execution import QueryExecutionResult
-
-    catalog = [
-        metric("total", "当日数"), metric("total_mom", "较上月"), metric("total_yoy", "较同期"),
-    ]
-    semantics, choices = bind(catalog, ["total"], include_comparisons=True)
-    service, _, actor = setup_service()
-    payload = request(
-        semantics, "total", date_selection="exact", start="2026-08-27", end="2026-08-27",
-    )
-    refs = [row["binding_ref"] for row in [*choices["items"], *choices["comparison_items"]]]
-    payload.plan.steps[0].metric_refs = refs
-    context = {
-        "payload": payload, "actor": actor, "run_id": "analysis:scope", "lease": "lease",
-        "bindings": {ref: semantics.resolve(ref) for ref in refs},
-        "org_codes": ["O1"], "org_names": {"O1": "甲机构"}, "today": date(2026, 8, 27),
-        "semantics": semantics, "deadline": float("inf"),
-        "state": {"query_results": {}, "query_count": 0, "completed_steps": {}},
-    }
-    service.execution.planner = SimpleNamespace(max_limit=100)
-    service.tasks.submit_question = Mock(side_effect=lambda command: SimpleNamespace(
-        task_id=command.basic_query.metric_codes[0], version=1,
-    ))
-    values = {"total": "50000", "total_mom": "500", "total_yoy": "300"}
-    service.execution.execute = Mock(side_effect=lambda command: QueryExecutionResult(
-        task_id=command.task_id, status="succeeded", query_shape="basic_query", facts=[{
-            "metric_code": command.task_id, "org_code": "O1",
-            "org_name": "甲机构", "date": "2026-08-27",
-            "unit": "元", "value": values[command.task_id], "fact_id": command.task_id,
-        }]))
-    service._save = Mock()
-    step = service._execute_step(context, payload.plan.steps[0])
-    context["state"]["completed_steps"]["s1"] = step
-    source = service._finish(context)
-    ids = {row["metric_code"]: row["ref"]
-           for row in source["evidence_items"] if row["type"] == "fact"}
-    source["plan"]["requirements"][0]["question"] = "和之前一样"
-    required = {"metric_code": "total", "org_codes": ["O1"], "comparisons": ["mom"]}
-    options = dict(source=source, explicit_comparison_values=True, required_observations=[required])
-    mom = "环比{{" + ids["total_mom"] + "|change}}。"
-    yoy = "同比{{" + ids["total_yoy"] + "|change}}。"
-    assert report("当期{{" + ids["total"] + "}}。", **options)["partial_analysis"]
-    assert not report(mom, **options)["partial_analysis"]
-    required["comparisons"].append("yoy")
-    partial = report(mom, **options)
-    assert partial["partial_analysis"] and "同期" in str(partial["gaps"])
-    assert not report(mom + yoy, **options)["partial_analysis"]
-
-
-def test_ranking_scope_does_not_display_all_underlying_members():
-    from test_analysis_report_tables import amount_ranking
-
-    source = amount_ranking()
-    source["execution_mode"] = "inquiry"
-    rank = next(row for row in source["evidence_items"] if row["ref"] == "rank-1")
-    other = next(code for code in source["org_codes"] if code != rank["org_code"])
-    required = {"metric_code": "total_mom", "org_codes": [other]}
-    opts = dict(source=source, explicit_comparison_values=True, required_observations=[required])
-    assert report("本次后序第1名{{rank-1}}。", **opts)["partial_analysis"]
-    required["org_codes"] = [rank["org_code"]]
-    assert report("环比{{total_mom|change}}。", **opts)["partial_analysis"]
-    assert not report("本次后序第1名{{rank-1}}。", **opts)["partial_analysis"]
-    required.update(org_codes=source["org_codes"], aggregate=True)
-    assert not report("本次后序第1名{{rank-1}}。", **opts)["partial_analysis"]
-
-
-@pytest.mark.parametrize("aggregate", [True, False])
-def test_ranked_list_requires_the_complete_signed_result_not_the_whole_cohort(aggregate):
-    from test_analysis_report_tables import amount_ranking, ranking_source, table
-
-    source = ranking_source()
-    source["execution_mode"] = "inquiry"
-    required = {"metric_code": "total_mom", "org_codes": source["org_codes"],
-                "aggregate": aggregate, "ranking": True}
-    opts = dict(source=source, explicit_comparison_values=True, required_observations=[required])
-    first = "本次后序第1名{{rank-1}}。"
-    assert report(first, **opts)["partial_analysis"]
-    assert not report(first + "本次后序第2名{{rank-2}}。", **opts)["partial_analysis"]
-    assert not report(table(), **opts)["partial_analysis"]
-    single = amount_ranking()
-    single["execution_mode"] = "inquiry"
-    assert not report(first, **{**opts, "source": single})["partial_analysis"]
-
-
-def test_diagnostic_coverage_depends_on_delivered_explanation_not_auxiliary_gaps():
-    from test_inquiry_report_claims import period_source
-
-    source, draft = period_source({"较上月": {"total": "-40000", "乙项": "-10000"}})
-    source["gaps"] = ["辅助项目缺少同期观察。"]
-    refs = ["total较上月", "乙项较上月"]
-    options = dict(source=source, explicit_comparison_values=True,
-                   presentation={"profile": "diagnostic"})
-    for relation, expected in (("lt", "covered"), ("gt", "facts_only")):
-        insight = observation("可分开核对两类客户。", *refs, relation=relation, measure="change")
-        result = report(draft, interpretations=[insight], **options)
-        assert result["report"]["requirement_coverage"][0]["status"] == expected
-
-
-def test_set_filter_delivers_its_judgment_without_publishing_rejected_values():
-    from test_inquiry_filter_report import filtered_source
-
-    source = filtered_source()
-    required = [{"metric_code": "total", "org_codes": ["A", "B"], "aggregate": True}]
-    result = report("查看结果。", source=source, required_observations=required)
-    assert not result["partial_analysis"]
-    assert "1家满足" in result["public_answer"]
-    assert "8元" not in result["public_answer"]

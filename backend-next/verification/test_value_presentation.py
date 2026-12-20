@@ -3,62 +3,9 @@
 from decimal import Decimal
 
 import pytest
-from pydantic import ValidationError
 
-from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.value_formatting import ValueFormat, value_presentations
 from ask_metric.domain.value_presentation import display_number, money_reply_fields
-
-
-@pytest.mark.parametrize("source_unit,value,target,display,exact", [
-    ("元", "120000000.0100", "亿元", "1.20亿元", "1.2000000001"),
-    ("万元", "0.0001005", "元", "1.01元", "1.005"),
-    ("亿元", "-0.0001005", "万元", "-1.01万元", "-1.005"),
-    ("元", "-0.0001", "元", "负值，绝对值小于0.01元", "-0.0001"),
-    ("元", "0.001", "元", "小于0.01元", "0.001"),
-    ("万元", "0", "万元", "0.00万元", "0"),
-])
-def test_explicit_money_unit_uses_exact_value_without_changing_other_facts(
-    source_unit, value, target, display, exact,
-):
-    metric = {"code": "M", "unit": source_unit}
-    fact = {"ref": "A", "type": "fact", "metric_code": "M", "value": value}
-    source = {"metric_descriptors": [metric], "evidence_items": [fact, dict(fact, ref="B")]}
-    defaults = value_presentations([source], [], user_display=True)
-    spec = ValueFormat(ref="A", kind="money", unit=target)
-    actual = value_presentations([source], [spec], user_display=True)
-    assert actual["A"]["verified_amount"] and actual["A"]["unit"] == target
-    assert actual["A"]["display"] == display
-    assert Decimal(actual["A"]["value"]) == Decimal(exact)
-    assert actual["B"] == defaults["B"]
-    assert fact["value"] == value and metric["unit"] == source_unit
-
-
-@pytest.mark.parametrize("unit,overrides", [
-    (None, {}), (None, {"unit": "元"}), ("名", {}), ("%", {}), ("户", {}),
-    ("元", {"unit": "万元"}), ("元", {"value_policy": "source_raw_v1"}),
-    ("元", {"quantity_kind": "count"}), ("元", {"source_value_encoding": "percent"}),
-    ("元", {"type": "calculation", "name": "amount_difference", "unit": "元"}),
-    ("元", {"type": "calculation", "name": "amount_ratio", "unit": "元",
-           "value_policy": "derived_v1"}),
-    ("元", {"type": "calculation", "unit": "%", "value_encoding": "ratio"}),
-])
-def test_explicit_money_unit_requires_a_confirmed_source_amount(unit, overrides):
-    metric = {"code": "M", "unit": unit}
-    fact = {"ref": "A", "type": "fact", "metric_code": "M", "value": "12", **overrides}
-    source = {"metric_descriptors": [metric], "evidence_items": [fact]}
-    with pytest.raises(ApplicationError) as error:
-        value_presentations([source], [ValueFormat(ref="A", kind="money", unit="亿元")])
-    assert error.value.code == "ANALYSIS_REPORT_FORMAT"
-
-
-@pytest.mark.parametrize("kind,unit", [
-    ("money", "户"), ("money", "千元"), ("count", "元"), ("ratio", "万元"),
-    ("raw", "亿元"), ("ranking", "元"),
-])
-def test_format_units_cannot_cross_quantity_types(kind, unit):
-    with pytest.raises(ValidationError):
-        ValueFormat(ref="A", kind=kind, unit=unit)
 
 
 @pytest.mark.parametrize(

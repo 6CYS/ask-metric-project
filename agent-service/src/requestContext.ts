@@ -60,7 +60,6 @@ export interface HistoryBridge {
     limit?: number,
   ): Promise<{
     entries: HistoryEntrySummary[];
-    questions?: Array<{ entry_id: string; seq: number; preview: string; truncated: boolean }>;
     next_before_seq: number | null;
     has_more: boolean;
     sources?: HistoryReadSources;
@@ -81,8 +80,6 @@ export interface HistoryBridge {
 
 /** 单次用户请求的可信绑定，由宿主在接纳前装配，模型与工具参数不得改写 */
 export interface AskMetricRequestContext {
-  /** 只在本轮模型授权内，独立核对已签发数值与文字，不能执行工具。 */
-  checkNumericClaims?: (proof: string, signal: AbortSignal) => Promise<string>;
   execution?: import("./roundExecution.js").RoundExecution;
   reportExecution?: (snapshot: import("./roundExecution.js").RoundExecutionSnapshot) => void;
   diagnostics?: RoundDiagnostics;

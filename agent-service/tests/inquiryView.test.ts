@@ -52,29 +52,6 @@ const loanTopic = readKnowledgePlan({
 }, "loan");
 
 describe("调查模型紧凑证据视图", () => {
-  it("同级分项只给出已绑定且有本批父项事实的补查入口", () => {
-    const candidates = [{code: "L", binding_ref: "k5"}, {code: "R", binding_ref: "k6"}];
-    const source = {...evidence(), candidate_map: candidates,
-      followup_metrics: [...candidates, {code: "unbound", binding_ref: "private"}].map(item =>
-        ({...item, comparison_period: "mom", comparison_parent_code: "M1"}))};
-    const result = inquiryEvidenceView(source, "e3");
-    expect(result).toMatchObject({followup_metrics: candidates.map(item =>
-      ({...item, comparison_parent_code: "M1", comparison_period: "mom"}))});
-    expect(JSON.stringify(result)).not.toContain("private");
-    expect(inquiryEvidenceView({...source, evidence_items: []}, "e3")).not.toHaveProperty("followup_metrics");
-    expect(view(source).recovery?.some(item => item.includes("同级"))).toBe(true);
-  });
-
-  it("筛选回执的默认位置和条数不作为已执行排名展示", () => {
-    const step = {method: "filter", position: "top", top_n: 10};
-    const result = view({...evidence(), plan: {steps: [step]}});
-    expect(result).toHaveProperty("plan.steps", [{method: "filter"}]);
-    expect(result.recovery?.join("")).toContain("未核实名次");
-    expect(step.top_n).toBe(10);
-    const ranked = {method: "ranking", position: "bottom", top_n: 3};
-    expect(view({...evidence(), plan: {steps: [ranked, step]}}))
-      .toHaveProperty("plan.steps", [ranked, {method: "filter"}]);
-  });
   it("接收管理员保存的七组有向比较，并拒绝同向重复与超额", () => {
     const pairs = [["B","A"],["C","D"],["D","C"],["C","B"],["D","A"],["A","D"],["A","B"]];
     const read = (selected: string[][]) => readKnowledgePlan({version: "a".repeat(64), entry: {
@@ -152,6 +129,15 @@ describe("调查模型紧凑证据视图", () => {
     }
   });
 
+  it.each([["较上季", "magnitude"], ["较上季增幅", "magnitude"], ["较年初增幅", "magnitude"],
+    ["较上季增幅排名", "value_only"], ["当日数", "value_only"]])("目录比较口径 %s 限定幅度引用", (basis, usage) => {
+    const metric = {code: "M2", name: "测试比率" + basis, unit: "%", value_basis: basis, value_encoding: "ratio"};
+    const source = {...evidence(), org_codes: ["A"], metric_descriptors: [metric], evidence_items: [
+      {...fact("r.f1", "M2", "A", "-1.23%"), value: "-0.0123"},
+    ]};
+    expect(view(source).tables[0]).toMatchObject({reference_usage: usage});
+  });
+
   it("旧目录把较同期用作基期时，正式增幅指标仍须单独核实编码", () => {
     const code = "ORG_PRVSN_CVR_RT_CMP_SAMEPRD";
     const metric = {code, name: "拨备覆盖比率较同期增幅", value_basis: "较同期", value_policy: "source_raw_v1"};
@@ -187,17 +173,18 @@ describe("调查模型紧凑证据视图", () => {
     const result = view(source);
     expect(result.tables[1]).toMatchObject({reference_usage: "direction_only", interpretation: expect.stringContaining("编码"),
       rows: [["e1.v2", "A", "-0.0994000000"]]});
-    expect(result.tables.slice(2)).toMatchObject([{reference_usage: "change_or_value"}, {reference_usage: "change_or_value"}]);
+    expect(result.tables.slice(2)).toMatchObject([{reference_usage: "magnitude"}, {reference_usage: "magnitude"}]);
     expect(result.findings.map(item => item.ref)).toEqual(["e1.j1", "e1.j2", "e1.j3", "e1.j4"]);
     const projected = topicEvidenceView(source, "e1", loanTopic);
     expect(projected).toHaveProperty("findings.2.display", "不良贷款比率较同期增加。");
+    expect(JSON.stringify(projected)).not.toContain("|change");
     expect(projected).toMatchObject({profiles: [{periods: [{facts: {
       ORG_PRVSN_CVR_RT_CMP_SAMEPRD: {ref: "e1.v2", value: "-0.0994000000", direction: "减少", expression: "较同期{{e1.v2|direction}}"},
       ORG_BAD_RT_CMP_SAMEPRD: {ref: "e1.v3", direction: "增加"},
-      ORG_BAD_LOAN_BAL_CMP_SAMEPRD: {ref: "e1.v4", direction: "增加", expression: "较同期{{e1.v4|change}}"},
+      ORG_BAD_LOAN_BAL_CMP_SAMEPRD: {ref: "e1.v4", direction: "增加", expression: "较同期增加{{e1.v4|magnitude}}"},
     }}]}], metric_dictionary: {
       ORG_PRVSN_CVR_RT_CMP_SAMEPRD: {reference_usage: "direction_only", interpretation: expect.stringContaining("编码")},
-      ORG_BAD_LOAN_BAL_CMP_SAMEPRD: {reference_usage: "change_or_value"},
+      ORG_BAD_LOAN_BAL_CMP_SAMEPRD: {reference_usage: "magnitude"},
     }});
   });
 
@@ -285,6 +272,7 @@ describe("调查模型紧凑证据视图", () => {
   });
   it("百分比编码未知仍明确查询已有数据，不给出可引用的百分比或猜测编码", () => {
     const source = {...evidence(), row_count: 1, complete: true, gaps: [],
+      query_execution: {status: "completed"}, data_availability: {status: "available"},
       org_codes: ["FR001"], org_names: ["江苏江南农村商业银行总行"],
       metric_descriptors: [{code: "ORG_VRS_DEPT_BAL_CMP_SAMEPRD_INCRRNG", name: "各项存款余额较同期增幅",
         unit: "%", value_encoding: null}],
@@ -297,7 +285,8 @@ describe("调查模型紧凑证据视图", () => {
       date: "2026-08-27", org_codes: ["FR001"], row_count: 1, reason: "unknown_percentage_encoding",
       data_status: "present"}]);
     expect(result.unavailable_metrics[0]?.data_notice).toContain("已取得数值");
-    expect(result).toMatchObject({row_count: 1, gaps: [], result_completeness: "complete", query_execution: {status: "unknown"}});
+    expect(result).toMatchObject({row_count: 1, gaps: [], result_completeness: "complete",
+      query_execution: {status: "completed", data_status: "available"}});
     expect(result.tables).toEqual([]);
     expect(JSON.stringify(result)).not.toMatch(/0\.0436530066|4\.37|e1\.v1/);
     expect(source).toEqual(before);
@@ -340,31 +329,27 @@ describe("调查模型紧凑证据视图", () => {
     expect(source).toEqual(before);
   });
   it("空查询说明已查范围的缺口，不能当成服务失败或自动更换期间", () => {
-    const result = view({...evidence(), row_count: 0, evidence_items: [], tasks: [{status: "succeeded"}],
+    const result = view({...evidence(), row_count: 0, evidence_items: [],
+      query_execution: {status: "completed"}, data_availability: {status: "no_records"}, result_completeness: "empty",
       requested_start: "2026-01-01", requested_end: "2026-11-04", date_selection: "range"});
     expect(result).toMatchObject({status: "succeeded", row_count: 0,
+      query_execution: {status: "completed", data_status: "no_records"}, result_completeness: "empty",
       requested_start: "2026-01-01", requested_end: "2026-11-04", tables: []});
     expect(result.recovery?.[0]).toContain("本次已查范围");
     expect(result.recovery?.[0]).toContain("更换用户指定的期间");
-    expect(inquiryEvidenceView({...evidence(), status: "failed", row_count: 0}, "e1"))
+    expect(inquiryEvidenceView({...evidence(), status: "failed", row_count: 0, evidence_items: []}, "e1"))
       .not.toHaveProperty("recovery");
   });
-  it("指定日查无可用值时投影可引用的正式缺口，未完成或冲突的回执不提供该引用", () => {
-    const reason = "本次查询的日期没有可用数据。";
-    const source = {...evidence(), date_selection: "exact", row_count: 0, gaps: [reason],
-      data_availability: {status: "no_values"}, tasks: [{status: "succeeded"}],
-      evidence_items: [{type: "gap", display: reason, ref: "run.g1"}]};
-    expect(view(source, "e2")).toMatchObject({
-      query_execution: {gaps: [{gap_ref: "e2.v1", display: reason}]},
-    });
-    for (const changes of [
-      {tasks: [{status: "failed"}]}, {has_fact_conflicts: true}, {date_selection: "latest_common"},
-      {data_availability: {status: "unknown"}}, {gaps: ["尚未核实"]}, {row_count: 1},
-    ]) expect(view({...source, ...changes}, "e2")).not.toHaveProperty("query_execution.gaps");
+  it.each(["failed", "not_executed", "partial", "unknown"])("执行状态 %s 时零行不能证明正常缺数", status => {
+    const result = view({...evidence(), evidence_items: [], row_count: 0, query_execution: {status},
+      result_completeness: "unknown", data_availability: {status: "unknown"}});
+    expect(result).toMatchObject({query_execution: {status}, result_completeness: "unknown"});
+    expect(result).not.toHaveProperty("recovery");
   });
   it("最近共同日的正式缺口可直接引用，未核实的部分仍保留原处置", () => {
     const reason = "所查范围内没有共同统计日。";
     const source = {...evidence(), date_selection: "latest_common", row_count: 0,
+      query_execution: {status: "completed"}, data_availability: {status: "no_values"}, result_completeness: "empty",
       evidence_items: [{type: "gap", display: reason, ref: "run.g1"}]};
     const gap = {id: "q1", status: "gap", reason, step_ids: ["s1"]};
     const result = view({...source, requirement_dispositions: [gap]}, "e7");
@@ -374,7 +359,7 @@ describe("调查模型紧凑证据视图", () => {
       const other = view({...source, requirement_dispositions: [unverified]}, "e7");
       expect(other).toMatchObject({query_execution: {requirement_dispositions: [unverified]}});
       expect(JSON.stringify(other)).not.toContain("gap_ref");
-      expect(other.recovery ?? []).toEqual([]);
+      expect(other.recovery?.[0]).not.toContain("analysis_answer");
     }
   });
   it("相同不可用原因跨日期只给一次恢复指引，不随表体重复膨胀", () => {
@@ -395,107 +380,50 @@ describe("调查模型紧凑证据视图", () => {
     expect(result.organizations).toEqual({A: "机构A", B: "机构B"});
     expect(result.unavailable_metrics).toMatchObject([{metric_code: "M2", reason: "unknown_percentage_encoding", row_count: 1}]);
     expect(JSON.stringify(result)).not.toMatch(/0\.987654321|e1\.v2|huge-binding|private_internal/);
-    expect(result).toMatchObject({result_completeness: "partial", query_execution: {status: "unknown", requirement_dispositions: source.requirement_dispositions},
+    expect(result).toMatchObject({result_completeness: "partial",
+      query_execution: {status: "unknown", requirement_dispositions: source.requirement_dispositions},
       gaps: source.gaps, limitations: source.limitations, run_ref: "run-1", scope_id: "scope-1", frame_id: "frame-1"});
     expect(source).toEqual(before);
   });
   it("查询完成只属于当前取数任务，判断边界保留且不修改原回执", () => {
     const source = {...evidence(), complete: true,
+      tasks: [{task_id: "t1", status: "succeeded", truncated: false}],
       requirement_dispositions: [{id: "q1", question: "查询选中机构的利润同比", status: "completed", step_ids: ["s1"]}],
       verified_findings: {boundary: "仅覆盖所引机构和期间，不证明业务因果。", items: []}};
     const before = structuredClone(source), result = view(source);
-    expect(result).toMatchObject({result_completeness: "complete", query_execution: {status: "unknown", requirement_dispositions: source.requirement_dispositions},
+    expect(result).toMatchObject({result_completeness: "complete",
+      query_execution: {scope: "current_batch", status: "completed", requirement_dispositions: source.requirement_dispositions},
       finding_boundary: source.verified_findings.boundary});
+    expect(result.query_execution).not.toHaveProperty("complete");
     expect(result).not.toHaveProperty("complete");
     expect(result).not.toHaveProperty("requirement_dispositions");
     expect(source).toEqual(before);
+  });
+  it("多机构问数提示实际授权范围，不把未报数机构当零值样本", () => {
+    const source = {...evidence(), execution_mode: "inquiry", verified_findings: {boundary: "仅限本期。"}};
+    expect(view(source)).toHaveProperty("finding_boundary", expect.stringMatching(/仅限本期.*授权.*缺报/));
+    expect(view({...source, org_codes: ["A"]})).toMatchObject({finding_boundary: "仅限本期。"});
   });
   it("完成报表日取数仅证实观测值，不签发整道期间问题已完成", () => {
     const question = "报表属于哪个季度，从季初到报表日实现了多少利润？";
     const requirement = {id: "q1", question, status: "completed", step_ids: ["s1"]};
     const source = {...evidence(), execution_mode: "inquiry", complete: true,
+      query_execution: {status: "completed"},
       metric_descriptors: [{code: "M1", value_basis: "当日数", semantic_status: "catalog_only",
         description: "", explanation: "", quantity_kind: null, frequency: null}],
       plan: {objective: question, steps: [{id: "s1", method: "observe", rationale: "查询报表日利润"}]},
       requirement_dispositions: [requirement]};
     const result = view(source);
-    expect(result).toMatchObject({result_completeness: "complete", query_execution: {status: "unknown",
+    expect(result).toMatchObject({result_completeness: "complete", query_execution: {status: "completed",
       requirement_dispositions: [{id: "q1", status: "steps_completed", step_ids: ["s1"]}]}});
     expect(result.query_execution).not.toHaveProperty("requirement_dispositions.0.question");
     expect(result.tables[0]).toMatchObject({date: "2026-07-31", measurement_period: "unconfirmed"});
     expect(result.tables[0]?.rows[0]).toEqual(["e1.v1", "A", "1.23亿元"]);
     expect(source.requirement_dispositions[0]).toEqual(requirement);
-    const described = {...source, metric_descriptors: [{...source.metric_descriptors[0], quantity_kind: "flow"}]};
-    expect(view(described).tables[0]).not.toHaveProperty("measurement_period");
-  });
-  it("目录描述存在但频率明确未审核时，仍需区分报表值和期间发生额", () => {
-    const descriptor = {code: "M1", value_basis: "当日数", semantic_status: "catalog_only",
-      quantity_kind: null, frequency: null, description: "利润总金额扣除费用的净额，来自损益表。"};
-    const source = {...evidence(), result_completeness: "complete", metric_descriptors: [descriptor],
-      evidence_items: [fact("r.f1", "M1", "A", "1.23亿元")]};
-    const result = view(source);
-    expect(result.tables[0]).toMatchObject({date_role: "observation_only", description: descriptor.description,
-      reference_usage: "value_only", rows: [["e1.v1", "A", "1.23亿元"]]});
-    expect(result.recovery?.join("")).toContain("核对目录描述是否明确起算日");
-    expect(result.tables[0]).toHaveProperty("measurement_period", "unconfirmed");
-    const partial = view({...source, result_completeness: "partial",
-      plan: {steps: [{method: "compare", comparisons: ["mom"]}]}});
-    expect(partial.recovery?.join("")).toContain("不能假设");
-    const stock = view({...source, metric_descriptors: [{...descriptor, quantity_kind: "stock"}]});
-    expect(stock.recovery?.join("")).not.toContain("核对目录描述是否明确起算日");
-  });
-  it("报表日不能自动界定期间，明确的区间定义、频率和正式比较口径仍可用", () => {
-    const descriptor = {code: "M1", value_basis: "当日数", semantic_status: "catalog_only",
-      frequency: null, quantity_kind: null};
-    const table = (extra: Record<string, unknown>) => view({...evidence(),
-      metric_descriptors: [{...descriptor, ...extra}], evidence_items: [fact("r.f1", "M1", "A", "1.23亿元")]}).tables[0];
-    const documented = table({explanation: "自本月初至统计日的累计发生额"});
-    expect(documented).toMatchObject({date_role: "observation_only", explanation: "自本月初至统计日的累计发生额"});
-    // 保留定义原文用于核对，但不能从“有文字”反推已核实的结构化期间。
-    expect(documented).toHaveProperty("measurement_period", "unconfirmed");
-    for (const known of [{frequency: "monthly"}, {quantity_kind: "flow"}, {value_basis: "较上月"},
-      {analysis_hint: {comparison: "yoy", comparison_role: "difference"}}, {semantic_status: "approved"}]) {
-      const result = table(known);
-      expect(result).not.toHaveProperty("date_role");
-      expect(result).not.toHaveProperty("measurement_period");
+    for (const defined of [{quantity_kind: "flow"}, {description: "本季度初至报表日累计发生额"}]) {
+      const described = {...source, metric_descriptors: [{...source.metric_descriptors[0], ...defined}]};
+      expect(view(described).tables[0]).not.toHaveProperty("measurement_period");
     }
-  });
-  it("比较缺基期区分同源同期间的正式增量和增幅，不能串用", () => {
-    const extra = (code: string, base: string, comparison: string, role = "difference") => ({
-      code, source_metric_code: base, name: code, binding_ref: code,
-      analysis_hint: {comparison, comparison_role: role},
-    });
-    const candidates = [extra("k1", "M1", "mom"), extra("k2", "M1", "yoy"),
-      extra("k3", "M3", "mom"), extra("k4", "M1", "mom", "rate")];
-    const source = {...evidence(), result_completeness: "partial",
-      metric_descriptors: [{code: "M1", value_basis: "当日数", semantic_status: "catalog_only",
-        frequency: null, description: "存款本金", quantity_kind: null}],
-      evidence_items: [fact("r.f1", "M1", "A", "1.23亿元")],
-      plan: {steps: [{method: "compare", comparisons: ["mom"]}]},
-      candidate_map: candidates, followup_metrics: candidates};
-    const notice = view(source).recovery?.join("");
-    expect(notice).toContain("k1");
-    expect(notice).not.toMatch(/k2|k3|k4|季内/);
-    expect(notice).toContain("跨机构排位直接用 ranking 核验增幅");
-    const catalog = view({...source, candidate_map: [
-      {code: "delta", binding_ref: "registered"}, {code: "other", binding_ref: "unrelated"},
-    ], followup_metrics: [
-      {code: "delta", base_metric_code: "M1", comparison_period: "mom"},
-      {code: "other", base_metric_code: "M1", comparison_period: "yoy"},
-    ]}).recovery?.join("");
-    expect(catalog).toContain("registered");
-    expect(catalog).toContain("comparisons");
-    expect(catalog).not.toContain("unrelated");
-    const ranked = view({...source, plan: {steps: [{method: "ranking", comparisons: ["mom"]}]},
-      candidate_map: [{code: "rate", binding_ref: "r"}],
-      followup_metrics: [{code: "rate", growth_period: "mom", base_metric_code: "M1"}]});
-    expect(ranked.recovery?.join("")).toContain("仍按所选指标排序");
-    expect(ranked.recovery?.join("")).toContain("跨机构排位直接用 ranking 核验增幅");
-    expect(ranked.recovery?.join("")).not.toContain("两期观测未能完整比较");
-    const differencesOnly = view({...source, followup_metrics: candidates.slice(0, 3)});
-    expect(differencesOnly.recovery?.join("")).not.toContain("ranking");
-    for (const changes of [{result_completeness: "complete"}, {followup_metrics: []}])
-      expect(view({...source, ...changes}).recovery?.join("")).not.toContain("k1");
   });
   it("明确percent或ratio编码仍使用服务端展示值，不自行换算", () => {
     const source = evidence(); source.metric_descriptors = [{code: "M1", unit: "元"}, {code: "M2", unit: "%", value_encoding: "ratio"}];
@@ -537,13 +465,18 @@ describe("调查模型紧凑证据视图", () => {
     atoms.push({ref: "r.c1", type: "calculation", metric_code: "M1", metric_name: "差额", org_code: "A", org_name: "机构A",
       date: "2026-07-31", unit: "元", value: "1", display: "1元", input_refs: ["r.f1", "r.f3"], calculation: {method: "difference"}},
     {ref: "r.j1", type: "observation", judgment_kind: "ranking", rank: 1, position: "top", display: "机构B排名首位",
-      input_refs: ["r.f1", "r.f3"], date: "2026-07-31", org_code: "B", higher_count: 0, lower_count: 1, equal_count: 1, mean: "2万元", difference_from_mean: "1万元"},
+      input_refs: ["r.f1", "r.f3"], date: "2026-07-31", org_code: "B", higher_count: 0, lower_count: 1, equal_count: 1,
+      median: "1.78万元", difference_from_median: "0.56万元", mean: "1.78万元", difference_from_mean: "0.56万元",
+      mean_excluding_self: "1.22万元", difference_from_mean_excluding_self: "1.12万元"},
     {ref: "r.o1", type: "observation", display: "机构A，2026-07-31，测试金额为1.23亿元。"});
     source.observations = [{type: "value", text: "重复的逐值说明"}];
     const result = view(source);
     expect(result.findings).toMatchObject([{ref: "e1.j1", input_refs: ["e1.v3"], metric_code: "M1", rank: 1,
-      position: "top", higher_count: 0, lower_count: 1, equal_count: 1, mean: "2万元", difference_from_mean: "1万元"}]);
+      position: "top", higher_count: 0, lower_count: 1, equal_count: 1,
+      median: "1.78万元", difference_from_median: "0.56万元", mean: "1.78万元", difference_from_mean: "0.56万元",
+      mean_excluding_self: "1.22万元", difference_from_mean_excluding_self: "1.12万元"}]);
     expect(result.calculations).toMatchObject([{ref: "e1.v4", input_refs: ["e1.v1", "e1.v3"], calculation: {method: "difference"}}]);
+    expect(result).toHaveProperty("finding_boundary", expect.stringMatching(/findings.*ref.*本行减/));
     expect(JSON.stringify(result)).not.toContain("重复的逐值说明");
   });
   it("表格按后端名次排列并保留原引用，不根据金额重新排名，未入榜事实仍保留", () => {
@@ -575,7 +508,6 @@ describe("调查模型紧凑证据视图", () => {
     expect(result.tables.map(table => table.rows[0]![0])).toEqual(["e1.v60", "e1.v120"]);
     expect(result.tables.map(table => table.rows.at(-1)![0])).toEqual(["e1.v1", "e1.v61"]);
     expect(result.findings).toHaveLength(120);
-    expect(result.findings.every(item => "display" in item)).toBe(true);
     expect(result.findings.flatMap(item => item.input_refs)).toHaveLength(120);
     expect(source).toEqual(before);
   });
@@ -641,68 +573,5 @@ describe("调查目录视图", () => {
     const result = inquiryCatalogView({results: [{items: [{code: "M1", name: "近似指标", binding_ref: "k9", match_type: "semantic"}]}]});
     expect(JSON.stringify(result)).not.toContain("k9");
     expect(result).toMatchObject({items: [], results: [{matches: [], semantic_suggestions: [{code: "M1", name: "近似指标", match_type: "semantic"}]}]});
-  });
-});
-
-it("取值展示和原始十进制串不互相替换，未知编码不暴露为可用数值", () => {
-  const input = evidence();
-  const result = view(input);
-  expect(result).toMatchObject({source_values: {"e1.v1": "123456789.0123", "e1.v3": "123456789.0123"}});
-  expect(result).not.toHaveProperty(["source_values", "e1.v2"]);
-  expect(result.recovery?.join("")).toContain("format=raw");
-  expect(result.recovery?.join("")).toContain("{{e1.v1|format=money|unit=亿元}}");
-  const ratio = view({...evidence(), metric_descriptors: [{code: "M2", unit: "%", value_encoding: "ratio"}],
-    evidence_items: [fact("r.f2", "M2", "A", "1.23%")]});
-  expect(ratio.recovery?.join("")).not.toContain("format=money");
-});
-
-it("没有查询完成证据时不把零行当作正常缺数", () => {
-  const result = view({...evidence(), row_count: 0, evidence_items: [], tasks: [{status: "failed"}]});
-  expect(result.query_execution).toMatchObject({status: "failed", failed: 1});
-  expect(result.recovery).toBeUndefined();
-});
-
-describe("本轮模型上下文只引用已经出现的相同回执", () => {
-  const payload = (message: AgentMessage | undefined) => {
-    if (message?.role !== "toolResult" || message.content[0]?.type !== "text") throw new Error("投影缺失");
-    return JSON.parse(message.content[0].text) as unknown;
-  };
-  const source = {kind: "analysis_evidence", status: "succeeded", evidence_ref: "e1", run_ref: "r1",
-    tables: [{metric_code: "M", rows: [["e1.v1", "A", "100.01"]]}], limitations: ["只有一个统计日"]};
-  const first = tool(source, source, "metric_query");
-  const batch = tool({kind: "semantic_results", status: "partial", results: [
-    source, {...source, evidence_ref: "e2", run_ref: "r2"}, {status: "failed", error_code: "TIMEOUT"},
-  ]}, {}, "metric_query");
-
-  it("新查询、失败和原始明细都保留，裁掉首份后自动恢复完整正文", () => {
-    const before = structuredClone([first, batch]);
-    const projected = projectInquiryMessages([first, batch]);
-    expect(payload(projected[1])).toEqual({kind: "semantic_results", status: "partial", results: [
-      {kind: "inquiry_query_reuse", status: "succeeded", evidence_ref: "e1", run_ref: "r1", no_new_evidence: true},
-      {...source, evidence_ref: "e2", run_ref: "r2"}, {status: "failed", error_code: "TIMEOUT"},
-    ]});
-    expect(projectInquiryMessages([batch])[0]).toBe(batch);
-    expect([first, batch]).toEqual(before);
-  });
-
-  it("同编号而数值、限制改变或换轮时不复用旧正文", () => {
-    const changed = tool({kind: "semantic_results", results: [
-      {...source, limitations: []}, {...source, tables: []},
-    ]}, {}, "metric_query");
-    expect(projectInquiryMessages([first, changed])[1]).toBe(changed);
-    expect(projectInquiryMessages([first, {role: "user", content: "换个口径", timestamp: 1}, batch])[2]).toBe(batch);
-  });
-
-  it("相同的邻接指标与关系只出现一次，仍可按原页索引找到，不改签发目录", () => {
-    const neighbor = {code: "N", name: "相邻指标", binding_ref: "k52", unit: "元", limitations: ["口径需复核"]};
-    const relation = {id: "r", parent: "M", children: ["N"], kind: "classification"};
-    const page = {related_metrics: [neighbor], relations: [relation], has_more: true, matches: [{binding_ref: "k1"}]};
-    const changed = {...page, related_metrics: [{...neighbor, unit: "万元"}], relations: [{...relation, kind: "ratio"}]};
-    const body = {items: [], results: [page, {...page, has_more: false}, changed]};
-    const message = tool(body, {}, "metric_search");
-    const projected = projectInquiryMessages([message]);
-    expect(payload(projected[0])).toEqual({items: [], results: [page, {...page, has_more: false,
-      related_metrics: [{binding_ref: "k52", code: "N"}], relations: [{id: "r"}]}, changed]});
-    expect(payload(message)).toEqual(body);
   });
 });

@@ -10,6 +10,7 @@ class SubmitQuestionCommand:
     actor: ActorContext
     idempotency_key: str
     basic_query: BasicQuerySpec | None = None
+    inquiry: bool = False
 
 
 @dataclass(frozen=True)

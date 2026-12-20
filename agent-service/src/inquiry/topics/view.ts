@@ -16,7 +16,7 @@ const strings = (value: unknown): string[] =>
 
 // 仅使用正式取数结果标注的期间与引用用途；原值和跨期数据不能证明反向变动。
 function changePeriod(table: Row): string | undefined {
-  if (table.reference_usage !== "change_or_value" && table.reference_usage !== "direction_only") return;
+  if (table.reference_usage !== "magnitude" && table.reference_usage !== "direction_only") return;
   const periods: Record<string, string> = {yoy: "同比", "较同期": "同比", mom: "环比", "较上月": "环比", ytd: "较年初", "较年初": "较年初"};
   return periods[string(table.basis)];
 }
@@ -135,7 +135,7 @@ export function topicEvidenceView(
   }
   const projectedTables = tables
     .map((table): Row & { rows: string[][] } => {
-      const change = table.reference_usage === "direction_only" || table.reference_usage === "change_or_value";
+      const change = table.reference_usage === "direction_only" || table.reference_usage === "magnitude";
       return {
         ...table,
         columns: change ? [...strings(table.columns), "change_direction"] : table.columns,
@@ -177,8 +177,8 @@ export function topicEvidenceView(
           ...(direction
             ? {
                 direction,
-                expression: table.reference_usage === "direction_only" ? `${period}{{${row[0]}|direction}}`
-                  : `${period}{{${row[0]}|change}}`,
+                expression: table.reference_usage === "direction_only" || direction === "不变"
+                  ? `${period}{{${row[0]}|direction}}` : `${period}${direction}{{${row[0]}|magnitude}}`,
               }
             : {}),
         };
@@ -203,7 +203,7 @@ export function topicEvidenceView(
     const order = compareDecimal(values.get(left[0]!)!, values.get(right[0]!)!);
     const relation = order < 0 ? "小于" : order > 0 ? "大于" : "等于";
     const absolute =
-      leftTable.reference_usage === "change_or_value" && leftTable.comparison_role !== "rate"
+      leftTable.reference_usage === "magnitude" && leftTable.comparison_role !== "rate"
         ? compareDecimal(
             values.get(left[0]!)!.replace(/^[+-]/u, ""),
             values.get(right[0]!)!.replace(/^[+-]/u, ""),
@@ -217,7 +217,6 @@ export function topicEvidenceView(
       ...(absolute !== undefined
         ? { absolute_change_relation: absolute < 0 ? "小于" : absolute > 0 ? "大于" : "等于" }
         : {}),
-      expression: `${left[1]}的${string(leftTable.metric_name)}{{${left[0]}}}${relation}${right[1]}的${string(rightTable.metric_name)}{{${right[0]}}}`,
       boundary: "仅同日同单位数值关系；绝对变化额不是变化比例，不证明效率或贡献。",
     });
   };
@@ -295,13 +294,13 @@ export function topicEvidenceView(
     distribution,
     global_patterns: globalPatterns,
     interpretation:
-      "change_direction是程序用原始十进制值确认的方向，解释须沿用该方向。direction_only 只用 |direction 表示升降，change_or_value 可用 |change 表示方向和幅度。同比/环比金额不是增幅或下降比例，各项排名依据对应指标的同日数值。" +
+      "change_direction是程序用原始十进制值确认的方向，解释须沿用该方向。direction_only 只用 |direction 表示升降，变动幅度用 |magnitude，前面写回执中的实际方向。表格和带符号数值用 |signed。同比/环比金额不是增幅或下降比例，各项排名依据对应指标的同日数值。" +
       "回答需要增幅时，优先读取所问期间的正式增幅指标。需要计算时，使用同一机构、同一指标、同口径的本期与对应基期实际值，基期须为正。当前值和变化额不能作为两期实际值；增幅缺少依据时说明缺口。" +
       "不同日期不得合并归因，规模小不等于经营差；收入、费用或减值的并列变化只能作为解释线索，不能称已证明的唯一或主要原因。",
   };
   if (!execution) return body;
   const full = {...body, topic_execution: execution,
-    execution_notice: "主题已按匹配的正式目录执行，完成标记不证明解释成立。required_metric_codes为必答项，unbound_metric_codes未绑定目录，pending_metric_codes已绑定但尚未完成。日期与机构以原事实为准；缺数、未知比例编码和未覆盖分析原因须披露。默认工具仅处理未完成部分或额外未覆盖目标，保留已有事实，勿整体重做。",
+    execution_notice: "主题已按匹配的正式目录执行，完成标记不证明解释成立。pending_metric_codes为未绑定指标，并非必查清单。日期与机构以原事实为准；缺数、未知比例编码和未覆盖分析原因须披露。默认工具仅处理未完成部分或额外未覆盖目标，保留已有事实，勿整体重做。",
   };
   if (Buffer.byteLength(JSON.stringify(full)) <= 64_000) return full;
 
@@ -309,7 +308,7 @@ export function topicEvidenceView(
   const bounded = {
     kind: source.kind, status: source.status, tables: [], run_ref: source.run_ref, evidence_ref: evidenceRef,
     topic_execution: execution, organizations: body.organizations, metric_dictionary: body.metric_dictionary,
-    notice: "主题回执的模型展示超过预算；用analysis_read的focus按机构编码和至多4个指标编码分页读取该run_ref，不得重新查询。",
+    notice: "主题查询已完成，模型展示超过预算；用analysis_read的focus按机构编码和至多4个指标编码分页读取该run_ref，不得重新查询。",
   };
   if (!large) return bounded;
   const firstRanks = records(view.findings)

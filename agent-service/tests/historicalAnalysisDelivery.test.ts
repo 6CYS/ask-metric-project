@@ -2,10 +2,9 @@ import {describe, expect, it} from "vitest";
 import type {AgentMessage} from "@earendil-works/pi-agent-core";
 import type {BusinessEvidence} from "../src/answerEvidence.js";
 import {currentTurnEvidence} from "../src/answerEvidence.js";
-import {reduceRuntime} from "../src/runtime/control.js";
+import {reduceRuntime, runtimeToolAdmission} from "../src/runtime/control.js";
 import {semanticFeedback} from "../src/semantic-task/feedback.js";
-import {inquiryPayload, inquiryRecoveryAvailable, inquiryToolAdmission} from "../src/inquiry/runtime.js";
-import {CONVERSATION_REPLY, hasTurnAction} from "../src/tools/turnContract.js";
+import {hasTurnAction} from "../src/tools/turnContract.js";
 
 const operationId = "op-current";
 function analysis(kind: string, metadata: Record<string, unknown> = {}): BusinessEvidence {
@@ -42,12 +41,9 @@ describe("历史分析读取不产生本轮报告义务", () => {
     const messages = [read(historical())];
     expect(currentTurnEvidence(messages)).toHaveLength(1);
     expect(hasTurnAction(messages)).toBe(true);
-    const tools = [{name: "analysis_answer"}, {name: CONVERSATION_REPLY}, {name: "metric_query"}];
-    expect(inquiryPayload({tools}, messages).tools).toEqual([{name: "analysis_answer"}, {name: "metric_query"}]);
-    expect(inquiryToolAdmission(messages, "analysis_answer")).toBeUndefined();
-    expect(inquiryToolAdmission(messages, CONVERSATION_REPLY)).toMatchObject({block: {terminate: false}});
-    expect(inquiryRecoveryAvailable(messages, operationId)).toBe(false);
-    expect(inquiryPayload({tools}, []).tools).toEqual([{name: CONVERSATION_REPLY}, {name: "metric_query"}]);
+    expect(runtimeToolAdmission(messages, "analysis_report_present")).toBeUndefined();
+    expect(runtimeToolAdmission(messages, "business_capability_explain")).toBeUndefined();
+    expect(runtimeToolAdmission([], "analysis_report_present")).toMatchObject({terminate: false});
   });
 
   it("失败和目录回执不能触发报告，旧版无来源的成功新回执保持兼容", () => {

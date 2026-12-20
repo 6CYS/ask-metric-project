@@ -5,7 +5,6 @@ import type {EvidenceReference} from "../answerEvidence.js";
 import type {AnalysisEvidence} from "../analysis/tools.js";
 import {analysisEvidenceAliases} from "../analysis/verifiedFindings.js";
 import {buildReportChart, reportChartSchema, reportChartTopic, reportChartCompositionSelections, type ReportChartSelection} from "../analysis/reportCharts.js";
-import {formalDifferencePeriod} from "./comparisonConclusions.js";
 import {currentTurnMessages} from "../tools/turnContract.js";
 
 export interface InquiryChartSelection {
@@ -42,37 +41,6 @@ export function inquiryCharts(messages: AgentMessage[]): InquiryChartSelection[]
   return [...selected.values()];
 }
 
-function chartSource(value: object): value is AnalysisEvidence {
-  return "kind" in value && value.kind === "analysis_evidence"
-    && "status" in value && value.status === "succeeded"
-    && "run_ref" in value && typeof value.run_ref === "string";
-}
-
-/** 单家机构同一基期的正式增减额可并列，不能据此假设它们组成总项。 */
-function changeCharts(sources: Parameters<typeof buildReportChart>[0], refs: readonly string[], presentations: unknown) {
-  const selected = new Set(refs);
-  const groups = new Map<string, {basis: string; refs: string[]}>();
-  for (const {evidence: source} of sources) {
-    if (!chartSource(source) || source.inquiry_scope_role === "reference") continue;
-    const metrics = new Map(source.metric_descriptors?.map(metric => [metric.code, metric]));
-    for (const fact of source.evidence_items ?? []) {
-      if (fact.type !== "fact" || !selected.has(fact.ref) || !fact.metric_code) continue;
-      const metric = metrics.get(fact.metric_code);
-      const basis = metric?.value_basis;
-      if (!basis || !formalDifferencePeriod(basis) || !metric.unit || !["元", "万元", "亿元"].includes(metric.unit)) continue;
-      const key = JSON.stringify([fact.org_code, fact.date, basis, metric.unit]);
-      const group = groups.get(key) ?? {basis, refs: []};
-      group.refs.push(fact.ref);
-      groups.set(key, group);
-    }
-  }
-  return [...groups.values()].flatMap(group => {
-    if (group.refs.length < 2 || group.refs.length > 12) return [];
-    const {charts} = buildReportChart(sources, {type: "bar", evidence_refs: group.refs}, refs, undefined, presentations);
-    return charts.map(chart => ({...chart, title: group.basis + "变动额"}));
-  });
-}
-
 /** 比较与趋势直接按事实维度成图；仅结构候选读取正式组成关系，不额外取数。 */
 export async function buildInquiryChart(sources: Parameters<typeof buildReportChart>[0], selection: ReportChartSelection | undefined,
   request: AskMetricRequestContext, narrativeRefs?: readonly string[], signal?: AbortSignal, valuePresentations?: unknown) {
@@ -106,8 +74,6 @@ export async function buildInquiryChart(sources: Parameters<typeof buildReportCh
       candidate.selection.evidence_refs, topic);
     result.charts.push(...composition.charts.filter(chart => chart.type === "pie"));
   }
-  if (!result.charts.length && narrativeRefs?.length)
-    result.charts.push(...changeCharts(sources, narrativeRefs, valuePresentations));
   return result;
 }
 
@@ -118,7 +84,8 @@ export function createInquiryChartTool(): AgentHarnessTool<AskMetricRequestConte
     execute: async (_id, input, _update, request, _invocation, context) => {
       try {
         const sources = (await request.answerEvidence?.() ?? []).filter((item): item is EvidenceReference & {evidence: AnalysisEvidence} =>
-          chartSource(item.evidence));
+          item.evidence.kind === "analysis_evidence" && item.evidence.status === "succeeded"
+          && typeof (item.evidence as AnalysisEvidence).run_ref === "string");
         const aliases = new Map(sources.flatMap(item => [...analysisEvidenceAliases(item.ref, item.evidence.evidence_items ?? [])]));
         const known = new Set(sources.flatMap(item => item.evidence.evidence_items?.map(atom => atom.ref) ?? []));
         const selection = {...input, evidence_refs: input.evidence_refs.map(ref => aliases.get(ref) ?? ref)};

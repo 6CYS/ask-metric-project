@@ -137,20 +137,21 @@ export class AnswerStreamProjector {
       this.blocked = true;
       return;
     }
-    const diagnosis = call.arguments.diagnosis;
-    if (diagnosis !== undefined && call.arguments.body !== undefined) {
+    const {body, diagnosis} = call.arguments;
+    const ended = event.type === "message_end";
+    if (body !== undefined && diagnosis !== undefined && body !== diagnosis) {
       this.reset("error");
-      this.blocked = true;
+      // 流式参数中的第二份旧正文可能尚未写完，闭合后再决定能否预览。
+      this.blocked = ended;
       return;
     }
-    const body = typeof diagnosis === "string" ? diagnosis : typeof call.arguments.body === "string" ? call.arguments.body : "";
-    const ended = event.type === "message_end";
+    const text: unknown = body ?? diagnosis;
     // 工具参数结束前，正文后面仍可能出现显式选图或空图集。
     const automaticCharts = ended && call.arguments.chart === undefined && call.arguments.charts === undefined;
     const document = call.arguments.document_kind === "report";
-    const form = diagnosis === undefined ? (document ? "report_body" : "body")
+    const form = body !== undefined ? (document ? "report_body" : "body")
       : (document ? "report_diagnosis" : "diagnosis");
-    this.acceptBody(body, ended, automaticCharts, form, !event.recovery && !!event.runId);
+    this.acceptBody(typeof text === "string" ? text : "", ended, automaticCharts, form, !event.recovery && !!event.runId);
   }
 
   private acceptBody(body: string, ended: boolean, automaticCharts: boolean, form: AnswerPreviewForm, livePreview: boolean): void {

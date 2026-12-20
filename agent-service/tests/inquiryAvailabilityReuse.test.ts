@@ -7,9 +7,10 @@ import type {
 } from "../src/backendClient.js";
 import { catalogBindingView } from "../src/analysis/bindings.js";
 import { createInquiryQueryTools } from "../src/inquiry/queryTools.js";
-import { availabilityScopeKey, reusableAvailability } from "../src/inquiry/availabilityReuse.js";
+import { availabilityScopeKey, completeRecordedDates, reusableAvailability } from "../src/inquiry/availabilityReuse.js";
 import type { ResolvedOrganizations } from "../src/business-context/types.js";
 import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
+import { currentRecordedDates } from "../src/tools/turnContract.js";
 
 const allDates = ["2026-08-27", "2026-07-31", "2026-06-30", "2026-05-31"];
 
@@ -213,6 +214,70 @@ describe("完整日期覆盖证据的同轮复用", () => {
 });
 
 describe("日期覆盖完整性与授权身份", () => {
+  const day = "2026-07-31";
+  const group = {scope: "any", date_count: 1, earliest: day, latest: day, dates: [day], has_more: false};
+  const request: AvailabilityRequest = {dimension: "dates", org_codes: ["A", "B"], metric_codes: ["M1"], match: "any"};
+  const original = {
+    ...coverage(request), groups: [group], kind: "data_availability", execution_turn_id: "op",
+    availability_key: "full", availability_scope_key: "signed-scope",
+  };
+
+  it.each([
+    ["共同日期交集", {request: {...request, match: "all"}}],
+    ["非并集组", {groups: [{...group, scope: "all"}]}],
+    ["局部区间", {request: {...request, start: day, end: day}}],
+    ["仅返回首页", {groups: [{...group, has_more: true}]}],
+    ["失败回执", {status: "failed"}],
+    ["部分结果", {complete: false}],
+    ["跨轮来源", {execution_turn_id: "earlier"}],
+    ["重复机构", {request: {...request, org_codes: ["A", "A"]}}],
+    ["机构不全", {org_count: 1}],
+    ["多项指标", {metric_count: 2, request: {...request, metric_codes: ["M1", "M2"]}}],
+    ["未知正式绑定范围", {availability_scope_key: undefined}],
+    ["多条来源", {availability_key: "other", reused: true}],
+  ])("%s不能据此断定范围内只有一天", (_label, changes) => {
+    expect(completeRecordedDates([{...original, ...changes}], "op")).toBeUndefined();
+  });
+
+  it("同轮只有复用原绑定和机构范围的筛选才能沿用单日结论", () => {
+    const reused = {...original, reused: true, availability_source_key: "full", availability_key: "filtered"};
+    expect(completeRecordedDates([original, reused], "op")).toEqual([day]);
+    for (const changes of [
+      {availability_source_key: "other"},
+      {availability_scope_key: "another-binding"},
+      {request: {...request, org_codes: ["A", "C"]}},
+      {request: {...request, metric_codes: ["M2"]}},
+      {status: "failed"},
+      {complete: false},
+    ]) expect(completeRecordedDates([original, {...reused, ...changes}], "op")).toBeUndefined();
+    expect(completeRecordedDates([original, original], "op")).toBeUndefined();
+  });
+
+  it("新查询失败后继续筛选旧覆盖，不得用旧覆盖代替失败或部分取数", () => {
+    const f = fixture();
+    const full = {...original, execution_turn_id: f.request.operationId};
+    const first = source(full);
+    const reused = source({...full, reused: true, availability_source_key: "full", availability_key: "filtered"});
+    const failure = {role: "toolResult" as const, toolName: "metric_query", toolCallId: "failed-query",
+      isError: true, timestamp: 0, content: [], details: {status: "error", code: "ANALYSIS_FORBIDDEN"}};
+    expect(currentRecordedDates([first, failure, reused], f.request)).toBeUndefined();
+    expect(currentRecordedDates([failure, first, reused], f.request)).toBeUndefined();
+    const unavailable = {...failure, details: {status: "error", http_status: 503}};
+    expect(currentRecordedDates([unavailable, first, reused], f.request)).toBeUndefined();
+    const corrected = {...failure, details: {kind: "inquiry_query_error", status: "error",
+      code: "ANALYSIS_DATE_UNRESOLVED", validation_stage: "target_date"}};
+    expect(currentRecordedDates([corrected, first, reused], f.request)).toEqual([day]);
+    const local = {...failure, details: {kind: "inquiry_query_error", status: "error",
+      code: "INQUIRY_TARGET_INVALID", validation_stage: "target_followup_time"}};
+    expect(currentRecordedDates([local, corrected, first, reused], f.request)).toEqual([day]);
+    expect(currentRecordedDates([first, local, reused], f.request)).toBeUndefined();
+    const changed = {...failure, toolName: "metric_availability",
+      details: {kind: "inquiry_query_error", status: "error", code: "INQUIRY_TARGET_SCOPE_CHANGED"}};
+    expect(currentRecordedDates([first, changed, reused], f.request)).toBeUndefined();
+    const partial = {...failure, isError: false, details: {status: "succeeded", complete: false}};
+    expect(currentRecordedDates([partial, first, reused], f.request)).toBeUndefined();
+  });
+
   const spec: AvailabilityRequest = {
     dimension: "dates",
     org_codes: ["3200"],

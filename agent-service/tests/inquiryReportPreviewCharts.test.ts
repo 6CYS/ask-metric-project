@@ -59,6 +59,25 @@ const response = (metric: string, title: string) => ({
 });
 
 describe("已核验预览图表", () => {
+  it.each([
+    '<analysis_chart>\n<invoke name="analysis_chart">\n</invoke>\n</analysis_chart>',
+    '<｜DSML｜tool_calls>\n<｜DSML｜invoke name="analysis_chart">\n<｜DSML｜parameter name="type">bar',
+  ])("误入正文的图表协议不能预览或签发，已有事实可在纠正后展示 %s", async markup => {
+    const test = fixture();
+    const body = first + "\n\n" + markup;
+    test.analysisReport.mockImplementation(payload => Promise.resolve(payload.preview
+      ? response("M1", "规模")
+      : {kind: "business_report", status: "succeeded",
+        public_answer: "已核实的规模。", report: {summary: "已核实的规模。"}}));
+    expect(await test.preview(body, test.request)).toBeUndefined();
+    expect(await executeInquiryReport({body}, test.request)).toMatchObject({
+      details: {status: "ARGUMENT_ERROR", error_code: "ANALYSIS_REPORT_FORMAT", retryable: true},
+    });
+    expect(test.analysisReport).not.toHaveBeenCalled();
+    await executeInquiryReport({body: first, charts: []}, test.request);
+    expect(test.analysisReport.mock.calls[0]?.[0].summary).toContain("{{M1.A}}");
+  });
+
   it("当前查询的自然前言要等同段来源到达后再发布", async () => {
     const test = fixture(true);
     test.analysisReport.mockResolvedValue({
@@ -105,26 +124,23 @@ describe("已核验预览图表", () => {
     expect(test.analysisReport.mock.calls.map(([input]) => input.summary)).toEqual([summary, summary]);
   });
 
-  it("简洁收尾只提交关注来源，逐段恢复保留方向和判断引用供后端复核", async () => {
+  it.each([true, false])("方向恢复仅按局部核验模式提交原稿，不发布未核验阈值：%s", async (preserve) => {
     const test = fixture(true);
     test.analysisReport.mockResolvedValue({
-      kind: "business_report", status: "succeeded", public_answer: "已核验变化。",
-      report: {summary: "已核验变化。", body_evidence: [{paragraph: 1, evidence_refs: ["M1.A", "M1.B"]}]},
+      kind: "business_report", status: "succeeded", public_answer: "已核验变化。", partial_analysis: true,
+      report: {summary: "已核验变化。", body_evidence: [
+        {paragraph: 1, evidence_refs: ["M1.A", "M1.B", "judgment.B"], chart_refs: []},
+      ]},
     });
-    const draft = {body: "未经核验的阈值999元。\n\n甲较同期{{e1.v1|direction}}，乙{{e1.j2}}。"};
-    const concise = await executeInquiryReport(draft, test.request, undefined, true);
-    expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({
-      fallback: true, concise_incomplete: true, summary: "", focus_refs: ["M1.A", "judgment.B"],
-    });
-    const result = await executeInquiryReport(draft, test.request, undefined, true, undefined, true);
-    expect(test.analysisReport.mock.calls[1]?.[0]).toMatchObject({
+    const body = "未经核验的阈值999元。\n\n甲较同期{{e1.v1|direction}}，乙{{e1.j2}}。";
+    const result = await executeInquiryReport({body}, test.request, undefined, true, undefined, preserve);
+    const payload = test.analysisReport.mock.calls[0]?.[0];
+    expect(payload).toMatchObject(preserve ? {
       fallback: true, preserve_valid_conclusions: true,
       summary: "未经核验的阈值999元。\n\n甲较同期{{M1.A|direction}}，乙{{judgment.B}}。",
-    });
-    for (const response of [concise, result]) {
-      expect(response).toHaveProperty("details.public_answer", expect.stringContaining("已核验变化"));
-      expect(JSON.stringify(response)).not.toMatch(/999元|未经核验/u);
-    }
+    } : {fallback: true, concise_incomplete: true, summary: "", sections: [], fact_bindings: []});
+    expect(result).toHaveProperty("details.public_answer", expect.not.stringMatching(/999|未经核验/u));
+    expect(result).toHaveProperty("details.report.charts", []);
   });
 
   it("旧出处格式恢复时由后端辨别有数值的引用，未知来源单独剔除", async () => {
@@ -134,14 +150,17 @@ describe("已核验预览图表", () => {
       report: {summary: "重新核验后取得的事实。", body_evidence: []},
     });
     const result = await executeInquiryReport({
-      body: "未经核验的归因。甲变动为1.2500元{{e1.v1|cite}}，乙的方向见{{e1.v2|cite}}。\n\n未知{{e9.v1}}。",
+      body: "甲变动为1.2500元{{e1.v1|cite}}，乙的方向见{{e1.v2|cite}}。\n\n未经核验的归因。未知{{e9.v1}}。",
     }, test.request, undefined, true, undefined, true);
     const payload = test.analysisReport.mock.calls[0]?.[0];
-    expect(payload).toMatchObject({fallback: true, preserve_valid_conclusions: true, focus_refs: ["M1.A", "M1.B"]});
+    expect(payload).toMatchObject({
+      fallback: true, preserve_valid_conclusions: true, focus_refs: ["M1.A", "M1.B"], run_refs: ["run"],
+    });
     expect(payload?.summary).toContain("1.2500元{{M1.A|cite}}");
     expect(payload?.summary).toContain("{{M1.B|cite}}");
-    expect(payload?.summary).not.toContain("e9.v1");
-    expect(result).toHaveProperty("details.public_answer", expect.not.stringContaining("未经核验的归因"));
+    // 未知引用留在原段供后端隔离，不能加入核验范围或进入公开正文。
+    expect(payload?.summary).toContain("未知{{e9.v1}}");
+    expect(result).toHaveProperty("details.public_answer", "重新核验后取得的事实。");
   });
 
   it("金额再次显式展示或已选图时保留数值图", async () => {
@@ -175,55 +194,14 @@ describe("已核验预览图表", () => {
     expect(test.analysisReport.mock.calls[0]?.[0].value_formats).toEqual(format === "raw" ? [{ref: "M1.A", kind: "raw"}] : undefined);
   });
 
-  it("比例原值只影响正文，自动预览和正式交付均用同一百分比刻度", async () => {
-    const test = fixture();
-    const points = [
-      {ref: "M1.A", org: "A", value: "0.0134", display: "1.34%"},
-      {ref: "M1.B", org: "B", value: "0.0212", display: "2.12%"},
-    ];
-    test.request.answerEvidence = () => Promise.resolve([{ref: "e1", evidence: {
-      kind: "analysis_evidence", status: "succeeded", run_ref: "run", execution_turn_id: "op-1",
-      metric_descriptors: [{code: "M1", name: "测试比率", unit: "%", value_encoding: "ratio"}],
-      evidence_items: points.map(({org, ...atom}) => ({
-        ...atom, type: "fact", metric_code: "M1", org_name: org, org_code: org, date: "2026-08-31", unit: "%",
-      })),
-    }}]);
-    const body = "甲{{e1.v1|format=raw}}，乙{{e1.v2}}。";
-    const summary = "甲0.0134（源比值），乙2.12%。";
-    const body_evidence = [{paragraph: 1, evidence_refs: ["M1.A", "M1.B"]}];
-    const value_presentations = {
-      "M1.A": {kind: "raw", unit: "%", value: "0.0134", display: "0.0134（源比值）"},
-      "M1.B": {kind: "ratio", unit: "%", value: "2.1200", display: "2.12%"},
-    };
-    test.analysisReport.mockResolvedValueOnce({
-      kind: "analysis_report_preview", status: "succeeded", preview_text: summary, body_evidence, value_presentations,
-    }).mockResolvedValueOnce({
-      kind: "business_report", status: "succeeded", public_answer: summary, report: {summary, body_evidence}, value_presentations,
-    });
-    const charts = [{type: "bar", unit: "%", source_refs: ["M1.A", "M1.B"],
-      points: [{value: "1.34", display: "1.34%"}, {value: "2.12", display: "2.12%"}]}];
-    expect(await test.preview(body, test.request)).toMatchObject({text: summary, charts});
-    const result = await executeInquiryReport({body}, test.request);
-    expect(result).toMatchObject({details: {public_answer: summary, report: {charts}}});
-    for (const [payload] of test.analysisReport.mock.calls)
-      expect(payload.value_formats).toEqual([{ref: "M1.A", kind: "raw"}]);
-  });
-
   it("选图参数尚未确定时照常预览正文，暂不自动配图", async () => {
     const test = fixture();
     test.analysisReport.mockResolvedValue(response("M1", "规模"));
     expect(await test.preview(first, test.request, undefined, false)).toEqual(response("M1", "规模").preview_text);
   });
 
-  it.each([
-    { preference: "none", form: "report_body" }, { preference: "auto", form: "report_body" },
-    { preference: "none", form: "body" }, { preference: "auto", form: "body" },
-  ] as const)("$form 未指定 charts 时，预览和正式交付同样遵守本轮配图偏好 $preference", async ({ preference, form }) => {
+  it.each(["none", "auto"] as const)("专题正文未指定 charts 时，预览和正式交付同样遵守本轮配图偏好 %s", async preference => {
     const test = fixture();
-    if (form === "body") {
-      test.request.inquiryTargetContext = {version: 1};
-      test.request.inquiryAdmission = { targets: [], answerReceipts: [] };
-    }
     test.request.turnMessages = () => Promise.resolve([{
       role: "toolResult", toolName: "metric_query", toolCallId: "query", timestamp: 1, isError: false, content: [],
       details: {
@@ -241,11 +219,11 @@ describe("已核验预览图表", () => {
       kind: "business_report", status: "succeeded", public_answer: verified.preview_text, partial_analysis: false,
       report: {summary: verified.preview_text, body_evidence: verified.body_evidence},
     });
-    const preview = await test.preview(body, test.request, undefined, true, form);
+    const preview = await test.preview(body, test.request, undefined, true, "report_body");
     expect(typeof preview === "string" ? preview : preview?.text).toBe(verified.preview_text);
     const charts = typeof preview === "object" ? preview?.charts ?? [] : [];
     expect(charts).toHaveLength(preference === "none" ? 0 : 1);
-    const result: unknown = await runTool(createInquiryReportTool(), form === "report_body" ? {body, document_kind: "report"} : {body}, test.request);
+    const result: unknown = await runTool(createInquiryReportTool(), {body, document_kind: "report"}, test.request);
     expect(result).toHaveProperty("details.report.charts", charts);
   });
 
@@ -268,23 +246,6 @@ describe("已核验预览图表", () => {
       ],
     });
     expect(result).toHaveProperty("charts.length", 1);
-  });
-
-  it("筛选全文重建时不把结论段再次生成的名单追加到已核验正文", async () => {
-    const test = fixture();
-    const draft = "甲行{{M1.A}}，乙行{{M1.B}}。";
-    const full = draft + "\n\n甲行满足条件{{M1.A|cite}}。";
-    const text = "1家满足条件。\n\n| 机构 | 余额 |\n|---|---|\n| 甲行 | 20元 |\n\n补充取值：乙行8元。";
-    test.analysisReport.mockResolvedValue({
-      kind: "analysis_report_preview", status: "succeeded", requires_full_summary: true, preview_text: text,
-      body_evidence: [
-        {paragraph: 1, evidence_refs: []}, {paragraph: 2, evidence_refs: ["M1.A"]},
-        {paragraph: 3, evidence_refs: ["M1.B"]},
-      ],
-    });
-    expect(await test.preview(draft, test.request, undefined, false)).toBe(text);
-    expect(await test.preview(full, test.request, undefined, false)).toBe(text);
-    expect(test.analysisReport.mock.calls.map(([payload]) => payload.summary)).toEqual([draft, full]);
   });
 
   it("缓存章节的引用与新增段号正确合并，旧图来源和位置稳定", async () => {

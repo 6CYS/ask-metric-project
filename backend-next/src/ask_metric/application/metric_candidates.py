@@ -399,9 +399,10 @@ class MetricCandidateIndex:
             for hit in self.recall(text[left:right])
         )
 
-    def mentions(self, question: str) -> list[dict]:
+    def mentions(self, question: str, *, include_fuzzy_candidates: bool = True) -> list[dict]:
         text, positions = normalize_metric_question(question)
-        return _Parse(self, question, text, positions).run()
+        parser = _Parse(self, question, text, positions)
+        return parser.run(include_fuzzy_candidates=include_fuzzy_candidates)
 
     # ---- 模糊召回（只决定是否提示候选） ----
 
@@ -559,19 +560,22 @@ class _Parse:
         self.covered: list[tuple[int, int]] = []
         self.group_count = 0
 
-    def run(self) -> list[dict]:
+    def run(self, *, include_fuzzy_candidates: bool) -> list[dict]:
+        # 同音和别名仍参与片段消歧，普通问数只省去后续的模糊候选生成。
         spans = self.index._select(self.text, self.positions)
         for position, span in enumerate(spans):
             boundary = spans[position + 1].start if position + 1 < len(spans) else len(self.text)
             if span.kind == 0:
                 self._name_span(span, boundary)
             elif span.kind == 3:
-                self._candidate_group(span.start, span.end, boundary,
-                                      {key: 1.0 for key in span.keys})
+                if include_fuzzy_candidates:
+                    self._candidate_group(span.start, span.end, boundary,
+                                          {key: 1.0 for key in span.keys})
             else:
                 self._base_span(span, boundary)
-        for start, end in self._uncovered():
-            self._fuzzy_segment(start, end)
+        if include_fuzzy_candidates:
+            for start, end in self._uncovered():
+                self._fuzzy_segment(start, end)
         return sorted(self.result, key=lambda mention: mention["start"])
 
     # ---- 输出 ----
@@ -933,11 +937,16 @@ def resolved_metric_codes(mentions: list[dict]) -> set[str]:
 
 def conflicting_metric_references(
     question: str, selected_codes: list[str], catalog: list[MetricCatalogItem],
+    *, include_fuzzy_candidates: bool = True,
 ) -> list[tuple[MetricCatalogItem, MetricCatalogItem]]:
     """校验明确完整名称被另一指标短名称/别名替代的冲突，不承担工具选择或编码替换。"""
     index = metric_candidate_index(catalog)
-    mentions = [mention for mention in index.mentions(question)
-                if mention["resolution"]["status"] == "resolved"]
+    mentions = [
+        mention for mention in index.mentions(
+            question, include_fuzzy_candidates=include_fuzzy_candidates,
+        )
+        if mention["resolution"]["status"] == "resolved"
+    ]
     explicit = resolved_metric_codes(mentions)
     conflicts = []
     for item in catalog:

@@ -169,11 +169,11 @@ def issue(ledger, orgs="AB", codes=("total", "part"), *, batch=True):
     reread = service.authorized_evidence(actor, issued["run_ref"])
     assert reread["tasks"] == issued["tasks"]
     assert reread["evidence_items"] == issued["evidence_items"]
-    assert reread.get("comparison_groups") == issued.get("comparison_groups")
+    assert reread["gaps"] == issued["gaps"]
     return reread
 
 
-def deliver(ledger, receipt, *, relation="lt"):
+def deliver(ledger, receipt, *, conclusion=CLAIM):
     service, actor = ledger.service, ledger.actor
     totals = {
         fact["org_code"]: fact["ref"]
@@ -184,44 +184,24 @@ def deliver(ledger, receipt, *, relation="lt"):
     refs = [totals["A"], totals["B"]]
     request = AnalysisReportRequest(
         run_refs=[receipt["run_ref"]],
-        summary="甲行存款余额{{" + refs[0] + "}}，乙行存款余额{{" + refs[1] + "}}。",
+        summary="甲行存款余额{{" + refs[0] + "}}，乙行存款余额{{" + refs[1] + "}}。" + conclusion,
         explicit_comparison_values=True,
-        requested_org_codes=["A", "B"],
         presentation={"profile": "brief"},
-        interpretations=[
-            {
-                "text": CLAIM,
-                "evidence_refs": refs,
-                "comparisons": [
-                    {"input_refs": refs, "measure": "value", "relation": relation},
-                ],
-            }
-        ],
     )
     return compose_analysis_report(service, actor, request)
 
 
 def assert_retained(ledger, receipt):
-    (group,) = receipt["comparison_groups"]
-    assert (group["kind"], group["metric_code"], group["relation"]) == (
-        "organization_values",
-        "total",
-        "lt",
-    )
-    orgs = {
-        atom["ref"]: atom["org_code"]
+    totals = {
+        atom["org_code"]: atom["value"]
         for atom in receipt["evidence_items"]
-        if atom["type"] == "fact"
+        if atom["type"] == "fact" and atom["metric_code"] == "total"
     }
-    assert [orgs[ref] for ref in group["input_refs"]] == ["A", "B"]
+    assert totals == {"A": "100", "B": "300"}
     result = deliver(ledger, receipt)
     assert result["partial_analysis"]
     assert CLAIM in result["report"]["summary"]
-    assert not result.get("invalid_interpretations")
     assert result["gaps"]
-    wrong = deliver(ledger, receipt, relation="gt")
-    assert CLAIM not in wrong["report"]["summary"]
-    assert wrong["invalid_interpretations"] == [1]
 
 
 @pytest.mark.parametrize(
@@ -239,7 +219,7 @@ def test_complete_pair_survives_partial_batch(ledger, orgs, codes, missing):
     (unavailable,) = task["data_availability"]["missing"]
     assert (unavailable["org_code"], unavailable["metric_code"]) == missing
     (gap,) = (atom for atom in receipt["evidence_items"] if atom["type"] == "gap")
-    assert gap["missing_task_id"] == task["task_id"]
+    assert gap["display"] in receipt["gaps"]
     assert receipt["query_execution"]["status"] == "completed"
     assert_retained(ledger, receipt)
 
@@ -258,19 +238,21 @@ def test_auxiliary_failure_does_not_erase_a_separate_complete_pair(ledger, failu
     assert_retained(ledger, receipt)
 
 
-def test_truncated_total_cannot_prove_comparison(ledger):
+def test_truncated_total_keeps_execution_gap(ledger):
     ledger.truncated.add("total")
     receipt = issue(ledger, codes=("total",), batch=False)
-    result = deliver(ledger, receipt)
+    result = deliver(ledger, receipt, conclusion="")
+    assert result["partial_analysis"] and result["gaps"]
     assert CLAIM not in result["report"]["summary"]
-    assert result["invalid_interpretations"] == [1]
 
 
-def test_unknown_scope_does_not_authorize_comparison(ledger):
+def test_unavailable_extensions_keep_report_partial(ledger):
     ledger.service.extensions_unavailable = True
     receipt = issue(ledger, codes=("total",))
     assert receipt["gaps"]
-    assert CLAIM not in deliver(ledger, receipt)["report"]["summary"]
+    result = deliver(ledger, receipt, conclusion="")
+    assert result["partial_analysis"] and result["gaps"]
+    assert CLAIM not in result["report"]["summary"]
 
 
 def test_report_reauthorizes_stored_receipt(ledger):

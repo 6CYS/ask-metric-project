@@ -304,7 +304,7 @@ export function createApp(
       created_at: hosted.createdAt,
       running: !hosted.readOnlyReason && Boolean(info.current),
       operation_id: operationId,
-      answer_stream: answerStreamIdentity(hosted, info.current?.id, true),
+      answer_stream: answerStreamIdentity(hosted, info.current?.id),
       model_wait: activeModelWait(hosted, info.current?.id),
       ...(hosted.readOnlyReason ? {legacy: true, read_only_reason: hosted.readOnlyReason} : {}),
       messages: snapshotMessages(messages, executions, operationId),
@@ -381,7 +381,7 @@ export function createApp(
       question: (id, version) => new NativeSemanticTaskStore(historyView.session).question(id, version),
     };
     const authorize = createHistoryAuthorizer(backend, questionReader);
-    // 数据库模式的启动配置是占位值。是否生成正文由本轮冻结的 answerStream.mode 决定。
+    // 运行配置已由宿主按本轮快照写入流式模式。重连只协商客户端能力，跨节点也沿用原操作的发布结果。
     const answerStreaming = c.req.header("X-Agent-Answer-Streaming") === "v1";
     c.header("X-Accel-Buffering", "no");
     return streamSSE(c, async (stream) => {
@@ -772,7 +772,7 @@ function activeAnswerStream(hosted: HostedSession, operationId: string | undefin
     ? request.answerStream : undefined;
 }
 
-function answerStreamIdentity(hosted: HostedSession, operationId: string | undefined, enabled: boolean | undefined) {
+function answerStreamIdentity(hosted: HostedSession, operationId: string | undefined, enabled = true) {
   const stream = enabled ? activeAnswerStream(hosted, operationId) : undefined;
   return stream && stream.mode !== "none" ? {call_seq: stream.callSeq, mode: stream.mode} : null;
 }

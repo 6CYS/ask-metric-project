@@ -78,6 +78,11 @@ describe("中文标点旁的加粗", () => {
   })
 })
 
+it("保留与旧版提示同名的末尾正文", async () => {
+  const html = await render("统计范围如下。\n\n已保存条件：仅计入已核验数据。")
+  expect(html).toContain("已保存条件：仅计入已核验数据。")
+})
+
 describe("聊天 Markdown 的统一链接提示", () => {
   it("带说明的链接使用统一提示触发器，保留文字、地址和外链保护", async () => {
     const html = await render('[查看**指标**](https://example.com "来源与口径说明")')

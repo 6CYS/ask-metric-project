@@ -296,6 +296,28 @@ describe("问数日志组合查询仅投影已授权来源", () => {
     expect(queryLogTrace([reuse, query], "op")?.parent).toBe("target:actual");
     expect(queryLogTrace([query, reuse], "op")?.parent).toBe("target:actual");
   });
+  it.each([
+    [{ time: { trend_months: 6 } }, "6 个月"],
+    [{ time: { trend_months: "current_year" } }, "年初至今"],
+    [{ time: { trend_months: "latest_year" } }, "最新有值日所在年"],
+    [{ trend_window: "year_to_date" }, "最新有值日所在年"],
+  ] as const)("按当前或历史协议展示已授权的趋势范围 %j", (window, label) => {
+    const snapshot = {
+      ...target,
+      topic: "存款",
+      organizations: { codes: ["A"], names: ["甲行"] },
+      ...window,
+      time: { date_selection: "latest_snapshot", anchor_date: "2026-09-30", ...("time" in window ? window.time : {}) },
+    };
+    expect(trace({ ...result, inquiry_target_snapshot: snapshot })?.goal).toContain(label);
+    expect(trace({ ...result, inquiry_target_snapshot: { ...snapshot, organizations: target.organizations } })?.goal).toBeFalsy();
+  });
+  it("按回执版本区分未绑定指标和未完成查询", () => {
+    const plan = { topic_name: "存款", pending_metric_codes: ["M"] };
+    expect(trace({ ...result, topic_execution: plan })?.plans).toEqual(["存款 · 未绑定 M"]);
+    expect(trace({ ...result, topic_execution: { ...plan, unbound_metric_codes: [] } })?.plans)
+      .toEqual(["存款 · 尚未完成 M"]);
+  });
   it("只查甲且乙没有成功回执时，不能从声明或失败回执带出乙", () => {
     const one = trace({ ...result, inquiry_target_snapshot: target });
     expect(JSON.stringify(one)).toContain("甲行");

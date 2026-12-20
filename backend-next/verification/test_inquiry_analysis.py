@@ -1,16 +1,20 @@
 """直接查询只放宽每批取证完整性，签名、范围与历史归属仍由服务端核验。"""
 
 from contextlib import nullcontext
+from copy import deepcopy
 from datetime import date
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from test_analysis_report_claims import evidence as report_evidence
 
 from ask_metric.api.routes import analysis
 from ask_metric.application.analysis_execution import AnalysisRequest, GeneralAnalysisService
+from ask_metric.application.analysis_report import AnalysisReportRequest, compose_analysis_report
 from ask_metric.application.metric_semantics import MetricSemantics
 from ask_metric.application.requests import ActorContext
+from ask_metric.application.task_service import QueryTaskApplicationService
 from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.query_execution import QueryExecutionResult
 from ask_metric.domain.semantics import MetricCatalogItem
@@ -65,6 +69,134 @@ def test_planned_default_still_requires_all_explicit_metrics():
         service.execute(AnalysisRequest.model_validate(payload), actor, "one")
     assert error.value.code == "ANALYSIS_EXPLICIT_METRIC_MISSING"
     service._claim.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["inquiry", "planned"])
+def test_supplementary_metric_alias_inside_explicit_name(mode):
+    service, _, actor = setup_service()
+    metrics = [
+        MetricCatalogItem(code="m1", name="个人存款余额"),
+        MetricCatalogItem(code="m2", name="各项存款余额", aliases=["存款余额"]),
+    ]
+    semantics = MetricSemantics(metrics, secret="test", actor_id=actor.user_id)
+    service.semantics.return_value = semantics
+    uow = Mock()
+    uow.conversations.get.return_value = None
+    uow.tasks.find_by_idempotency_key.return_value = None
+    uow.organization_catalog.list_enabled.return_value = [SimpleNamespace(code="A", name="甲行")]
+    uow.metric_catalog.list_enabled.return_value = metrics
+    service.tasks = QueryTaskApplicationService(lambda: nullcontext(uow))
+    service._claim.return_value = ("analysis:alias", "lease", {
+        "completed_steps": {}, "query_results": {}, "query_count": 0,
+    })
+    service._save = Mock()
+    service.execution.planner = SimpleNamespace(max_limit=100)
+    service.execution.execute = Mock(side_effect=lambda command: QueryExecutionResult(
+        task_id=command.task_id, status="succeeded", query_shape="basic_query",
+    ))
+    question = "个人存款余额是多少，占总量多少？"
+    payload = request(
+        semantics, execution_mode=mode, date_selection="exact",
+        start="2026-07-31", end="2026-07-31",
+        calculation_context={"scope_id": "turn", "user_question": question},
+    )
+    payload.plan.requirements[0].question = question
+    payload.plan.steps[0].metric_refs.append(semantics.search("m2")["items"][0]["binding_ref"])
+
+    if mode == "planned":
+        with pytest.raises(ApplicationError) as error:
+            service.execute(payload, actor, "alias")
+        assert error.value.code == "QUERY_METRIC_REFERENCE_CONFLICT"
+        return
+    evidence = service.execute(payload, actor, "alias")
+    assert [task["request"]["metric_codes"] for task in evidence["tasks"]] == [["m1"], ["m2"]]
+    questions = [call.args[0].original_question for call in uow.tasks.add.call_args_list]
+    assert questions == [question, question]
+    uow.metric_catalog.list_enabled.assert_not_called()
+
+
+def alias_report(
+    primary=None, *, fallback=False, question="个人存款余额是多少？", short_name=False,
+):
+    service, _, actor = setup_service()
+    catalog = [
+        MetricCatalogItem(code="personal", name="个人存款余额", unit="元"),
+        MetricCatalogItem(
+            code="total", name="存款余额" if short_name else "各项存款余额",
+            aliases=[] if short_name else ["存款余额"], unit="元",
+        ),
+    ]
+    semantics = MetricSemantics(catalog, secret="test", actor_id=actor.user_id)
+    service.semantics.return_value = semantics
+    sources = {}
+    for code in ["total", "personal"] if primary else ["total"]:
+        source = report_evidence()
+        metric = semantics.search(code)["items"][0]
+        fact = next(a for a in source["evidence_items"] if a.get("metric_code") == code)
+        fact.update(metric_name=metric["name"], unit="元")
+        source.update(
+            execution_mode="inquiry", run_ref=code, evidence_items=[fact],
+            metric_descriptors=[metric],
+        )
+        source["plan"]["requirements"][0]["question"] = question
+        source["plan"]["steps"][0]["metric_refs"] = [metric["binding_ref"]]
+        sources[code] = source
+    draft = catalog[1].name + "为{{total}}。"
+    if primary:
+        if primary == "empty":
+            source.update(evidence_items=[], complete=False, gaps=["个人存款余额没有可用数据。"])
+            source["tasks"] = [{
+                "task_id": "empty", "status": "succeeded",
+                "request": {"org_codes": ["O1"], "metric_codes": ["personal"]},
+                "data_availability": {"status": "no_values"},
+            }]
+        elif primary == "failed":
+            source.update(evidence_items=[], complete=False, tasks=[{
+                "task_id": "failed", "status": "failed", "data_availability": None,
+            }])
+        else:
+            draft += "个人存款余额为{{personal}}。"
+        if primary == "other_org":
+            source.update(org_codes=["O2"], org_names=["乙行"])
+            fact.update(org_code="O2", org_name="乙行")
+    service.report_evidence = lambda _, ref: deepcopy(sources[ref])
+    request = AnalysisReportRequest(
+        summary=draft, run_refs=list(sources), fallback=fallback, concise_incomplete=fallback,
+        context_run_refs=["personal"] if primary == "history" else [],
+    )
+    return compose_analysis_report(service, actor, request)
+
+
+@pytest.mark.parametrize("primary", [None, "other_org", "failed"])
+def test_short_alias_cannot_cover_explicit_metric_at_delivery(primary):
+    with pytest.raises(ApplicationError, match="个人存款余额") as error:
+        alias_report(primary)
+    assert error.value.code == "ANALYSIS_REPORT_PROSE_COVERAGE"
+
+
+def test_short_formal_name_cannot_cover_normalized_full_name():
+    with pytest.raises(ApplicationError, match="个人存款余额") as error:
+        alias_report(question="个人 存款 余额是多少？", short_name=True)
+    assert error.value.code == "ANALYSIS_REPORT_PROSE_COVERAGE"
+
+
+@pytest.mark.parametrize("primary", ["split", "history", "empty"])
+def test_short_alias_accepts_verified_primary_or_known_gap(primary):
+    result = alias_report(primary, question="个人存款余额是多少，占总量多少？")
+    assert "100元" in result["public_answer"]
+    assert ("没有可用数据" if primary == "empty" else "60元") in result["public_answer"]
+
+
+def test_short_alias_does_not_block_a_followup_request_for_the_total():
+    result = alias_report(question="再看各项存款余额呢？")
+    assert "100元" in result["public_answer"]
+
+
+def test_alias_only_recovery_identifies_the_missing_primary():
+    result = alias_report(fallback=True)
+    assert result["partial_analysis"]
+    assert "个人存款余额" in result["public_answer"]
+    assert "没有可用数据" not in result["public_answer"]
 
 
 @pytest.mark.parametrize("change", ["unknown", "different_actor", "organization"])

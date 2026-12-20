@@ -15,7 +15,7 @@ function object(value: unknown): value is Record<string, unknown> {
 }
 
 // 原问和人工录入可以描述用户自己的计划，只检查内部通道、工具协议和敏感内容。
-// 模型改写记录还需通过公开回答校验，防止展示未执行的内部规划。
+// 旧日志沿用原有改写片段脱敏规则，不能用它拦截本轮的公开回答。
 function safeFragment(
   raw: unknown,
   limit: number,
@@ -26,7 +26,7 @@ function safeFragment(
     !raw.trim() ||
     raw.length > limit ||
     (source === "revision"
-      ? publicTextProblem(raw)
+      ? publicTextProblem(raw) || /(?:让我|我(?:应该|需要)(?:先)?)(?:构造|调用|规划|提交|回答待确认|重新考虑)/u.test(raw)
       : internalChannel.test(raw) || toolProtocol.test(raw)) ||
     /(?:系统提示词|思维链|隐式推理|隐藏思考|内部推理|system[_ ]?prompt|chain.of.thought|reasoning_content|<\/?thinking|密钥|口令|私钥|密码|令牌|(?:cookie|token|api[_-]?key|password|passwd|secret|authorization)["']?\s*(?:[=:：]|是|为|\s+)|-----BEGIN)/iu.test(
       raw,

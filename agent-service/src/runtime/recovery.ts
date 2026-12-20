@@ -9,6 +9,35 @@ export type RecoveryKind = "none" | "repair_arguments" | "discover_catalog" | "r
   | "stop_permission" | "stop_capability" | "stop_no_progress" | "deliver_evidence";
 export interface RecoveryDecision {kind: RecoveryKind; canRetry: boolean; preserveEvidence: true; changeScope: false}
 
+const reportProseErrors = new Set(["ANALYSIS_REPORT_NUMBER", "ANALYSIS_REPORT_CAUSE", "ANALYSIS_REPORT_DIRECTION",
+  "ANALYSIS_REPORT_SUMMARY", "ANALYSIS_REPORT_PROSE_COVERAGE", "ANALYSIS_REPORT_PROSE"]);
+export function isReportProseErrorCode(code: string | undefined): boolean {
+  return reportProseErrors.has(code ?? "");
+}
+
+/** 部分交付本身也是最后一次尝试；旧版异常回执没有 details 时同样不得重试。 */
+export function analysisPartialReceipt(messages: readonly AgentMessage[]): Extract<AgentMessage, {role: "toolResult"}> | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message?.role === "user") break;
+    if (message?.role === "toolResult" && message.toolName === "analysis_partial_present") return message;
+  }
+  return undefined;
+}
+
+/** 正文修正沿用当前轮报告回执；中间被阻止的调用不能重新开放取数。 */
+export function reportProseRepairTool(messages: readonly AgentMessage[]): "analysis_report_present" | "business_report_present" | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message?.role === "user") break;
+    if (message?.role !== "toolResult" || message.toolName !== "analysis_report_present" && message.toolName !== "business_report_present") continue;
+    const details = message.details as {status?: string; error_code?: string; retryable?: boolean} | undefined;
+    return details?.status === "ARGUMENT_ERROR" && details.retryable && isReportProseErrorCode(details.error_code)
+      ? message.toolName : undefined;
+  }
+  return undefined;
+}
+
 /** 失败按正式语义分流；未知执行结果必须核对原执行，权限/能力限制不能靠改条件绕过。 */
 export function recoveryDecision(messages: readonly AgentMessage[]): RecoveryDecision {
   const result = (kind: RecoveryKind, canRetry = false): RecoveryDecision => ({kind, canRetry, preserveEvidence: true, changeScope: false});

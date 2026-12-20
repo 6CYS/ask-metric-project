@@ -1,8 +1,6 @@
 import { Type } from "@earendil-works/pi-ai";
 import type { AgentHarnessTool, AgentMessage } from "@earendil-works/pi-agent-core";
 import { describe, expect, it, vi } from "vitest";
-import { inquirySourceGaps } from "../src/tools/partialAnalysis.js";
-import { queryResultStatus } from "../src/queryResultStatus.js";
 import { currentTurnEvidence } from "../src/answerEvidence.js";
 import { BackendApiError, type BackendClient } from "../src/backendClient.js";
 import type { AskMetricRequestContext } from "../src/requestContext.js";
@@ -442,50 +440,6 @@ describe("主题报告方案执行快照", () => {
     })]));
     expect(body.first_ranks).toEqual([expect.objectContaining({metric_code: "N", org_code: subject, position: "bottom", ref: expect.any(String)})]);
     expect(Buffer.byteLength(result.content[0].text)).toBeLessThan(64_000);
-  });
-
-  it("专题将未绑定的必答项与执行失败、已取到数据的指标分开", async () => {
-    const f = fixture();
-    f.backend.knowledgeAnalysisPlan.mockResolvedValue({version: f.plan.version, entry: {
-      ...f.plan.entry, metric_codes: ["P", "N", "AUX"], query_policy: {
-        date_policy: "per_metric_latest", core_metric_codes: ["P", "N"], rank_metric_codes: [], compare_pairs: [],
-      },
-    }});
-    f.request.inquiryTargetContext = {version: 1};
-    const result = await run(f);
-    expect(f.execute.mock.calls[0]?.[1]).toMatchObject({
-      target_change: {required_metrics: [{metric_code: "P"}, {metric_code: "N"}]},
-    });
-    expect(result.details.topic_execution).toMatchObject({
-      completed: false, completed_metric_codes: ["P"], pending_metric_codes: [],
-      unbound_metric_codes: ["N", "AUX"], required_metric_codes: ["P", "N"],
-    });
-    expect(queryResultStatus(result.details)).toMatchObject({status: "partial", unfinished: 1, failed: 0});
-    const gaps = inquirySourceGaps(currentTurnEvidence([user(), message(result.details)]));
-    expect(gaps.join()).toContain("N");
-    expect(gaps.join()).not.toContain("AUX");
-  });
-
-  it("专题只确认任务成功的指标，失败项不得按正常缺数复用", async () => {
-    const f = fixture();
-    const items = ["P", "N"].map(code => ({...metric, code, name: code, binding_ref: `signed:${code}`}));
-    f.backend.analysisBindMetrics.mockResolvedValue({items});
-    f.backend.knowledgeAnalysisPlan.mockResolvedValue({version: f.plan.version, entry: {
-      ...f.plan.entry, metric_codes: ["P", "N"],
-    }});
-    f.execute.mockResolvedValueOnce({content: [], details: {...f.source, metric_descriptors: items,
-      query_execution: {status: "partial", failed_queries: 1}, tasks: [
-        {status: "succeeded", request: {metric_codes: ["P"]}},
-        {status: "failed", request: {metric_codes: ["N"]}},
-      ],
-    }});
-    const first = await run(f);
-    expect(first.details.topic_execution).toMatchObject({
-      completed: false, completed_metric_codes: ["P"], pending_metric_codes: ["N"], no_retry_for_missing_data: false,
-    });
-    f.messages.push(message(first.details));
-    await run(f);
-    expect(f.execute).toHaveBeenCalledTimes(2);
   });
 
   it("同轮已完成的查询沿用原回执和方案说明", async () => {

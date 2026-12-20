@@ -38,6 +38,27 @@ def test_invalid_numeric_month_cannot_be_replaced_by_a_model_date(expression):
     assert result["metadata"]["reason"] == "invalid_calendar"
 
 
+@pytest.mark.parametrize(("expression", "start", "end"), [
+    ("上个季度内第二个月", "2026-08-01", "2026-08-31"),
+    ("2024年第一季度的第2个月末", "2024-02-29", "2024-02-29"),
+    ("去年三季度第一个月", "2025-07-01", "2025-07-31"),
+    ("上半年内第六个月末", "2026-06-30", "2026-06-30"),
+])
+def test_month_ordinal_keeps_parent_calendar(expression, start, end):
+    assert resolve_date_field(expression, TODAY)["value"] == {"start": start, "end": end}
+
+
+@pytest.mark.parametrize("expression", [
+    "上个季度内第四个月", "2026年三季度第0个月", "上季度的第5个月末", "下半年第七个月",
+])
+def test_out_of_period_ordinal_cannot_be_replaced_by_a_model_date(expression):
+    result = resolve_date_field(
+        expression, TODAY, model_value={"start": "2026-08-31", "end": "2026-08-31"}
+    )
+    assert result["status"] == "invalid"
+    assert result["metadata"]["reason"] == "invalid_calendar"
+
+
 def test_resolve_field_preserves_month_range_for_existing_record_selection():
     payload = ResolveFieldRequest(
         entity="date", raw_values=["2026-08"], business_date=TODAY,

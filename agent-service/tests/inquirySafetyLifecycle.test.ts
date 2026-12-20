@@ -5,7 +5,6 @@ import {BACKGROUND_CONTEXT, type AgentHarnessTool} from "@earendil-works/pi-agen
 import {createAssistantMessageEventStream, createModels, createProvider, Type,
   type AssistantMessage, type Model, type ProviderStreams} from "@earendil-works/pi-ai";
 import {describe, expect, it, vi} from "vitest";
-import {catalogBindingView} from "../src/analysis/bindings.js";
 import {BackendApiError, type BackendClient} from "../src/backendClient.js";
 import {loadConfig} from "../src/config.js";
 import {HarnessHost} from "../src/harnessHost.js";
@@ -22,12 +21,9 @@ const model: Model<"openai-completions"> = {id: "isolated", name: "isolated", ap
   provider: "isolated", baseUrl: "https://unused.invalid", reasoning: false, input: ["text"],
   contextWindow: 128000, maxTokens: 1000, cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}};
 const confirmed = "本期存款余额为10元。";
-const clarificationArgs = {reply_type: "clarification", missing: ["metric"], metric_choices: ["k1", "k2"]};
-const clarification = "请确认本次查询的指标名称。 已找到这些候选指标：个人有效贷款客户数、商户有效收单客户数。";
-const unsupportedClaim = "较上期增加999元。";
-const recoveryNote = "部分分析结论未通过事实核验，已省略：第2段（数值、单位或比较依据与数据不符）；其余已核实内容仍予保留。";
+const clarification = "请确认截至2026年8月27日需要查询个人有效贷款客户数，还是商户有效收单客户数？";
 const invalidReply = "<analysis>这段内部规划不能作为回答交付。</analysis>";
-type Scenario = "clarification-fields" | "forbidden" | "delivered" | "batched-delivery" | "clarification" | "cancelled"
+type Scenario = "forbidden" | "delivered" | "batched-delivery" | "clarification" | "cancelled"
   | "clarification-invalid" | "clarification-schema-invalid" | "clarification-corrected" | "report-fallback"
   | "clarification-schema-corrected" | "query-schema-invalid" | "query-schema-corrected"
   | "schema-evidence-progress" | "schema-batched-corrected" | "query-schema-late-corrected"
@@ -35,7 +31,7 @@ type Scenario = "clarification-fields" | "forbidden" | "delivered" | "batched-de
   | "calculation-stalled-answer" | "calculation-stalled-query";
 
 // 使用真实Harness、交付工具和投影，仅隔离外部模型与业务HTTP边界。
-async function runScenario(scenario: Scenario, followups: string[] = []) {
+async function runScenario(scenario: Scenario) {
   const directory = await mkdtemp(join(tmpdir(), "inquiry-safety-"));
   const store = new NativeSessionStore(directory);
   const log = vi.spyOn(console, "info").mockImplementation(() => {});
@@ -47,7 +43,7 @@ async function runScenario(scenario: Scenario, followups: string[] = []) {
     ({type: "toolCall" as const, id, name, arguments: args});
   const stream: ProviderStreams["streamSimple"] = () => {
     modelCalls++;
-    const maxCalls = followups.length ? 5 : scenario === "forbidden" ? 1 : scenario === "schema-evidence-progress" ? 5
+    const maxCalls = scenario === "forbidden" ? 1 : scenario === "schema-evidence-progress" ? 5
       : ["query-schema-varying", "query-schema-invalid", "query-schema-stalled-evidence"].includes(scenario) ? 17
       : scenario === "query-schema-late-corrected" ? 5
       : scenario === "calculation-stalled-query" ? 5
@@ -70,7 +66,7 @@ async function runScenario(scenario: Scenario, followups: string[] = []) {
         : [call("metric_query", "supplemental-query", {phase: "supplemental"})]
       : scenario === "clarification-schema-invalid" || scenario === "clarification-schema-corrected"
       ? [call(CONVERSATION_REPLY, `invalid-${modelCalls}`,
-        scenario === "clarification-schema-corrected" && modelCalls === 2 ? clarificationArgs : {})]
+        {answer: scenario === "clarification-schema-corrected" && modelCalls === 2 ? clarification : ""})]
       : scenario === "query-schema-varying"
       ? [call("metric_query", `varying-query-${modelCalls}`, {unknown: modelCalls})]
       : scenario === "query-schema-stalled-evidence"
@@ -93,18 +89,11 @@ async function runScenario(scenario: Scenario, followups: string[] = []) {
         : [call("analysis_answer", `answer-${modelCalls}`, {body: "本期存款余额为{{e1.v1}}。"})]
       : scenario === "clarification-invalid" || scenario === "clarification-corrected"
       ? [call(CONVERSATION_REPLY, `reply-${modelCalls}`,
-          scenario === "clarification-corrected" && modelCalls === 2 ? clarificationArgs
-            : {reply_type: "business_explanation", answer: invalidReply})]
-      : scenario === "clarification-fields" && modelCalls > 1
-      ? modelCalls <= followups.length + 1
-        ? [call("metric_query", `query-${modelCalls}`, {phase: `第${modelCalls}轮`})]
-        : [call("analysis_answer", "final", {body: "本期存款余额为{{e1.v1}}。"})]
-      : scenario === "clarification-fields"
-      ? [call(CONVERSATION_REPLY, "clarification", {reply_type: "clarification", missing: ["organization", "period", "organization"]})]
+          {answer: scenario === "clarification-corrected" && modelCalls === 2 ? clarification : invalidReply})]
       : scenario === "clarification"
-      ? [call(CONVERSATION_REPLY, "clarification", clarificationArgs)]
+      ? [call(CONVERSATION_REPLY, "clarification", {answer: clarification})]
       : scenario === "report-fallback" && modelCalls > 1
-      ? [{type: "text", text: `本期存款余额为{{e1.v1}}。\n\n${unsupportedClaim}`}]
+      ? [{type: "text", text: "本期存款余额为{{e1.v1}}。"}]
       : modelCalls === 1
         ? [call("metric_query", "initial-query", {phase: "initial"}),
           ...(scenario === "forbidden" ? [call("metric_query", "trailing-query", {phase: "trailing"})] : [])]
@@ -146,54 +135,27 @@ async function runScenario(scenario: Scenario, followups: string[] = []) {
       }},
     createInquiryAnswerTool(), createConversationReplyTool(), createInquiryCalculationTool(), createPartialAnalysisTool(),
   ];
-  const backend = {
-    orgCatalog: () => Promise.resolve({items: [
-      {code: TEST_ACTOR.org_code, name: TEST_ACTOR.org_name, aliases: ["甲行", "重名"]},
-      {code: "O2", name: "乙行", aliases: ["重名"]},
-    ]}),
-    resolveBusinessField: (_entity: string, codes: string[]) => Promise.resolve({status: "resolved", value: {codes}}),
-    analysisReport: (payload: Record<string, unknown>) => {
+  const backend = {analysisReport: (payload: Record<string, unknown>) => {
     reportCalls++;
     if (scenario === "report-fallback" && reportCalls <= 2)
       throw new BackendApiError(422, "草稿数字无依据", "ANALYSIS_REPORT_NUMBER");
-    const recoveringDraft = scenario === "report-fallback";
-    const summary = recoveringDraft ? `${confirmed}\n\n${recoveryNote}` : confirmed;
-    expect(payload).toMatchObject({run_refs: ["run"]});
-    if (recoveringDraft) {
-      expect(payload).toMatchObject({summary: `本期存款余额为{{run.f1}}。\n\n${unsupportedClaim}`, sections: [],
-        fallback: true, preserve_valid_conclusions: true});
-    } else if (scenario === "query-schema-stalled-evidence") {
-      expect(payload).toMatchObject({summary: "", sections: [], fallback: true, concise_incomplete: true});
-    } else {
-      expect(payload).toMatchObject({summary: "本期存款余额为{{run.f1}}。"});
-    }
-    return Promise.resolve({kind: "business_report", status: "succeeded", answer_policy: "verified_report_v1", public_answer: summary,
-      org_codes: [TEST_ACTOR.org_code], tasks: [], gaps: recoveringDraft ? [recoveryNote] : [], partial_analysis: recoveringDraft,
-      report: {summary, sections: [], body_evidence: [{paragraph: 1, evidence_refs: ["run.f1"]},
-        ...(recoveringDraft ? [{paragraph: 2, evidence_refs: []}] : [])]}});
+    expect(payload).toMatchObject({run_refs: ["run"], ...(["report-fallback", "query-schema-stalled-evidence"].includes(scenario)
+      ? {summary: "", sections: [], fallback: true} : {summary: "本期存款余额为{{run.f1}}。"})});
+    return Promise.resolve({kind: "business_report", status: "succeeded", answer_policy: "verified_report_v1", public_answer: confirmed,
+      org_codes: [TEST_ACTOR.org_code], tasks: [], gaps: [],
+      report: {summary: confirmed, sections: [], body_evidence: [{paragraph: 1, evidence_refs: ["run.f1"]}]}});
   }} as unknown as BackendClient;
   const config = loadConfig({AGENT_MODEL_API_KEY: "unused", AGENT_MODEL_BASE_URL: model.baseUrl,
     AGENT_MODEL_NAME: model.id, AGENT_DATA_DIR: directory, AGENT_COMPACTION_ENABLED: "false", AGENT_MODEL_RETRY_ENABLED: "false"});
   const host = new HarnessHost(config, () => ({models, model}), store, tools);
   try {
     const session = await host.createSession(TEST_ACTOR);
-    const needsMetric = scenario.startsWith("clarification");
-    const admitted = await host.admitPrompt(session, {protocol_version: 3, request_id: scenario,
-      message: scenario === "clarification-fields" ? "机构和期间分开发" : needsMetric ? "截至2026年8月27日有效客户数是多少" : "存款余额多少"}, {actor: TEST_ACTOR, backend});
-    if (!admitted.ok) throw new Error(admitted.message);
-    if (needsMetric) catalogBindingView(admitted.request, [
-      {code: "M1", name: "个人有效贷款客户数", binding_ref: "signed:M1"},
-      {code: "M2", name: "商户有效收单客户数", binding_ref: "signed:M2"},
-    ]);
-    const pending = host.drivePrompt(session, admitted);
+    const pending = host.runPrompt(session, {protocol_version: 3, request_id: scenario, message: "存款余额多少"},
+      {actor: TEST_ACTOR, backend});
     if (scenario === "cancelled") await host.abort(session, await queryReady);
     const result = await pending;
     expect(result).toMatchObject({ok: true, outcome: {kind: "settled"}});
     expect(await host.isRunning(session.sessionId)).toBe(false);
-    for (const [index, message] of followups.entries()) {
-      const next = await host.runPrompt(session, {protocol_version: 3, request_id: `followup-${index}`, message}, {actor: TEST_ACTOR, backend});
-      expect(next).toMatchObject({ok: true, outcome: {kind: "settled"}});
-    }
     const entries = await session.lane.findEntries({type: "message", order: "oldestFirst", limit: 60}, BACKGROUND_CONTEXT);
     const receipts = entries.flatMap(entry => entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : []);
     const answers = projectEntries(entries).filter(message => message.role === "assistant").map(message => message.text);
@@ -239,33 +201,10 @@ describe("普通调查终态与无证据回答的实际链路", () => {
     expect(result.reportCalls).toBe(3);
     expect(result.queryPhases).toEqual(["initial"]);
     expect(result.receipts.filter(item => item.toolName === "analysis_answer")).toHaveLength(2);
-    expect(result.receipts.at(-1)?.details).toMatchObject({kind: "business_report", status: "succeeded",
-      partial_analysis: true, fallback_reason: "corrections_exhausted", gaps: [recoveryNote]});
-    expect(result.answers.at(-1)).toBe(`${confirmed}\n\n${recoveryNote}`);
-    expect(result.answers.join("")).not.toContain("999元");
+    expect(result.receipts.at(-1)?.details).toMatchObject({kind: "business_report", status: "succeeded"});
+    expect(result.answers.at(-1)).toContain(confirmed);
+    expect(result.answers.at(-1)).toContain("本轮未能完成分析回答");
     expect(result.answers).not.toContain("本次未能完成回答，请稍后重试。");
-  });
-
-  it("多个待确认条件按顺序提示并允许分次补充，不提前查询", async () => {
-    const result = await runScenario("clarification-fields");
-    expect(result.receipts[0]?.details).toMatchObject({reply_type: "clarification", missing: ["organization", "period"]});
-    expect(result.answers).toContain("可以分开提供。请先确认机构或范围，再补充查询日期或期间。");
-    expect(result.queryPhases).toEqual([]);
-    expect(result.modelCalls).toBe(1);
-  });
-
-  it.each(["甲行。", "测试机构", "甲行、乙行"])("前轮约定分批补充时，目录中唯一可核对的机构回复 %s 不能提前查最新", async input => {
-    const result = await runScenario("clarification-fields", [input, "最新有数据的那天"]);
-    expect(result.queryPhases).toEqual(["第3轮"]);
-    expect(result.receipts[1]?.details).toMatchObject({reply_type: "clarification", missing: ["period"]});
-    expect(result.answers.filter(Boolean)[1]).toContain("查询日期或期间");
-    expect(result.answers.filter(Boolean)[2]).toBe(confirmed);
-  });
-
-  it.each(["甲行，查2026-07-31", "改看乙行最近一期利润"])("已补齐条件或转向新目标时不拦截正常查询 %s", async input => {
-    const result = await runScenario("clarification-fields", [input]);
-    expect(result.queryPhases).toEqual(["第2轮"]);
-    expect(result.answers.filter(Boolean)[1]).toBe(confirmed);
   });
 
   it("尚未取数时带用户日期的口径澄清一次交付，不反复重试或强制报告", async () => {

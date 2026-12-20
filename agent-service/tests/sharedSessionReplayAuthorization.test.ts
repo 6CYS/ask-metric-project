@@ -64,6 +64,7 @@ async function replay(
   switched: boolean,
   running: boolean,
   denied: boolean,
+  streaming = { enabled: true, v1: true },
   writerExecution?: RoundExecution,
 ) {
   vi.spyOn(BackendClient.prototype, "getMe").mockResolvedValue(TEST_ACTOR);
@@ -117,14 +118,14 @@ async function replay(
     },
   } as unknown as NativeSessionStore;
   const app = createApp(
-    loadConfig({ AGENT_MODEL_API_KEY: "unused", AGENT_ANSWER_STREAMING: "true" }),
+    loadConfig({ AGENT_MODEL_API_KEY: "unused", AGENT_ANSWER_STREAMING: String(streaming.enabled) }),
     host,
     store,
   );
   const response = await app.request("/sessions/session-1/stream", {
     headers: {
       Authorization: "Bearer isolated",
-      "X-Agent-Answer-Streaming": "v1",
+      ...(streaming.v1 ? { "X-Agent-Answer-Streaming": "v1" } : {}),
     },
   });
   return { text: await response.text(), releaseView, initial, latest };
@@ -133,6 +134,18 @@ async function replay(
 afterEach(() => vi.restoreAllMocks());
 
 describe("共享会话重放只授权事件所属回合", () => {
+  it("重连节点启动时关闭正文流，已发布的同轮增量仍只重放给声明 v1 的客户端", async () => {
+    const modern = await replay("answer_delta", false, false, false, { enabled: false, v1: true });
+    expect(modern.text).toContain("event: answer_delta");
+    expect(modern.text).toContain(protectedText);
+    expect(modern.text).toContain("event: run_terminal");
+
+    const legacy = await replay("answer_delta", false, false, false, { enabled: false, v1: false });
+    expect(legacy.text).not.toContain("event: answer_delta");
+    expect(legacy.text).not.toContain(protectedText);
+    expect(legacy.text).toContain("event: run_terminal");
+  });
+
   for (const type of ["answer_delta", "message_done"] as const) {
     it(`${type}在执行节点重放上一尝试的正文时保留当前重试阶段`, async () => {
       const execution = new RoundExecution({request_id: "req-1", operation_id: "old-operation"}, Date.now());
@@ -140,7 +153,7 @@ describe("共享会话重放只授权事件所属回合", () => {
       execution.retryScheduled("generation");
       execution.retryStarted("generation");
       execution.startModel();
-      const result = await replay(type, false, true, false, execution);
+      const result = await replay(type, false, true, false, undefined, execution);
       expect(result.text).toContain(`event: ${type}`);
       expect(result.text).toContain(protectedText);
       expect(execution.snapshot().model_phase).toBe("waiting");

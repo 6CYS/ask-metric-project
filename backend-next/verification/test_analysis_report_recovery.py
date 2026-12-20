@@ -5,7 +5,6 @@ from types import SimpleNamespace
 
 import pytest
 from test_analysis_report_claims import evidence, report
-from test_analysis_report_sources import setup_report_sources
 from test_analysis_report_tables import ranking_source
 
 from ask_metric.application.analysis_report import AnalysisReportRequest, compose_analysis_report
@@ -14,33 +13,85 @@ from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.semantics import MetricCatalogItem
 
 
-@pytest.mark.parametrize("heading", ["各项存款余额当日数分析报告", "该行存款大增999亿元"])
-@pytest.mark.parametrize("separator", ["\n", "\n\n"])
-def test_selective_recovery_uses_verified_report_title_and_keeps_body(heading, separator):
-    _, service, payload = setup_report_sources(1, "final")
-    draft = f"# {heading}{separator}{payload['summary']}\n\n余额为{{{{run-1.total}}}}（999元）。"
-    request = AnalysisReportRequest(**{
-        **payload, "summary": draft, "presentation": {"document_kind": "report"},
-        "fallback": True, "preserve_valid_conclusions": True,
-    })
-    result = compose_analysis_report(service, object(), request)
-    rendered = result["report"]
-    assert rendered["summary"].startswith("# 各项存款余额当日数分析报告\n\n测试机构1存款余额为1元。")
-    assert rendered["presentation"]["document_title"] == "各项存款余额当日数分析报告"
-    assert "999" not in rendered["summary"] and "无法核实" not in rendered["summary"]
-    assert result["partial_analysis"] is True
+@pytest.mark.parametrize("bad", [
+    "2026-08-27 | 减少{{total|magnitude}}",
+    "2026-08-26 | {{total}}",
+    "2026-08-27 | {{unknown}}",
+    "2026-08-27 | 999元",
+])
+def test_corrected_table_keeps_only_independently_verified_rows(bad):
+    source = evidence("-3", personal_comparison="-2")
+    source["execution_mode"] = "inquiry"
+    body = (
+        "均由同一原因造成。\n\n"
+        "|指标|日期|变化|\n|---|---|---|\n"
+        "|各项存款|2026-08-27|减少{{total_mom|magnitude}}|\n"
+        f"|无法核对|{bad}|\n"
+        "|个人存款|2026-08-27|减少{{personal_mom|magnitude}}|\n\n"
+        "据此可以确认全部归因。"
+    )
+    result = report(body, source=source, fallback=True, preserve_valid_conclusions=True)
+    summary = result["report"]["summary"]
+    assert "减少3元" in summary and "减少2元" in summary
+    assert summary.count("|指标|") == 1
+    assert "无法核对" not in summary and "999" not in summary and "100元" not in summary
+    assert "全部归因" not in summary and "同一原因" not in summary
+    assert result["partial_analysis"] and "未核实" in summary
+    assert result["report"]["body_evidence"][0] == {
+        "paragraph": 1, "evidence_refs": ["personal_mom", "total_mom"],
+    }
+    assert summary in result["public_answer"]
 
 
-@pytest.mark.parametrize("invalid", ["{{absent}}", "{{absent"])
-def test_diagnostic_recovery_rejects_only_the_unverified_paragraph(invalid):
-    _, service, payload = setup_report_sources(1, "final")
-    result = compose_analysis_report(service, object(), AnalysisReportRequest(**{
-        **payload, "summary": payload["summary"] + "\n\n错误判断" + invalid,
-        "presentation": {"profile": "diagnostic"}, "focus_refs": ["run-1.total"],
-        "fallback": True, "preserve_valid_conclusions": True,
-    }))
-    assert "测试机构1存款余额为小于0.01万元。" in result["public_answer"]
-    assert "错误判断" not in result["public_answer"] and result["partial_analysis"]
+def test_table_correction_distinguishes_missing_source_from_wrong_date():
+    header = "|日期|余额|\n|---|---|\n"
+    with pytest.raises(ApplicationError) as missing:
+        report(header + "|2026-08-27|999元|")
+    assert "缺少事实引用" in missing.value.message
+    with pytest.raises(ApplicationError) as wrong:
+        report(header + "|2026-08-26|{{total}}|")
+    assert "日期与对应事实时点不一致" in wrong.value.message
+
+
+def test_partially_referenced_table_can_be_corrected_instead_of_omitted():
+    source = evidence()
+    source["execution_mode"] = "inquiry"
+    body = ("余额为{{total}}。\n\n|日期|余额|\n|---|---|\n"
+            "|2026-08-27|{{personal}}|\n|2026-08-27|999元|")
+    with pytest.raises(ApplicationError) as missing:
+        report(body, source=source)
+    assert "正文第2段" in missing.value.message and "缺少事实引用" in missing.value.message
+    assert "正文第2段：正文第2段" not in missing.value.message
+
+
+def test_partial_result_adds_consolidated_gap_only_when_absent():
+    source = evidence()
+    source.update(execution_mode="inquiry", complete=False,
+                  tasks=[{"task_id": "q1", "status": "succeeded"}],
+                  data_availability={"status": "partial"}, gaps=["缺少上期。", "缺少同期。"])
+    for note in ("", '\n\n部分指标或期间缺少有效数据，具体范围见"数据范围与说明"。'):
+        result = report("余额为{{total}}。" + note, source=source)
+        assert result["report"]["summary"].count("数据范围与说明") == 1
+        assert result["partial_analysis"]
+
+
+def test_empty_recovery_does_not_claim_to_have_preserved_a_conclusion():
+    result = report("无法核实的结论。\n\n错误引用{{missing}}。",
+                    fallback=True, preserve_valid_conclusions=True)
+    assert result["partial_analysis"]
+    text = result["report"]["summary"]
+    assert "无法核实的结论" not in text and "其余已核实" not in text
+    assert "无法" in text and "数据明细" in text
+
+
+def test_recovery_retains_valid_paragraph_and_omits_the_whole_invalid_row():
+    body = ("已查余额为{{total}}。\n\n"
+            "|日期|余额|\n|---|---|\n|2026-08-26|{{total}}|\n\n"
+            "另一来源{{bad}}和{{total}}。")
+    result = report(body, fallback=True, preserve_valid_conclusions=True)
+    assert result["partial_analysis"]
+    assert "已查余额为100元" in result["public_answer"]
+    assert "|日期|" not in result["public_answer"] and "另一来源" not in result["public_answer"]
 
 
 def test_recovery_rebuilds_facts_without_orphaned_explanations_or_subjective_claims():
@@ -87,6 +138,28 @@ def amount_source(value, basis):
     return source, ref
 
 
+@pytest.mark.parametrize(("basis", "expected"), [
+    ("较上季", "1.23个百分点"), ("较年初", "1.23个百分点"),
+    ("较上季增幅", "1.23%"), ("较同期增幅", "1.23%"),
+    ("当日数", None), ("较上季增幅排名", None), ("未知增量", None),
+])
+def test_catalog_ratio_magnitude_uses_the_confirmed_comparison_basis(basis, expected):
+    source, ref = amount_source("-0.0123", basis)
+    source["execution_mode"] = "inquiry"
+    metric = source["metric_descriptors"][1]
+    metric.update(name="测试比率" + basis, base_name="测试比率", unit="%", value_encoding="ratio")
+    fact = next(item for item in source["evidence_items"] if item["ref"] == ref)
+    fact.update(unit="%", display="-1.23%", metric_name=metric["name"])
+    body = "变动幅度为{{" + ref + "|magnitude}}。\n\n还需核实基期。"
+    if expected:
+        result = report(body, source=source, explicit_comparison_values=True)
+        assert result["report"]["summary"] == f"变动幅度为{expected}。\n\n还需核实基期。"
+        metric.pop("value_encoding")
+    with pytest.raises(ApplicationError) as error:
+        report(body, source=source, explicit_comparison_values=True)
+    assert error.value.code == "ANALYSIS_REPORT_NUMBER"
+
+
 @pytest.mark.parametrize(("mode", "expected"), [("signed", "-23,177.87万元"), ("change", "减少23,177.87万元")])
 def test_explicit_magnitude_uses_the_verified_amount_unit_without_a_format_hint(mode, expected):
     source, ref = amount_source("-231778681.0300000000", "较同期")
@@ -104,29 +177,62 @@ def test_adjacent_cited_amount_matches_the_verified_display_or_exact_source_yuan
     draft = "同比减少" + literal + "{{" + ref + "|cite}}。"
     options = dict(source=source, explicit_comparison_values=True)
     summary = report(draft, **options)["report"]["summary"]
-    assert "减少14,703.5万元" in summary
+    assert summary == f"同比减少{literal}。"
     assert report(draft, preview=True, **options)["preview_text"] == summary
 
 
-@pytest.mark.parametrize("literal", ["14,703.51万元", "14703.50元", "147035010.392102万元", "14,703.5%"])
+@pytest.mark.parametrize("literal", [
+    "14,703.51万元", "14703.50元", "147035010.392102万元", "14,703.5%",
+    "+147035010.392102元", "999万亿元",
+])
 def test_citation_does_not_authorize_a_different_amount_or_unit(literal):
     source, ref = amount_source("-147035010.3921020000", "较同期")
-    summary = report("同比减少" + literal + "{{" + ref + "|cite}}。",
-                     source=source, explicit_comparison_values=True)["report"]["summary"]
-    assert summary.endswith("较同期减少。") and literal not in summary
+    with pytest.raises(ApplicationError) as caught:
+        report("同比减少" + literal + "{{" + ref + "|cite}}。",
+               source=source, explicit_comparison_values=True)
+    assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
 
 
-def test_comparison_citation_without_a_quantity_or_confirmed_base_remains_direction_only():
+def test_comparison_citation_keeps_wording_but_cannot_supply_an_unconfirmed_amount():
     source, ref = amount_source("-147035010.3921020000", "较同期")
     token = "{{" + ref + "|cite}}"
     options = dict(source=source, explicit_comparison_values=True)
     result = report("同比减少" + token + "。", **options)
-    assert result["report"]["summary"].endswith("较同期减少。")
+    assert result["report"]["summary"] == "同比减少。"
     assert ref not in result.get("value_presentations", {})
     source["metric_descriptors"][1]["unit"] = None
     next(a for a in source["evidence_items"] if a["ref"] == ref)["unit"] = None
-    unknown = report("同比减少14,703.50万元" + token + "。", **options)
-    assert unknown["report"]["summary"].endswith("较同期减少。")
+    with pytest.raises(ApplicationError) as caught:
+        report("同比减少14,703.50万元" + token + "。", **options)
+    assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
+
+
+def test_verified_alternate_amount_note_cannot_discard_a_comparison():
+    source, ref = amount_source("-147035010.3921020000", "较同期")
+    source["execution_mode"] = "inquiry"
+    source["evidence_items"][1]["display"] = "-1.47亿元"
+    body = "同比减少{{" + ref + "|magnitude}}（1.47亿元），仍需核实收入结构。"
+    result = report(body, source=source, explicit_comparison_values=True)
+    assert result["report"]["summary"] == "同比减少14,703.5万元，仍需核实收入结构。"
+    assert result["report"]["body_evidence"][0]["evidence_refs"] == [ref]
+    for bad in ("1.48亿元", "1.47万元", "-1.47亿元"):
+        with pytest.raises(ApplicationError) as caught:
+            report(body.replace("1.47亿元", bad), source=source, explicit_comparison_values=True)
+        assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
+
+
+def test_last_recovery_keeps_the_signed_change_and_verified_analysis():
+    source, ref = amount_source("-250000", "较同期")
+    source["execution_mode"] = "inquiry"
+    body = "同期变动（{{" + ref + "}}），无法据此确认全部原因。\n\n无依据结论。"
+    with pytest.raises(ApplicationError) as first:
+        report(body, source=source, explicit_comparison_values=True)
+    assert first.value.code == "ANALYSIS_REPORT_NUMBER"
+    result = report(body, source=source, explicit_comparison_values=True,
+                    fallback=True, preserve_valid_conclusions=True)
+    assert "同期变动（-25万元），无法据此确认全部原因。" in result["public_answer"]
+    assert "无依据结论" not in result["public_answer"]
+    assert result["partial_analysis"]
 
 
 def test_signed_noncomparative_fact_retains_its_source_display_without_a_format():
@@ -310,6 +416,32 @@ def comparison_source(*, missing=True):
         "id": "q1", "status": "partial" if missing else "completed",
     }]
     return source
+
+
+@pytest.mark.parametrize("case", ["same_day", "multi_day", "truncated", "unverified"])
+def test_missing_common_date_counts_only_complete_same_day_authorized_observations(case):
+    source = comparison_source()
+    source.update(
+        execution_mode="inquiry", date_selection="latest_common",
+        organization_alignment="strict_reference",
+        common_date_status="unverified" if case == "unverified" else "missing",
+        tasks=[{"task_id": "t", "status": "succeeded", "truncated": case == "truncated",
+                "request": {"org_codes": source["org_codes"]}}],
+    )
+    if case == "multi_day":
+        source["actual_dates"].append("2026-07-31")
+        source["evidence_items"][0]["date"] = "2026-07-31"
+        source["rows"][0]["stat_date"] = "2026-07-31"
+    result = report("已包含未授权机构。", source=source, explicit_comparison_values=True)
+    summary = result["report"]["summary"]
+    assert "已包含未授权机构" not in summary
+    if case == "same_day":
+        assert "53家" in summary and "7家" in summary and "2026-08-27" in summary
+        assert "测试机构" not in summary
+        assert result["row_count"] == 53 and result["partial_analysis"]
+        assert result["narrative_repaired"]
+    else:
+        assert "53家" not in summary
 
 
 def test_comparison_recovery_sorts_verified_values_and_keeps_real_missing_data():

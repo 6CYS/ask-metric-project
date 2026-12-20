@@ -63,6 +63,21 @@ describe("专题与归因的流式正文", () => {
       field === "body" ? "report_body" : "report_diagnosis");
     projector.close();
   });
+  it.each([false, true])("旧双正文分片闭合后只预览相同的正文（相同=%s）", async same => {
+    const render = vi.fn((text: string) => Promise.resolve(text));
+    const projector = new AnswerStreamProjector(vi.fn(), render);
+    const body = "利润{{e1.v1}}。";
+    const message = (diagnosis: string, end: boolean) => update("", end, [{
+      type: "toolCall", id: "answer", name: "analysis_answer", arguments: {body, diagnosis},
+    }]);
+    projector.onWatchEvent(message("利润", false), mode);
+    expect(render).not.toHaveBeenCalled();
+    projector.onWatchEvent(message(same ? body : "收入{{e1.v2}}。", true), mode);
+    await tick();
+    if (same) expect(render).toHaveBeenCalledWith(body, expect.any(AbortSignal), true, "body");
+    else expect(render).not.toHaveBeenCalled();
+    projector.close();
+  });
   it("归因正文的首个完整句直接走同一归因预览，不发布普通草稿", async () => {
     const send = vi.fn();
     const render = vi.fn((_body, _signal, _charts, form) => Promise.resolve(form === "diagnosis" ? "已核实的观察。" : "未经证实的原因。"));

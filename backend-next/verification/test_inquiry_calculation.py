@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from test_analysis_comparison_calculation import comparison_fixture
 
 from ask_metric.api.dependencies import require_actor
@@ -18,6 +19,7 @@ from ask_metric.application.analysis_calculation import (
     calculate_analysis_results,
 )
 from ask_metric.application.analysis_report import AnalysisReportRequest, compose_analysis_report
+from ask_metric.application.analysis_report_view import fact_narrative
 from ask_metric.core.errors import ApplicationError
 
 
@@ -207,18 +209,6 @@ def test_same_date_cross_organization_comparison_uses_explicit_scope():
     result = calculate_analysis_results(service, actor, request, "peer")
     assert Decimal(result["evidence_items"][0]["value"]) == Decimal("20")
     assert next(iter(saved.values())).payload["result"]["scope_policy"] == "cross_org"
-    # 正式比较回执已经包含两个操作数，正文无需重新在每一段手写这两个数值。
-    change = result["evidence_items"][0]["ref"]
-    claim = "可以围绕这笔差额进一步核对两家机构的业务构成。"
-    answer = compose_analysis_report(service, actor, AnalysisReportRequest(
-        run_refs=request.run_refs, summary="两家余额的差额为{{" + change + "}}。",
-        calculation_refs=[CalculationReference(**result["calculation_ref"])],
-        interpretations=[{"text": claim, "evidence_refs": [change]}],
-        explicit_comparison_values=True,
-    ))
-    assert answer["report"]["summary"].startswith(claim)
-    assert "invalid_interpretations" not in answer
-    assert answer["report"]["body_evidence"][0]["evidence_refs"] == [change]
 
 
 def test_revoked_source_permission_is_propagated_without_calculating():
@@ -243,419 +233,273 @@ def test_report_can_render_a_temporal_change_from_an_authorized_difference():
         run_refs=request.run_refs, summary=body, explicit_comparison_values=True,
         calculation_refs=[CalculationReference(**result["calculation_ref"])],
     ))
-    assert atom["display"] == "-3.00元"
-    assert Decimal(atom["value"]) == -3
-    assert report["report"]["summary"] == "较前期减少小于0.01万元。"
-    assert atom["ref"] in report["report"]["body_evidence"][0]["evidence_refs"]
+    assert report["report"]["summary"] == "较前期减少3.00元。"
 
-    note = "对比期内变动很小，建议按原单位复核。"
-    with_note = compose_analysis_report(
-        service,
-        actor,
-        AnalysisReportRequest(
-            run_refs=request.run_refs,
-            summary=body,
-            explicit_comparison_values=True,
-            calculation_refs=[CalculationReference(**result["calculation_ref"])],
-            interpretations=[
-                {"text": note, "evidence_refs": [atom["ref"]]},
-                {
-                    "text": "未选中的增幅不应进入解读。",
-                    "evidence_refs": [result["evidence_items"][1]["ref"]],
-                },
-            ],
-        ),
+
+def amount_fixture(*, denominator="30000", basis="当日数"):
+    service, actor, comparison, source, saved = setup_comparison(
+        unit="元", encoding=None, current="10000", base=denominator,
     )
-    assert with_note["report"]["summary"].startswith(note)
-    assert "未选中" not in with_note["report"]["summary"]
-    assert with_note["invalid_interpretations"] == [2]
-
-
-def amount_inputs(current="120.001"):
-    service, actor, request, source, saved = setup_comparison(
-        unit="元",
-        encoding=None,
-        current=current,
-        base="100",
+    first = source["metric_descriptors"][0]
+    first.update(value_basis=basis)
+    second = {**first, "code": "M2", "name": "另一指标", "binding_ref": "test-second"}
+    source["metric_descriptors"].append(second)
+    source["plan"]["steps"][0].update(
+        method="observe", comparisons=[], metric_refs=["test-binding", "test-second"],
     )
+    source.update(org_codes=["A", "B"], org_names=["甲行", "乙行"])
+    template = source["evidence_items"][0]
+    facts = []
+    for index, (value, metric, org, name) in enumerate([
+        ("10000", first, "A", "甲行"), (denominator, second, "A", "甲行"),
+        ("90000", second, "B", "乙行"), ("40000", first, "B", "乙行"),
+    ]):
+        facts.append({
+            **template, "org_code": org, "org_name": name, "metric_code": metric["code"],
+            "metric_name": metric["name"], "value": value, "display": f"{value}.00元",
+            "fact_id": f"fact:test-task:{index}:metric_value", "ref": f"test-run.f{index + 1}",
+        })
+    source["evidence_items"] = facts
+    source["rows"] = [
+        {**source["rows"][0], **{k: f[k] for k in (
+            "metric_code", "metric_name", "org_code", "org_name",
+        )}, "metric_value": f["display"]} for f in facts
+    ]
     with service.execution.uow_factory() as uow:
-        task = uow.tasks.get_owned_for_update("test-task", actor.user_id)
-        facts = task.state_json["result_artifact"]["result"]["facts"]
-    atoms = source["evidence_items"]
-    atoms.append(
-        {
-            **atoms[1],
-            "ref": "check.f3",
-            "value": "20",
-            "display": "20.00元",
-            "fact_id": "fact:test-task:2:metric_value",
-        }
-    )
-    facts.append({**facts[1], "value": "20", "fact_id": atoms[-1]["fact_id"]})
-    for i in (1, 2):
-        metric = {
-            **source["metric_descriptors"][0],
-            "code": f"M{i + 1}",
-            "name": f"金额{i + 1}",
-            "binding_ref": f"b{i + 1}",
-        }
-        source["metric_descriptors"].append(metric)
-        source["plan"]["steps"][0]["metric_refs"].append(metric["binding_ref"])
-        for fact in (atoms[i], facts[i]):
-            fact.update(
-                metric_code=metric["code"], metric_name=metric["name"], date=atoms[0]["date"]
-            )
-    catalog = {m["binding_ref"]: m for m in source["metric_descriptors"]}
-    service.semantics = lambda actor, **_: SimpleNamespace(
-        resolve=catalog.__getitem__,
-        items={m["code"]: SimpleNamespace(name=m["name"]) for m in catalog.values()},
+        artifact = uow.tasks.get_owned_for_update("test-task", actor.user_id).state_json[
+            "result_artifact"
+        ]
+        artifact["logical_dsl"]["orgs"] = ["A", "B"]
+        artifact["result"]["facts"] = [{**f, "task_id": "test-task"} for f in facts]
+    catalog = {item["binding_ref"]: item for item in source["metric_descriptors"]}
+    items = {item["code"]: SimpleNamespace(**item) for item in catalog.values()}
+    service.semantics = lambda actor, **scope: SimpleNamespace(
+        resolve=catalog.__getitem__, items=items,
     )
     service.execution._authorize_query = lambda **_: (
-        SimpleNamespace(orgs=["A"]),
-        [SimpleNamespace(code=m["code"], unit="元") for m in catalog.values()],
-        [],
+        SimpleNamespace(orgs=["A", "B"]), list(items.values()), [],
     )
-    return service, actor, request, source, saved
+    data = comparison.model_dump(exclude={"current_ref", "base_ref"})
+    data["bindings"] = {key: fact["ref"] for key, fact in zip("abcd", facts, strict=True)}
+    data["formulas"] = [
+        {"expression": "a/b", "display": "percent"},
+        {"expression": "c*a/b"},
+        {"expression": "d-c*a/b"},
+    ]
+    return service, actor, data, source, saved
 
 
-@pytest.mark.parametrize(
-    "operation,expected",
-    [
-        ("amount_difference", "20.001"),
-        ("amount_ratio", "1.20001"),
-        ("reconcile", "0.001"),
-    ],
-)
-def test_cross_metric_amount_uses_authorized_inputs_and_unrounded_decimal(operation, expected):
-    service, actor, request, source, saved = amount_inputs()
-    request.operation = operation
-    if operation == "reconcile":
-        request.check_ref = "check.f3"
-    receipt = calculate_analysis_results(service, actor, request, "first")
-    (atom,) = receipt["evidence_items"]
-    assert Decimal(atom["value"]) == Decimal(expected)
-    assert atom["name"] == operation and atom["value_policy"] == "derived_v1"
-    assert len(atom["input_refs"]) == (3 if request.check_ref else 2)
-    assert not atom.get("metric_code")
-    reference = CalculationReference(**receipt["calculation_ref"])
-    report = compose_analysis_report(
-        service,
-        actor,
-        AnalysisReportRequest(
-            run_refs=request.run_refs,
-            calculation_refs=[reference],
-            explicit_comparison_values=True,
-            summary="测算结果为{{" + atom["ref"] + "}}。",
-        ),
-    )
-    assert set(atom["input_refs"]) <= set(report["report"]["body_evidence"][0]["evidence_refs"])
+def test_independent_amount_formulas_keep_separate_bases_on_save_replay_and_attach():
+    service, actor, data, source, saved = amount_fixture(basis="较同期")
+    source["metric_descriptors"][1]["value_basis"] = "较上月"
+    data["formulas"] = [{"expression": "a+d"}, {"expression": "sum(b,c)"}]
+    request = AnalysisCalculationRequest.model_validate(data)
+    result = calculate_analysis_results(service, actor, request, "separate")
+    assert result == calculate_analysis_results(service, actor, request, "separate")
     assert len(saved) == 1
-    source["evidence_items"][len(atom["input_refs"]) - 1]["value"] = "99"
-    with pytest.raises(ApplicationError, match="不一致"):
+    items = result["evidence_items"]
+    assert [(item["display"], item["input_refs"]) for item in items] == [
+        ("5万元", ["test-run.f1", "test-run.f4"]),
+        ("12万元", ["test-run.f2", "test-run.f3"]),
+    ]
+    reference = CalculationReference(**result["calculation_ref"])
+    attached = attach_calculation_sources(service, actor, [source], [reference])
+    assert attached[0]["evidence_items"][-2:] == items
+
+
+def test_saved_formula_rechecks_current_bases_on_replay_and_attach():
+    service, actor, data, source, saved = amount_fixture()
+    request = AnalysisCalculationRequest.model_validate(data)
+    result = calculate_analysis_results(service, actor, request, "recheck")
+    reference = CalculationReference(**result["calculation_ref"])
+    source["metric_descriptors"][1]["value_basis"] = "较同期"
+    with pytest.raises(ApplicationError):
+        attach_calculation_sources(service, actor, [source], [reference])
+    with pytest.raises(ApplicationError):
+        calculate_analysis_results(service, actor, request, "recheck")
+    assert len(saved) == 1
+
+
+def test_formula_uses_unrounded_amounts_and_attaches_only_relevant_fact_refs():
+    service, actor, data, source, saved = amount_fixture()
+    request = AnalysisCalculationRequest.model_validate(data)
+    result = calculate_analysis_results(service, actor, request, "amounts")
+    assert result == calculate_analysis_results(service, actor, request, "amounts")
+    assert len(saved) == 1
+    ratio, estimate, difference = result["evidence_items"]
+    assert [item["display"] for item in result["evidence_items"]] == ["33.33%", "3万元", "1万元"]
+    assert ratio["input_refs"] == ["test-run.f1", "test-run.f2"]
+    assert estimate["input_refs"] == ["test-run.f1", "test-run.f2", "test-run.f3"]
+    assert not estimate.get("metric_code") and not estimate.get("org_code")
+    assert difference["formula"] == "d-c*a/b"
+    assert Decimal(difference["value"]) == 10000
+    reference = CalculationReference(**result["calculation_ref"])
+    report = compose_analysis_report(service, actor, AnalysisReportRequest(
+        run_refs=request.run_refs, context_run_refs=request.run_refs,
+        focus_refs=[difference["ref"]], calculation_refs=[reference],
+        summary="按甲行比例测算，乙行实际值与测算值的差额为{{" + difference["ref"] + "}}。",
+    ))
+    assert report["report"]["summary"].endswith("差额为1万元。")
+    assert set(data["bindings"].values()) <= {item["ref"] for item in report["evidence_items"]}
+    source["evidence_items"][2]["value"] = "90001"
+    with pytest.raises(ApplicationError):
         attach_calculation_sources(service, actor, [source], [reference])
 
 
-@pytest.mark.parametrize("problem", ["day", "unit", "basis", "zero", "missing", "duplicate", "raw"])
-def test_incompatible_amounts_rejected_before_persistence(problem):
-    service, actor, request, source, saved = amount_inputs()
-    request.operation = "amount_ratio"
-    other = source["evidence_items"][1]
-    metric = source["metric_descriptors"][1]
-    if problem == "day":
-        other["date"] = "2026-07-31"
-    elif problem == "unit":
-        other["unit"] = metric["unit"] = "万元"
-    elif problem == "basis":
-        metric["value_basis"] = "较同期"
-    elif problem == "raw":
-        other["value_policy"] = metric["value_policy"] = "source_raw_v1"
-    elif problem == "zero":
-        other["value"] = "0"
-    elif problem == "duplicate":
-        request.current_ref = request.base_ref
-    else:
-        request.operation = "reconcile"
+@pytest.mark.parametrize(("component", "is_zero"), [("30000", True), ("30000.0001", False)])
+def test_formula_distinguishes_exact_balance_from_sub_cent_difference(component, is_zero):
+    service, actor, data, _, _ = amount_fixture(denominator=component)
+    del data["bindings"]["c"]
+    data["formulas"] = [{"expression": "a+b"}, {"expression": "d-(a+b)"}]
+    result = calculate_analysis_results(
+        service, actor, AnalysisCalculationRequest.model_validate(data), "reconcile",
+    )
+    subtotal, residual = result["evidence_items"]
+    assert subtotal["is_zero"] is False
+    assert residual["is_zero"] is is_zero
+    if not is_zero:
+        assert "负值" in residual["display"] and "小于" in residual["display"]
+
+
+def test_amount_formula_can_display_absolute_value_without_inventing_a_trend():
+    service, actor, data, _, _ = amount_fixture()
+    data["formulas"][-1]["expression"] = "c*a/b-d"
+    request = AnalysisCalculationRequest.model_validate(data)
+    result = calculate_analysis_results(service, actor, request, "negative-estimate")
+    ratio, _, difference = result["evidence_items"]
+    assert difference["display"] == "-1万元"
+    ref = difference["ref"]
+    report_request = AnalysisReportRequest(
+        run_refs=request.run_refs, explicit_comparison_values=True,
+        calculation_refs=[CalculationReference(**result["calculation_ref"])],
+        summary="测算差额{{" + ref + "|signed}}，差额绝对值{{" + ref + "|magnitude}}。",
+    )
+    report = compose_analysis_report(service, actor, report_request)
+    assert report["report"]["summary"] == "测算差额-1万元，差额绝对值1万元。"
+    assert not report["report"]["presentation"].get("changes")
+    for unsupported in (ref + "|change", ref + "|direction", ratio["ref"] + "|magnitude"):
+        report_request.summary = "{{" + unsupported + "}}"
+        with pytest.raises(ApplicationError):
+            compose_analysis_report(service, actor, report_request)
+
+
+def test_formula_negative_amounts_keep_sign_and_absolute_denominator_is_explicit():
+    service, actor, data, _, _ = amount_fixture(denominator="-20000", basis="较上月")
+    data["formulas"] = [
+        {"expression": "a/abs(b)", "display": "percent"},
+        {"expression": "sum(b,d)-c"},
+    ]
+    result = calculate_analysis_results(
+        service, actor, AnalysisCalculationRequest.model_validate(data), "signed",
+    )
+    assert [item["display"] for item in result["evidence_items"]] == ["50%", "-7万元"]
+
+
+def test_formula_across_authorized_runs_requires_all_sources_during_report():
+    service, actor, data, original, _ = amount_fixture()
+    sources = {}
+    for code, name in (("A", "甲行"), ("B", "乙行")):
+        source = deepcopy(original)
+        source.update(run_ref=f"analysis:{code}", org_codes=[code], org_names=[name])
+        for field in ("rows", "evidence_items"):
+            source[field] = [item for item in source[field] if item["org_code"] == code]
+        sources[source["run_ref"]] = source
+    service.authorized_evidence = lambda actor, ref: deepcopy(sources[ref])
+    data["run_refs"] = list(sources)
+    data["formulas"].append({"expression": "d/c", "display": "percent"})
+    calculation = calculate_analysis_results(
+        service, actor, AnalysisCalculationRequest.model_validate(data), "across-runs",
+    )
+    ref = CalculationReference(**calculation["calculation_ref"])
     with pytest.raises(ApplicationError):
-        calculate_analysis_results(service, actor, request, "bad")
+        attach_calculation_sources(service, actor, [sources["analysis:B"]], [ref])
+    ratio = calculation["evidence_items"][-1]
+    report = compose_analysis_report(service, actor, AnalysisReportRequest(
+        run_refs=list(sources), context_run_refs=list(sources), calculation_refs=[ref],
+        focus_refs=[ratio["ref"]], summary="乙行按指定口径测算为{{" + ratio["ref"] + "}}。",
+    ))
+    assert report["report"]["summary"] == "乙行按指定口径测算为44.44%。"
+    assert {
+        item["org_code"] for item in report["evidence_items"] if item["type"] == "fact"
+    } == {"B"}
+
+
+def test_formula_fallback_does_not_infer_comparison_direction_from_variable_names():
+    service, actor, data, source, _ = amount_fixture()
+    data["bindings"] = {"current": "test-run.f4", "base": "test-run.f2"}
+    data["formulas"] = [{"expression": "current-base"}]
+    result = calculate_analysis_results(
+        service, actor, AnalysisCalculationRequest.model_validate(data), "variable-names",
+    )
+    sources = attach_calculation_sources(
+        service, actor, [source], [CalculationReference(**result["calculation_ref"])],
+    )
+    ref = result["evidence_items"][0]["ref"]
+    text = next(
+        item["text"] for item in fact_narrative(sources)["paragraphs"]
+        if ref in item["evidence_refs"]
+    )
+    assert "测算" in text and "相对" not in text
+
+
+@pytest.mark.parametrize("change", [
+    "negative", "zero", "constant", "power", "unused", "unit", "raw", "basis",
+    "date", "source", "forged", "invalid_result", "display", "derived", "denied",
+])
+def test_invalid_formulas_do_not_persist_calculations(change):
+    service, actor, data, source, saved = amount_fixture(
+        denominator={"negative": "-1", "zero": "0"}.get(change, "30000"),
+    )
+    second = source["metric_descriptors"][1]
+    if change == "constant":
+        data["formulas"][1]["expression"] = "c*a/b*1"
+    elif change == "power":
+        data["formulas"][1]["expression"] = "c**a"
+    elif change == "unused":
+        data["formulas"].pop()
+    elif change == "unit":
+        second["unit"] = "万元"
+        for item in source["evidence_items"][1:3]:
+            item["unit"] = "万元"
+    elif change == "raw":
+        second["value_policy"] = "source_raw_v1"
+        for item in source["evidence_items"][1:3]:
+            item["value_policy"] = "source_raw_v1"
+    elif change == "basis":
+        second["value_basis"] = "较同期"
+        data["formulas"] = [{"expression": "a+d"}, {"expression": "sum(b,c)-d"}]
+    elif change == "date":
+        source["actual_dates"].append("2026-07-31")
+        source["evidence_items"][1]["date"] = "2026-07-31"
+    elif change == "source":
+        data["conversation_id"] = "other"
+    elif change == "forged":
+        data["bindings"]["a"] = "not-a-fact"
+    elif change == "invalid_result":
+        data["formulas"][1]["expression"] = "c*a"
+    elif change == "display":
+        data["formulas"][1]["display"] = "percent"
+    elif change == "derived":
+        source["evidence_items"][1]["type"] = "calculation"
+    elif change == "denied":
+        service.execution._authorize_query = lambda **_: (SimpleNamespace(orgs=["A"]), [], [])
+    request = AnalysisCalculationRequest.model_validate(data)
+    with pytest.raises(ApplicationError):
+        calculate_analysis_results(service, actor, request, "invalid")
     assert not saved
 
 
-@pytest.mark.parametrize("negative", [True, False])
-def test_signed_reconciliation_is_delivered_even_when_draft_only_mentions_inputs(negative):
-    service, actor, request, source, saved = amount_inputs("119.999" if negative else "120.001")
-    request.operation = "reconcile"
-    request.check_ref = "check.f3"
-    receipt = calculate_analysis_results(service, actor, request, "first")
-    atom, = receipt["evidence_items"]
-    summary = "、".join("{{" + ref + "}}" for ref in atom["input_refs"])
-    answer = compose_analysis_report(service, actor, AnalysisReportRequest(
-        run_refs=request.run_refs,
-        calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
-        explicit_comparison_values=True, summary=summary,
-        interpretations=[{
-            "text": "仍有差额，建议复核统计口径。", "evidence_refs": [atom["ref"]],
-        }],
-    ))
-    assert answer["report"]["summary"].startswith("仍有差额，建议复核统计口径。")
-    assert len(saved) == 1
-    assert "原值差额" in answer["public_answer"] and "非零" in answer["public_answer"]
-    assert ("负值" in answer["public_answer"]) == negative
-    assert atom["ref"] in answer["report"]["body_evidence"][-1]["evidence_refs"]
-
-
-def test_reconciled_amount_is_not_returned_when_authorized_snapshot_disagrees():
-    service, actor, request, source, _ = amount_inputs()
-    request.operation = "reconcile"
-    request.check_ref = "check.f3"
-    source["evidence_items"][2]["value"] = "21"
-    with pytest.raises(ApplicationError, match="不一致"):
-        calculate_analysis_results(service, actor, request, "changed")
-
-
-def test_reporting_keeps_latest_for_each_scope_beyond_preview_limit():
-    from ask_metric.application.analysis_report import _latest_observations
-
-    _, _, _, source, _ = setup_comparison()
-    current, older = source["evidence_items"]
-    source["evidence_items"] = [
-        {**fact, "org_code": org, "org_name": org, "ref": f"{org}.{fact['ref']}"}
-        for org in ("A", "B", "C", "D")
-        for fact in (current, older)
-    ]
-    metrics = {metric["code"]: metric for metric in source["metric_descriptors"]}
-    selected = _latest_observations([source], metrics, set(), {})
-    assert {item["org_code"] for item in selected} == {"A", "B", "C", "D"}
-    assert [item["date"] for item in selected] == [current["date"]] * 4
-
-
-@pytest.mark.parametrize("operation,expected", [
-    ("compare", "20.00元"), ("amount_difference", "20.00元"), ("reconcile", "小于0.01元"),
-])
-def test_confirmed_amount_calculations_accept_explicit_units_without_changing_receipts(
-    operation, expected,
-):
-    if operation == "compare":
-        service, actor, request, source, _ = setup_comparison(
-            unit="元", encoding=None, current="120.001", base="100",
-        )
-    else:
-        service, actor, request, source, _ = amount_inputs()
-        request.operation = operation
-        if operation == "reconcile":
-            request.check_ref = "check.f3"
-    source["execution_mode"] = "inquiry"
-    receipt = calculate_analysis_results(service, actor, request, "explicit")
-    atom = receipt["evidence_items"][0]
-    for preview in (True, False):
-        result = compose_analysis_report(service, actor, AnalysisReportRequest(
-            run_refs=request.run_refs,
-            calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
-            preview=preview, explicit_comparison_values=True,
-            value_formats=[{"ref": atom["ref"], "kind": "money", "unit": "元"}],
-            summary="差额为{{" + atom["ref"] + "}}。",
-        ))
-        text = result["preview_text"] if preview else result["report"]["summary"]
-        assert text == "差额为" + expected + "。"
-        amount = result["value_presentations"][atom["ref"]]["value"]
-        assert Decimal(amount) == Decimal(atom["value"])
-        if not preview:
-            assert atom in result["evidence_items"]
-            refs = result["report"]["body_evidence"][0]["evidence_refs"]
-            assert set(atom["input_refs"]) <= set(refs)
-
-
-def test_amount_report_uses_exact_difference_before_display_scaling():
-    service, actor, request, source, _ = amount_inputs()
-    source["execution_mode"] = "inquiry"
-    request.operation = "amount_difference"
-    with service.execution.uow_factory() as uow:
-        task = uow.tasks.get_owned_for_update("test-task", actor.user_id)
-        facts = task.state_json["result_artifact"]["result"]["facts"]
-        facts[0]["value"] = source["evidence_items"][0]["value"] = "123456889.50"
-    receipt = calculate_analysis_results(service, actor, request, "large")
-    (atom,) = receipt["evidence_items"]
-    assert atom["display"] == "12,345.68万元"
-    for preview in (True, False):
-        report = compose_analysis_report(
-            service,
-            actor,
-            AnalysisReportRequest(
-                run_refs=request.run_refs,
-                calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
-                explicit_comparison_values=True,
-                preview=preview,
-                summary="两项金额相差{{" + atom["ref"] + "}}。",
-            ),
-        )
-        text = report["preview_text"] if preview else report["report"]["summary"]
-        assert "12,345.68万元" in text
-
-
-@pytest.mark.parametrize("operation", ["reconcile", "amount_ratio"])
-@pytest.mark.parametrize("with_input", [False, True])
-def test_calculation_citation_cannot_change_operation_or_hide_nonzero_gap(operation, with_input):
-    service, actor, request, _, _ = amount_inputs()
-    request.operation = operation
-    if operation == "reconcile":
-        request.check_ref = "check.f3"
-    receipt = calculate_analysis_results(service, actor, request, "first")
-    atom, = receipt["evidence_items"]
-    ref = "{{" + atom["ref"] + "}}"
-    draft = (
-        "对账差额为" + ref + "，原值完全对平。" if operation == "reconcile"
-        else "经营增幅为" + ref + "，明显下降。"
-    )
-    if with_input:
-        draft = "原值{{" + atom["input_refs"][0] + "}}，" + draft
-    note = "可以进一步复核来源。"
-    answer = compose_analysis_report(service, actor, AnalysisReportRequest(
-        run_refs=request.run_refs,
-        calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
-        explicit_comparison_values=True, summary=draft,
-        interpretations=[{"text": note, "evidence_refs": [atom["ref"]]}],
-    ))
-    text = answer["report"]["summary"]
-    assert note in text and "完全对平" not in text and "增幅" not in text and "明显下降" not in text
-    assert ("原值差额非零" if operation == "reconcile" else "÷") in text
-    if with_input:
-        assert "0.01万元" in text
-        assert atom["input_refs"][0] in answer["report"]["body_evidence"][-1]["evidence_refs"]
-
-
-@pytest.mark.parametrize("sep", ["。", "；", "。\n\n"])
-@pytest.mark.parametrize("op", ["amount_ratio", "reconcile"])
-def test_calculation_semantics_survive_a_sentence_boundary(sep, op):
-    service, actor, req, _, _ = amount_inputs()
-    req.operation = op
-    if op == "reconcile":
-        req.check_ref = "check.f3"
-    receipt = calculate_analysis_results(service, actor, req, "first")
-    atom, = receipt["evidence_items"]
-    ref = "{{" + atom["ref"] + "}}"
-    label, false_claim = (("差额为", "原值完全对平") if op == "reconcile"
-                          else ("比值为", "由此可见，同比增幅明显"))
-    answer = compose_analysis_report(service, actor, AnalysisReportRequest(
-        run_refs=req.run_refs,
-        calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
-        explicit_comparison_values=True,
-        summary=label + ref + sep + false_claim + "。",
-        interpretations=[{"text": "可先核查客户结构。", "evidence_refs": [atom["ref"]]}],
-    ))
-    text = answer["report"]["summary"]
-    assert false_claim not in text and "可先核查客户结构" in text
-    assert ("非零" if op == "reconcile" else "÷") in text
-    assert answer["narrative_repaired"]
-
-
-@pytest.mark.parametrize("current, status", [("120", "为零"), ("119.999", "非零")])
-def test_reconciliation_comment_stops_at_an_independent_cited_statement(current, status):
-    service, actor, request, _, _ = amount_inputs(current)
-    request.operation, request.check_ref = "reconcile", "check.f3"
-    receipt = calculate_analysis_results(service, actor, request, "first")
-    atom, = receipt["evidence_items"]
-    result = "{{" + atom["ref"] + "}}"
-    original = "{{" + atom["input_refs"][0] + "}}"
-    draft = (
-        "差额为" + result + "。\n\n由此断定存在人为操作。"
-        "\n\n另取原值" + original + "。"
-    )
-    report_request = AnalysisReportRequest(
-        run_refs=request.run_refs,
-        calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
-        explicit_comparison_values=True, summary=draft,
-        interpretations=[{"text": note, "evidence_refs": [atom["ref"]]}
-                         for note in ("核对原始报表。", "复核业务明细。")],
-    )
-    answer = compose_analysis_report(service, actor, report_request)
-    text = answer["report"]["summary"]
-    assert "原值差额" + status in text and "人为操作" not in text
-    assert "核对原始报表。" in text and "复核业务明细。" in text
-    assert "另取原值" in text
-    assert atom["input_refs"][0] in answer["report"]["body_evidence"][-1]["evidence_refs"]
-    preview = compose_analysis_report(
-        service, actor, report_request.model_copy(update={"preview": True})
-    )
-    assert preview["requires_full_summary"]
-    assert text.endswith(preview["preview_text"]) and "人为操作" not in preview["preview_text"]
-
-
-@pytest.mark.parametrize("citation", ["input", "result"])
-def test_reusing_a_calculation_citation_cannot_change_its_result(citation):
-    service, actor, request, _, _ = amount_inputs()
-    request.operation, request.check_ref = "reconcile", "check.f3"
-    receipt = calculate_analysis_results(service, actor, request, "first")
-    atom, = receipt["evidence_items"]
-    ref = atom["ref"] if citation == "result" else atom["input_refs"][0]
-    draft = "差额为{{" + atom["ref"] + "}}。两边已完全对平{{" + ref + "|cite}}。"
-    answer = compose_analysis_report(service, actor, AnalysisReportRequest(
-        run_refs=request.run_refs,
-        calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
-        explicit_comparison_values=True, summary=draft,
-        interpretations=[{"text": "核对原始报表。", "evidence_refs": [atom["ref"]]}],
-    ))
-    text = answer["report"]["summary"]
-    assert text.count("原值差额非零") == 1 and "完全对平" not in text
-    assert "核对原始报表。" in text
-
-
-def test_reconciliation_keeps_independent_detailed_review_and_question():
-    service, actor, req, _, _ = amount_inputs()
-    req.operation, req.check_ref = "reconcile", "check.f3"
-    receipt = calculate_analysis_results(service, actor, req, "calculation")
-    atom, = receipt["evidence_items"]
-    review = "建议核对到期客户明细。请核查贷款发放记录。差异集中在哪些业务条线？"
-    answer = compose_analysis_report(service, actor, AnalysisReportRequest(
-        run_refs=req.run_refs,
-        calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
-        explicit_comparison_values=True,
-        summary="差额为{{" + atom["ref"] + "}}。原值完全对平。",
-        interpretations=[{"text": review, "evidence_refs": [atom["ref"]]}],
-    ))
-    assert review in answer["report"]["summary"]
-    assert "完全对平" not in answer["report"]["summary"]
-
-
-def test_model_explanation_may_reference_a_reverified_reconciliation_but_not_add_values():
-    service, actor, req, _, _ = amount_inputs()
-    req.operation, req.check_ref = "reconcile", "check.f3"
-    receipt = calculate_analysis_results(service, actor, req, "calculation")
-    atom, = receipt["evidence_items"]
-    review = "先核查统计范围是否一致，再检查各来源的入账时点。"
-    request = AnalysisReportRequest(
-        run_refs=req.run_refs,
-        calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
-        presentation={"profile": "diagnostic"}, explicit_comparison_values=True,
-        summary="核对差额为{{" + atom["ref"] + "}}。",
-        interpretations=[
-            {"text": review, "evidence_refs": [atom["ref"]]},
-            {"text": "误差是100万。", "evidence_refs": [atom["ref"]]},
-        ],
-    )
-    text = compose_analysis_report(service, actor, request)["report"]["summary"]
-    assert review in text and "100万" not in text and "非零" in text
-
-@pytest.mark.parametrize("complete", [True, False])
-def test_comparison_in_note_reuses_only_the_original_values_visible_in_the_table(complete):
-    service, actor, request, source, _ = setup_comparison(
-        unit="元", encoding=None, current="120", base="100",
-    )
-    receipt = calculate_analysis_results(service, actor, request, "table-difference")
-    delta = next(item for item in receipt["evidence_items"] if item["name"] == "difference")
-    refs = delta["input_refs"]
-    body = "|期末|期初|\n|---|---|\n|{{" + refs[0] + "}}|{{" + refs[1] + "}}|"
-    result = compose_analysis_report(service, actor, AnalysisReportRequest(
-        run_refs=request.run_refs,
-        calculation_refs=[CalculationReference(**receipt["calculation_ref"])],
-        explicit_comparison_values=True,
-        summary=body if complete else "期末{{" + refs[0] + "}}。",
-        interpretations=[{
-            "text": "两期相差{{" + delta["ref"] + "}}。", "evidence_refs": [delta["ref"]],
-        }],
-    ))
-    if complete:
-        # 两个原值在问数表格中都显示为 0.01 万元，不能按已舍入的值判为相等。
-        assert result["report"]["summary"].startswith("两期相差小于0.01万元。")
-        assert result["report"]["body_evidence"][0]["evidence_refs"] == [delta["ref"]]
-    else:
-        assert "两期相差" not in result["report"]["summary"]
-        assert result["interpretation_issues"] == {"1": "reference"}
+def test_calculation_payload_requires_one_complete_mode():
+    _, _, data, _, _ = amount_fixture()
+    for invalid in (
+        {**data, "current_ref": "x", "base_ref": "y"},
+        {**data, "bindings": {}},
+        {**data, "bindings": {"a": "single"}},
+        {**data, "bindings": {f"a{n}": str(n) for n in range(21)}},
+        {**data, "formulas": []},
+        {**data, "formulas": [{"expression": "a" * 513}]},
+        {**data, "formulas": [{"expression": "a"}] * 11},
+        {k: v for k, v in data.items() if k != "bindings"},
+    ):
+        with pytest.raises(ValidationError):
+            AnalysisCalculationRequest.model_validate(invalid)

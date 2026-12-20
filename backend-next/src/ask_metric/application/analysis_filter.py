@@ -141,9 +141,7 @@ def filter_organizations(step: AnalysisStep, context, result, verified_dates):
         names = "、".join(context["org_names"][org] for org in matched)
         text = (f"{day}，所选{len(organizations)}家机构中，{len(covered)}家具备全部条件的有效数据。"
                 f"其中{len(matched)}家满足{condition}")
-        text += f"，分别为{names}。" if names else "。"
-        if missing:
-            text += f"另有{len(missing)}家数据缺失或无法核实，未纳入判断。"
+        gap = f"另有{len(missing)}家数据缺失或无法核实，未纳入判断。" if missing else ""
         result["observations"].append({
             "type": "filter", "date": day,
             "source_units": {
@@ -153,5 +151,7 @@ def filter_organizations(step: AnalysisStep, context, result, verified_dates):
             "criteria": [c.model_dump() for c in step.criteria],
             "covered_org_codes": covered, "matched_org_codes": matched,
             "missing_org_codes": missing,
-            "count": len(matched), "fact_refs": list(dict.fromkeys(day_refs[day])), "text": text,
+            "count": len(matched), "fact_refs": list(dict.fromkeys(day_refs[day])),
+            "count_text": text + "。" + gap,
+            "text": text + (f"，分别为{names}。" if names else "。") + gap,
         })

@@ -20,7 +20,7 @@ from ask_metric.domain.query_execution import QueryExecutionResult
 def run_query(monkeypatch, records, *, selection="latest_common", codes=("m1", "m2"),
               cutoff="2026-08-31", failure=None, orgs=("A",), conflict=None, authorized_count=None,
               expire_after=None, extensions_unavailable=False, method="observe", rank_first=False,
-              window=None, single_authorized=False, actor_validator=None):
+              single_authorized=False, actor_validator=None, **options):
     service, semantics, actor = setup_service()
     service.extensions_unavailable = extensions_unavailable
     service.execution.actor_validator = actor_validator
@@ -39,17 +39,14 @@ def run_query(monkeypatch, records, *, selection="latest_common", codes=("m1", "
     def availability(spec, *_):
         specs.append(spec)
         requested = {(org, code) for org in orgs for code in spec.metric_codes}
-        days = sorted({
-            day for day in records
-            if (not spec.start or str(spec.start) <= day) and day <= str(spec.end) and (
-                requested <= records[day].keys() if spec.match == "all"
-                else requested & records[day].keys()
-            )
-        }, reverse=True)
+        days = sorted({day for day in records if day <= str(spec.end)
+                       and (not spec.start or day >= str(spec.start)) and (
+            requested <= records[day].keys() if spec.match == "all"
+            else requested & records[day].keys()
+        )}, reverse=True)
         return {"org_count": len(orgs) if authorized_count is None else authorized_count,
                 "groups": [{"scope": "common" if spec.match == "all" else "any",
                             "latest": days[0] if days else None, "dates": days[:1],
-                            "earliest": days[-1] if days else None,
                             "date_count": len(days), "has_more": len(days) > 1}],
                 "request": spec.model_dump(mode="json")}
 
@@ -72,8 +69,7 @@ def run_query(monkeypatch, records, *, selection="latest_common", codes=("m1", "
         return QueryExecutionResult(
             task_id=command.task_id, query_shape="basic_query", facts=facts,
             status="failed" if (code, day) == failure else "succeeded",
-            evidence={"fact_conflicts": [{"org_code": "A", "stat_date": day}],
-                      "data_conflict_notices": [f"甲行在{day}取值不一致。"]}
+            evidence={"fact_conflicts": [{"org_code": "A", "stat_date": day}]}
             if (code, day) == conflict else {},
         )
 
@@ -110,8 +106,7 @@ def run_query(monkeypatch, records, *, selection="latest_common", codes=("m1", "
             )
         scope = {"org_codes": [], "organization_scope": cohort,
                  "scope_fingerprint": resolved["scope_fingerprint"]}
-    payload = request(semantics, **({"trend_window": window} if window is not None else {}),
-                      date_selection=selection, anchor_date=cutoff, **scope,
+    payload = request(semantics, date_selection=selection, anchor_date=cutoff, **scope, **options,
                       plan={"objective": "读取指标", "scope_notice": "指定机构", "steps": steps,
                             "requirements": [{"id": "q1", "question": "所问指标是多少"}]})
     return service.execute(payload, actor, "key"), specs
@@ -120,6 +115,59 @@ def run_query(monkeypatch, records, *, selection="latest_common", codes=("m1", "
 RECORDS = {"2026-07-31": {("A", "m1"): "0", ("A", "m2"): "23"},
            "2026-08-31": {("A", "m1"): "42"},
            "2026-09-30": {("A", "m1"): "7", ("A", "m2"): "8"}}
+
+
+def test_trend_counts_calendar_months_from_last_valid_value(monkeypatch):
+    data = {day: {("A", "m1"): value} for day, value in [
+        ("2025-10-31", "9"), ("2025-11-02", "7"), ("2026-02-18", "0"), ("2026-04-01", None)
+    ]}
+    evidence, specs = run_query(monkeypatch, data, selection="latest_snapshot",
+                                method="trend", codes=("m1",), trend_months=4)
+    assert evidence["actual_dates"] == ["2025-11-02", "2026-02-18"]
+    assert [s.start for s in specs if s.start] == [
+        date(2025, 11, 1), date(2025, 12, 1), date(2026, 1, 1), date(2026, 2, 1)
+    ]
+    assert specs[-1].end == date(2026, 2, 18)
+    assert not any("未指定趋势窗口" in note for note in evidence["defaults_applied"])
+
+
+def test_trend_starts_in_the_year_of_the_last_valid_value(monkeypatch):
+    data = {day: {("A", "m1"): value} for day, value in [
+        ("2023-12-31", "9"), ("2024-01-12", "7"), ("2024-02-29", "0"), ("2025-01-02", None)
+    ]}
+    evidence, specs = run_query(monkeypatch, data, selection="latest_snapshot",
+                                method="trend", codes=("m1",), trend_months="latest_year")
+    assert evidence["actual_dates"] == ["2024-01-12", "2024-02-29"]
+    assert [(s.start, s.end) for s in specs if s.start] == [
+        (date(2024, 1, 1), date(2024, 1, 31)), (date(2024, 2, 1), date(2024, 2, 29))
+    ]
+
+
+def test_current_year_trend_never_falls_back_to_last_year(monkeypatch):
+    data = {"2025-12-31": {("A", "m1"): "7"}}
+    evidence, specs = run_query(monkeypatch, data, selection="latest_snapshot",
+                                method="trend", codes=("m1",), trend_months="current_year")
+    assert evidence["actual_dates"] == []
+    assert [s.start for s in specs] == [date(2026, 1, 1)]
+    data["2026-01-17"] = {("A", "m1"): "2"}
+    evidence, specs = run_query(monkeypatch, data, selection="latest_snapshot",
+                                method="trend", codes=("m1",), trend_months="current_year")
+    assert evidence["actual_dates"] == ["2026-01-17"]
+    assert specs[-1].end == date(2026, 1, 17)
+
+
+def test_trend_without_anchor_does_not_probe_months_from_today(monkeypatch):
+    evidence, specs = run_query(monkeypatch, {}, selection="latest_snapshot",
+                                method="trend", codes=("m1",), trend_months=6)
+    assert len(specs) == 1
+    assert evidence["actual_dates"] == []
+
+
+@pytest.mark.parametrize(("method", "months"), [("observe", 4), ("trend", 0), ("trend", 37)])
+def test_trend_months_are_bounded_and_only_apply_to_latest_trends(monkeypatch, method, months):
+    with pytest.raises(ValidationError):
+        run_query(monkeypatch, RECORDS, selection="latest_snapshot", method=method,
+                  trend_months=months)
 
 
 @pytest.mark.parametrize(("selection", "codes", "dates"), [
@@ -234,17 +282,6 @@ def test_cohort_result_uses_declared_date_strategy(
         assert result["missing_org_codes"] == ([] if selection == "latest_common" else ["B"])
 
 
-@pytest.mark.parametrize("selection", ["latest_snapshot", "latest_common"])
-def test_single_authorized_bank_keeps_value_without_issuing_rank(monkeypatch, selection):
-    result, _ = run_query(monkeypatch, RECORDS, codes=("m1",), selection=selection,
-                          method="ranking", single_authorized=True)
-    assert result["org_codes"] == ["A"] and result["row_count"] == 1
-    assert any("单一机构" in notice for notice in result["gaps"])
-    assert [item["type"] for item in result["observations"]] == ["value"]
-    assert not any(item.get("judgment_kind") == "ranking" for item in result["evidence_items"])
-    assert not result["complete"]
-
-
 @pytest.mark.parametrize(("method", "rank_first"), [
     ("ranking", False), ("filter", False), ("filter", True),
 ])
@@ -264,81 +301,15 @@ def test_common_day_still_rejects_a_trend(monkeypatch):
         run_query(monkeypatch, RECORDS, method="trend")
 
 
-@pytest.mark.parametrize(("method", "window"), [
-    ("trend", "year_to_date"), ("trend", 4), ("trend", None), ("observe", None),
-])
-def test_conflict_only_latest_day_never_anchors_a_window_or_falls_back(
-    monkeypatch, method, window,
-):
-    records = {"2025-12-31": {("A", "m1"): "8"}, "2026-01-03": {("A", "m1"): None}}
-    result, specs = run_query(monkeypatch, records, codes=("m1",), selection="latest_snapshot",
-                              method=method, window=window, conflict=("m1", "2026-01-03"))
-    assert not result.get("trend_windows") and not result["actual_dates"]
-    assert result["has_fact_conflicts"] and result["query_count"] == len(specs) == 1
-    assert result["tasks"][0]["request"]["time"]["end"] == "2026-01-03"
-    assert any("取值不一致" in gap for gap in result["gaps"])
-    assert not any("没有可用记录" in gap or "缺少月份" in gap for gap in result["gaps"])
-
-
-def test_conflict_for_one_bank_does_not_drop_another_banks_verified_anchor(monkeypatch):
-    records = {"2026-01-03": {("A", "m1"): None, ("B", "m1"): "0"}}
-    result, _ = run_query(monkeypatch, records, orgs=("A", "B"), codes=("m1",),
-                          selection="latest_snapshot", method="trend", window="year_to_date",
-                          conflict=("m1", "2026-01-03"))
-    assert result["has_fact_conflicts"] and result["trend_windows"][0]["end"] == "2026-01-03"
-    assert [item["org_code"] for item in result["rows"]] == ["B"]
-
-
-@pytest.mark.parametrize(("window", "first", "count"), [
-    (4, "2025-11-01", 4), (12, "2025-03-01", 12), ("year_to_date", "2026-01-01", 2),
-])
-def test_monthly_window_uses_latest_valid_observation(monkeypatch, window, first, count):
-    records = {"2026-02-13": {("A", "m1"): "0"}, "2026-04-30": {("A", "m1"): None}}
-    evidence, specs = run_query(monkeypatch, records, selection="latest_snapshot",
-                                codes=("m1",), method="trend", window=window)
-    assert evidence["actual_dates"] == ["2026-02-13"]
-    assert evidence["trend_windows"] == [
-        {"metric_code": "m1", "start": first, "end": "2026-02-13", "months": count}
-    ]
-    gap = next(item for item in evidence["gaps"] if "缺少月份" in item)
-    assert first[:7] in gap and gap.count("-") == count - 1 and "2026-02" not in gap
-    assert len(specs) == 2  # 已核实全部记录的最早日，空月和已读的最后一天不重复查。
-
-
-def test_monthly_window_keeps_interior_months_and_skips_only_proven_empty_dates(monkeypatch):
-    records = {"2026-03-12": {("A", "m1"): "7"}, "2026-03-17": {("A", "m1"): "8"},
-               "2026-05-13": {("A", "m1"): "9"}}
-    evidence, _ = run_query(monkeypatch, records, selection="latest_snapshot",
-                            codes=("m1",), method="trend", window=3)
-    assert evidence["actual_dates"] == ["2026-03-17", "2026-05-13"]
-    assert any("2026-04" in gap for gap in evidence["gaps"])
-
-
-@pytest.mark.parametrize("window", [0, 37, True, "6", "unlimited"])
-def test_invalid_window_rejected(monkeypatch, window):
-    with pytest.raises(ValidationError):
-        run_query(monkeypatch, RECORDS, selection="latest_snapshot", method="trend", window=window)
-
-
-def test_monthly_window_cannot_override_other_selections(monkeypatch):
-    with pytest.raises(ValidationError):
-        run_query(monkeypatch, RECORDS, selection="latest_snapshot", method="observe", window=2)
-    with pytest.raises(ValidationError):
-        run_query(monkeypatch, RECORDS, selection="latest_common", method="trend", window=2)
-
-
-@pytest.mark.parametrize("method", ["observe", "trend"])
-def test_latest_search_limit_does_not_prove_missing_or_hide_zero(monkeypatch, method):
-    records = {f"2026-08-{day:02d}": {("A", "m1"): None} for day in range(11, 16)}
-    records["2026-08-10"] = {("A", "m1"): "1"}
-    args = {"codes": ("m1",), "selection": "latest_snapshot", "method": method}
-    result, specs = run_query(monkeypatch, records, **args)
-    assert len(specs) == 5 and not result["empty_coverages"]
-    assert result["inquiry_issues"][0]["reason"] == "budget"
-    assert result["requirement_dispositions"][0]["status"] == "partial"
-    records["2026-08-15"] = {("A", "m1"): "0"}
-    result, _ = run_query(monkeypatch, records, **args)
-    assert "2026-08-15" in result["actual_dates"]
+@pytest.mark.parametrize("selection", ["latest_snapshot", "latest_common"])
+def test_single_authorized_bank_keeps_value_without_issuing_rank(monkeypatch, selection):
+    result, _ = run_query(monkeypatch, RECORDS, codes=("m1",), selection=selection,
+                          method="ranking", single_authorized=True)
+    assert result["org_codes"] == ["A"] and result["row_count"] == 1
+    assert any("单一机构" in notice for notice in result["gaps"])
+    assert [item["type"] for item in result["observations"]] == ["value"]
+    assert not any(item.get("judgment_kind") == "ranking" for item in result["evidence_items"])
+    assert not result["complete"]
 
 
 def test_changed_account_prevents_publication_after_last_query(monkeypatch):

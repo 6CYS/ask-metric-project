@@ -66,17 +66,27 @@ export function parseNarrativeReference(value: string) {
   if (!ref) throw new NarrativeReferenceError("引用缺少事实编号。");
   const coordinates: Record<string, string> = {};
   let citation = false;
-  let comparison: "change" | "direction" | "signed" | "higher_count" | "lower_count" | "equal_count" | "mean" | "difference_from_mean" | "median" | "difference_from_median" | undefined;
+  let comparison: "change" | "magnitude" | "direction" | "signed" | "higher_count" | "lower_count" | "equal_count"
+    | "median" | "difference_from_median" | "mean" | "difference_from_mean"
+    | "mean_excluding_self" | "difference_from_mean_excluding_self"
+    | `difference_from_${"median" | "mean" | "mean_excluding_self"}|${"signed" | "magnitude"}` | undefined;
   let format: "money" | "count" | "ranking" | "ratio" | "number" | "raw" | undefined;
-  let unit: "元" | "万元" | "亿元" | "个" | "户" | "人" | "笔" | "家" | "张" | "台" | "次" | "天" | undefined;
+  let unit: "个" | "户" | "人" | "笔" | "家" | "张" | "台" | "次" | "天" | undefined;
   for (const field of fields) {
     if (field === "higher_count" || field === "lower_count" || field === "equal_count"
-      || field === "mean" || field === "difference_from_mean" || field === "median" || field === "difference_from_median") {
-      if (fields.length !== 1) throw new NarrativeReferenceError("排名组统计须单独引用，已含单位。");
+        || field === "median" || field === "difference_from_median" || field === "mean" || field === "difference_from_mean"
+        || field === "mean_excluding_self" || field === "difference_from_mean_excluding_self") {
+      const modifier = fields[1];
+      if ((field === "difference_from_median" || field === "difference_from_mean" || field === "difference_from_mean_excluding_self")
+          && fields.length === 2 && (modifier === "signed" || modifier === "magnitude")) {
+        comparison = `${field}|${modifier}`;
+        break;
+      }
+      if (fields.length !== 1) throw new NarrativeReferenceError("排名统计须单独引用，只有差额可附加 signed 或 magnitude。");
       comparison = field;
       continue;
     }
-    if ((field === "change" || field === "direction" || field === "signed") && !comparison && !citation) {
+    if ((field === "change" || field === "magnitude" || field === "direction" || field === "signed") && !comparison && !citation) {
       comparison = field;
       continue;
     }
@@ -91,7 +101,7 @@ export function parseNarrativeReference(value: string) {
       format = content as NonNullable<typeof format>;
       continue;
     }
-    if (key === "unit" && !unit && ["元", "万元", "亿元", "个", "户", "人", "笔", "家", "张", "台", "次", "天"].includes(content)) {
+    if (key === "unit" && !unit && ["个", "户", "人", "笔", "家", "张", "台", "次", "天"].includes(content)) {
       unit = content as NonNullable<typeof unit>;
       continue;
     }
@@ -102,14 +112,13 @@ export function parseNarrativeReference(value: string) {
       coordinates[key] !== undefined
     )
       throw new NarrativeReferenceError(
-        "数字引用使用{{ref}}，单位沿用正式回执；比较可用direction只展示方向、change展示方向与幅度、signed展示带符号值，已写数值用cite关联依据。",
+        "数字引用使用{{ref}}，单位沿用正式回执。正文按实际方向写“增加{{ref|magnitude}}”或“减少{{ref|magnitude}}”，带符号原值用{{ref|signed}}，只问升降用{{ref|direction}}，已写数值用{{ref|cite}}关联依据。",
       );
     coordinates[key] = content;
   }
   if (Object.keys(coordinates).length && Object.keys(coordinates).length !== 3)
     throw new NarrativeReferenceError("旧坐标声明不完整；请改用工具结果中的 {{ref}} 引用。");
-  if (unit && format !== (["元", "万元", "亿元"].includes(unit) ? "money" : "count"))
-    throw new NarrativeReferenceError("请按正式量纲指定展示单位，金额仅可使用元、万元或亿元。");
+  if (unit && format !== "count") throw new NarrativeReferenceError("请用{{ref}}引用数值，量词由正式单位决定。");
   return {
     ref,
     citation,

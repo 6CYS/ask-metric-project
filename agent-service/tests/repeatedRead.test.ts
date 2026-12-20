@@ -1,9 +1,5 @@
 import {describe, expect, it} from "vitest";
 import type {AgentMessage} from "@earendil-works/pi-agent-core";
-import {inquiryToolAdmission} from "../src/inquiry/runtime.js";
-import {createConversationReplyTool} from "../src/tools/turnContract.js";
-import {MemoryCommandBridge, runTool, testRequestContext} from "../src/tools/testUtils.js";
-import type {BackendClient} from "../src/backendClient.js";
 import {repeatedContextRead} from "../src/toolRecovery.js";
 
 const page = {status: "ok", entries: [{entry_id: "e1", seq: 10, type: "message", preview: "历史问题"}], next_before_seq: 10, has_more: false};
@@ -107,25 +103,4 @@ describe("没有进展的重复历史读取", () => {
     expect(repeatedContextRead([...read("first", {kind: "list"}, page, sources, "session_history_read"),
       ...read("second", {kind: "list"}, page, sources, "session_history_read")], {kind: "list"}, "session_history_read")).toBe(2);
   });
-});
-
-it("问数执行时限制重复回读同一历史段，允许换页、分段与重新取数", () => {
-  const tool = "session_history_read";
-  const args = {kind: "entry", entry_id: "prior"};
-  const messages = [...read("first", args, page, sources, tool), ...read("second", args, page, sources, tool)];
-  expect(inquiryToolAdmission(messages, tool, {...args, offset: 0})?.block.terminate).toBe(false);
-  expect(inquiryToolAdmission(messages, tool, {...args, offset: 4000})).toBeUndefined();
-  expect(inquiryToolAdmission(messages, tool, {kind: "list", before_seq: 2})).toBeUndefined();
-  expect(inquiryToolAdmission(messages, "metric_query")).toBeUndefined();
-});
-
-it("能看到历史记录不能代替正式回读，历史列表不能签发自由撰写的数值回答", async () => {
-  const messages = read("first", {kind: "list"}, page,
-    {tasks: [{task_id: "old"}], organizationScopes: []}, "session_history_read");
-  const request = testRequestContext({} as BackendClient, new MemoryCommandBridge(), {
-    turnMessages: () => Promise.resolve(messages),
-  });
-  const result: unknown = await runTool(createConversationReplyTool(), {reply_type: "business_explanation", answer: "旧指标为10元。"}, request);
-  expect(result).toMatchObject({isError: true, details: {status: "ARGUMENT_ERROR"}});
-  expect(result).toHaveProperty("content.0.text", expect.stringContaining("analysis_read"));
 });

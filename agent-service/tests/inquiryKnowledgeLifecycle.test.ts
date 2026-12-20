@@ -7,7 +7,6 @@ import {createAssistantMessageEventStream, createModels, createProvider, Type,
 import {describe, expect, it, vi} from "vitest";
 import type {BackendClient} from "../src/backendClient.js";
 import {createBusinessSkillReadTool, loadBusinessSkills} from "../src/businessSkills.js";
-import {agentRuntimeImportDocument} from "../src/databaseAgentRuntime.js";
 import {loadConfig} from "../src/config.js";
 import {HarnessHost} from "../src/harnessHost.js";
 import {NativeSessionStore} from "../src/nativeSessions.js";
@@ -40,10 +39,6 @@ describe("知识先于取数的原生调用链", () => {
     const stream: ProviderStreams["streamSimple"] = (_model, context) => {
       if (++calls > 8) throw new Error("unexpected retry");
       const step = (calls - 1) % 4;
-      expect(context.systemPrompt).toContain(second ? "次轮风格" : "首轮风格");
-      expect(context.systemPrompt).not.toContain("{calendar_date}");
-      expect(context.systemPrompt).toContain("正式目录");
-      expect(context.systemPrompt?.includes(analysis.description)).toBe(step === 0);
       const serialized = JSON.stringify(context.messages);
       contexts.push(serialized);
       if (step <= 1) {
@@ -83,18 +78,7 @@ describe("知识先于取数的原生调用链", () => {
             org_codes: [TEST_ACTOR.org_code], tasks: []}})}, createConversationReplyTool()];
     const config = loadConfig({AGENT_MODEL_API_KEY: "unused", AGENT_MODEL_BASE_URL: model.baseUrl,
       AGENT_MODEL_NAME: model.id, AGENT_DATA_DIR: directory, AGENT_COMPACTION_ENABLED: "false", AGENT_MODEL_RETRY_ENABLED: "false"});
-    const snapshot = vi.fn((_backend: BackendClient, _runtime?: string, prompt?: string) => {
-      const latest = prompt === "current" ? second : prompt === "second";
-      return Promise.resolve({
-        version_id: "model",
-        document: agentRuntimeImportDocument(config),
-        inquiryPrompt: {
-          version_id: latest ? "second" : "first", version_number: latest ? 2 : 1,
-          document: {behavior: "日历日{calendar_date}", style: latest ? "次轮风格" : "首轮风格"},
-        },
-      });
-    });
-    const host = new HarnessHost(config, () => ({models, model}), store, tools, {skills, getRuntimeSnapshot: snapshot});
+    const host = new HarnessHost(config, () => ({models, model}), store, tools, {skills});
     try {
       const session = await host.createSession(TEST_ACTOR), dependencies = {actor: TEST_ACTOR, backend: backend as unknown as BackendClient};
       expect(await host.runPrompt(session, {protocol_version: 3, request_id: "first", message: "盈利情况怎么样"}, dependencies))
@@ -102,17 +86,6 @@ describe("知识先于取数的原生调用链", () => {
       second = true;
       expect(await host.runPrompt(session, {protocol_version: 3, request_id: "second", message: "对比另一家呢？"}, dependencies))
         .toMatchObject({ok: true, outcome: {kind: "settled"}});
-      expect(snapshot.mock.calls.map(call => call[2])).toEqual(["current", "current"]);
-      const original = await host.admitPrompt(session,
-        {protocol_version: 3, request_id: "first", message: "盈利情况怎么样"}, dependencies);
-      expect(original).toMatchObject({ok: true, request: {inquiryPrompt: {version_id: "first"}}});
-      const batch = await host.admitPrompt(session, {
-        protocol_version: 3, request_id: "batch", message: "按同一口径核对",
-        configurationVersions: {agentRuntimeVersion: "model", businessSkillVersion: "method", inquiryPromptVersion: "first"},
-      }, dependencies);
-      expect(batch).toMatchObject({ok: true, request: {inquiryPrompt: {version_id: "first"}}});
-      expect(snapshot.mock.calls.slice(2).map(call => call[2])).toEqual(["first", "first"]);
-      await session.lane.abort(BACKGROUND_CONTEXT);
       expect(calls).toBe(8); expect(queries).toBe(2);
       expect(backend.searchBusinessKnowledge.mock.calls.map(call => call[0]))
         .toEqual(["盈利情况怎么样", keyword, "对比另一家呢？", keyword]);

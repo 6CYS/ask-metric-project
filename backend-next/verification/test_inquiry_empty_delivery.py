@@ -1,7 +1,6 @@
 """空结果兜底必须读取真实原始零行快照；合成回执仅用于隔离测试。"""
 
 from copy import deepcopy
-from datetime import date
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -9,7 +8,7 @@ import pytest
 from test_analysis_report_availability import setup_report
 from test_analysis_report_claims import evidence
 
-from ask_metric.application.analysis_report import compose_analysis_report
+from ask_metric.application.analysis_report import AnalysisReportRequest, compose_analysis_report
 from ask_metric.application.calculation_service import build_calculation_facts
 from ask_metric.application.ports import PermissionDeniedError
 from ask_metric.application.query_result_status import query_data_status
@@ -50,28 +49,6 @@ def test_inquiry_empty_delivery_uses_authorized_zero_rows_and_verified_available
     assert "取得有效值0家" not in result["public_answer"]
     assert "已取得的数据" not in result["public_answer"]
     service.tasks.get_task_result.assert_called_once_with("task-1", actor, limit=1)
-
-
-@pytest.mark.parametrize(("fallback", "gaps"), [(False, ["机构取数未完成。"]), (True, [])])
-def test_unsuccessful_query_cannot_deliver_draft_as_a_verified_empty_result(fallback, gaps):
-    source, service, request, _ = empty_delivery()
-    source.update(tasks=[{"task_id": "task-1", "status": "failed"}],
-                  inquiry_issues=[{"stage": "query", "status": "unfinished"}],
-                  gaps=gaps, complete=False)
-    request.availability_requests = []
-    request.fallback = fallback
-    request.concise_incomplete = fallback
-    request.summary = "该机构没有任何存款记录。"
-
-    result = compose_analysis_report(service, object(), request)
-
-    assert request.summary not in result["public_answer"]
-    assert "未完成" in result["public_answer"]
-    if gaps:
-        assert gaps[0] in result["public_answer"]
-    assert result["data_availability"]["status"] == "unknown"
-    assert result["partial_analysis"] is True
-    service.tasks.get_task_result.assert_not_called()
 
 
 def test_value_query_distinguishes_returned_null_and_missing_coordinate():
@@ -191,84 +168,169 @@ def test_inquiry_empty_delivery_discards_failed_draft_and_does_not_expand_covera
     assert "未取得可用数值" in result["report"]["summary"]
 
 
-@pytest.mark.parametrize(
-    ("start", "end", "expected"),
-    [
-        (None, None, "全部已查日期中仅2026-08-27有记录"),
-        ("2026-08-01", "2026-08-31", "2026-08-01至2026-08-31仅2026-08-27有记录"),
-    ],
-)
-def test_single_coverage_date_retains_bounds_and_does_not_provide_a_value(start, end, expected):
-    _, service, request, _ = empty_delivery()
-    spec = request.availability_requests[0]
-    spec.start = date.fromisoformat(start) if start else None
-    spec.end = date.fromisoformat(end) if end else None
-    service.execution.data_source.execute_readonly.return_value.rows[0].update(
-        date_count=1, earliest="2026-08-27"
-    )
-    result = compose_analysis_report(service, object(), request)
-    assert expected in result["report"]["summary"]
-    assert "不能代替" in result["report"]["summary"]
-    assert not result["rows"] and result["analysis_date"] is None
+def empty_observation():
+    source, service, request, _ = empty_delivery()
+    source["plan"]["steps"] = [{"id": "s1", "method": "observe", "answers": ["q1"],
+                                "metric_refs": ["total"]}]
+    request.fallback = False
+    return source, service, request
 
 
-def test_paged_date_coverage_is_not_a_singleton_or_a_valid_value():
-    _, service, request, _ = empty_delivery()
+@pytest.mark.parametrize("body", [
+    "本次无法提供所问的余额。",
+    "只看比例无法确认可用空间，还需要分子和分母的实际规模。\n"
+    "请向财务部门索取同日余额，核对期初基数。\n请业务部门提供拟调整的结构，用于估算影响。",
+])
+def test_completed_empty_observation_keeps_the_specific_explanation_and_requested_followup(body):
+    _, service, request = empty_observation()
+    request.summary = body
     result = compose_analysis_report(service, object(), request)
     summary = result["report"]["summary"]
-    assert "仅2026-08-27有记录" not in summary
-    assert "2026-08-27" in summary and "不能代替" in summary
-    assert not result["rows"] and result["analysis_date"] is None
+    assert all(summary.count(line) == 1 for line in body.splitlines())
+    assert "未取得可用数值" in summary and "2026-04-30" in summary
+    assert "补数建议" not in summary and summary in result["public_answer"]
+    assert result["partial_analysis"] and result["result_completeness"] == "empty"
+    assert result["evidence_items"] == []
 
 
-def test_revocation_when_rechecking_a_paginated_null_snapshot_stops_delivery():
-    _, service, request, snapshot = empty_delivery()
-    request.availability_requests = []
-    snapshot.rows = [{"metric_value": None}]
-    snapshot.row_count = 2
-    service.tasks.get_task_result.side_effect = [snapshot, PermissionDeniedError()]
-    with pytest.raises(ApplicationError) as error:
-        compose_analysis_report(service, object(), request)
-    assert error.value.code == "ANALYSIS_FORBIDDEN" and error.value.status_code == 403
-    assert service.tasks.get_task_result.call_args.kwargs["limit"] == 2
-
-
-def test_partial_intersection_does_not_authorize_per_institution_empty_claims():
-    source, service, request, _ = empty_delivery()
-    request.availability_requests = []
-    source.update(
-        org_codes=["O1", "O2"],
-        org_names=["甲行", "乙行"],
-        tasks=[],
-        empty_coverages=[{
-            "request": {
-                "dimension": "dates",
-                "metric_codes": ["total"],
-                "org_codes": ["O1", "O2"],
-                "start": "2026-04-01",
-                "end": "2026-04-30",
-                "match": "at_least_two",
-            },
-            "scope": "partial",
-            "date_count": 0,
-            "dates": [],
-            "has_more": False,
-        }],
+def test_empty_observation_keeps_text_checklist_and_rejects_unverified_table_values():
+    source, service, request = empty_observation()
+    source["plan"]["requirements"][0]["question"] = "拟增加12亿元，现有材料能否判断？该找谁核对？"
+    request.summary = (
+        "仅凭比例无法判断能否增加12 亿元。\n"
+        "要核对拟增加的12亿，请向报送部门补充以下信息。\n\n"
+        "| 序号 | 资料 | 用途 |\n|---|---|---|\n"
+        "| 1 | 同日余额 | 核对基数 |\n"
+        "| 2 | 假设比率 | 直接按80%计算 |\n"
+        "| 3 | 错误余额 | 999 |\n"
+        "| 4 | 适用要求 | 核对边界 |\n"
+        "| 5 | 无依据的结果 | 12亿元 |\n"
+        "| 6 | 其他余额 | 9亿 |\n"
+        "| 7 | 简写金额 | 12亿 |\n"
+        "| 8 | 错误单位 | 12万 |\n"
+        "| 9 | 不同金额 | 112亿 |"
     )
-    with pytest.raises(ApplicationError) as error:
+    result = compose_analysis_report(service, object(), request)
+    answer = result["public_answer"]
+    for text in ("仅凭比例无法判断", "报送部门", "同日余额", "核对基数",
+                 "适用要求", "核对边界", "未取得可用数值"):
+        assert text in answer
+    for text in ("80%", "999", "12亿", "12 亿元", "9亿", "无依据的结果", "简写金额",
+                 "错误单位", "不同金额"):
+        assert text not in answer
+    assert result["evidence_items"] == []
+
+
+def test_empty_explanation_cannot_sign_unverified_amounts_or_reuse_a_failed_draft():
+    _, service, request = empty_observation()
+    request.summary = "缺少基数，暂不能估算。\n可直接投放**999**亿元。\n|余额|\n|---|\n|123|"
+    answer = compose_analysis_report(service, object(), request)["public_answer"]
+    assert "缺少基数" in answer
+    assert all(term not in answer for term in ["999", "123", "可直接投放"])
+    request.summary += "\n参考{{bad}}。"
+    with pytest.raises(ApplicationError) as caught:
         compose_analysis_report(service, object(), request)
-    assert error.value.code == "ANALYSIS_REPORT_EMPTY_UNCONFIRMED"
+    assert caught.value.code == "ANALYSIS_REPORT_REFERENCE"
+    request.fallback = True
+    request.preserve_valid_conclusions = True
+    assert "缺少基数" not in compose_analysis_report(service, object(), request)["public_answer"]
 
 
-def test_full_singleton_supersedes_identical_bounded_reference():
+@pytest.mark.parametrize("advice", ["", "请向财务部门补充同一统计日的余额明细。"])
+def test_completed_empty_delivery_requires_no_model_body(advice):
     _, service, request, _ = empty_delivery()
-    spec = request.availability_requests[0]
-    request.availability_requests.append(
-        spec.model_copy(update={"start": date(2026, 1, 1), "end": date(2026, 8, 31)})
-    )
-    service.execution.data_source.execute_readonly.return_value.rows[0].update(
-        date_count=1, earliest="2026-08-27"
-    )
-    summary = compose_analysis_report(service, object(), request)["report"]["summary"]
-    assert summary.count("仅2026-08-27有记录") == 1
-    assert "更早" in summary and "全部已查日期" in summary
+    request.fallback = False
+    request.summary = ""
+    request.missing_inputs = advice
+    result = compose_analysis_report(service, object(), request)
+    summary = result["report"]["summary"]
+    assert summary.startswith("现有数据不足以得出结论。")
+    assert "未取得可用数值" in summary and summary in result["public_answer"]
+    assert ("补数建议" in summary) == bool(advice)
+    if advice:
+        assert summary.count(advice) == 1
+    assert result["partial_analysis"] and result["result_completeness"] == "empty"
+
+
+def test_missing_inputs_use_catalog_names_like_other_public_gaps():
+    _, service, request, _ = empty_delivery()
+    service.semantics(object()).items["ORG_BAL"] = SimpleNamespace(name="各项存款余额")
+    request.fallback = False
+    request.missing_inputs = "请向财务部门索取ORG_BAL（k2）明细。"
+    answer = compose_analysis_report(service, object(), request)["public_answer"]
+    assert "请向财务部门索取各项存款余额明细。" in answer
+    assert "ORG_BAL" not in answer and "k2" not in answer
+
+
+def test_verified_empty_inquiry_keeps_independent_request_for_missing_inputs():
+    _, service, request, _ = empty_delivery()
+    advice = "向计划财务部门核对同一统计日的 G4 报表，向业务条线索取新增投放计划。"
+    request = AnalysisReportRequest.model_validate({
+        **request.model_dump(), "fallback": False, "summary": "据此可新增投放999亿元。",
+        "missing_inputs": advice,
+    })
+    result = compose_analysis_report(service, object(), request)
+
+    assert advice in result["report"]["summary"]
+    assert result["public_answer"].count(advice) == 1
+    assert "未取得可用数值" in result["public_answer"]
+    assert "999亿元" not in result["public_answer"]
+    assert result["partial_analysis"] and result["result_completeness"] == "empty"
+    assert result["evidence_items"] == []
+
+
+def test_empty_inquiry_recovers_independent_advice_after_invalid_draft_reference():
+    _, service, request, _ = empty_delivery()
+    request.preserve_valid_conclusions = True
+    request.summary = "资本净额为999亿元{{unknown}}。"
+    advice = "请财务部门补充同一统计日的资本净额。"
+    request.missing_inputs = advice + "\n可投放999亿元。"
+    result = compose_analysis_report(service, object(), request)
+    assert result["partial_analysis"] and result["result_completeness"] == "empty"
+    assert advice in result["public_answer"]
+    assert "999" not in result["public_answer"]
+    assert "unknown" not in result["public_answer"]
+
+
+def test_missing_inputs_retains_only_independent_items_without_display_values_or_refs():
+    _, service, request, _ = empty_delivery()
+    request.fallback = False
+    advice = "请业务部门补充投放结构和期限。"
+    request.missing_inputs = "\n".join([
+        "可新增投放**999**亿元。", advice, "风险权重为80%。", "比例见{{other}}。",
+        "预算差额为5万。", "投放上限为2亿。",
+    ])
+    result = compose_analysis_report(service, object(), request)
+
+    assert advice in result["public_answer"]
+    for unsupported in ("999", "80%", "{{other}}", "5万", "2亿"):
+        assert unsupported not in result["public_answer"]
+
+
+def test_missing_inputs_does_not_deliver_an_unverified_data_table():
+    _, service, request, _ = empty_delivery()
+    request.fallback = False
+    request.missing_inputs = "请核对余额。\n\n| 机构 | 余额 |\n|---|---|\n| 测试机构 | 999 |"
+    result = compose_analysis_report(service, object(), request)
+    assert "999" not in result["public_answer"]
+    assert "请核对余额。" in result["public_answer"]
+    assert "未取得可用数值" in result["public_answer"]
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("case", ["fallback", "conflict", "unfinished"])
+def test_missing_inputs_are_not_delivered_on_uncertain_results_or_recovery(case, legacy):
+    source, service, request = empty_observation()
+    request.fallback = case == "fallback"
+    request.summary = "这份分析不应随未完成查询交付。"
+    if legacy:
+        request.missing_inputs = "建议向业务条线补充报表。"
+    if case == "conflict":
+        source["has_fact_conflicts"] = True
+    if case == "unfinished":
+        source["inquiry_issues"] = [{"stage": "query", "status": "unfinished"}]
+    result = compose_analysis_report(service, object(), request)
+    if legacy:
+        assert request.missing_inputs not in result["public_answer"]
+    assert request.summary not in result["public_answer"]
+    assert result["partial_analysis"]

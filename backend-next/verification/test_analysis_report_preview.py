@@ -50,7 +50,6 @@ def test_preview_returns_rendered_body_and_verified_mapping_without_mutating_sou
 
     assert result == {
         "kind": "analysis_report_preview",
-        "requires_text_check": True,
         "status": "succeeded",
         "preview_text": "余额为100元。\n\n个人存款60元。",
         "body_evidence": [
@@ -364,7 +363,6 @@ def test_preview_http_reuses_saved_calculation_without_committing_or_changing_st
     assert response.status_code == 200
     assert response.json() == {
         "kind": "analysis_report_preview",
-        "requires_text_check": True,
         "status": "succeeded",
         "preview_text": "两期差额为2.50个百分点。",
         "body_evidence": [
@@ -385,15 +383,3 @@ def test_preview_http_reuses_saved_calculation_without_committing_or_changing_st
     with pytest.raises(ApplicationError) as caught:
         compose_analysis_report(service, actor, invalid)
     assert caught.value.code == "ANALYSIS_CALCULATION_SOURCE"
-
-
-@pytest.mark.parametrize("preview", [True, False])
-def test_gap_citation_consumes_only_repeated_sentence_ending(preview):
-    source, service, request = setup_preview("余额为{{total}}。{{gap}}。")
-    gap = "其他统计日未取得有效值。"
-    source["gaps"] = [gap]
-    source["evidence_items"].append({"ref": "gap", "type": "gap", "display": gap})
-    request.preview = preview
-    result = compose_analysis_report(service, object(), request)
-    body = result["preview_text"] if preview else result["report"]["summary"]
-    assert body == f"余额为100元。{gap}"

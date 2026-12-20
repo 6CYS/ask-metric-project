@@ -28,8 +28,6 @@ from ask_metric.application.data_availability import (
     execute_availability,
 )
 from ask_metric.application.metric_semantics import (
-    DISCOVERY_RELATED_METRIC_LIMIT,
-    GROWTH_RATE_PERIODS,
     METHOD_VERSION,
     MetricSemantics,
     digest,
@@ -43,7 +41,7 @@ from ask_metric.application.query_result_status import (
     query_execution_status,
     result_completeness,
 )
-from ask_metric.application.report_quantities import RANK_AMOUNT_FIELDS
+from ask_metric.application.report_quantities import RANK_COUNT_FIELDS, RANK_VALUE_FIELDS
 from ask_metric.application.requests import IncomingRequest
 from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.analysis_methods import AnalysisPlan
@@ -55,8 +53,6 @@ from ask_metric.domain.calculation import (
     FactBinding,
 )
 from ask_metric.domain.metric_value_semantics import (
-    AMOUNT_DIFFERENCE_PERIODS,
-    COMPARISON_PERIODS,
     comparison_encoding_confirmed,
     is_ordinal_metric,
 )
@@ -69,6 +65,8 @@ from ask_metric.domain.value_presentation import (
     source_difference_value,
 )
 from ask_metric.infrastructure.db.models import ChatConversation, ChatMessage
+
+MAX_TREND_MONTHS = 36
 
 
 class AnalysisRequest(BaseModel):
@@ -87,8 +85,9 @@ class AnalysisRequest(BaseModel):
     end: date | None = None
     dates: list[date] | None = Field(default=None, max_length=100)
     anchor_date: date | None = None
-    trend_window: (
-        Annotated[int, Field(strict=True, ge=1, le=36)] | Literal["year_to_date"] | None
+    trend_months: (
+        Annotated[int, Field(ge=1, le=MAX_TREND_MONTHS, strict=True)]
+        | Literal["latest_year", "current_year"] | None
     ) = None
     conversation_id: str = Field(min_length=1, max_length=128)
     calculation_context: CalculationScope
@@ -96,11 +95,11 @@ class AnalysisRequest(BaseModel):
     @model_validator(mode="after")
     def validate_range(self):
         latest = self.date_selection in {"latest_snapshot", "latest_common"}
-        if self.trend_window is not None and (
+        if self.trend_months is not None and (
             self.execution_mode != "inquiry" or self.date_selection != "latest_snapshot"
             or not self.plan.steps or any(step.method != "trend" for step in self.plan.steps)
         ):
-            raise ValueError("相对月份窗口仅用于截至最近有效日的月度趋势")
+            raise ValueError("回看月数仅适用于按最新有效日取数的月度趋势")
         if self.date_selection == "latest_common" and any(
             step.method not in {"observe", "ranking", "filter"} for step in self.plan.steps
         ):
@@ -136,10 +135,10 @@ class AnalysisRequest(BaseModel):
     @model_serializer(mode="wrap")
     def serialize_request(self, handler):
         data = handler(self)
-        if self.trend_window is None:
-            data.pop("trend_window", None)
         if self.organization_alignment is None:
             data.pop("organization_alignment", None)
+        if self.trend_months is None:
+            data.pop("trend_months", None)
         return data
 
 
@@ -150,16 +149,6 @@ def shift_month(day: date, months: int) -> date:
     return date(year, month, min(day.day, calendar.monthrange(year, month)[1]))
 
 
-def comparison_day_for(day: date, period: str) -> date:
-    if period == "ytd":
-        return date(day.year - 1, 12, 31)
-    return shift_month(day, -1 if period == "mom" else -12)
-
-
-def missing_comparison_baseline(metric_name: str, day: str, prior: date) -> str:
-    return f"{metric_name}缺少{prior}的观测值，无法用两期取值计算{day}与该日的差额。"
-
-
 def month_ranges(start: date, end: date):
     cursor = start.replace(day=1)
     result = []
@@ -167,7 +156,7 @@ def month_ranges(start: date, end: date):
         following = shift_month(cursor, 1)
         result.append((max(start, cursor), min(end, date.fromordinal(following.toordinal() - 1))))
         cursor = following
-        if len(result) > 36:
+        if len(result) > MAX_TREND_MONTHS:
             raise ApplicationError(
                 "ANALYSIS_RANGE_LIMIT", "单轮最多分析36个月，请缩小期间。", status_code=422
             )
@@ -212,24 +201,6 @@ def _analysis_scope_changed() -> ApplicationError:
     return ApplicationError(
         "ANALYSIS_SCOPE_CHANGED", "机构集合已变化，请重新解析范围。", status_code=409,
     )
-
-
-def _comparison_descriptors(semantics, metrics):
-    # 这两个展示字段不授予查询权限，每次从已复核的正式目录重建，不能沿用历史快照。
-    catalog_changes = [
-        metric for metric in metrics
-        if metric.get("value_basis") in AMOUNT_DIFFERENCE_PERIODS
-        and not metric.get("source_amount_base_code")
-    ]
-    if not catalog_changes:
-        return metrics
-    _, links = semantics.comparison_links(catalog_changes)
-    transient = {"base_metric_code", "comparison_period"}
-    return [
-        {**{key: value for key, value in metric.items() if key not in transient},
-         **links.get(metric["code"], {})}
-        for metric in metrics
-    ]
 
 
 class GeneralAnalysisService:
@@ -277,19 +248,20 @@ class GeneralAnalysisService:
                 unavailable[ref] = error
         if unavailable and not bindings:
             raise next(iter(unavailable.values()))
-        explicit = explicit_catalog_references(
-            question,
-            metrics=list(semantics.items.values()),
-            organizations=[],
-            organization_aliases={},
-        )["metrics"]
-        selected = {item["code"] for item in bindings.values()}
-        if require_all_explicit and explicit - selected:
-            raise ApplicationError(
-                "ANALYSIS_EXPLICIT_METRIC_MISSING",
-                "计划遗漏了原文明示的正式指标，请补齐后再执行。",
-                status_code=422,
-            )
+        if require_all_explicit:
+            explicit = explicit_catalog_references(
+                question,
+                metrics=list(semantics.items.values()),
+                organizations=[],
+                organization_aliases={},
+            )["metrics"]
+            selected = {item["code"] for item in bindings.values()}
+            if explicit - selected:
+                raise ApplicationError(
+                    "ANALYSIS_EXPLICIT_METRIC_MISSING",
+                    "计划遗漏了原文明示的正式指标，请补齐后再执行。",
+                    status_code=422,
+                )
         for step in plan.steps:
             if gaps is not None:
                 for index, ref in enumerate(step.metric_refs, 1):
@@ -693,6 +665,7 @@ class GeneralAnalysisService:
                 actor=context["actor"],
                 idempotency_key=step_key,
                 basic_query=spec,
+                inquiry=context["payload"].execution_mode == "inquiry",
             )
         )
         query = self.execution.execute(
@@ -706,47 +679,36 @@ class GeneralAnalysisService:
         valid = query.status == "succeeded"
         facts = [fact for fact in query.facts if fact.get("value") is not None] if valid else []
         conflicts = query.evidence.get("fact_conflicts", []) if valid else []
-        request = spec.model_dump(mode="json")
-        data = query_data_status(query, request)
-        gaps: list[str] = (
-            list(query.evidence.get("data_conflict_notices", []))
-            if valid
-            else [
-                f"{metric['name']}在{period}未取得可核验结果"
-                f"（{query.error_code or query.status}）。"
-            ]
-        )
+        data = query_data_status(query, spec.model_dump(mode="json"))
         result = {
             "facts": facts,
             "tasks": [{"task_id": query.task_id, "status": query.status,
-                       "request": request,
+                       "request": spec.model_dump(mode="json"),
                        "data_availability": data,
                        "truncated": query.truncated, "error_code": query.error_code,
                        **({"diagnostic": query.debug["error"]}
                           if not valid and isinstance(query.debug.get("error"), dict) else {})}],
             "conflicts": conflicts,
-            "gaps": gaps,
+            "gaps": list(query.evidence.get("data_conflict_notices", []))
+            if valid
+            else [f"{metric['name']}在{period}未取得可核验结果（{query.error_code or query.status}）。"],
         }
         if valid and query.truncated:
-            gaps.append(
+            result["gaps"].append(
                 f"{metric['name']}在{period}的查询达到行数上限，只交付已返回并核验的记录，其余记录未查完。"
             )
         if valid and not query.truncated and not facts and not conflicts:
             reason = "有记录但指标字段为空" if data["status"] == "null_values" else "没有可用数据"
-            gaps.append(f"{metric['name']}在{period}{reason}。")
+            result["gaps"].append(f"{metric['name']}在{period}{reason}。")
         elif valid and facts and not conflicts:
             names = {item["code"]: item["name"] for item in context.get("bindings", {}).values()}
             names.setdefault(metric["code"], metric["name"])
-            # 同一查询内的离散日期可以并列，不能把空字段和无值混为同一种缺口。
-            missing_days: dict[tuple[str, str, str], list[str]] = defaultdict(list)
             for missing in data.get("missing", [])[:10]:
-                key = (missing["org_code"], missing["metric_code"], missing["reason"])
-                missing_days[key].append(missing["date"] or period)
-            for (org_code, metric_code, cause), days in missing_days.items():
-                org = context.get("org_names", {}).get(org_code, org_code)
-                name = names.get(metric_code, metric_code)
-                reason = "有记录的指标字段为空" if cause == "null_value" else "未取得可用数值"
-                gaps.append(f"{org}的{name}在{'、'.join(days)}{reason}。")
+                org = context.get("org_names", {}).get(missing["org_code"], missing["org_code"])
+                name = names.get(missing["metric_code"], missing["metric_code"])
+                when = missing["date"] or period
+                reason = "有记录的指标字段为空" if missing["reason"] == "null_value" else "未取得可用数值"
+                result["gaps"].append(f"{org}的{name}在{when}{reason}。")
         state["query_results"][signature] = result
         self._save(context["run_id"], context["lease"], state)
         return result
@@ -867,9 +829,7 @@ class GeneralAnalysisService:
                 "metric_descriptor": metric, "comparison": label,
                 "org_code": current["org_code"], "date": current["date"]}
 
-    def _latest_valid_date(
-        self, context, metric, start, end, result, *, retry=True, trend_anchor=False,
-    ):
+    def _latest_valid_date(self, context, metric, start, end, result, *, retry=True):
         """覆盖只说明存在记录；有限回查实际数值，精确日期不会进入本方法。"""
         for attempt in range(5):
             latest = self._coverage(context, [metric["code"]], start, end, result, retry=retry)
@@ -878,13 +838,6 @@ class GeneralAnalysisService:
             day = date.fromisoformat(latest)
             checked = self._query(context, metric, [day])
             result["tasks"].extend(checked["tasks"])
-            if trend_anchor and checked.get("conflicts") and not checked["facts"]:
-                # 仅有冲突的记录不能锚定趋势窗口，也不能静默改用更早一期。
-                result["fact_conflicts"].extend(checked["conflicts"])
-                result["gaps"].extend(checked["gaps"] or [
-                    f"{metric['name']}在{day}的取值有冲突，无法确认趋势截止日。"
-                ])
-                return None
             if checked["facts"] or checked.get("conflicts"):
                 if attempt:
                     result["notices"].append(f"{metric['name']}较新记录无有效值，回查至{day}。")
@@ -899,15 +852,10 @@ class GeneralAnalysisService:
                     "dates": [day.isoformat()],
                 })
                 return None
-            if day <= (start or date.min):
-                return None
             end = date.fromordinal(day.toordinal() - 1)
-        result["gaps"].append(f"{metric['name']}连续记录无有效值，达到回查预算，更早日期尚未核实。")
-        result["inquiry_issues"].append({
-            "stage": "coverage", "status": "unfinished", "reason": "budget",
-            "metric_code": metric["code"], "end": end.isoformat(),
-            **({"start": start.isoformat()} if start else {}),
-        })
+            if start and end < start:
+                return None
+        result["gaps"].append(f"{metric['name']}连续记录无有效值，达到回查预算。")
         return None
 
     def _latest_common_date(self, context, proof):
@@ -992,7 +940,6 @@ class GeneralAnalysisService:
         codes = list(metrics)
         orgs = context["org_codes"]
         by_metric = defaultdict(dict)
-        queried_by = {}
         uncertain = set()
         row_limit = self.execution.planner.max_limit
         for first in range(0, len(orgs), row_limit):
@@ -1009,10 +956,6 @@ class GeneralAnalysisService:
                     end=end, metric_codes=batch,
                 )
                 result["tasks"].extend(checked["tasks"])
-                if len(checked["tasks"]) == 1:
-                    for code in batch:
-                        for org in org_batch:
-                            queried_by[code, org] = checked["tasks"][0]["task_id"]
                 result["fact_conflicts"].extend(checked.get("conflicts", []))
                 for fact in checked["facts"]:
                     by_metric[fact["metric_code"]][fact["org_code"]] = fact
@@ -1072,69 +1015,28 @@ class GeneralAnalysisService:
             } for fact in chosen.values())
             for org in orgs:
                 if org not in chosen and (code, org) not in uncertain:
-                    missing[org, queried_by.get((code, org))].append(metric["name"])
-        for (org, task), absent_names in missing.items():
-            gap = f"{context['org_names'][org]}在所查期间未取得{'、'.join(absent_names)}的有效值。"
-            result["gaps"].append(gap)
-            owners = result.setdefault("gap_tasks", {})
-            if owners.setdefault(gap, task) != task:
-                owners[gap] = None
+                    missing[org].append(metric["name"])
+        result["gaps"].extend(
+            f"{context['org_names'][org]}在所查期间未取得{'、'.join(names)}的有效值。"
+            for org, names in missing.items()
+        )
         # 同一查询可能先核验再被选中，正式回执仅登记一次。
         result["tasks"] = list({task["task_id"]: task for task in result["tasks"]}.values())
         return result
 
-    def _trend_dates(self, context, metric, latest: date | None, result) -> list[date]:
-        payload = context["payload"]
-        if latest is None:
-            # 覆盖为空或执行失败时没有锚点，不能改用系统日臆造观察窗口。
-            return []
-        window = payload.trend_window
-        months = latest.month if window == "year_to_date" else window or 3
-        start = shift_month(latest.replace(day=1), 1 - months)
-        result.setdefault("trend_windows", []).append({
-            "metric_code": metric["code"], "start": str(start), "end": str(latest),
-            "months": months,
-        })
-        if window is None:
-            result["notices"].append(
-                "未指定趋势窗口，采用截至可用日期所在月的最近三个月；每月仅展示最后有效观测。"
-            )
-        # 最后一个月取值已验证。相同范围的全期并集最早日可排除更早空月，
-        # 不能用第一页缺少某日来推断中间月份为空。
-        first = None
-        for item in context["state"]["coverage"].values():
-            spec = item.get("request", {})
-            if (item.get("scope") == "any" and spec.get("match") == "any"
-                    and spec.get("metric_codes") == [metric["code"]]
-                    and spec.get("org_codes") == context["org_codes"] and not spec.get("start")
-                    and item.get("latest") == str(latest) and item.get("earliest")
-                    and not item.get("gaps")):
-                first = date.fromisoformat(item["earliest"])
-                break
-        return self._monthly_dates(context, metric, start, latest, result,
-                                   verified_latest=latest, earliest=first)
-
-    def _monthly_dates(self, context, metric, start, end, result, *,
-                       verified_latest: date | None = None,
-                       earliest: date | None = None) -> list[date]:
+    def _monthly_dates(self, context, metric, start, end, result):
         dates, absent = [], []
         consecutive_timeouts = 0
         periods = month_ranges(start, end)
         inquiry = context["payload"].execution_mode == "inquiry"
         for first, last in periods:
-            if verified_latest and last == verified_latest:
-                break
-            if earliest and last < earliest:
-                absent.append(first.strftime("%Y-%m"))
-                continue
             if inquiry and (time.monotonic() >= context["deadline"] or consecutive_timeouts >= 2):
                 reason = ("连续两个月的覆盖查询连接失败或超时" if consecutive_timeouts >= 2
                           else "执行时间预算已用尽")
-                pending_end = periods[-2][1] if verified_latest else end
-                result["gaps"].append(f"{metric['name']}：{reason}，未核实{first}至{pending_end}的记录。")
+                result["gaps"].append(f"{metric['name']}：{reason}，未核实{first}至{end}的记录。")
                 result["inquiry_issues"].append({
                     "stage": "coverage", "status": "unfinished", "metric_code": metric["code"],
-                    "start": str(first), "end": str(pending_end),
+                    "start": str(first), "end": str(end),
                 })
                 break
             previous_gaps = len(result["gaps"])
@@ -1149,8 +1051,6 @@ class GeneralAnalysisService:
             temporary = any(issue.get("reason") == "transient"
                             for issue in result["inquiry_issues"][issue_count:])
             consecutive_timeouts = consecutive_timeouts + 1 if temporary else 0
-        if verified_latest:
-            dates.append(verified_latest)
         if absent:
             result["gaps"].append(f"{metric['name']}缺少月份：{'、'.join(absent)}；未补零或插值。")
         return dates
@@ -1212,9 +1112,10 @@ class GeneralAnalysisService:
             start = payload.start
             latest = None
             if payload.date_selection == "latest_snapshot" or step.method == "trend" and not start:
-                latest = self._latest_valid_date(
-                    context, metric, None, end, result, trend_anchor=step.method == "trend",
-                )
+                # “今年”限制查找范围；“最新一期所在年”须先找到有效值再确定年界。
+                lower = (end.replace(month=1, day=1)
+                         if payload.trend_months == "current_year" else None)
+                latest = self._latest_valid_date(context, metric, lower, end, result)
             if payload.date_selection == "latest_common":
                 dates = [context["common_day"]]
             elif payload.date_selection == "exact":
@@ -1224,10 +1125,19 @@ class GeneralAnalysisService:
             elif payload.date_selection == "latest_in_range":
                 last = self._latest_valid_date(context, metric, start, end, result)
                 dates = [last] if last else []
-            elif step.method == "trend" and not start:
-                dates = self._trend_dates(context, metric, latest, result)
             elif step.method == "trend" or payload.date_selection == "available_in_range":
-                dates = self._monthly_dates(context, metric, start, end, result)
+                # 指定按最新有值日回看时，未核实截止日就不能从今天逐月查起。
+                if not start and (latest or not payload.trend_months):
+                    end = latest or end
+                    months = payload.trend_months or 3
+                    start = (shift_month(end.replace(day=1), 1 - months)
+                             if isinstance(months, int) else end.replace(month=1, day=1))
+                    result["notices"].append(
+                        f"{metric['name']}按最新有效日回看：{start}至{end}。"
+                        if payload.trend_months else
+                        "未指定趋势窗口，采用截至可用日期所在月的最近三个月；每月仅展示最后有效观测。"
+                    )
+                dates = self._monthly_dates(context, metric, start, end, result) if start else []
             else:
                 dates = [latest] if latest else []
             if not dates:
@@ -1239,7 +1149,11 @@ class GeneralAnalysisService:
             if step.method == "compare":
                 for current in dates:
                     for comparison in step.comparisons:
-                        comparison_day = comparison_day_for(current, comparison)
+                        comparison_day = (
+                            shift_month(current, -1 if comparison == "mom" else -12)
+                            if comparison != "ytd"
+                            else date(current.year - 1, 12, 31)
+                        )
                         comparison_dates[(current, comparison)] = comparison_day
                         query_dates.add(comparison_day)
             org_codes = context["org_codes"]
@@ -1263,25 +1177,12 @@ class GeneralAnalysisService:
                 group_days = list(group)
                 size = 1 if already_checked else batch_size
                 date_batches.extend(group_days[i:i + size] for i in range(0, len(group_days), size))
-            # 缺数明细和排名范围说明共用原查询身份。跨日明细不能拆给单日排名。
-            missing_tasks: dict[date, str | None] = {}
             for days in date_batches:
                 complete = True
                 for codes in org_batches:
                     batch = self._query({**context, "org_codes": codes}, metric, days)
                     batches.append(batch)
                     tasks = batch["tasks"]
-                    # 单次查询的缺口随原任务保留来源。说明文字相同但任务不同则不猜归属。
-                    if len(tasks) == 1:
-                        gap_tasks = result.setdefault("gap_tasks", {})
-                        for gap in batch["gaps"]:
-                            owner = gap_tasks.setdefault(gap, tasks[0]["task_id"])
-                            if owner != tasks[0]["task_id"]:
-                                gap_tasks[gap] = None
-                        for day in days:
-                            owner = missing_tasks.setdefault(day, tasks[0]["task_id"])
-                            if owner != tasks[0]["task_id"]:
-                                missing_tasks[day] = None
                     if any(task.get("truncated") for task in tasks):
                         truncated_dates.update(days)
                     if not tasks or any(task.get("status") != "succeeded"
@@ -1331,7 +1232,7 @@ class GeneralAnalysisService:
                 )
             if len(context["org_codes"]) > 1:
                 for day in dates:
-                    if day not in verified_dates:
+                    if step.method == "filter" and str(day) not in verified_filter_dates[reference]:
                         # 查询失败或结果截断不能证明任一机构缺数。
                         continue
                     missing = set(context["org_codes"]) - {
@@ -1350,8 +1251,6 @@ class GeneralAnalysisService:
                         result["gaps"].append(
                             f"{metric['name']}在{day}有{len(missing)}家机构未取得有效值。{coverage_note}"
                         )
-                        if missing_tasks.get(day):
-                            result["gap_tasks"][result["gaps"][-1]] = missing_tasks[day]
             if step.method == "ranking" and not context["state"].get("scope_gap"):
                 if len(context["org_codes"]) < 2:
                     result["gaps"].append(
@@ -1371,7 +1270,12 @@ class GeneralAnalysisService:
                     reverse = step.position == "top"
                     if is_ordinal_metric(metric):
                         reverse = not reverse
-                    ranked = _ranked_facts(rows, reverse)[: step.top_n]
+                    # 同值始终按机构编码升序；不随榜单方向反转，保证重复查询稳定。
+                    ranked = sorted(
+                        sorted(rows, key=lambda fact: fact["org_code"]),
+                        key=lambda fact: Decimal(fact["value"]),
+                        reverse=reverse,
+                    )[: step.top_n]
                     for index, fact in enumerate(ranked, 1):
                         result["observations"].append(
                             {
@@ -1405,9 +1309,8 @@ class GeneralAnalysisService:
                         if not base:
                             if (current["org_code"], str(base_day)) not in conflict_coordinates:
                                 result["gaps"].append(
-                                    missing_comparison_baseline(
-                                        metric["name"], current["date"], base_day
-                                    )
+                                    f"{metric['name']}缺少{base_day}的观测值，"
+                                    f"无法用两期取值计算{current['date']}与该日的差额。"
                                 )
                             continue
                         gap_count = len(result["gaps"])
@@ -1547,15 +1450,10 @@ class GeneralAnalysisService:
         atoms: list[dict] = []
         observations: list[dict] = []
         rows, tasks, gaps = [], [], []
-        gap_tasks: dict[str, str | None] = {}
         fact_atoms: dict[str, dict] = {}
         filter_inputs: dict[str, list[str]] = {}
         for step in state["completed_steps"].values():
             gaps.extend(step["gaps"])
-            for gap in step["gaps"]:
-                task = step.get("gap_tasks", {}).get(gap)
-                if gap_tasks.setdefault(gap, task) != task:
-                    gap_tasks[gap] = None
             tasks.extend(step["tasks"])
             for fact in step["facts"]:
                 if fact["fact_id"] in fact_atoms:
@@ -1573,7 +1471,6 @@ class GeneralAnalysisService:
                         "step_ids": [step["step_id"]],
                         "display": display,
                         "fact_id": fact["fact_id"],
-                        "role": fact["role"],
                         "metric_code": fact["metric_code"],
                         "metric_name": metric["name"],
                         "org_name": fact["org_name"],
@@ -1718,10 +1615,7 @@ class GeneralAnalysisService:
                 gaps.append(requirement.gap_reason)
         # 缺数也是已经执行覆盖检查后形成的证据，空表仍应能交付有引用的说明。
         for index, gap in enumerate(dict.fromkeys(gaps), 1):
-            atom = {"ref": f"{prefix}.g{index}", "type": "gap", "display": gap}
-            if gap_tasks.get(gap):
-                atom["missing_task_id"] = gap_tasks[gap]
-            atoms.append(atom)
+            atoms.append({"ref": f"{prefix}.g{index}", "type": "gap", "display": gap})
         metrics = list({item["code"]: item for item in context["bindings"].values()}.values())
         limitations = list(
             dict.fromkeys(note for metric in metrics for note in metric["limitations"])
@@ -1751,10 +1645,6 @@ class GeneralAnalysisService:
                if payload.organization_alignment else {}),
             "requested_start": str(payload.start) if payload.start else None,
             "requested_end": str(payload.end) if payload.end else None,
-            **({"trend_windows": windows} if (windows := [
-                window for step in state["completed_steps"].values()
-                for window in step.get("trend_windows", [])
-            ]) else {}),
             "actual_dates": actual_dates,
             "analysis_date": max(actual_dates) if actual_dates else None,
             "checked_on": str(payload.anchor_date or context["today"])
@@ -1778,7 +1668,7 @@ class GeneralAnalysisService:
                 if payload.date_selection == "latest_snapshot"
                 else []
             ),
-            "metric_descriptors": _comparison_descriptors(context["semantics"], metrics),
+            "metric_descriptors": metrics,
             # 从既有语义绑定提供后续入口；模型仍需规划，取数权限与实际覆盖照常校验。
             "followup_metrics": context["semantics"].comparison_candidates(
                 [metric for metric in metrics if any(
@@ -1825,24 +1715,6 @@ class GeneralAnalysisService:
         ))
         evidence["data_availability"] = analysis_data_status(evidence)
         evidence["result_completeness"] = result_completeness(evidence)
-        if payload.execution_mode == "inquiry":
-            _add_growth_candidates(context, evidence)
-            # 下钻入口只使用已有差额事实和剩余名额，不挤占原比较与增幅候选。
-            followups = evidence["followup_metrics"]
-            remaining = DISCOVERY_RELATED_METRIC_LIMIT - len(followups)
-            changes = {m["code"]: m for m in metrics if m.get("value_basis") in COMPARISON_PERIODS}
-            if changes and remaining > 0:
-                observed = {
-                    fact["metric_code"] for step in payload.plan.steps
-                    if step.method in {"observe", "compare"}
-                    for fact in state["completed_steps"].get(step.id, {}).get("facts", [])
-                    if fact["role"] == "current" and fact["value"] is not None
-                }
-                if observed.intersection(changes):
-                    followups.extend(context["semantics"].child_comparison_candidates(
-                        [m for code, m in changes.items() if code in observed],
-                        {m["code"] for m in [*metrics, *followups]}, remaining,
-                    ))
         return _with_ranking_counts(_with_calculated_percent_encoding(evidence, state))
 
     def _refresh_evidence(self, actor, state, semantics, bindings):
@@ -1940,7 +1812,16 @@ class GeneralAnalysisService:
                     f"{fact['org_name']}，{fact['date']}，{metric['name']}为"
                     f"{display_number(fact['value'], metric)}。"
                 )
-        payload = AnalysisRequest.model_validate(state["request"])
+        # 仅在刷新旧快照的副本中转换趋势窗口，新请求仍按当前协议校验。
+        request = state["request"]
+        if "trend_window" in request:
+            window = request.pop("trend_window")
+            if "trend_months" in request or not (
+                window == "year_to_date" or type(window) is int and 1 <= window <= MAX_TREND_MONTHS
+            ):
+                requery()
+            request["trend_months"] = "latest_year" if window == "year_to_date" else window
+        payload = AnalysisRequest.model_validate(request)
         for step in payload.plan.steps:
             step.metric_refs = list(dict.fromkeys(
                 bindings[ref]["binding_ref"] for ref in step.metric_refs if ref not in ignored
@@ -2047,9 +1928,6 @@ class GeneralAnalysisService:
             evidence = _project_current_metric_evidence(evidence, withdrawn)
         elif any(ref != metric["binding_ref"] for ref, metric in bindings.items()):
             evidence = self._refresh_evidence(actor, state, semantics, bindings)
-        evidence = {**evidence, "metric_descriptors": _comparison_descriptors(
-            semantics, evidence["metric_descriptors"],
-        )}
         return _with_ranking_counts(_with_calculated_percent_encoding(evidence, state))
 
     def run_status(self, actor, key, conversation_id):
@@ -2092,117 +1970,76 @@ def _with_calculated_percent_encoding(evidence, state):
     ]}
 
 
-def _ranked_facts(rows, reverse):
-    # 同值始终按机构编码升序，不随榜单方向反转。
-    return sorted(
-        sorted(rows, key=lambda fact: fact["org_code"]),
-        key=lambda fact: Decimal(fact["value"]),
-        reverse=reverse,
-    )
-
-
-def _ranking_amounts(evidence, row, group, values) -> dict[str, tuple[int, dict]]:
-    """按本次实际参评的全部机构求均值和中位数，榜单截取不改变样本范围。"""
-    step_id = row.get("step_id")
-    steps = evidence.get("plan", {}).get("steps", [])
-    metrics = evidence.get("metric_descriptors", [])
-    step: dict = next((s for s in steps if s["id"] == step_id), {})
-    metric: dict = next((m for m in metrics if m["code"] == row["metric"]), {})
+def _ranking_statistics(metric: dict, group: list[dict], values: list[Decimal]) -> dict[str, dict]:
+    """按整组有数机构的原值算分布。各行比率缺少权重，不给出均值冒充合并比率。"""
     unit = metric.get("unit")
-    if (
-        step.get("method") != "ranking"
-        or step.get("position") not in {"top", "bottom"}
-        or step["position"] != row.get("position")
-        or type(step.get("top_n")) is not int or step["top_n"] < 1
-        or metric.get("binding_ref") not in step.get("metric_refs", [])
-        or unit not in MONEY_UNIT_SCALES
-        or metric.get("value_policy") == "source_raw_v1"
-        or any(f.get("unit") != unit or f.get("value_policy") == "source_raw_v1" for f in group)
-    ):
-        return {}
-    # 比较集合和排名步骤的全部有效事实须一一对应；缺数机构不按零计入。
-    participants = {
-        fact["ref"] for fact in evidence["evidence_items"]
-        if fact["type"] == "fact" and step_id in fact.get("step_ids", [])
-        and fact.get("metric_code") == row["metric"] and fact.get("date") == row["date"]
-        and fact.get("value") is not None
-    }
-    if participants != {f["ref"] for f in group}:
+    encoding = metric.get("value_encoding")
+    ratio = (
+        unit in {"%", "％"} and encoding in {"percent", "ratio"}
+        and metric.get("value_basis") == "当日数"
+        and not (metric.get("analysis_hint") or {}).get("comparison_role")
+    )
+    if (unit not in MONEY_UNIT_SCALES and not ratio
+            or metric.get("value_policy") == "source_raw_v1"
+            or any(f.get("unit") != unit or f.get("value_policy") == "source_raw_v1"
+                   or f.get("metadata_version") != metric.get("metadata_version")
+                   or f.get("value_encoding", encoding) != encoding
+                   for f in group)):
         return {}
 
-    def display(value):
+    def display(value: Decimal, *, difference: bool = False) -> str:
+        if ratio:
+            return display_number(str(value), metric, difference=difference)
         shown = format_value({"type": "calculation", "unit": unit, "value": value}, {}, None)
-        return shown["display"] if shown else None
+        return shown["display"] if shown else display_number(str(value), metric)
 
-    with localcontext() as context:
-        context.prec = 60
-        mean = sum(values, Decimal(0)) / len(values)
-        mean_display = display(mean)
-        median = (values[(len(values) - 1) // 2] + values[len(values) // 2]) / 2
-        median_display = display(median)
-        ranked = _ranked_facts(group, step["position"] == "top")[:step["top_n"]]
-        return {
-            fact["fact_id"]: (rank, {
-                "mean": mean_display,
-                "median": median_display,
-                "difference_from_median": display(Decimal(fact["value"]) - median),
-                "difference_from_mean": display(Decimal(fact["value"]) - mean),
-            })
-            for rank, fact in enumerate(ranked, 1)
-        }
-
-
-def _add_growth_candidates(context, evidence):
-    # 余额排名不会自动转为增速排名。只提供同源、同期间的目录入口，并不改变查询或排序。
-    periods: set[tuple[str, str]] = set()
-    for step in context["payload"].plan.steps:
-        if step.method == "compare" and evidence["result_completeness"] != "partial":
-            continue
-        if step.method not in {"compare", "ranking"} or not step.comparisons:
-            continue
-        facts = context["state"]["completed_steps"].get(step.id, {}).get("facts", [])
-        for fact in facts:
-            if fact["role"] != "current":
-                continue
-            metric = context["bindings"][fact["binding_ref"]]
-            if metric.get("value_basis") == "当日数":
-                periods.update((metric["code"], period) for period in step.comparisons)
-
-    followups = evidence["followup_metrics"]
-    if not periods or len(followups) >= DISCOVERY_RELATED_METRIC_LIMIT:
-        return
-    selected = {item["code"] for item in [*evidence["metric_descriptors"], *followups]}
-    for rate in context["semantics"].bind_growth_rates(sorted({code for code, _ in periods})):
-        key = rate["base_metric_code"], GROWTH_RATE_PERIODS[rate["value_basis"]]
-        if key in periods and rate["code"] not in selected:
-            followups.append({**rate, "growth_period": key[1]})
-        if len(followups) >= DISCOVERY_RELATED_METRIC_LIMIT:
-            break
+    with localcontext() as ctx:
+        ctx.prec = max(60, max(v.adjusted() for v in values)
+                       - min(int(v.as_tuple().exponent) for v in values) + 12)
+        n = len(values)
+        median = (values[(n - 1) // 2] + values[n // 2]) / 2
+        benchmarks = {"median": median}
+        total = None if ratio else sum(values, Decimal(0))
+        if total is not None:
+            benchmarks["mean"] = total / n
+        displays = {key: display(value) for key, value in benchmarks.items()}
+        result = {}
+        for fact in group:
+            value = Decimal(fact["value"])
+            stats = displays.copy()
+            for key, benchmark in benchmarks.items():
+                stats[f"difference_from_{key}"] = display(value - benchmark, difference=True)
+            if total is not None and n > 1:
+                # 每家机构在完整样本中只出现一次，剔除本行仍保留同值的其他机构。
+                others = (total - value) / (n - 1)
+                stats["mean_excluding_self"] = display(others)
+                stats["difference_from_mean_excluding_self"] = display(
+                    value - others, difference=True,
+                )
+            result[fact["fact_id"]] = stats
+        return result
 
 
 def _with_ranking_counts(evidence):
-    """用已鉴权的完整比较集合计算严格大小、同值家数和金额统计量，兼容历史回执。"""
-    rankings = [o for o in evidence.get("observations", []) if o["type"] == "ranking"
-                and o.get("metric") and o.get("comparison_fact_refs") and o.get("fact_refs")]
-    if not rankings and not any(
-        any(key in item for key in RANK_AMOUNT_FIELDS)
-        for item in evidence.get("evidence_items", [])
-    ):
+    """用已签发排名的完整比较集合核算，历史回读不直接采用缓存的展示值。"""
+    rankings = [o for o in evidence.get("observations", []) if o["type"] == "ranking"]
+    if not rankings:
         return evidence
     atoms = {a["ref"]: a for a in evidence["evidence_items"]}
     facts = {a["fact_id"]: a for a in atoms.values() if a.get("fact_id") and a["type"] == "fact"}
+    metrics = {m["code"]: m for m in evidence.get("metric_descriptors", [])}
     distributions: dict[
         tuple[str, str, str, tuple[str, ...]],
-        tuple[list[Decimal], set[str], dict[str, tuple[int, dict]]] | None,
+        tuple[list[Decimal], set[str], dict[str, dict]] | None,
     ] = {}
     counts = {}
     for row in rankings:
-        key = (
-            row.get("step_id", ""), row["metric"], row["date"], tuple(row["comparison_fact_refs"])
-        )
+        if not row.get("metric") or not row.get("comparison_fact_refs") or not row.get("fact_refs"):
+            continue
+        key = (row.get("step_id"), row["metric"], row["date"], tuple(row["comparison_fact_refs"]))
         atom = atoms.get(row["ref"], {})
         if key not in distributions:
-            _, metric, day, ids = key
+            step, metric, day, ids = key
             group = [facts[i] for i in ids if i in facts]
             # 旧记录只有在该日指标的查询完整且原值能逐行还原时才补签比较。
             tasks = []
@@ -2215,11 +2052,17 @@ def _with_ranking_counts(evidence):
                     tasks.append(task)
             target = set(evidence.get("org_codes", []))
             requested = {org for t in tasks for org in t["request"].get("org_codes", [])}
+            members = {
+                f["fact_id"] for f in facts.values()
+                if step in (f.get("step_ids") or []) and f["metric_code"] == metric
+                and f["date"] == day and f.get("value") is not None and f.get("role") != "base"
+            }
             if (target and target <= requested
                     and all(t.get("status") == "succeeded" and t.get("truncated") is False
                             for t in tasks)
                     and len(group) == len(ids) == len({f["org_code"] for f in group})
-                    and all(f["org_code"] in target for f in group)
+                    and {f["org_code"] for f in group} <= target
+                    and (not members or members == set(ids))
                     and all(f["metric_code"] == metric and f["date"] == day for f in group)):
                 try:
                     values = [Decimal(f["value"]) for f in group]
@@ -2227,13 +2070,16 @@ def _with_ranking_counts(evidence):
                     values = []
                 if values and all(v.is_finite() for v in values):
                     values.sort()
-                    amounts = _ranking_amounts(evidence, row, group, values)
-                    distributions[key] = values, {f["ref"] for f in group}, amounts
+                    stats = (
+                        _ranking_statistics(metrics.get(metric, {}), group, values)
+                        if members else {}
+                    )
+                    distributions[key] = values, {f["ref"] for f in group}, stats
             distributions.setdefault(key, None)
         distribution = distributions[key]
         if not distribution or len(row["fact_refs"]) != 1:
             continue
-        values, refs, amounts = distribution
+        values, refs, stats = distribution
         fact = facts.get(row["fact_refs"][0], {})
         if (atom.get("judgment_kind") != "ranking" or set(atom.get("input_refs", [])) != refs
                 or fact.get("ref") not in refs or fact["org_code"] != row["org_code"]):
@@ -2241,21 +2087,16 @@ def _with_ranking_counts(evidence):
         value = Decimal(fact["value"])
         lo, hi = bisect_left(values, value), bisect_right(values, value)
         counts[row["ref"]] = {"higher_count": len(values) - hi, "lower_count": lo,
-                              "equal_count": hi - lo}
-        amount = amounts.get(fact["fact_id"])
-        if (amount and amount[0] == atom.get("rank") == row.get("rank")
-                and atom.get("org_code") == row["org_code"] and atom.get("date") == row["date"]
-                and atom.get("position") == row.get("position")):
-            counts[row["ref"]].update(amount[1])
+                              "equal_count": hi - lo, **stats.get(fact["fact_id"], {})}
+    rank_refs = {row["ref"] for row in rankings}
 
-    def refreshed(item):
-        if item.get("type") != "ranking" and item.get("judgment_kind") != "ranking":
+    def refreshed(item: dict) -> dict:
+        if item["ref"] not in rank_refs:
             return item
-        # 历史展示串不能代替重验，组内任一依据缺失时撤下旧均值。
-        row = item.copy()
-        for key in RANK_AMOUNT_FIELDS:
-            row.pop(key, None)
-        return {**row, **counts.get(item["ref"], {})}
+        cleaned = item.copy()
+        for field in (*RANK_COUNT_FIELDS, *RANK_VALUE_FIELDS):
+            cleaned.pop(field, None)
+        return {**cleaned, **counts.get(item["ref"], {})}
 
     return {**evidence, **{
         field: [refreshed(item) for item in evidence[field]]

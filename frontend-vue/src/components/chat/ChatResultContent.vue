@@ -3,7 +3,7 @@ import { vAnswerPdf, type AnswerPdfPart } from "@/lib/answerPdfContent"
 import AnswerAction from "./AnswerAction.vue"
 import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import { stripInternalDisplayHints } from "@/lib/replyPresentation"
-import { Bug, ChartColumn, Check, Copy, Download, LoaderCircle, Table2 } from "@lucide/vue"
+import { Bug, ChartColumn, Check, Copy, Download, LoaderCircle, Search, Table2 } from "@lucide/vue"
 import { computed, defineAsyncComponent, ref, useId, watch } from "vue"
 
 import BaseButton from "@/components/ui/BaseButton.vue"
@@ -336,6 +336,10 @@ async function copyAnswer() {
       </BaseDisclosure>
     </div>
 
+    <div v-else-if="showDataDetails && response.result?.table && !analysisReport && !response.download" :style="reportBlockStyle('data')" class="flex items-start gap-2 border-y border-[#DCE3EF] py-2.5 text-xs text-[#66759B]" role="status">
+      <Search class="mt-0.5 size-3.5 shrink-0" />
+      <span data-answer-pdf><strong class="font-medium text-[#52638F]">当前条件下暂未查询到数据。</strong>{{ response.time_variants?.length ? "可以切换下方备选口径重新查询。" : "可以确认统计日期或机构名称，也可以扩大时间范围重新查询。" }}</span>
+    </div>
     <div v-else-if="response.download" class="border-y border-border/70 py-3">
       <p data-answer-pdf class="font-medium">查询结果共 {{ response.download.row_count }} 条</p>
       <p data-answer-pdf class="mt-1 text-sm text-muted-foreground">数据量较大，完整明细请下载 Excel 查看。</p>

@@ -105,17 +105,18 @@ export function queryLogTrace(messages: ProjectedMessage[], operation: string, h
         data.inquiry_scope_role !== "reference"
       ) {
         const time = target.time;
+        const months = time.trend_months;
         goal = [
           text(target.topic),
           target.organizations.codes.map((code) => verified.get(code)).join("、"),
           policy(time.date_selection),
           time.start,
           time.end !== time.start ? time.end : undefined,
-          target.trend_window === "year_to_date"
-            ? "年初至今"
-            : target.trend_window
-              ? target.trend_window + " 个月"
-              : undefined,
+          typeof months === "number"
+            ? months + " 个月"
+            : months === "latest_year"
+              ? "最新有值日所在年"
+              : months && "年初至今",
         ]
           .filter(Boolean)
           .join(" · ");
@@ -174,7 +175,10 @@ export function queryLogTrace(messages: ProjectedMessage[], operation: string, h
         }
       }
       const plan = data.topic_execution;
-      if (record(plan))
+      if (record(plan)) {
+        // 旧版将未绑定和执行未完成分列，当前回执以 pending 标出未绑定指标。
+        const pending = strings(plan.pending_metric_codes);
+        const label = Array.isArray(plan.unbound_metric_codes) ? "尚未完成 " : "未绑定 ";
         plans.add(
           [
             text(plan.topic_name),
@@ -184,11 +188,12 @@ export function queryLogTrace(messages: ProjectedMessage[], operation: string, h
             text(plan.selected_date),
             strings(plan.completed_metric_codes).join("、"),
             topicBindingGaps(data).length ? "必答未绑定 " + strings(topicBindingGaps(data)).join("、") : "",
-            strings(plan.pending_metric_codes).length ? "尚未完成 " + strings(plan.pending_metric_codes).join("、") : "",
+            pending.length ? label + pending.join("、") : "",
           ]
             .filter(Boolean)
             .join(" · "),
         );
+      }
       if (
         data.kind === "business_report" &&
         data.status === "succeeded" &&

@@ -37,13 +37,13 @@ export function resolveResultVisualization(response: ChatResponse): Visualizatio
   })
   if (!result || !rows.length) return tableOnly("结果为空")
 
-  // 配图由 Agent 根据本轮选择和可比证据签发。空清单和已签发的图一样具有约束力。
+  // 报告已选图或明确不配图时，明细不自动补图。旧回执沿用可比结果的默认视图。
   const report = response.analysis_report
-  if (report?.charts !== undefined) {
-    return tableOnly(report.charts.length ? "报告已提供图表" : "报告未签发图表")
-  }
-  if (report?.default_result_view === "table") return tableOnly("报告选择表格展示")
-  // 老版直查没有签发图表，保留安全的手动切换入口，不按问题文本或明细行数触发默认配图。
+  const withPreference = (decision: VisualizationDecision): VisualizationDecision => ({
+    ...decision,
+    defaultView: report?.charts !== undefined || report?.default_result_view === "table" || decision.points.length < 3
+      ? "table" : decision.defaultView,
+  })
   const organizations = uniqueText(rows, "org_name")
   const metrics = uniqueText(rows, "metric_name")
   const dates = uniqueText(rows, "stat_date")
@@ -107,13 +107,14 @@ export function resolveResultVisualization(response: ChatResponse): Visualizatio
       && points.length === rows.length
       && new Set(points.map((point) => point.label)).size === points.length
     ) {
-      return buildDecision({
+      return withPreference(buildDecision({
+        defaultView: "line",
         allowedViews: ["line", "vertical_bar", "table"],
         categoryField: "stat_date",
         valueField: "metric_value",
         points,
         reason: "至少三个有效时间点的趋势结果",
-      })
+      }))
     }
     return tableOnly("趋势数据不足三个有效时间点")
   }
@@ -130,13 +131,14 @@ export function resolveResultVisualization(response: ChatResponse): Visualizatio
     const points = pointsFromRows(rankingRows, "org_name", "metric_value")
     if (points.length >= 2 && points.length === rankingRows.length
       && uniqueText(rankingRows, "org_name").length === points.length) {
-      return buildDecision({
+      return withPreference(buildDecision({
+        defaultView: "horizontal_bar",
         allowedViews: ["horizontal_bar", "table"],
         categoryField: "org_name",
         valueField: "metric_value",
         points,
         reason: "Top-N 或 Bottom-N 排名结果",
-      })
+      }))
     }
     return tableOnly("排名结果不足两个有效机构")
   }
@@ -145,13 +147,14 @@ export function resolveResultVisualization(response: ChatResponse): Visualizatio
     if (metrics.length > 1 || dates.length > 1) return tableOnly("机构比较指标或统计日期不一致")
     const points = comparisonPoints(rows, legacyComparison)
     if (points.length >= 2 && points.length <= MAX_COMPARISON_CHART_POINTS) {
-      return buildDecision({
+      return withPreference(buildDecision({
+        defaultView: "horizontal_bar",
         allowedViews: ["horizontal_bar", "table"],
         categoryField: "org_name",
         valueField: "metric_value",
         points,
         reason: "少量机构比较结果",
-      })
+      }))
     }
     return tableOnly("机构比较数据不适合绘图")
   }
@@ -164,13 +167,14 @@ export function resolveResultVisualization(response: ChatResponse): Visualizatio
   ) {
     const points = pointsFromRows(rows, "org_name", "metric_value")
     if (points.length >= 2 && points.length === rows.length && organizations.length === points.length) {
-      return buildDecision({
+      return withPreference(buildDecision({
+        defaultView: "horizontal_bar",
         allowedViews: ["horizontal_bar", "table"],
         categoryField: "org_name",
         valueField: "metric_value",
         points,
         reason: "同一指标的少量机构比较",
-      })
+      }))
     }
   }
 
@@ -208,6 +212,7 @@ function signedRankingRows(rows: Record<string, unknown>[]) {
 }
 
 function buildDecision(input: {
+  defaultView: ResultView
   allowedViews: ResultView[]
   categoryField: string
   valueField: string
@@ -219,7 +224,7 @@ function buildDecision(input: {
   if (presentations.length && presentations.every(value => value && value.unit === presentations[0]!.unit
     && /^[+-]?\d+(?:\.\d+)?$/.test(value.value) && Number.isFinite(Number(value.value)))) {
     const metricNames = uniqueText(input.points.map(point => point.row), "metric_name")
-    return { defaultView: "table", allowedViews: input.allowedViews,
+    return { defaultView: input.defaultView, allowedViews: input.allowedViews,
       categoryLabel: getResultColumnLabel(input.categoryField), valueField: input.valueField,
       valueLabel: metricNames.length === 1 ? metricNames[0] : getResultColumnLabel(input.valueField),
       unit: presentations[0]!.unit,
@@ -232,7 +237,7 @@ function buildDecision(input: {
   const scale = monetaryScale === null ? 1 : monetaryScale / (unit === "亿元" ? 100000000 : unit === "万元" ? 10000 : 1)
   const metricNames = uniqueText(input.points.map(point => point.row), "metric_name")
   return {
-    defaultView: "table",
+    defaultView: input.defaultView,
     allowedViews: input.allowedViews,
     categoryLabel: getResultColumnLabel(input.categoryField),
     valueField: input.valueField,

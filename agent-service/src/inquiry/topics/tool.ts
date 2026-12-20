@@ -1,4 +1,3 @@
-import {queryExecutionProgress} from "../../queryResultStatus.js";
 import { createHash } from "node:crypto";
 import { Type } from "@earendil-works/pi-ai";
 import type { AgentHarnessTool, AgentToolResult } from "@earendil-works/pi-agent-core";
@@ -289,7 +288,6 @@ export function createTopicQueryTool(
             record(message.details).status === "succeeded" &&
             record(record(message.details).topic_execution).key === key &&
             record(record(message.details).topic_execution).completed === true &&
-            !queryExecutionProgress(message.details, []).incomplete &&
             sources.some(({ evidence }) => evidence.kind === "analysis_evidence" &&
               evidence.status === "succeeded" &&
               record(evidence).run_ref === record(message.details).run_ref),
@@ -460,7 +458,6 @@ export function createTopicQueryTool(
                       organizations: { mode: "replace", ...selection },
                     }),
                 topic: topic.title,
-                required_metrics: topic.core_metric_codes.map(metric_code => ({metric_code})),
                 ...targetTime,
                 ...(input.attribution_request ? { attribution_request: input.attribution_request } : {}),
               },
@@ -479,14 +476,10 @@ export function createTopicQueryTool(
             topic_id: topic.id,
             topic_name: topic.title,
             version,
-            completed: !missing.length,
-            completed_metric_codes: matched.map(item => item.code),
-            required_metric_codes: topic.core_metric_codes,
-            unbound_metric_codes: missing,
-            pending_metric_codes: [],
+            completed: true,
             analysis_guidance: topic.text,
           },
-          notice: "已绑定指标复用本轮原引用，未绑定项不属于执行失败。",
+          notice: "主题所需证据已在本轮取得；复用原引用，不重复注入结果或重新取数。",
         };
         return {
           ...result,
@@ -501,7 +494,6 @@ export function createTopicQueryTool(
           : atom,
       );
       const offset = ((await request.answerEvidence?.()) ?? []).length;
-      const progress = queryExecutionProgress(details, matched.map(item => string(item.code)));
       const execution = {
         key,
         topic_id: topic.id,
@@ -509,17 +501,15 @@ export function createTopicQueryTool(
         source: "business_knowledge",
         date_policy: datePolicy,
         version,
-        completed: !progress.incomplete && !missing.length,
+        completed: true,
         requested_date: input.date,
         selected_date: selectedDate ?? null,
-        completed_metric_codes: [...progress.completed],
-        required_metric_codes: topic.core_metric_codes,
-        unbound_metric_codes: missing,
-        pending_metric_codes: [...progress.pending],
-        data_status: progress.incomplete ? "execution_incomplete" : records(details.evidence_items).some((atom) => atom.type === "fact")
+        completed_metric_codes: matched.map((item) => item.code),
+        pending_metric_codes: missing,
+        data_status: records(details.evidence_items).some((atom) => atom.type === "fact")
           ? "available_or_partial"
           : "no_data",
-        no_retry_for_missing_data: !progress.incomplete,
+        no_retry_for_missing_data: true,
         ...(input.selection && selectedDate ? {
           date_notice: "该日期为全部指标共同有记录的最近统计日；若实际查询有缺项，无法确认最近的全部指标有效日。",
         } : {}),

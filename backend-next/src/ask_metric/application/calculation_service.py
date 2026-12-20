@@ -2,6 +2,7 @@
 
 import json
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from uuid import uuid4
@@ -79,6 +80,20 @@ def build_calculation_facts(task_id: str, rows: list[dict], catalog: dict) -> li
     return facts
 
 
+@dataclass(frozen=True)
+class AmountBasis:
+    unit: str
+    by_variable: dict[str, str | None]
+
+    def validate(self, variables: list[str]) -> None:
+        # 同批可分别核算同比、环比，只有参与同一公式的取值口径必须一致。
+        bases = {self.by_variable.get(name) for name in variables}
+        if len(bases) != 1 or not all(bases):
+            raise ApplicationError(
+                "ANALYSIS_CALCULATION_SOURCE", "同一公式内的取值口径须明确且一致。", status_code=422
+            )
+
+
 class CalculationApplicationService:
     def __init__(self, execution_service):
         self.execution_service = execution_service
@@ -88,9 +103,13 @@ class CalculationApplicationService:
         self, payload: CalculationRequest, actor, request_id: str, *,
         comparable_metric_codes: frozenset[str] = frozenset(),
         verified_encodings: dict[str, str] | None = None,
+        amount: AmountBasis | None = None,
     ) -> dict:
         try:
-            return self._calculate(payload, actor, request_id, comparable_metric_codes, verified_encodings)
+            return self._calculate(
+                payload, actor, request_id, comparable_metric_codes, verified_encodings,
+                amount=amount,
+            )
         except CalculationError as exc:
             raise ApplicationError("CALCULATION_INVALID", str(exc), status_code=422) from exc
         except PermissionDeniedError as exc:
@@ -106,7 +125,9 @@ class CalculationApplicationService:
         self, payload: CalculationRequest, actor, request_id: str,
         comparable_metric_codes: frozenset[str] = frozenset(),
         verified_encodings: dict[str, str] | None = None,
+        amount: AmountBasis | None = None,
     ) -> dict:
+        amount_unit = amount.unit if amount else None
         snapshots = payload.source_policy == "conversation_snapshots"
         if snapshots:
             question = payload.user_question
@@ -124,10 +145,16 @@ class CalculationApplicationService:
             raise CalculationError("常数和数据变量名称不能重复。")
         if (set(payload.constants) | set(payload.bindings)) & {"sum", "avg", "min", "max", "abs"}:
             raise CalculationError("变量名称不能覆盖数学函数。")
+        fingerprint_data = payload.model_dump()
+        if amount_unit:
+            # 测算口径只由问数入口签发，不能与通用计算共用幂等回执。
+            fingerprint_data["amount_unit"] = amount_unit
         fingerprint = sha256(
-            json.dumps(([payload.model_dump(), sorted(comparable_metric_codes)]
-                        if comparable_metric_codes else payload.model_dump()),
-                       sort_keys=True, ensure_ascii=False).encode()
+            json.dumps(
+                [fingerprint_data, sorted(comparable_metric_codes)]
+                if comparable_metric_codes else fingerprint_data,
+                sort_keys=True, ensure_ascii=False,
+            ).encode()
         ).hexdigest()
         # 消息主键按会话和请求键定位；来源任务只归档证据，不能改变幂等检查范围。
         message_id = "calculation:" + sha256(
@@ -285,7 +312,9 @@ class CalculationApplicationService:
                 raise CalculationError("当前任务计算记录已达上限，请重新提问。")
             results = []
             for expression in payload.expressions:
-                result = evaluate_expression(expression, values)
+                result = evaluate_expression(expression, values, amount_unit=amount_unit)
+                if amount:
+                    amount.validate(result["variables"])
                 selected = [
                     inputs[name] for name in result["variables"] if name in payload.bindings
                 ]
@@ -322,6 +351,7 @@ class CalculationApplicationService:
                 "task_id": anchor.id,
                 "results": results,
                 "scope_policy": payload.scope_policy,
+                **({"amount_unit": amount_unit} if amount_unit else {}),
                 "public_answer": "\n".join(
                     f"计算结果「{item['label']}」（{item['expression']}）："
                     f"{item['display_value']}{item['unit']}。" for item in results

@@ -1,8 +1,8 @@
 import {selectReportSources} from "../analysis/reportSources.js";
 import type {AnalysisEvidence} from "../analysis/tools.js";
 import type {InquiryEvidence} from "../inquiry/queryTools.js";
+import {currentInquiryTarget, inquiryTargetCoverage, type InquiryTargetCoverage} from "../inquiry/target.js";
 import {isInquiryCalculation} from "../inquiry/calculationTool.js";
-import {currentInquiryAttributionRequest, currentInquiryTarget, inquiryDeliveryScope, inquiryTargetCoverage, inquiryTargetGaps, readInquiryTargetSnapshot} from "../inquiry/target.js";
 import type {EvidenceReference} from "../answerEvidence.js";
 import {Type} from "@earendil-works/pi-ai";
 import type {AgentHarnessTool, AgentMessage} from "@earendil-works/pi-agent-core";
@@ -12,7 +12,7 @@ import {composePartialBusinessReport, type OverviewEvidence} from "./businessRep
 import {reportSelection} from "../analysis/reportSelection.js";
 import {currentTurnMessages} from "./turnContract.js";
 import {businessEvidences, isCurrentAnalysisEvidence} from "../answerEvidence.js";
-import {queryResultStatus, topicBindingGaps} from "../queryResultStatus.js";
+import {queryResultStatus} from "../queryResultStatus.js";
 
 export const PARTIAL_ANALYSIS = "analysis_partial_present";
 export const REPORT_VALIDATION_FAILURE = "已查询的数据暂未能完成交付校验，本轮分析未完成；为避免展示未经核验的数据，本次不输出数值。原查询条件已保留。";
@@ -56,7 +56,7 @@ export function inquirySourceGaps(sources: readonly EvidenceReference[]): string
   const receipts = sources.filter(({evidence}) => evidence.kind === "analysis_evidence" && evidence.status === "succeeded")
     .map(({evidence}) => evidence as InquiryEvidence);
   const affected = new Set(receipts.flatMap(receipt => [
-    ...topicBindingGaps(receipt), ...(receipt.unavailable_target_metric_codes ?? []), ...(receipt.catalog_service_metric_codes ?? []),
+    ...(receipt.unavailable_target_metric_codes ?? []), ...(receipt.catalog_service_metric_codes ?? []),
   ]));
   for (const result of receipts.reverse()) {
     if (result.unresolved_org_notice) gaps.add(result.unresolved_org_notice);
@@ -75,7 +75,6 @@ export function inquirySourceGaps(sources: readonly EvidenceReference[]): string
       const code = result.unavailable_target_metric_codes?.[index];
       if (!(code ? covered(code) : reboundTarget)) missing.add(label);
     }
-    for (const code of topicBindingGaps(result)) if (!covered(code)) missing.add(code);
     if (result.catalog_service_notice) {
       const codes = result.catalog_service_metric_codes ?? [];
       const pending = codes.filter(code => !covered(code));
@@ -99,6 +98,21 @@ export function inquirySourceGaps(sources: readonly EvidenceReference[]): string
   }
   if (missing.size) gaps.add(`指标${[...missing].join("、")}的正式目录引用不可用，本轮未查这些指标。`);
   return [...gaps];
+}
+
+/** 已知目标未完成查询和正式查空分别说明，不能从已交付的运行反推完整范围。 */
+export function inquiryTargetGaps(coverage?: InquiryTargetCoverage): string[] {
+  if (!coverage?.missing_queries.length) return [];
+  const missing = coverage.missing_queries.map(({ org_name, time }) => {
+    const period =
+      time.date_selection === "latest_common" ? `截至${time.anchor_date}的最近共同统计日` :
+      time.date_selection === "latest_snapshot"
+        ? `截至${time.anchor_date}的最新可用数据`
+        : (time.dates?.join("、") ??
+          (time.start === time.end ? time.start : `${time.start}至${time.end}`));
+    return `${org_name}（${period}）`;
+  });
+  return [`尚未完成${missing.join("、")}的查询，当前结果仅代表已查询部分。`];
 }
 
 /** 只有本轮明确签发的空运行能在没有有效草稿引用时单独交付缺口。 */
@@ -166,41 +180,14 @@ export function markPartialAnalysisReport(details: Record<string, unknown>, reas
       report: {...report, summary: alreadyExplainsTimeout
         ? report?.summary ?? body
         : [report?.summary ?? body, notice].filter(Boolean).join("\n\n")},
-      gaps, partial_analysis: true, result_completeness: "partial", fallback_reason: reason};
+      gaps, partial_analysis: true, fallback_reason: reason};
   }
   const publicAnswer = appendMissingNotices([notice, body].join("\n\n"), gaps);
   const summary = appendMissingNotices([notice, report?.summary ?? body].join("\n\n"), gaps,
     report?.sections?.map(section => `${section.title}\n${section.text}`).join("\n"));
   return {...details, public_answer: publicAnswer, report: {...report, summary,
     ...(report?.body_evidence ? {body_evidence: report.body_evidence.map(item => ({...item, paragraph: item.paragraph + 1}))} : {})}, gaps,
-    partial_analysis: true, result_completeness: "partial", fallback_reason: reason};
-}
-
-/** 把本轮查询已接纳的追问坐标绑定到同一轮已取到的正式差额。 */
-export function attributionFacts(messages: readonly AgentMessage[], sources: readonly {evidence: AnalysisEvidence}[], operationId: string) {
-  const currentFacts = sources.filter(({evidence}) =>
-    isCurrentAnalysisEvidence(evidence, operationId) && evidence.inquiry_scope_role !== "reference",
-  ).flatMap(({evidence}) => evidence.evidence_items ?? []).filter(atom =>
-    atom.type === "fact" && atom.value !== undefined && atom.value !== null,
-  );
-  const refs = new Set<string>();
-  for (const message of currentTurnMessages(messages)) {
-    if (message.role !== "toolResult" || message.isError || message.toolName !== "metric_query") continue;
-    const receipt = message.details as {inquiry_target_snapshot?: unknown; inquiry_attribution_anchors?: unknown} | undefined;
-    if (readInquiryTargetSnapshot(receipt?.inquiry_target_snapshot)?.operationId !== operationId ||
-        !Array.isArray(receipt?.inquiry_attribution_anchors)) continue;
-    const coordinates: unknown[] = receipt.inquiry_attribution_anchors;
-    for (const coordinate of coordinates) {
-      if (!coordinate || typeof coordinate !== "object" ||
-          !("metric_code" in coordinate) || typeof coordinate.metric_code !== "string" ||
-          !("org_code" in coordinate) || typeof coordinate.org_code !== "string" ||
-          !("date" in coordinate) || typeof coordinate.date !== "string") continue;
-      const fact = currentFacts.find(atom =>
-        atom.metric_code === coordinate.metric_code && atom.org_code === coordinate.org_code && atom.date === coordinate.date);
-      if (fact) refs.add(fact.ref);
-    }
-  }
-  return {parentRefs: [...refs], currentFacts: new Map(currentFacts.map(fact => [fact.ref, fact]))};
+    partial_analysis: true, fallback_reason: reason};
 }
 
 /** 宿主的有界降级动作：不让模型重写事实，仍走原生工具回执和当前身份授权。 */
@@ -229,8 +216,7 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
         let focused = request.executionFlow === "inquiry_v1"
           ? {run_refs: selectReportSources(sources.filter((item): item is EvidenceReference & {evidence: AnalysisEvidence} => item.evidence.kind === "analysis_evidence"), request.operationId).runRefs, summary: "", sections: []}
           : sources.every(item => item.evidence.kind === "analysis_evidence") ? reportSelection(request, runRefs) : undefined;
-        let attributionRefs: string[] = [];
-        if (request.executionFlow === "inquiry_v1" && ["model_timeout", "model_failure"].includes(input.reason) && !emptyRun) {
+        if (request.executionFlow === "inquiry_v1" && input.reason === "model_timeout" && !emptyRun) {
           const available = turnEvidence.filter((item): item is EvidenceReference & {evidence: AnalysisEvidence} =>
             item.evidence.kind === "analysis_evidence" && item.evidence.status === "succeeded");
           const main = selectReportSources(available, request.operationId);
@@ -246,42 +232,27 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
             focused = {summary: "", sections: [], run_refs: selection.runRefs, context_run_refs: selection.contextRunRefs,
               focus_refs: [...new Set([...mainFacts, ...outputs.map(atom => atom.ref)])],
               calculation_refs: [...new Map(calculations.map(item => [item.calculation_ref.calculation_id, item.calculation_ref])).values()]};
-          } else if (focused && !("focus_refs" in focused) &&
-              currentInquiryAttributionRequest(messages, request.operationId)) {
-            // 只把同一机构、同一观察日的本轮主查询交给后端复核，不能混入历史输入或参考范围。
-            const target = currentInquiryTarget(messages, request.operationId);
-            if (target && target.organizations.codes.length === 1 && target.time.date_selection === "exact" &&
-                target.time.start && target.time.start === target.time.end && available.every(({evidence}) =>
-                  evidence.execution_turn_id === request.operationId && evidence.scope_id === request.operationId &&
-                  !evidence.inquiry_scope_role && evidence.org_codes?.length === 1 &&
-                  evidence.org_codes[0] === target.organizations.codes[0] && evidence.analysis_date === target.time.start)) {
-              const {parentRefs, currentFacts} = attributionFacts(messages, available, request.operationId);
-              if ([...currentFacts.values()].every(fact => fact.org_code === target.organizations.codes[0] &&
-                  fact.date === target.time.start)) attributionRefs = parentRefs;
-            }
           }
         }
         if (focused) {
           // 恢复仍核验本轮查询或追问已绑定的范围，不铺开上一轮整个经营报告。
-          const inquiry = request.executionFlow === "inquiry_v1";
-          const target = inquiry ? currentInquiryTarget(messages, request.operationId) : undefined;
-          const coverage = target && inquiryTargetCoverage(messages, target);
-          const gaps = [
-            ...inquiryBatchGaps(messages, request.operationId), ...inquirySourceGaps(sources),
-            ...inquiryTargetGaps(coverage),
-          ];
-          if (target?.organizations.unresolved_names?.length && !sources.some(source =>
-            (source.evidence as InquiryEvidence).unresolved_org_notice))
-            gaps.push("部分目标机构尚未核实身份或权限，仅展示已确认机构。");
+          const gaps = [...inquiryBatchGaps(messages, request.operationId), ...inquirySourceGaps(sources)];
           const details = await request.backend.analysisReport({
             ...focused, fallback: true, concise_incomplete: true,
-            ...(inquiry ? inquiryDeliveryScope(coverage, request.inquiryAdmission) : {}),
-            ...(attributionRefs.length ? {attribution_refs: attributionRefs} : {}),
             ...(input.reason === "model_timeout" ? {fallback_summary: true} : {}),
             ...(gaps.length ? { planning_gaps: gaps } : {}),
           }, {signal: context.abortSignal});
           if (details.kind !== "business_report" || details.status !== "succeeded" || typeof details.public_answer !== "string") throw new Error("INVALID_ANALYSIS_REPORT");
-          const partial = markPartialAnalysisReport(details, input.reason);
+          // 后端只收到已取数的运行。鉴权通过后按本轮正式回执补齐尚未完成的机构和期间。
+          const target = request.executionFlow === "inquiry_v1" && input.reason === "action_incomplete" &&
+            request.inquiryTargetContext && !request.inquiryAdmission
+            ? currentInquiryTarget(messages, request.operationId) : undefined;
+          const coverage = target && inquiryTargetCoverage(messages, target, request);
+          const partial = markPartialAnalysisReport(coverage ? {
+            ...details,
+            target_coverage: coverage,
+            gaps: [...(Array.isArray(details.gaps) ? Array.from<unknown>(details.gaps) : []), ...inquiryTargetGaps(coverage)],
+          } : details, input.reason);
           return {content: [{type: "text", text: partial.public_answer as string}], details: partial, terminate: true};
         }
         const reports: Array<Record<string, unknown>> = [];

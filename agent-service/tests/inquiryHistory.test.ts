@@ -4,9 +4,8 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { BackendApiError, type BackendClient } from "../src/backendClient.js";
 import { selectAttributionConclusions } from "../src/inquiry/attributionQuery.js";
 import { getPriorComparisonConclusions } from "../src/inquiry/comparisonConclusions.js";
-import { earlierInquiryQuestions, prepareInquiryHistory, remainingClarification } from "../src/inquiry/history.js";
-import { catalogBindingState, catalogBindingView, restoreAnalysisDiscovery } from "../src/analysis/bindings.js";
-import { CONVERSATION_REPLY } from "../src/tools/turnContract.js";
+import { prepareInquiryHistory } from "../src/inquiry/history.js";
+import { catalogBindingState, restoreAnalysisDiscovery } from "../src/analysis/bindings.js";
 import { MemoryCommandBridge, testRequestContext } from "../src/tools/testUtils.js";
 
 const user = (content: string): AgentMessage => ({ role: "user", content, timestamp: 0 });
@@ -406,84 +405,10 @@ describe("inquiry 历史问答投影", () => {
       assistant([{ type: "text", text: `回答${index}` }]),
     ]).flat();
     const result = await prepareInquiryHistory(request(), [...messages, user("当前问题")]);
-    expect(result.hasEarlierTurns).toBe(true);
-    const recent = await prepareInquiryHistory(request(), [...messages.slice(-6), user("当前问题")]);
-    expect(recent.hasEarlierTurns).toBe(false);
     expect(
       result.messages.filter((item) => item.role === "user").map((item) => item.content),
     ).toEqual(["旧问题2", "旧问题3", "旧问题4", "当前问题"]);
   });
-  it("旧澄清只沿用本轮可读、与已交付工具调用匹配的缺项，不能穿透闭合或无权轮次", async () => {
-    const details = {
-      kind: "conversation_reply", status: "answered", answer: "请补齐信息。",
-      history_sources: { tasks: [], organizationScopes: [["320000000"]] },
-    };
-    const call = {
-      type: "toolCall" as const, name: CONVERSATION_REPLY, id: CONVERSATION_REPLY,
-      arguments: { reply_type: "clarification", missing: ["organization", "period"] },
-    };
-    const prior = [user("我会补充机构和时间"), assistant([call]), tool(CONVERSATION_REPLY, details)];
-    const next = user("甲行");
-    expect((await prepareInquiryHistory(request(), [...prior, next])).pending).toEqual(["organization", "period"]);
-    expect((await prepareInquiryHistory(request(false), [...prior, next])).pending).toEqual([]);
-    expect((await prepareInquiryHistory(request(), [...prior, user("已取消"), next])).pending).toEqual([]);
-    expect((await prepareInquiryHistory(request(), [
-      user("上一轮"), assistant([{ ...call, id: "wrong" }]), tool(CONVERSATION_REPLY, details), next,
-    ])).pending).toEqual([]);
-  });
-
-  it("重名机构不消费缺项，未约定分步、目录暂不可用与混合条件时继续按用户原话执行", () => {
-    const catalog = { items: [
-      { name: "甲银行", code: "a", aliases: ["同名行"] },
-      { name: "乙银行", code: "b", aliases: ["同名行"] },
-    ] };
-    expect(remainingClarification(["organization", "period"], "同名行", catalog)).toEqual(["organization", "period"]);
-    expect(remainingClarification(["organization"], "甲银行", catalog)).toEqual([]);
-    expect(remainingClarification(["organization", "period"], "甲银行", undefined)).toEqual([]);
-    expect(remainingClarification(["organization", "period"], "甲银行，今天", catalog)).toEqual([]);
-  });
-
-  it("前三轮不附原问索引，第四个历史轮次只补最初原问，不引入旧来源或回答", async () => {
-    const recent = [user("换成丙行"), user("比较口径"), user("对齐日期"), user("机构还原")];
-    expect(earlierInquiryQuestions(recent)).toBeUndefined();
-    const messages = [...prior(), ...recent];
-    expect(earlierInquiryQuestions(messages)).toEqual({
-      prior_turns: 4,
-      omitted: 0,
-      questions: [{ turn: 1, preview: "我行活期存款情况", truncated: false }],
-    });
-    const result = await prepareInquiryHistory(request(false), messages);
-    expect(result.authorizedMessages).toEqual(recent);
-    expect(result.referenceContext).toEqual([]);
-  });
-
-  it("长历史保留首轮和最近移出窗口的轮次，按字符截断，不混入图片或点击记录", () => {
-    const first = {
-      role: "user" as const,
-      content: [
-        { type: "text" as const, text: "甲".repeat(239) + "📋尾部" },
-        { type: "image" as const, data: "private-image", mimeType: "image/png" },
-      ],
-      displayText: "点击记录",
-      timestamp: 0,
-    };
-    const messages = [
-      first,
-      ...Array.from({ length: 99 }, (_, i) => user(`条件${i + 2}`)),
-      user("当前"),
-    ];
-    const index = earlierInquiryQuestions(messages);
-    expect(index?.prior_turns).toBe(100);
-    expect(index?.omitted).toBe(89);
-    expect(index?.questions.map((item) => item.turn)).toEqual([1, 91, 92, 93, 94, 95, 96, 97]);
-    expect(index?.questions[0]).toEqual({
-      turn: 1,
-      preview: "甲".repeat(239) + "📋",
-      truncated: true,
-    });
-    expect(index?.questions.at(-1)?.preview).toBe("条件97");
-  });
-
   it("重新鉴权服务失败时不回退到未经核验的历史", async () => {
     const context = request();
     vi.spyOn(context.backend, "resolveBusinessField").mockRejectedValue(
@@ -727,7 +652,7 @@ describe("历史压缩保留已查询指标的一跳关系导航", () => {
     ];
   }
 
-  it("保留完整一跳关系与正式编码，丢弃无关候选和二跳，不混入已查询事实", async () => {
+  it("保留完整一跳关系与原引用，丢弃无关候选和二跳，不混入已查询事实", async () => {
     const messages = [...history(), user("个人和对公分别多少？")];
     const before = structuredClone(messages);
     const result = await prepareInquiryHistory(request(), messages);
@@ -735,7 +660,7 @@ describe("历史压缩保留已查询指标的一跳关系导航", () => {
     expect(result.referenceContext[0]).toMatchObject({
       sources: [{ metrics: [{ code: "TOTAL" }] }],
       related_catalog: {
-        items: descriptors.slice(0, 3).map(item => ({...item, binding_ref: item.code})),
+        items: descriptors.slice(0, 3),
         results: [{ relations: [relation] }],
       },
     });
@@ -746,10 +671,6 @@ describe("历史压缩保留已查询指标的一跳关系导航", () => {
 
     // 执行仍从授权原生回执恢复，投影不重新登记短引用或构造签名。
     const restored = request();
-    catalogBindingView(restored, {items: [
-      {code: "FRESH", name: "本轮新指标", binding_ref: "signed-fresh"},
-      {code: "OTHER", name: "本轮其他指标", binding_ref: "signed-other"},
-    ]});
     restoreAnalysisDiscovery(
       restored,
       result.authorizedMessages.flatMap((message): unknown[] =>
@@ -757,8 +678,7 @@ describe("历史压缩保留已查询指标的一跳关系导航", () => {
       ),
     );
     expect(catalogBindingState(restored)).toMatchObject({
-      k2: "signed-other",
-      "code:PERSONAL": "signed-personal",
+      k2: "signed-personal",
       k3: "signed-corp",
     });
   });
@@ -933,23 +853,6 @@ describe("归因追问引用上轮正式差额", () => {
     await prepareInquiryHistory(req, [...answered(), ...prior(), user("为什么？")]);
     expect(getPriorComparisonConclusions(req)).toEqual([]);
   });
-  it("先前已交付的比较基期只供定位，不覆盖最近一轮的归因依据", async () => {
-    const req = request();
-    const result = await prepareInquiryHistory(req, [...answered(), ...prior(), user("核对先前的变化")]);
-    expect(result.comparisonHistory).toEqual([{ turn: 1, periods: ["同比（较同期）", "较上月"] }]);
-    expect(result.referenceContext[0]?.comparison_conclusions).toBeUndefined();
-    expect(result.referenceContext[1]?.comparison_basis).toBeUndefined();
-    expect(getPriorComparisonConclusions(req)).toEqual([]);
-  });
-
-  it("比较期按真实轮次定位，未交付差额的轮次不能挤占编号，压缩后不猜首轮", async () => {
-    const history = [...prior(), ...prior(), ...answered(), ...prior(), user("回到原先的比较")];
-    const result = await prepareInquiryHistory(request(), history);
-    expect(result.comparisonHistory).toEqual([{ turn: 3, periods: ["同比（较同期）", "较上月"] }]);
-    const compact = await prepareInquiryHistory(request(), history.slice(prior().length), true);
-    expect(compact.comparisonHistory).toEqual([{ turns_back: 2, periods: ["同比（较同期）", "较上月"] }]);
-  });
-
   it.each(["report", "historical-graph"])("继续问总项时分项只是依据，仍可直接追问分项（%s）", async version => {
     const original = answered().map(message => {
       if (message.role !== "toolResult") return message;

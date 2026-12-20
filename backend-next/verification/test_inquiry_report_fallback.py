@@ -465,19 +465,13 @@ def test_timeout_summary_uses_the_requested_ranking_order(position, first_name):
     assert "数据明细" in result["report"]["summary"]
 
 
-@pytest.mark.parametrize("concise", [False, True])
-def test_timeout_summary_preserves_verified_cross_bank_difference(concise):
+def test_timeout_summary_preserves_verified_cross_bank_difference():
     service, actor, _, calculated, request = fallback_calculation()
     request.fallback_summary = True
-    request.concise_incomplete = concise
     result = compose_analysis_report(service, actor, request)
     ref = calculated["evidence_items"][0]["ref"]
     assert any(ref in item["evidence_refs"] for item in result["report"]["body_evidence"])
     assert "取值差额为20.00元" in result["report"]["summary"]
-    if concise:
-        assert "模型响应超时" in result["report"]["summary"] and result["partial_analysis"]
-        assert "120.00元" not in result["report"]["summary"]
-        assert {row["metric_value"] for row in result["rows"]} == {"120.00元", "100.00元"}
 
 
 def test_timeout_summary_limits_plain_observations_and_retains_authorized_rows():
@@ -598,78 +592,3 @@ def test_fallback_keeps_percentage_point_difference_without_creating_a_ratio():
     with pytest.raises(ApplicationError) as caught:
         compose_analysis_report(service, actor, request)
     assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
-
-
-@pytest.mark.parametrize("timeout", [True, False])
-@pytest.mark.parametrize("method", ["observe", "trend"])
-def test_concise_inquiry_recovers_verified_single_observation_and_month_gaps(method, timeout):
-    source = evidence()
-    metric = {**source["metric_descriptors"][0], "unit": "元"}
-    fact = {
-        **source["evidence_items"][0],
-        "value": "123456789.1099",
-        "display": "123456789.1099元",
-        "unit": "元",
-    }
-    source.update(
-        execution_mode="inquiry",
-        date_selection="available_in_range",
-        requested_start="2026-06-01",
-        requested_end="2026-08-31",
-        metric_descriptors=[metric],
-        evidence_items=[fact],
-        tasks=[{"task_id": "task", "status": "succeeded"}],
-        complete=False,
-        gaps=["缺少月份：2026-06、2026-07；未补零或插值。"],
-        rows=[{
-            "metric_name": metric["name"],
-            "org_name": fact["org_name"],
-            "stat_date": fact["date"],
-            "metric_value": fact["display"],
-            "value_role": "分析时点",
-        }],
-    )
-    source["plan"]["steps"][0].update(method=method, metric_refs=[metric["binding_ref"]])
-    result = report(
-        "未核验的结论999亿元。",
-        source=source,
-        fallback=True,
-        fallback_summary=timeout,
-        concise_incomplete=True,
-    )
-    summary = result["report"]["summary"]
-    assert "12,345.68万元" in summary and "2026-08-27" in result["public_answer"]
-    assert "无法判断" in summary and "趋势" in summary
-    assert summary.count("缺少月份") == 1 and "999" not in summary
-    assert ("模型响应超时" in summary) == timeout
-    assert "查询未能全部完成" not in summary
-    assert result["partial_analysis"] and result["result_completeness"] == "partial"
-    assert result["rows"][0]["source_metric_value"] == fact["value"]
-    assert result["rows"][0]["value_presentation"]["display"] == "12,345.68万元"
-    assert result["report"]["body_evidence"][0]["evidence_refs"] == ["total"]
-
-
-def test_concise_recovery_does_not_expand_focus_or_infer_singleton_from_selected_rows():
-    current, history, service, request = setup_sources()
-    current["actual_dates"].append("2026-07-31")
-    current["evidence_items"][0]["unit"] = history["evidence_items"][0]["unit"] = "元"
-    current["evidence_items"].append({
-        **current["evidence_items"][0], "ref": "earlier", "date": "2026-07-31", "value": "98",
-        "display": "98元",
-    })
-    current["plan"]["steps"][0]["method"] = "trend"
-    request.summary, request.fallback = "", True
-    request.focus_refs = ["total"]
-    request.concise_incomplete = True
-    result = compose_analysis_report(service, object(), request)
-    assert "0.01万元" in result["report"]["summary"]
-    assert "一个有效时点" not in result["public_answer"]
-    assert {item["ref"] for item in result["evidence_items"]} == {"total"}
-    assert result["run_refs"] == [current["run_ref"]]
-    assert history["run_ref"] not in result["run_refs"]
-
-
-def test_concise_recovery_does_not_present_ranking_samples_as_leaders():
-    result = report("", source=ranked_inquiry(), fallback=True, concise_incomplete=True)
-    assert "测试银行" not in result["report"]["summary"]
-    assert result["row_count"] == 60 and result["partial_analysis"]

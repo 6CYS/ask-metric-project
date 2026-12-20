@@ -84,17 +84,16 @@ def _rows_with_source_facts(sources: list[dict]) -> Iterator[tuple[dict, list[di
             yield row, facts, distinguishable
 
 
-def expanded_report_refs(
-    atoms: dict[str, dict], references: Collection[str] | None = None
-) -> set[str]:
-    """正文、追问及恢复都须从判断回溯到完整依据，拒绝缺失引用或循环依赖。"""
+def focused_sources(sources: list[dict], references: list[str]) -> list[dict]:
+    """按所选事实及完整依据链投影，不扩入同指标的其他机构或期间。"""
+    atoms = {atom["ref"]: atom for source in sources for atom in source["evidence_items"]}
     selected, visiting = set(), set()
 
-    def visit(ref: str) -> None:
+    def visit(ref):
         if ref not in atoms or ref in visiting:
             raise ApplicationError(
                 "ANALYSIS_REPORT_REFERENCE",
-                "判断证据链不完整，请重新取数。",
+                "追问引用不属于所选证据或依据链不完整。",
                 status_code=422,
             )
         if ref in selected:
@@ -105,15 +104,8 @@ def expanded_report_refs(
         visiting.remove(ref)
         selected.add(ref)
 
-    for ref in atoms if references is None else references:
+    for ref in references:
         visit(ref)
-    return selected
-
-
-def focused_sources(sources: list[dict], references: list[str]) -> list[dict]:
-    """按所选事实及完整依据链投影，不扩入同指标的其他机构或期间。"""
-    atoms = {atom["ref"]: atom for source in sources for atom in source["evidence_items"]}
-    selected = expanded_report_refs(atoms, references)
     codes = {atoms[ref]["metric_code"] for ref in selected if atoms[ref].get("metric_code")}
     if not codes and not any(atoms[ref].get("type") == "gap" for ref in selected):
         raise ApplicationError(
@@ -124,8 +116,6 @@ def focused_sources(sources: list[dict], references: list[str]) -> list[dict]:
     views = []
     for original in sources:
         source = deepcopy(original)
-        # 只投影已授权事实，不让缩减后的日期集合重新定义相邻关系。
-        source.setdefault("_comparison_axis", sorted(set(original.get("actual_dates", []))))
         source_codes = {
             atom["metric_code"] for atom in source["evidence_items"]
             if atom["ref"] in selected and atom.get("metric_code")
@@ -209,11 +199,6 @@ def focused_sources(sources: list[dict], references: list[str]) -> list[dict]:
             projected_atoms,
             observations,
         )
-        if source.get("trend_windows"):
-            source["trend_windows"] = [
-                window for window in source["trend_windows"]
-                if window["metric_code"] in source_codes
-            ]
         # 原计划完整保留作审计依据，投影视图不是一份可再次执行的缩减计划。
         # 所选历史事实不继承原计划的未完成项；本轮查询覆盖由调用方保留原始来源。
         source["requirement_dispositions"] = []
@@ -312,44 +297,6 @@ def validated_report_atoms(sources: list[dict]) -> dict[str, dict]:
 def unconfirmed_ratio(metric: dict) -> bool:
     return (metric.get("value_policy") != "source_raw_v1" and metric.get("unit") in {"%", "％"}
             and metric.get("value_encoding") not in {"ratio", "percent"})
-
-
-def calculation_paragraph(atom: dict, atoms: dict, metric: dict, org_name: str) -> NarrativeParagraph:
-    """按已核验的运算与输入标明结果的机构、日期和口径。"""
-    reference = "{{" + atom["ref"] + "|signed}}"
-    label = atom.get("metric_name") or atom.get("label") or "已核验计算"
-    inputs = [atoms.get(ref, {}) for ref in atom.get("input_refs", [])]
-    operation = {"current-base": "取值差额", "(current-base)/base": "相对差异率"}.get(
-        atom.get("formula", "")
-    )
-    if atom.get("name") in {"amount_difference", "amount_ratio", "reconcile"}:
-        operator = " ÷ " if atom["name"] == "amount_ratio" else " − "
-        formula = operator.join(item["metric_name"] for item in inputs)
-        text = f"{atom['date']}，{org_name}按原值测算，{formula} 的结果为{reference}。"
-        if atom["name"] == "reconcile":
-            value = Decimal(atom["value"])
-            status = "为零" if not value else "非零"
-            scale = MONEY_UNIT_SCALES.get(atom.get("unit", ""))
-            if scale and 0 < value.copy_abs() * scale < Decimal("0.01"):
-                sign = "负值" if value < 0 else "正值"
-                reference = sign + "，绝对值小于0.01元{{" + atom["ref"] + "|cite}}"
-            text = (f"{atom['date']}，{org_name}按{formula}核对，原值差额{status}（{reference}）。"
-                    "此项只核对所选输入，不能据此认定完整组成或经营原因。")
-    elif operation and len(inputs) == 2 and all(item.get("type") == "fact" for item in inputs):
-        current, base = inputs
-        text = (
-            f"{current['org_name']}（{current['date']}）相对"
-            f"{base['org_name']}（{base['date']}）的{label}{operation}为{reference}。"
-        )
-    else:
-        day = atom.get("date")
-        scope = f"{day}，" if day and day not in atom["display"] else ""
-        comparison = analysis_comparison(atom, metric)
-        if comparison:
-            period, role = comparison
-            label += " " + PERIODS[period] + ("差额" if role == "difference" else "增幅")
-        text = f"{scope}{org_name} {label}：{reference}。"
-    return {"text": text, "evidence_refs": [atom["ref"]]}
 
 
 def fact_narrative(
@@ -536,11 +483,38 @@ def fact_narrative(
             ):
                 continue
             org = organizations.get(atom.get("org_code"), "")
+            reference = "{{" + atom["ref"] + "}}"
             if atom.get("judgment_kind"):
-                text = (f"{org}：" if org else "") + "{{" + atom["ref"] + "}}"
-                paragraphs.append({"text": text, "evidence_refs": [atom["ref"]]})
+                text = (f"{org}：" if org else "") + reference
             else:
-                paragraphs.append(calculation_paragraph(atom, atoms, metrics.get(atom.get("metric_code"), {}), org))
+                reference = "{{" + atom["ref"] + "|signed}}"
+                label = atom.get("metric_name") or atom.get("label") or "已核验计算"
+                input_refs = atom.get("input_refs", [])
+                operation = {
+                    "current-base": "取值差额",
+                    "(current-base)/base": "相对差异率",
+                }.get(atom.get("formula"))
+                # 自定义测算的变量可与比较同名，输入列表顺序不能代表被比较方和基准方。
+                if operation and not atom.get("bindings") and len(input_refs) == 2 and all(
+                    ref in atoms and atoms[ref].get("type") == "fact" for ref in input_refs
+                ):
+                    current, base = [atoms[ref] for ref in input_refs]
+                    # 比较双方与运算只取已核验回执，不能把差额或增幅写成原指标观测值。
+                    text = (
+                        f"{current['org_name']}（{current['date']}）相对"
+                        f"{base['org_name']}（{base['date']}）的{label}{operation}为{reference}。"
+                    )
+                    paragraphs.append({"text": text, "evidence_refs": [atom["ref"]]})
+                    references.append(atom["ref"])
+                    continue
+                day = atom.get("date")
+                scope = f"{day}，" if day and day not in atom["display"] else ""
+                comparison = analysis_comparison(atom, metrics.get(atom.get("metric_code"), {}))
+                if comparison:
+                    period, role = comparison
+                    label += " " + PERIODS[period] + ("差额" if role == "difference" else "增幅")
+                text = f"{scope}{org} {label}：{reference}。"
+            paragraphs.append({"text": text, "evidence_refs": [atom["ref"]]})
             references.append(atom["ref"])
     coverage = []
     multiple_dates = len({group["day"] for group in groups.values()}) > 1

@@ -2,54 +2,23 @@
 
 import re
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
-
-RANK_AMOUNT_FIELDS = ("mean", "difference_from_mean", "median", "difference_from_median")
+RANK_COUNT_FIELDS = ("higher_count", "lower_count", "equal_count")
+RANK_VALUE_FIELDS = (
+    "median", "difference_from_median", "mean", "difference_from_mean",
+    "mean_excluding_self", "difference_from_mean_excluding_self",
+)
 
 # 捕获整个数值词元，避免把非法符号、科学计数或错误分组的尾部当作合法值。
 _NUMBER = r"[+-]*\d(?:[\d.,，eE/+-]*\d)?"
-MONEY_LITERAL_UNIT = r"(?:万亿元|亿元|万元|元)"
 QUANTITY_UNIT_PATTERN = (
-    rf"(?:个百分点|{MONEY_LITERAL_UNIT}|万亿|亿|[%％]|名|户|笔|倍|家|位|个|人|张|台|次|天)"
+    r"(?:个百分点|万亿元|亿元|万元|元|[%％]|名|户|笔|倍|家|位|个|人|张|台|次|天)"
 )
 QUANTITY_PATTERN = rf"{_NUMBER}[ \t]*{QUANTITY_UNIT_PATTERN}"
-
-
-def amount_in_yuan(atom: dict, unit: str) -> Decimal:
-    amount = Decimal(atom["value"])
-    with localcontext() as context:
-        context.prec = max(60, len(amount.as_tuple().digits) + 12)
-        return amount * MONEY_UNIT_SCALES[unit]
-
-
-def normalize_amount_literals(text: str) -> str:
-    """只换算正文已有明确货币单位的字面量；不改变判断或声称新证据。"""
-    scales = {"元": Decimal("0.0001"), "亿元": Decimal("10000"), "万亿元": Decimal("100000000")}
-
-    def convert(match):
-        number, unit = match.groups()
-        if unit == "万元":
-            return match[0]
-        try:
-            value = Decimal(number.replace(",", "").replace("，", ""))
-        except InvalidOperation:
-            return match[0]
-        # 小额示例和单位基数不能在整段换算后丢失精度。引用值已经按正式展示口径处理。
-        if unit == "元" and abs(value) < 10000:
-            return match[0]
-        with localcontext() as context:
-            context.prec = max(60, len(value.as_tuple().digits) + abs(value.adjusted()) + 20)
-            amount = value * scales[unit]
-            rounded = amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            if amount and not rounded:
-                return ("负值，绝对值" if amount < 0 else "") + "小于0.01万元"
-            shown = format(abs(rounded) if not rounded else rounded, ",f").rstrip("0").rstrip(".")
-            return shown + "万元"
-
-    return re.sub(rf"({_NUMBER})[ \t]*({MONEY_LITERAL_UNIT})", convert, text)
+# 简写仅供识别提问中的金额指代，不能用来匹配正式取值。
+QUANTITY_OR_SHORT_AMOUNT = rf"{_NUMBER}[ \t]*(?:{QUANTITY_UNIT_PATTERN}|[万亿])"
 
 
 @dataclass(frozen=True)

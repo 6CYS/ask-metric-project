@@ -331,6 +331,27 @@ def save_history_evidence(service, state, semantics, bindings=None):
     attach_analysis_findings(state["result"])
 
 
+@pytest.mark.parametrize(("window", "months"), [(6, 6), ("year_to_date", "latest_year")])
+def test_legacy_trend_refresh_preserves_window_and_old_record(window, months):
+    service, actor, state, before, _ = history_service()
+    request = state["request"]
+    request.update(date_selection="latest_snapshot", start=None, end=None, trend_months=months)
+    request["plan"]["steps"][0]["method"] = state["completed_steps"]["s1"]["method"] = "trend"
+    save_history_evidence(service, state, before)
+    del request["trend_months"]
+    request["trend_window"] = window
+    original = deepcopy(state)
+    service._finish = Mock(wraps=service._finish)
+    service.authorized_evidence(actor, "analysis:old")
+    assert service._finish.call_args.args[0]["payload"].trend_months == months
+    assert state == original
+
+    request["trend_months"] = "current_year"
+    with pytest.raises(ApplicationError) as caught:
+        service.authorized_evidence(actor, "analysis:old")
+    assert caught.value.code == "ANALYSIS_METADATA_CHANGED"
+
+
 def unordered_history_service():
     service, actor, state, before, current = history_service()
     original = state["completed_steps"]["s1"]

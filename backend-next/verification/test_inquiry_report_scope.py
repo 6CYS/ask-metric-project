@@ -529,15 +529,3 @@ def test_shared_observation_day_does_not_inherit_the_first_sources_wider_period(
     request.context_run_refs = []
     scope = compose_analysis_report(service, object(), request)["report"]["presentation"]["scope"]
     assert scope == "测试机构 · 2026-08-27"
-
-
-@pytest.mark.parametrize("second_value", ["100", "120"])
-def test_concise_recovery_disambiguates_institutions_with_the_same_name(second_value):
-    current, _, service, _ = setup_sources()
-    current.update(same_name_observation(second_value), execution_mode="inquiry", run_ref="current")
-    result = compose_analysis_report(service, object(), AnalysisReportRequest(
-        run_refs=["current"], summary="", sections=[], fallback=True, concise_incomplete=True,
-    ))
-    for code in ("A", "B"):
-        assert f"同名行（{code}）" in result["report"]["summary"]
-        assert f"同名行（{code}）" in result["report"]["presentation"]["scope"]

@@ -418,12 +418,13 @@ export class BackendClient {
     return this.request("/api/v1/analysis/methods", {}, options);
   }
   analysisBindMetrics(metricCodes: readonly string[], options?: CallOptions & {
-    includeComparisons?: boolean; includeGrowthRates?: boolean;
+    includeComparisons?: boolean; includeGrowthRates?: boolean; resolveTerms?: boolean;
   }): Promise<Record<string, unknown>> {
     // 旧后端严格限制请求体字段，查询参数可在分批升级时安全忽略。
     const query = options?.includeGrowthRates ? "?include_growth_rates=true" : "";
     return this.request(`/api/v1/analysis/catalog/bind${query}`, {
       method: "POST", body: JSON.stringify({metric_codes: metricCodes,
+        ...(options?.resolveTerms ? {resolve_terms: true} : {}),
         ...(options?.includeComparisons ? {include_comparisons: true} : {})}),
     }, options);
   }
@@ -450,10 +451,11 @@ export class BackendClient {
     return this.request(`/api/v1/analysis/evidence/${encodeURIComponent(runRef)}?conversation_id=${encodeURIComponent(conversationId)}`, {}, options);
   }
 
-  resolveBusinessField(entity: string, rawValues: string[], options?: CallOptions, referenceYear?: number,
+  resolveBusinessField(entity: string, rawValues: string[], options?: CallOptions & { includeSourceCalendar?: boolean }, referenceYear?: number,
     semanticSource?: {business_date: string; source_question: string},
     modelValue?: import("./business-context/types.js").DateModelValue | null): Promise<import("./business-context/types.js").FieldResolution> {
-    return this.request("/api/v1/business-context/resolve-field", {
+    const query = options?.includeSourceCalendar === false ? "?include_source_calendar=false" : "";
+    return this.request(`/api/v1/business-context/resolve-field${query}`, {
       method: "POST", body: JSON.stringify({entity, raw_values: rawValues, ...(referenceYear !== undefined ? {reference_year: referenceYear} : {}), ...semanticSource,
         // 模型随原文提交的日期换算；缺省或宽松校验未通过时省略，由服务端确定性解析兜底。
         ...(modelValue ? {model_value: modelValue} : {})}),
@@ -493,8 +495,9 @@ export class BackendClient {
     }, options);
   }
 
-  matchMetricQuestion(question: string, options?: CallOptions): Promise<import("./business-context/metricMentions.js").MetricMentions> {
-    return this.request("/api/v1/business-context/metric-mentions", {
+  matchMetricQuestion(question: string, options?: CallOptions & { includeFuzzyCandidates?: boolean }): Promise<import("./business-context/metricMentions.js").MetricMentions> {
+    const query = options?.includeFuzzyCandidates === false ? "?include_fuzzy_candidates=false" : "";
+    return this.request(`/api/v1/business-context/metric-mentions${query}`, {
       method: "POST", body: JSON.stringify({question}),
     }, options);
   }

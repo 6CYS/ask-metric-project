@@ -484,7 +484,6 @@ describe("普通问数目标的原生分支与恢复", () => {
     expect(compaction.retainedTail.some((entry) => entry.role === "user")).toBe(false);
     expect(userTexts).toHaveLength(1);
     expect(userTexts[0]).toContain("【本轮用户输入】\n" + message);
-    expect(userTexts[0]).not.toContain("【较早用户原问索引");
     expect(modelMessages[0]?.map((entry) => entry.role)).toEqual([
       "user",
       "assistant",
@@ -623,6 +622,30 @@ describe("普通问数目标的原生分支与恢复", () => {
     expect(result.request.inquiryTargetContext?.baseline).toBeUndefined();
   });
 
+  it.each([
+    {days: ["2026-07-31"], expected: "2026-07-31"},
+    {days: ["2026-07-31", "2026-08-27"], expected: undefined},
+    {days: [], expected: undefined},
+  ])("仅冻结上轮主目标唯一有效观测日 $days", async ({days, expected}) => {
+    await appendTurn();
+    const latest = {...target("prior"), time: {date_selection: "latest_snapshot", anchor_date: "2026-08-31"}};
+    for (const day of [...days, "2026-05-31"]) {
+      await session.lane.appendMessage({
+        role: "toolResult", toolName: "metric_query", toolCallId: day, content: [], timestamp: 1, isError: false,
+        details: {
+          kind: "analysis_evidence", status: "succeeded", delivery: "business_evidence_v1", complete: true,
+          scope_id: latest.operationId, execution_turn_id: latest.operationId,
+          inquiry_target_snapshot: latest, inquiry_date: latest.time, actual_dates: [day],
+          ...(day === "2026-05-31" ? {inquiry_scope_role: "reference"} : {}),
+          org_codes: ["O2"], metric_descriptors: [{code: "M"}],
+          evidence_items: [{type: "fact", org_code: "O2", metric_code: "M", value: "0", date: day}],
+        },
+      }, BACKGROUND_CONTEXT);
+    }
+    const result = await admit();
+    expect(result.request.inquiryTargetContext?.baseline_day).toBe(expected);
+  });
+
   it("已接纳声明即使查询失败也保留完整多机构与请求期间", async () => {
     await appendTurn(target("comparison", ["O1", "O2"]), {}, true);
     const result = await admit();
@@ -670,140 +693,6 @@ describe("普通问数目标的原生分支与恢复", () => {
       );
     const result = await admit();
     expect(result.request.inquiryTargetContext).toEqual({ version: 1, time_contract: 3 });
-  });
-
-  it("压缩裁掉上一轮时仍能核实尚缺字段，不恢复旧正文", async () => {
-    await session.lane.appendMessage(
-      {role: "user", content: "上一条原问", timestamp: 0},
-      BACKGROUND_CONTEXT,
-    );
-    await session.lane.appendMessage({
-      role: "toolResult", toolName: CONVERSATION_REPLY, toolCallId: "clarify", content: [],
-      isError: false, timestamp: 1,
-      details: {
-        kind: "conversation_reply", status: "answered", reply_type: "clarification",
-        missing: ["organization", "period"], answer: "上一条澄清正文",
-        history_sources: {tasks: [], organizationScopes: []},
-      },
-    }, BACKGROUND_CONTEXT);
-    await splitCurrentTurn();
-    const result = await host.runPrompt(session, input(), deps);
-    expect(result.ok).toBe(true);
-    expect(userTexts[0]).toContain('【上轮约定待补条件】{"missing":["organization","period"]}');
-    expect(userTexts[0]).not.toMatch(/上一条原问|上一条澄清正文/);
-  });
-
-  it.each([false, true])("三轮历史不附原问索引（压缩=%s）", async (compressed) => {
-    for (let index = 0; index < 3; index++) await appendTurn(target(`active-${index}`));
-    if (compressed) await splitCurrentTurn();
-    const result = await host.runPrompt(session, input(), deps);
-    expect(result.ok).toBe(true);
-    expect(prompts[0]?.current_target).toMatchObject({ ref: "active-2" });
-    expect(userTexts[0]).not.toContain("【较早用户原问索引");
-  });
-
-  it.each([false, true])(
-    "五轮回指只附当前分支原问供定位，保留最新目标和期间（压缩=%s）",
-    async (compressed) => {
-      const original = "甲行七月利润、乙行八月贷款各多少？";
-      const anchor = await appendTurn(
-        { ...target("first", ["O1", "O2"]), sourceQuestion: original },
-        { content: original },
-      );
-      await appendTurn(target("unrelated"), { content: "另一分支的原问" });
-      const navigation = await session.lane.accept(
-        { kind: "navigation", targetId: anchor, options: { summarize: false } },
-        BACKGROUND_CONTEXT,
-      );
-      if (!navigation.ok) throw new Error(navigation.error.message);
-      await session.lane.drive({ operationId: navigation.value.operationId }, BACKGROUND_CONTEXT);
-      await appendTurn(target("changed", ["O1", "O3"]), { content: "第二家改成丙行" });
-      await appendTurn(undefined, { content: "能直接比较吗？" });
-      const aligned = {
-        ...target("aligned", ["O1", "O3"]),
-        topic: "净利润",
-        sourceQuestion: "都按七月底净利润比较",
-      };
-      await appendTurn(aligned, { content: aligned.sourceQuestion });
-      if (compressed) await splitCurrentTurn();
-      const message = "只把机构恢复到最初，其他条件不变";
-      const catalog = {
-        items: ["O1", "O2", "O3"].map((code) => ({ code, name: "授权" + code, aliases: [] })),
-      };
-      const result = await host.runPrompt(
-        session,
-        { ...input(), message },
-        {
-          ...deps,
-          backend: Object.assign(Object.create(backend) as BackendClient, {
-            orgCatalog: () => Promise.resolve(catalog),
-          }),
-        },
-      );
-      expect(result.ok).toBe(true);
-      expect(prompts[0]?.current_target).toMatchObject(aligned);
-      expect(userTexts[0]).toContain('{"turn":1,"names":["授权O1","授权O2"]}');
-      expect(userTexts[0]).toContain('{"turn":4,"names":["授权O1","授权O3"]}');
-      expect(userTexts[0]).toContain('{"added":["授权O3"],"removed":["授权O2"]}');
-      expect(userTexts[0]).toContain('"mode":"replace","scope":"named","names":["授权O1","授权O2"]');
-      const text =
-        modelMessages[0]
-          ?.flatMap((item) => {
-            if (item.role !== "user") return [];
-            if (typeof item.content === "string") return [item.content];
-            return item.content.flatMap((part) => (part.type === "text" ? [part.text] : []));
-          })
-          .join("\n") ?? "";
-      const first = text.indexOf(original);
-      expect(first).toBeGreaterThanOrEqual(0);
-      expect(first).toBeLessThan(text.indexOf("第二家改成丙行"));
-      if (!compressed) expect(text).toContain("【历史第2轮】第二家改成丙行");
-      expect(first).toBeLessThan(text.indexOf("【本轮用户输入】"));
-      expect(text).not.toContain('"ref":"first"');
-      expect(text).toContain('"prior_turns":4');
-      expect(text).not.toContain("另一分支的原问");
-      expect(userTexts[0]?.includes("第二家改成丙行")).toBe(compressed);
-      expect(modelMessages[0]?.filter((item) => item.role === "user")).toHaveLength(
-        compressed ? 1 : 4,
-      );
-    },
-  );
-
-  it("十轮以上仍能区分首轮、改口和最近目标，不引入旧值或越权选项", async () => {
-    for (let turn = 1; turn <= 12; turn++) {
-      const question = `历史问题${turn}`;
-      const codes = turn === 1 ? ["O1", "O2"] : turn === 10 ? ["O1", "O4"] : ["O1", "O3"];
-      await appendTurn({ ...target("old-" + turn, codes), sourceQuestion: question }, { content: question });
-    }
-    const result = await host.runPrompt(session, input(), {
-      ...deps,
-      backend: Object.assign(Object.create(backend) as BackendClient, {
-        orgCatalog: () => Promise.resolve({
-          items: ["O1", "O2", "O3"].map((code) => ({ code, name: "授权" + code, aliases: [] })),
-        }),
-      }),
-    });
-    expect(result.ok).toBe(true);
-    expect(userTexts[0]).toContain('{"turn":1,"names":["授权O1","授权O2"]}');
-    expect(userTexts[0]).toContain('{"turn":12,"names":["授权O1","授权O3"]}');
-    expect(userTexts[0]).not.toContain('{"turn":10,"names"');
-    expect(userTexts[0]).not.toContain("机构O4");
-    expect(prompts[0]?.current_target).toMatchObject({ ref: "old-12" });
-  });
-
-  it("旧目标少一项机构权限时不提供部分名单，也不采用历史显示名", async () => {
-    const first = target("original", ["O1", "O2"]);
-    await appendTurn(first, { content: first.sourceQuestion });
-    for (let i = 0; i < 3; i++) await appendTurn(target("later-" + i, ["O1"]));
-    const result = await host.runPrompt(session, input(), {
-      ...deps,
-      backend: Object.assign(Object.create(backend) as BackendClient, {
-        orgCatalog: () => Promise.resolve({ items: [{ code: "O1", name: "授权O1", aliases: [] }] }),
-      }),
-    });
-    expect(result.ok).toBe(true);
-    expect(userTexts[0]).not.toContain('{"turn":1,"names"');
-    expect(userTexts[0]).not.toContain("机构O2");
   });
 
   it("独立来源与读取工具不能覆盖已声明目标，较早声明不受三轮窗口截断", async () => {
@@ -941,7 +830,8 @@ describe("普通问数目标的原生分支与恢复", () => {
     issueCurrentTarget = true;
     const result = await host.runPrompt(session, input(), deps);
     expect(result.ok).toBe(true);
-    expect(prompts[0]).toMatchObject({ current_target: { ref: "prior" } });
+    expect(prompts[0]).toMatchObject({ current_target: null, previous_target: { ref: "prior" } });
+    expect(prompts[1]).not.toHaveProperty("previous_target");
     expect(prompts[1]).toMatchObject({
       current_target: { ref: "current", organizations: { codes: ["O3"] } },
     });
@@ -957,7 +847,7 @@ describe("普通问数目标的原生分支与恢复", () => {
       }),
     );
     await host.runPrompt(session, input(), deps);
-    expect(prompts[0]).toMatchObject({ current_target: { ref: "prior" } });
+    expect(prompts[0]).toMatchObject({ current_target: null, previous_target: { ref: "prior" } });
     expect(prompts[1]).toEqual({ current_target: null, time_contract: 3 });
   });
 
@@ -971,7 +861,7 @@ describe("普通问数目标的原生分支与恢复", () => {
     await host.resumeOpenOperations(session, deps);
     expect(requests.at(-1)?.operationId).toBe(admitted.operationId);
     expect(requests.at(-1)?.inquiryTargetContext).toMatchObject({ baseline: { ref: "prior" } });
-    expect(prompts.at(-1)).toMatchObject({ current_target: { ref: "prior" } });
+    expect(prompts.at(-1)).toMatchObject({ current_target: null, previous_target: { ref: "prior" } });
   });
 
   it("执行期间模型与工具观察同一活动上下文，正式结束后清理", async () => {
@@ -984,7 +874,7 @@ describe("普通问数目标的原生分支与恢复", () => {
     expect(toolRequests).toHaveLength(1);
     expect(toolRequests[0]).toBe(admitted.request);
     expect(requests[0]).toBe(admitted.request);
-    expect(systemPrompts[0]).toContain("普通取值可直接写正常assistant正文");
+    expect(systemPrompts[0]).toContain("普通取值和比较直接写正常assistant正文");
     expect(session.activeRequest).toBeUndefined();
   });
 
@@ -1042,7 +932,7 @@ describe("普通问数目标的原生分支与恢复", () => {
     await host.drivePrompt(session, admitted);
     expect(answerStreamSnapshots[0]).toEqual({ callSeq: 1, mode: "text" });
     expect(requests[0]?.answerStream?.mode).toBe("none");
-    expect(systemPrompts[0]).toContain("普通取值用body");
+    expect(systemPrompts[0]).toContain("普通取值和比较用body");
     expect(calls).toBe(1);
   });
 

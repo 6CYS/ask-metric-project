@@ -188,7 +188,7 @@ export function createSessionHistoryReadTool(): AgentHarnessTool<AskMetricReques
     name: "session_history_read",
     label: "会话历史回读",
     description:
-      "用途：找回本会话历史引用和覆盖回执，不触发取数。先看 list 中按时间正序的 questions 原问索引，按所指轮次还原条件。原问与历史正文仅用于定位，数值须用 analysis_read 核验或按新条件重新查询。先 list 获取正式 entry_id，再用 entry 回读，不能编造。返回：历史条目预览、完整工具正文分段及下一段位置。" +
+      "用途：找回本会话历史引用和覆盖回执，不触发取数。前提：先 list 获取正式 entry_id，再用 entry 回读，不能编造。返回：历史条目预览、完整工具正文分段及下一段位置。" +
       "可跨压缩读取旧记录；正文截断时继续读取 next_offset，未读完整不能当作完整条件。",
     parameters: historyReadParameters,
     execute: async (_toolCallId, params, _onUpdate, request) => {
@@ -197,7 +197,6 @@ export function createSessionHistoryReadTool(): AgentHarnessTool<AskMetricReques
         return json<HistoryReadDetails>(
           {
             status: "ok",
-            questions: page.questions,
             entries: page.entries,
             next_before_seq: page.next_before_seq,
             has_more: page.has_more,

@@ -114,11 +114,14 @@ describe("按真实结果选择图表", () => {
     ], type)
     expect(resolveResultVisualization(mixed).points).toHaveLength(3)
   })
-  it("旧直查仍可切换到对应的排名或趋势图", () => {
+  it("旧直查按可比结果默认展示排名或趋势图", () => {
     expect(resolveResultVisualization(response()).allowedViews).toContain("horizontal_bar")
     const trend = rows.map((row, index) => ({ ...row, org_name: "甲行", org_code: "A", metric_code: "M", stat_date: `2026-0${index + 6}-27` }))
     expect(resolveResultVisualization(response(trend, "metric_trend")).allowedViews).toContain("line")
     expect(resolveResultVisualization(response(trend, "business_report")).allowedViews).toContain("line")
+    expect(resolveResultVisualization(response()).defaultView).toBe("horizontal_bar")
+    expect(resolveResultVisualization(response(trend, "metric_trend")).defaultView).toBe("line")
+    expect(resolveResultVisualization(response(trend, "business_report")).defaultView).toBe("line")
   })
 
   it.each(["同比环比如何呢", "请画柱状图"])("不同口径的单机构明细只提供表格：%s", async (question) => {
@@ -134,7 +137,9 @@ describe("按真实结果选择图表", () => {
   })
 
   it("单值不画图，两个可比机构可手动展示", () => {
-    expect(resolveResultVisualization(response(rows.slice(0, 1))).allowedViews).toEqual(["table"])
+    const single = resolveResultVisualization(response(rows.slice(0, 1)))
+    expect(single.allowedViews).toEqual(["table"])
+    expect(single.defaultView).toBe("table")
     const pair = resolveResultVisualization(response(rows.slice(0, 2)))
     expect(pair.defaultView).toBe("table")
     expect(pair.allowedViews).toContain("horizontal_bar")
@@ -205,27 +210,34 @@ describe("图表默认交付", () => {
   })
 
   it.each(["", "只看表格，柱状图免了", "不要表格，只要柱状图", "只要折线图不要柱状图", "不良贷款用柱状图展示"])(
-    "没有签发展示偏好的直查不从问题选默认图，保留手动选择和明细 %s", async question => {
+    "旧直查默认图不受原问文字影响，保留手动选择和明细 %s", async question => {
       const input = response()
       const decision = resolveResultVisualization(input)
-      expect(decision.defaultView).toBe("table")
+      expect(decision.defaultView).toBe("horizontal_bar")
       expect(decision.allowedViews).toEqual(["horizontal_bar", "table"])
       const html = await renderToString(createSSRApp(ChatResultContent, { response: input, question }))
-      expect(html).not.toContain('role="img"')
+      expect(html).toContain('role="img"')
       expect(html).toContain("横向柱状图")
-      expect(html).toContain("<table")
+      expect(html).toContain("查看 3 条数据明细")
     },
   )
 
-  it("未提供图表决定的旧报告仍能查阅数据明细", async () => {
+  it("普通排名结果直接呈现图表，原始表格仍可展开", async () => {
+    const html = await renderToString(createSSRApp(ChatResultContent, { response: response() }))
+    expect(html).toContain("role=\"img\"")
+    expect(html).toContain("查看 3 条数据明细")
+    expect(html).not.toContain("<table")
+  })
+
+  it("分析正文的明细收起时也呈现图表", async () => {
     const input = response()
     input.analysis_report = { summary: "机构比较如下。", sections: [], scope: "2026-08-27", source_notices: [], limitations: [], gaps: [], partial: false, body_mode: "narrative" }
     const html = await renderToString(createSSRApp(ChatResultContent, { response: input }))
-    expect(html).not.toContain("role=\"img\"")
+    expect(html).toContain("role=\"img\"")
     expect(html).toContain("查看 3 条数据明细")
   })
 
-  it("旧报告的表格偏好继续生效，问题中的图名不能覆盖展示决定", async () => {
+  it("已交付的区间筛选名单按回执默认保留表格，仍可手动切换机构比较图", async () => {
     const input = response(rows, "metric_query")
     input.analysis_report = businessReportPresentation({
       kind: "business_report", status: "succeeded",
@@ -239,13 +251,31 @@ describe("图表默认交付", () => {
     const question = "哪些机构的存款余额在1亿到3亿元之间？"
     const html = await renderToString(createSSRApp(ChatResultContent, { response: input, question }))
     expect(html).not.toContain('role="img"')
-    expect(html).not.toContain("横向柱状图")
+    expect(html).toContain("横向柱状图")
     expect(html).toContain("查看 3 条数据明细")
     expect(html.match(/<table\b/g)).toHaveLength(1)
     const explicit = await renderToString(createSSRApp(ChatResultContent, {
       response: input, question: question + "用柱状图展示。",
     }))
     expect(explicit).not.toContain('role="img"')
+    expect(explicit).toContain("横向柱状图")
+  })
+
+  it("报告明确不配图时不从明细自动补图", async () => {
+    const input = response()
+    input.analysis_report = businessReportPresentation({
+      kind: "business_report", status: "succeeded",
+      report: {
+        summary: "机构排名如下。", plans: [], sections: [], charts: [],
+        presentation: { version: 1, scope: "2026-08-27", source_notices: [], limitations: [] },
+      },
+    })
+    const html = await renderToString(createSSRApp(ChatResultContent, {
+      response: input, question: "柱状图免了",
+    }))
+    expect(html).not.toContain('role="img"')
+    expect(html).toContain("<table")
+    expect(html).toContain("横向柱状图")
   })
 
   it("已经交付结构饼图时不再自动追加柱图", async () => {
@@ -349,7 +379,7 @@ describe("同名项目的图表可比性", () => {
 })
 
 describe("图表偏好与签发结果", () => {
-  it.each(["只看表格，柱状图免了", "请用柱状图展示", "余额怎样？"])("签发的空图表禁止页面从完整明细补画 %s", async question => {
+  it.each(["只看表格，柱状图免了", "请用柱状图展示", "余额怎样？"])("签发的空图表不从完整明细自动补画 %s", async question => {
     const input = response()
     input.analysis_report = businessReportPresentation({
       kind: "business_report", status: "succeeded", partial_analysis: true,
@@ -360,12 +390,12 @@ describe("图表偏好与签发结果", () => {
     })
     const html = await renderToString(createSSRApp(ChatResultContent, { response: input, question }))
     expect(html).not.toContain('role="img"')
-    expect(html).not.toContain('aria-label="结果展示方式"')
+    expect(html).toContain('aria-label="结果展示方式"')
     expect(html).toContain("所选图表数据范围不一致")
     expect(html).toContain("数据明细")
   })
 
-  it("服务端明确仅表格时，不根据问题文案或全表范围补图", async () => {
+  it("服务端默认表格时不因问题文案自动补图，保留明细手动切换", async () => {
     const input = response()
     input.analysis_report = businessReportPresentation({
       kind: "business_report", status: "succeeded",
@@ -376,7 +406,7 @@ describe("图表偏好与签发结果", () => {
     })
     const html = await renderToString(createSSRApp(ChatResultContent, { response: input, question: "请取消之前选的柱状图" }))
     expect(html).not.toContain('role="img"')
-    expect(html).not.toContain("横向柱状图")
+    expect(html).toContain("横向柱状图")
   })
 })
 

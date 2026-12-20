@@ -299,6 +299,11 @@ Pydantic 请求格式错误仍使用既有 422 校验响应；缺失或无效 Be
 机构候选在返回前裁剪到当前用户授权范围，日期复用后端确定性解析规则，以 Asia/Shanghai 为当前业务日期。
 接口不调用模型、不查询指标数值、不接受 SQL。正式执行和结果回读仍须分别校验当前权限。
 
+普通问数使用以下可选查询参数。两项均默认 `true`，请求体不变。
+
+- `resolve-field?include_source_calendar=false` 保留原问中的截至日，目标日期解析成功时省去整句日期扫描和 `metadata.source_calendar`。解析失败时仍保留原问日历供纠正。
+- `metric-mentions?include_fuzzy_candidates=false` 保留正式名称、别名和同音消歧，省去多义同音候选生成及未匹配文字的模糊补扫。
+
 Business Frame、历史引用、字段变化及唯一页面入口的调用关系见 [Pi 通用多轮业务上下文](pi-business-context.md)。
 
 ## 6. 数据覆盖查询
