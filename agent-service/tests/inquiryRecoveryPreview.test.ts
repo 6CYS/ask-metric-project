@@ -245,6 +245,22 @@ describe("下一步重复调查只依据真实完整回执", () => {
     expect(f.backend.analysisExecute).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["no_records", "no_values"])("补查已正式查空 %s 且完整覆盖排除其他日期时，不逐月查空，保留主目标日取值", async status => {
+    const f = await fixture({ordinary: true});
+    const source = f.messages.find(m => m.role === "toolResult" && m.toolName === "metric_query");
+    if (source?.role !== "toolResult") throw new Error("缺少查询回执");
+    const details = source.details as Record<string, unknown>;
+    const day = "2026-06-30";
+    Object.assign(details, {complete: false, evidence_items: [], analysis_date: null,
+      inquiry_date: {date_selection: "exact", start: day, end: day},
+      query_execution: {status: "completed"}, data_availability: {status}});
+    await f.call("metric_availability", {metric_refs: ["k1"]});
+    expect(f.preview({...query, date: "2026-07-31"})).toBe(false);
+    expect(f.preview({...query, date: "2026-05-31"})).toBe(true);
+    details.query_execution = {status: "failed"};
+    expect(f.preview({...query, date: "2026-05-31"})).toBe(false);
+  });
+
   it("缺少同指标可交付来源，或日期目录与已有事实冲突时，继续执行单日观测", async () => {
     const f = await fixture({latest: true, ordinary: true});
     const metric_refs = ["k1", "k2"];

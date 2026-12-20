@@ -4,7 +4,7 @@ import type { AvailabilityRequest, AvailabilityResult } from "../backendClient.j
 import type { ResolvedOrganizations } from "../business-context/types.js";
 import type { AskMetricRequestContext } from "../requestContext.js";
 import { isCalendarDate } from "../tools/shared.js";
-import { currentTurnMessages } from "../tools/turnContract.js";
+import { currentTurnMessages } from "../answerEvidence.js";
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value)
@@ -12,13 +12,11 @@ const record = (value: unknown): Record<string, unknown> =>
     : {};
 const stringList = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((item) => typeof item === "string" && item.length > 0);
-const sameSet = (left: unknown, right: string[] | undefined): boolean =>
-  stringList(left) &&
-  !!right &&
-  left.length === right.length &&
-  new Set(left).size === left.length &&
-  new Set(right).size === right.length &&
-  [...left].sort().every((item, index) => item === [...right].sort()[index]);
+function sameSet(left: unknown, right: string[] | undefined): boolean {
+  if (!stringList(left) || !right || left.length !== right.length) return false;
+  const remaining = new Set(left);
+  return remaining.size === left.length && right.every(item => remaining.delete(item));
+}
 
 /** 日期范围和分页不属于授权身份；正式绑定、实际机构与范围版本必须一致。 */
 export function availabilityScopeKey(
@@ -154,6 +152,34 @@ function completeResult(details: Record<string, unknown>): AvailabilityResult | 
     ...(details.has_more === false ? { has_more: false } : {}),
     notice: details.notice,
   };
+}
+
+/** 只有无界的完整日期并集能排除其他日期。共同日期的交集不能代表各机构的覆盖。 */
+export function completeRecordedDates(probes: unknown[], operationId: string): string[] | undefined {
+  const source = record(probes[0]);
+  const full = completeResult(source);
+  const group = full?.groups[0];
+  if (
+    !full || full.mode !== "overview" || full.request.start || full.request.end ||
+    source.reused || source.no_new_evidence ||
+    typeof source.availability_key !== "string" || !source.availability_key ||
+    typeof source.availability_scope_key !== "string" || !source.availability_scope_key ||
+    full.org_count < 1 || full.org_count !== full.request.org_codes.length ||
+    full.metric_count !== 1 || full.request.metric_codes?.length !== 1 ||
+    full.groups.length !== 1 || !group ||
+    (full.org_count > 1 && record(group).scope !== "any")
+  ) return;
+  for (const [index, probe] of probes.entries()) {
+    const details = record(probe), spec = record(details.request);
+    if (
+      details.kind !== "data_availability" || details.status !== "succeeded" || details.complete === false ||
+      details.execution_turn_id !== operationId || details.availability_scope_key !== source.availability_scope_key ||
+      spec.dimension !== "dates" || spec.match !== "any" ||
+      !sameSet(spec.org_codes, full.request.org_codes) || !sameSet(spec.metric_codes, full.request.metric_codes) ||
+      (index > 0 && (details.reused !== true || details.availability_source_key !== source.availability_key))
+    ) return;
+  }
+  return group.dates;
 }
 
 export function reusableAvailability(

@@ -78,7 +78,7 @@ function backendFixture() {
                 names: values.map((value) => names[codes.indexOf(value)] ?? value),
               },
             }
-          : { status: "resolved", value: { start: values[0], end: values[0] } },
+          : { status: "resolved", value: values[0] === "latest" ? {preset: "latest"} : { start: values[0], end: values[0] } },
       ),
     ),
     analysisExecute: vi.fn((payload: Record<string, unknown>, key: string) => {
@@ -131,6 +131,7 @@ function backendFixture() {
         notice: "日期记录不证明数值有效。",
         groups: [
           {
+            scope: spec.match ?? "any",
             date_count: 1,
             earliest: "2026-07-31",
             latest: "2026-07-31",
@@ -189,7 +190,7 @@ function nextAction(
   };
 }
 
-async function fixture() {
+async function fixture(withInitialQuery = true) {
   const messages: AgentMessage[] = [];
   const backend = backendFixture();
   const request = testRequestContext(
@@ -220,12 +221,75 @@ async function fixture() {
     return result;
   };
   await call("metric_search", { keywords: metrics.map((metric) => metric.name) });
-  await call("metric_query", initialQuery);
+  if (withInitialQuery) await call("metric_query", initialQuery);
   const response = (message = nextAction()) => inquiryResponse(message, request, messages);
   return { request, messages, backend, call, response };
 }
 
 describe("已确认重复调查的部分交付", () => {
+  it.each(["new", "continue"])("多机构完整日期并集仅一天，%s 只收尾同范围的反复筛选", async mode => {
+    const f = await fixture(false);
+    f.request.originalMessage = "往前一期比较两家机构的变化";
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3, baseline: {
+      version: 1, ref: "previous", operationId: "previous-turn", sourceQuestion: "查询两家机构贷款市场份额",
+      topic: "贷款市场份额", organizations: {codes, names}, time: {date_selection: "exact", start: "2026-07-31", end: "2026-07-31"},
+    }};
+    const name = "metric_availability";
+    const args = {metric_refs: ["k1"], target_change: mode === "new"
+      ? {mode, topic: "贷款市场份额", organizations: initialQuery.target_change.organizations}
+      : {mode, base_ref: "previous"}};
+    const probe = async (input: Record<string, unknown>) => {
+      const action = nextAction(name, input);
+      const call = action.content[0];
+      if (call?.type !== "toolCall") throw new Error("缺少日期探查");
+      call.id = `call-${f.messages.length + 1}`;
+      f.messages.push(action);
+      return f.call(name, input);
+    };
+    if (mode === "continue") {
+      const rejected = await probe({...args, target_change: {...args.target_change, topic: "贷款市场份额"}});
+      expect(rejected.details.code).toBe("INQUIRY_TARGET_INVALID");
+    }
+    const first = await probe(args);
+    expect(first.isError, JSON.stringify(first.content)).not.toBe(true);
+    expect(first.details).toMatchObject({status: "succeeded", org_count: 2, metric_count: 1});
+    expect(Boolean(first.details.inquiry_target_snapshot)).toBe(mode === "continue");
+    const definition = {reply_type: "business_explanation", answer: "目录已收录贷款市场份额。"};
+    expect((await executeTool(createConversationReplyTool(), definition, f.request)).details.answer).toBe(definition.answer);
+    if (mode === "continue") {
+      const rejected = await probe({metric_refs: args.metric_refs, target_change: {
+        mode: "update", base_ref: "previous", time: {expression: "2026-06-30"},
+      }});
+      expect(rejected.details.code).toBe("INQUIRY_TARGET_CHANGED");
+    }
+    const end = "2026-07-30";
+    for (const start of ["2026-06-01", "2026-01-01"]) {
+      expect((await probe({...args, start, end})).details).toMatchObject({reused: true, groups: [{date_count: 0}]});
+    }
+    const next = {...args, start: "2025-01-01", end};
+    for (const action of [
+      nextAction(name, {...next, metric_refs: ["k2"]}),
+      nextAction(name, {...next, target_change: {mode: "new", topic: "其他", organizations: {mode: "replace", scope: "self"}}}),
+      nextAction("metric_query", query),
+      nextAction(CONVERSATION_REPLY, {reply_type: "clarification", missing: ["organization"]}),
+    ]) expect(f.response(action)).toBe(action);
+    expect(f.response(nextAction(name, next)).content).toMatchObject([{name: CONVERSATION_REPLY}]);
+    const recovery = f.request.conversationReplyRecovery;
+    if (recovery?.reason !== "date_coverage") throw new Error("未按完整日期覆盖交付");
+    recovery.toolCallId = "tc-1";
+    const tool = createConversationReplyTool();
+    const result = await executeTool(tool, {reply_type: "runtime_recovery"}, f.request);
+    expect(result.details.status).toBe("answered");
+    expect(result.details.answer).toContain("2026-07-31");
+    expect(result.details.answer).toContain("无法比较");
+    const direct = await executeTool(tool, {reply_type: "business_explanation", answer: "两家均有值，排名上升。"}, f.request);
+    expect(direct.details.answer).toBe(result.details.answer);
+    first.details.complete = false;
+    expect((await executeTool(tool, definition, f.request)).details.answer).toBe(definition.answer);
+    expect(f.backend.dataAvailability).toHaveBeenCalledOnce();
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+  });
+
   it("已确证重复后给一次正文机会，再次试探才部分交付并重新授权", async () => {
     const f = await fixture();
     const reused = await f.call("metric_query", query);

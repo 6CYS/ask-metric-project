@@ -15,7 +15,8 @@ from ask_metric.domain.query_execution import QueryExecutionResult
 
 def run_query(monkeypatch, records, *, selection="latest_common", codes=("m1", "m2"),
               cutoff="2026-08-31", failure=None, orgs=("A",), conflict=None, authorized_count=None,
-              expire_after=None, extensions_unavailable=False, method="observe", rank_first=False):
+              expire_after=None, extensions_unavailable=False, method="observe", rank_first=False,
+              **options):
     service, semantics, actor = setup_service()
     service.extensions_unavailable = extensions_unavailable
     permissions = service.execution.permission_service
@@ -33,7 +34,8 @@ def run_query(monkeypatch, records, *, selection="latest_common", codes=("m1", "
     def availability(spec, *_):
         specs.append(spec)
         requested = {(org, code) for org in orgs for code in spec.metric_codes}
-        days = sorted({day for day in records if day <= str(spec.end) and (
+        days = sorted({day for day in records if day <= str(spec.end)
+                       and (not spec.start or day >= str(spec.start)) and (
             requested <= records[day].keys() if spec.match == "all"
             else requested & records[day].keys()
         )}, reverse=True)
@@ -84,6 +86,7 @@ def run_query(monkeypatch, records, *, selection="latest_common", codes=("m1", "
         steps.insert(0, dict(id="rank", method="ranking", answers=["q1"], rationale="先排名",
                              metric_refs=steps[0]["metric_refs"], top_n=1))
     payload = request(semantics, date_selection=selection, anchor_date=cutoff, org_codes=list(orgs),
+                      **options,
                       plan={"objective": "读取指标", "scope_notice": "指定机构", "steps": steps,
                             "requirements": [{"id": "q1", "question": "所问指标是多少"}]})
     return service.execute(payload, actor, "key"), specs
@@ -92,6 +95,34 @@ def run_query(monkeypatch, records, *, selection="latest_common", codes=("m1", "
 RECORDS = {"2026-07-31": {("A", "m1"): "0", ("A", "m2"): "23"},
            "2026-08-31": {("A", "m1"): "42"},
            "2026-09-30": {("A", "m1"): "7", ("A", "m2"): "8"}}
+
+
+def test_trend_counts_calendar_months_from_last_valid_value(monkeypatch):
+    data = {day: {("A", "m1"): value} for day, value in [
+        ("2025-10-31", "9"), ("2025-11-02", "7"), ("2026-02-18", "0"), ("2026-04-01", None)
+    ]}
+    evidence, specs = run_query(monkeypatch, data, selection="latest_snapshot",
+                                method="trend", codes=("m1",), trend_months=4)
+    assert evidence["actual_dates"] == ["2025-11-02", "2026-02-18"]
+    assert [s.start for s in specs if s.start] == [
+        date(2025, 11, 1), date(2025, 12, 1), date(2026, 1, 1), date(2026, 2, 1)
+    ]
+    assert specs[-1].end == date(2026, 2, 18)
+    assert not any("未指定趋势窗口" in note for note in evidence["defaults_applied"])
+
+
+def test_trend_without_anchor_does_not_probe_months_from_today(monkeypatch):
+    evidence, specs = run_query(monkeypatch, {}, selection="latest_snapshot",
+                                method="trend", codes=("m1",), trend_months=6)
+    assert len(specs) == 1
+    assert evidence["actual_dates"] == []
+
+
+@pytest.mark.parametrize(("method", "months"), [("observe", 4), ("trend", 0), ("trend", 37)])
+def test_trend_months_are_bounded_and_only_apply_to_latest_trends(monkeypatch, method, months):
+    with pytest.raises(ValidationError):
+        run_query(monkeypatch, RECORDS, selection="latest_snapshot", method=method,
+                  trend_months=months)
 
 
 @pytest.mark.parametrize(("selection", "codes", "dates"), [

@@ -353,7 +353,7 @@ function comparisonReferences(items: readonly ComparisonConclusion[]) {
 function dateResolutionMessage(resolution: FieldResolution): string {
   switch (resolution.metadata?.reason) {
     case "unsupported_expression":
-      return "日期未解析。保留原时间条件。仅取最近一期用target_change.time=null和target_change.selection=latest。区间依赖实际数据时先用metric_availability核实边界，连续趋势在target_change.time.calendar只填start和end，仅明确的离散日才列dates。时点矛盾或日历上不成立时用clarification确认。";
+      return "未能解析期间。仅取最近一期用最新策略，按最新有值日回看月度走势只需月数。其他连续期间保留原表达并核实起止日。";
     case "invalid_calendar":
       return "日期在日历上不成立。若原话就是这个期间，请用clarification请用户确认期间；若摘录有误则按原话修正，不得改查latest或替代日期。";
     case "incomplete_range":
@@ -1236,12 +1236,14 @@ async function executeWithInquiryTarget(
   const change = input.target_change ?? (current ? { mode: "continue" as const, base_ref: current.ref } : undefined);
   // 日期探查本身只按 start/end 查覆盖。边界依赖数据时先核验机构与指标，不能让临时策略成为正式期间。
   const discovery = !input.method && !current && !request.timeOverride && request.inquiryTargetContext.time_contract === 3 &&
-    change?.mode === "new" && !change.date && !change.date_calendar && !change.time?.calendar &&
+    change?.mode === "new" && !change.date && !change.date_calendar &&
+    (!change.time || ("expression" in change.time && !change.time.calendar)) &&
     ((!change.time && !change.selection) || currentTurnMessages(messages).some(message => {
       if (message.role !== "toolResult" || !message.isError) return false;
       const failure = record(message.details), resolution = record(failure.resolution);
       return failure.validation_stage === "target_date" && failure.code === "ANALYSIS_DATE_UNRESOLVED" &&
-        resolution.expression === change.time?.expression && record(resolution.metadata).reason === "unsupported_expression";
+        change.time && "expression" in change.time && resolution.expression === change.time.expression &&
+        record(resolution.metadata).reason === "unsupported_expression";
     }));
   const base = change?.base_ref === current?.ref ? current : request.inquiryTargetContext.baseline;
   const crossTurnLatest = !current && !request.timeOverride && request.inquiryTargetContext.time_contract === 3 &&
@@ -1255,7 +1257,7 @@ async function executeWithInquiryTarget(
     // 跨轮的“最新”是取数策略，不包含上次观测日。由本轮语义选择固定日或重新取最新。
     if (crossTurnLatest && change.time === undefined && !change.date && !change.selection && !change.organization_alignment) {
       throw new InquiryTargetError("INQUIRY_TARGET_INVALID",
-        "上轮按最新策略查询，本轮请用target_change.mode=update声明期间：指上次那一期时，time.expression填历史来源中与所问对象对应的实际统计日；有多个候选且指向不明时先澄清。沿用取最新的规则则在target_change.selection中填latest或latest_common。",
+        "上轮按最新策略查询，本轮请用target_change.mode=update声明期间：指上次那一期时，time.expression填历史来源中与所问对象对应的实际统计日；有多个候选且指向不明时先澄清。沿用取最新的规则则选择latest或latest_common。",
         "target_followup_time");
     }
     target = await resolveInquiryTarget(discovery
@@ -1309,7 +1311,8 @@ async function executeWithInquiryTarget(
             (expandsLatest ? !verifiedRangeEnd(request, established ? queries : accepted, input.metric_refs, target, previous.anchor_date) : established))
           throw new InquiryTargetError("INQUIRY_TARGET_CHANGED", input.method
             ? "主目标期间已确定。仅补查其他期间时省略 target_change，用本次取数的 date 指定期间。"
-            : "主目标期间已确定。查看日期覆盖时省略 target_change，限定区间用 start 和 end，查看全部日期则两者都省略。");
+            : "主目标期间已确定。查看日期覆盖时省略 target_change，限定区间用 start 和 end，查看全部日期则两者都省略。",
+          "target_date");
       } else snapshot = declared;
     }
   } catch (cause) {
@@ -1371,6 +1374,8 @@ async function executeWithInquiryTarget(
       // 目标声明决定全局最新的取数策略，重复填写“最新”不应把共同日改成各自最新。
       const time = target.time.date_selection === "latest_common" && queryTime.date_selection === "latest_snapshot"
         ? target.time : queryTime;
+      if (time.trend_months && input.method && input.method !== "trend")
+        return error("INQUIRY_TARGET_INVALID", "按月回看请用趋势查询。", undefined, ["method"]);
       result = await execute(
         { organizations, time, topic: target.topic, ...(target.parentRef ? {parentRef: target.parentRef} : {}),
           targetOrganizations: target.organizations },
@@ -1500,12 +1505,17 @@ export function inquiryRepeatedInvestigation(
         record(coverage.groups[0]).scope === "any" && coverage.groups[0]?.date_count === 0) {
       const currentSources = sources.map(source => source.evidence).filter(successful)
         .filter(source => source.execution_turn_id === request.operationId);
-      const reportable = currentSources.some(source => !source.inquiry_scope_role &&
+      const matching = currentSources.filter(source => !source.inquiry_scope_role &&
         orgs.codes.every(code => source.org_codes?.includes(code)) &&
         refs.every(ref => source.metric_descriptors?.some(metric => metric.binding_ref === ref)));
       const conflictingFact = currentSources.some(source => source.evidence_items?.some(atom => atom.type === "fact" &&
         atom.date === query.date && orgs.codes.includes(atom.org_code ?? "") && metricCodes.includes(atom.metric_code ?? "")));
-      if (reportable && !conflictingFact && inquiryTargetCoverage(current, target, request).complete) return true;
+      // 补查已正式查空时，继续查询明确无记录的日子不能补齐主目标。主目标日仍可取数。
+      return !conflictingFact && matching.length > 0 && (inquiryTargetCoverage(current, target, request).complete ||
+        matching.some(source => {
+          const result = queryResultStatus(source);
+          return result.status === "completed" && ["no_values", "no_records"].includes(result.data_status);
+        }));
     }
   }
   const reusable = reusableMetadataBlockers(sources, request, refs, orgs, date, query);
@@ -1721,7 +1731,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           topic: [...new Set(selected.map(item => item.base_name))].join("、"),
           organizations: change?.organizations ?? {mode:"replace", scope:"named", names:[first.org_code]},
           time: declaredTime && !["latest","latest_common"].includes(change?.selection ?? "") &&
-            declaredTime.expression !== "latest" ? declaredTime : actualTime,
+            (!("expression" in declaredTime) || declaredTime.expression !== "latest") ? declaredTime : actualTime,
           attribution_request:true, attribution_refs:selected.map(item => item.ref),
           ...(change?.chart_preference ? {chart_preference: change.chart_preference} : {}),
         }};

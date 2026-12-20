@@ -5,8 +5,10 @@ import {publicTextProblem, receiptDelivery, readRuntimeDelivery} from "../runtim
 import {receiptRole} from "../runtime/control.js";
 import {missingCatalogDefinitionAnswer} from "../runtime/queryDefinitions.js";
 import {analysisCandidates} from "../analysis/bindings.js";
-import {isCalendarDate} from "./shared.js";
-import type {AvailabilityResult} from "../backendClient.js";
+import {currentTurnMessages} from "../answerEvidence.js";
+import {completeRecordedDates} from "../inquiry/availabilityReuse.js";
+
+export {currentTurnMessages};
 
 export const CONVERSATION_REPLY = "respond_without_business_action";
 export const CONVERSATION_INCOMPLETE = "本次未能完成回答，请稍后重试。";
@@ -135,27 +137,28 @@ function previousAnswerRequestId(messages: AgentMessage[], currentRequestId: str
   return user.requestId;
 }
 
-/** 只说明单一对象的完整日期覆盖。局部、分页和跨轮记录不能证明没有其他日期。 */
-export function singleRecordedDay(messages: readonly AgentMessage[], operationId: string): string | undefined {
-  const last = currentTurnMessages(messages).filter(message => message.role === "toolResult" &&
-    message.toolName !== CONVERSATION_REPLY).at(-1);
-  if (last?.role !== "toolResult" || last.toolName !== "metric_availability" || last.isError) return;
-  const latest = last.details as {availability_key?: string; availability_source_key?: string} | undefined;
-  const key = latest?.availability_source_key ?? latest?.availability_key;
-  if (!key) return;
-  for (const message of currentTurnMessages(messages)) {
-    if (message.role !== "toolResult" || message.toolName !== "metric_availability" || message.isError) continue;
-    const source = message.details as AvailabilityResult & {kind?: string; execution_turn_id?: string;
-      availability_key?: string; complete?: boolean; reused?: boolean} | undefined;
-    if (source?.availability_key !== key || source.reused || source.kind !== "data_availability" ||
-        source.execution_turn_id !== operationId || source.status !== "succeeded" || source.complete === false ||
-        source.request?.dimension !== "dates" || source.request.start || source.request.end || source.page !== 1 ||
-        source.has_more || source.org_count !== 1 || source.metric_count !== 1 || source.groups?.length !== 1) continue;
-    const group = source.groups[0];
-    const day = group?.dates?.[0];
-    if (day && isCalendarDate(day) && group.has_more === false && group.date_count === 1 &&
-        group.dates.length === 1 && group.earliest === day && group.latest === day) return day;
+/** 日期覆盖只能单独说明，不能替代取数或跳过已接纳的查询目标。 */
+export function currentRecordedDates(messages: readonly AgentMessage[], request: AskMetricRequestContext): string[] | undefined {
+  if (request.inquiryAdmission || request.timeOverride) return;
+  const probes: unknown[] = [];
+  for (const item of currentTurnMessages(messages)) {
+    if (item.role !== "toolResult" || item.toolName === CONVERSATION_REPLY) continue;
+    if (!item.isError && item.toolName === "metric_availability") {
+      probes.push(item.details);
+      continue;
+    }
+    if (item.isError) {
+      const failure = item.details as {validation_stage?: string; code?: string} | undefined;
+      // 首次查证前允许纠正未执行的参数。之后只有本地拒绝的期间变更不影响已核验范围。
+      if (!probes.length && (!failure || (failure.validation_stage &&
+          (failure.code === "INQUIRY_TARGET_INVALID" || failure.code === "ANALYSIS_DATE_UNRESOLVED")))) continue;
+      if (item.toolName === "metric_availability" && failure?.validation_stage === "target_date" &&
+          failure.code === "INQUIRY_TARGET_CHANGED") continue;
+      return;
+    } else if (probes.length || receiptRole(item) !== "preparation" ||
+        ["metric_query", "topic_query", "analysis_read"].includes(item.toolName)) return;
   }
+  return completeRecordedDates(probes, request.operationId);
 }
 
 export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequestContext, typeof replyParameters> {
@@ -232,10 +235,15 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
           return delivery(recoveryReplies.catalog_gap, request);
         return replyNeedsEvidence("请先检索正式指标或业务知识，再根据实际检索结果说明缺口。");
       }
-      if (!turnReceipts.some(businessReplySource) || !params.answer?.trim())
-        return coverageReply(messages, request) ??
-          replyNeedsEvidence("业务说明需要本轮读取的正式资料。请读取对应资料，或在缺少查询条件时选择澄清。");
-      const answer = missingCatalogDefinitionAnswer(turnReceipts, params.answer) ?? params.answer.trim();
+      const supported = turnReceipts.some(businessReplySource) && params.answer?.trim();
+      if (!supported || turnReceipts.some(item => item.toolName === "metric_availability" &&
+          (item.details as {reused?: boolean} | undefined)?.reused)) {
+        const coverage = coverageReply(messages, request);
+        if (coverage) return coverage;
+      }
+      if (!supported)
+        return replyNeedsEvidence("业务说明需要本轮读取的正式资料。请读取对应资料，或在缺少查询条件时选择澄清。");
+      const answer = missingCatalogDefinitionAnswer(turnReceipts, supported) ?? supported;
       const problem = publicTextProblem(answer);
       if (problem) return replyNeedsEvidence(`${problem}。请根据正式资料说明，业务目标使用对应工具执行。`);
       return delivery(answer, request);
@@ -262,20 +270,17 @@ export function incompleteReply(request: AskMetricRequestContext, answer: string
 }
 
 function coverageReply(messages: readonly AgentMessage[], request: AskMetricRequestContext) {
-  const day = singleRecordedDay(messages, request.operationId);
-  return day ? delivery(`所查机构的该指标只有 ${day} 这一天有记录，没有更早或更晚的记录。仅凭日期覆盖无法确认指标值。`, request) : undefined;
+  const dates = currentRecordedDates(messages, request);
+  if (!dates || dates.length > 1) return;
+  if (!dates.length) return delivery("在所查机构范围内，该指标没有记录，无法提供数值或比较变化。", request);
+  const day = dates[0];
+  return delivery(`在所查机构范围内，该指标只查到 ${day} 这一天的记录，没有更早或更晚的统计日，无法比较两期变化。仅凭日期记录无法确认具体数值。`, request);
 }
 
 function delivery(answer: string, request: AskMetricRequestContext) {
   return {content: [{type: "text" as const, text: answer}],
     details: {kind: "conversation_reply", status: "answered", answer,
       history_sources: request.replyHistorySources ?? {tasks: [], organizationScopes: []}}, terminate: true};
-}
-
-export function currentTurnMessages(messages: readonly AgentMessage[]): AgentMessage[] {
-  let start = messages.length - 1;
-  while (start >= 0 && messages[start]?.role !== "user") start -= 1;
-  return messages.slice(start + 1);
 }
 
 export function hasTurnAction(messages: AgentMessage[]): boolean {

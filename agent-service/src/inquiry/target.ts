@@ -32,7 +32,9 @@ export const inquiryDateCalendarSchema = Type.Object(
   },
 );
 
+const monthCount = Type.Integer({minimum: 1, maximum: 36, description: "含截止月在内的自然月数"});
 const timeRequestSchema = Type.Union([
+  Type.Object({months: monthCount}, {additionalProperties: false}),
   Type.Object(
     {
       expression: Type.String({
@@ -121,7 +123,7 @@ export const inquiryTargetChangeSchema = Type.Object(
         ],
         {
           description:
-            "只填target_change.selection。最近有数或最近可比期用latest，按指标对齐同日有效样本，适用于排名、筛选、报数机构统计，说明未纳入范围。只有明确要求全部机构和指标均有值才用latest_common。分别查看用organization_alignment=independent。限定期间取最新用latest_in_range，不能改变time的原期间。未填时采用期间解析结果。",
+            "最近有数或最近可比期用latest，按指标对齐同日有效样本。明确要求全部机构和指标均有值才用latest_common。限定期间取最新用latest_in_range。其余按期间自动选择。",
         },
       ),
     ),
@@ -141,6 +143,35 @@ export const inquiryTargetChangeSchema = Type.Object(
   },
 );
 export type InquiryTargetChange = Static<typeof inquiryTargetChangeSchema>;
+
+// 只向新问数展示当前写法。旧请求、历史快照和内部工具仍使用上面的完整执行契约。
+const targetFields = Type.Omit(inquiryTargetChangeSchema, ["date", "date_calendar", "time", "selection"]);
+const {start, end, dates} = inquiryDateCalendarSchema.properties;
+export const monthWindow = Type.Object({
+  months: monthCount,
+  end: Type.Optional(Type.String({pattern: "^\\d{4}-\\d{2}-\\d{2}$", description: "仅指定固定截止日时填 YYYY-MM-DD"})),
+}, {additionalProperties: false, description: "按最新有值日往前看若干月的趋势只填月数，截止日由系统核实。"});
+export const modelTargetChange = Type.Object({
+  ...targetFields.properties,
+  time: Type.Optional(Type.Union([
+    Type.Literal("latest", {description: "最近有数或最近可比期，排名按同日有效样本。"}),
+    Type.Literal("latest_common", {description: "明确要求全部机构、全部指标均有值的最近共同日。"}),
+    monthWindow,
+    Type.Object({
+      expression: Type.String({minLength: 1, maxLength: 200, description: "用户或已确认上下文中的期间原话。"}),
+      calendar: Type.Optional(Type.Union([
+        Type.Object({start, end}, {additionalProperties: false, description: "指定起止日的连续期间。"}),
+        Type.Object({dates: Type.Array(dates.items, {minItems: 2, maxItems: 100})},
+          {additionalProperties: false, description: "仅明确指定多个日期或各月末时列出日期。"}),
+      ], {description: "需要换算时填写，日期用YYYY-MM-DD。"})),
+      selection: Type.Optional(Type.Union([Type.Literal("latest_in_range"), Type.Literal("all_in_range")],
+        {description: "仅限明确要求区间内最新或全部记录。"})),
+    }, {additionalProperties: false}),
+  ])),
+}, {
+  additionalProperties: false,
+  description: "新主题用new，声明topic、organizations和time。跨轮修改用update和base_ref，只填变化项；沿用用continue和base_ref。同目标补查省略target_change。",
+});
 
 /** 目标来自显式变更声明；查询、补查和报告的来源集合不具有目标更新权。 */
 export interface InquiryTargetSnapshot {
@@ -207,6 +238,7 @@ const snapshotSchema = Type.Object(
       end: Type.Optional(Type.String()),
       dates: Type.Optional(Type.Array(Type.String())),
       anchor_date: Type.Optional(Type.String()),
+      trend_months: Type.Optional(monthCount),
       organization_alignment: inquiryTargetChangeSchema.properties.organization_alignment,
     }),
   },
@@ -347,7 +379,8 @@ export function hasExactDayFacts(evidence: AnalysisEvidence, day: string, orgs: 
 }
 
 export function coversTargetPeriod(requested: QueryDate, executed: Partial<QueryDate>, referenceOnly: boolean): boolean {
-  if (executed.start !== requested.start || executed.end !== requested.end) return false;
+  if (executed.start !== requested.start || executed.end !== requested.end ||
+      executed.trend_months !== requested.trend_months) return false;
   if (executed.date_selection !== requested.date_selection) {
     // 单日区间只有一个候选日，正式查询按当天精确取数即可完成该期间的查询。
     return !referenceOnly && requested.date_selection === "latest_in_range" && !requested.dates?.length &&
@@ -370,7 +403,7 @@ export function inquiryTargetCoverage(
       ? [...new Set(target.time.dates)].sort()
       : undefined;
   const coveredDates = new Map<string, Set<string>>();
-  const latest = target.time.date_selection === "latest_snapshot";
+  const latest = target.time.date_selection === "latest_snapshot" && !target.time.trend_months;
   const common = target.time.date_selection === "latest_common";
   const commonRuns: Array<{ref: string; metrics: string[]; day?: string}> = [];
   const availability: unknown[] = [];
@@ -732,12 +765,18 @@ export async function resolveInquiryTarget(
     organizations = { codes: [...members.keys()], names: [...members.values()] };
   }
   if (unresolved.length) organizations = { ...organizations, unresolved_names: unresolved };
+  const period = change.time && "expression" in change.time ? change.time : undefined;
   let time = hasTime
-    ? await context.resolveTime(change.time?.expression ?? "latest", change.time?.calendar)
+    ? await context.resolveTime(period?.expression ?? "latest", period?.calendar)
     : change.date
       ? await context.resolveTime(change.date, change.date_calendar)
       : structuredClone(base!.time);
   const strategy = change.selection;
+  if (change.time && "months" in change.time) {
+    if (context.timeContract !== 3 || strategy || time.date_selection !== "latest_snapshot")
+      return invalid("按最新有效日回看只指定月数。", "target_time_selection");
+    time = {...time, trend_months: change.time.months};
+  }
   const keepPeriodHint = "期间已经解析，请保留原时间表达，只修正target_change.selection或省略它以使用解析结果。";
   if (strategy) {
     const selection = strategy === "latest" ? "latest_snapshot" : strategy;

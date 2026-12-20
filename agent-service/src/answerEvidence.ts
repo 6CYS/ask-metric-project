@@ -124,13 +124,17 @@ export function activeEvidence(evidences: BusinessEvidence[]): BusinessEvidence[
 
 export interface EvidenceReference { ref: string; evidence: BusinessEvidence }
 
+export function currentTurnMessages<T extends {role?: string}>(messages: readonly T[]): T[] {
+  let start = messages.length - 1;
+  while (start >= 0 && messages[start]?.role !== "user") start -= 1;
+  return messages.slice(start + 1);
+}
+
 /** 引用由当前原生用户回合投影，压缩/重开不另存状态，也不能引用上一轮结果。 */
 export function currentTurnEvidence(
   messages: { role?: string; details?: unknown }[],
 ): EvidenceReference[] {
-  let start = messages.length - 1;
-  while (start >= 0 && messages[start]?.role !== "user") start -= 1;
-  const receipts = messages.slice(start + 1).filter((message) => message.role === "toolResult");
+  const receipts = currentTurnMessages(messages).filter((message) => message.role === "toolResult");
   const primaryRuns = new Set(
     receipts.flatMap(({ details }) => {
       const value = details as

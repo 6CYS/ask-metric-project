@@ -1,3 +1,4 @@
+import { Check } from "typebox/value";
 import type { AgentMessage, HookMap } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { currentTurnEvidence, isCurrentAnalysisEvidence } from "../answerEvidence.js";
@@ -11,7 +12,7 @@ import {
   incompleteReply,
   isConversationRouteCorrection,
   isStandaloneReply,
-  singleRecordedDay,
+  currentRecordedDates,
   type ConversationRecovery,
 } from "../tools/turnContract.js";
 import { hasUnresolvedReportEvidenceError, PARTIAL_ANALYSIS } from "../tools/partialAnalysis.js";
@@ -19,47 +20,87 @@ import { modelFailure } from "../modelFailure.js";
 
 import { createInquiryReportTool, executeInquiryReport, onlyEmptyObservations } from "./reportTool.js";
 import { MAX_INVESTIGATION_CALLS } from "./limits.js";
+import { businessDate } from "../business-context/resolvers.js";
 import { businessKey } from "../business-context/service.js";
 import { inquiryMetadataBlockers } from "./view.js";
 import { catalogSearchStalled, inquiryRepeatedInvestigation } from "./queryTools.js";
-import { currentInquiryTarget } from "./target.js";
+import { currentInquiryTarget, inquiryTargetChangeSchema, modelTargetChange, monthWindow } from "./target.js";
+import { completeRecordedDates } from "./availabilityReuse.js";
 import { visibleBusinessSkills } from "../businessSkills.js";
 
 /** 只修正唯一可确定的参数层级及本轮已核验的普通目标引用；完整校验仍由原工具执行。 */
 export function normalizeInquiryArguments(tool: string, args: Record<string, unknown>, request: Pick<AskMetricRequestContext,
   "operationId" | "inquiryTargetContext" | "inquiryAdmission">, messages: AgentMessage[]) {
   if (!request.inquiryTargetContext || request.inquiryAdmission || !["metric_query", "metric_availability"].includes(tool)) return {args, fields: [] as string[]};
-  let normalized = args;
+  const normalized = {...args};
   const fields: string[] = [];
-  const change = inputRecord(args.target_change), time = inputRecord(change.time);
+  const change = {...inputRecord(args.target_change)};
+  const currentContract = request.inquiryTargetContext.time_contract === 3;
+  // 更新主目标时，只有唯一声明可归位。继承目标时单独给出的期间只作用于本次补查。
+  if (currentContract && (change.mode === "new" || change.mode === "update")) {
+    for (const key of ["organizations", "time", "selection"]) {
+      if (normalized[key] === undefined || change[key] !== undefined) continue;
+      change[key] = normalized[key];
+      delete normalized[key];
+      fields.push(key);
+    }
+    if (fields.length) normalized.target_change = change;
+  } else if (currentContract && tool === "metric_query" && change.mode === "continue" &&
+      args.date === undefined && args.date_calendar === undefined && args.time &&
+      Check(inquiryTargetChangeSchema.properties.time, args.time) && "expression" in args.time) {
+    normalized.date = args.time.expression;
+    if (args.time.calendar) normalized.date_calendar = args.time.calendar;
+    delete normalized.time;
+    fields.push("time");
+  }
+  // 最新策略和指定期间共用一个入口。自然月窗口交给服务端现有的截至日文法计算。
+  if (currentContract && (change.time === "latest" || change.time === "latest_common") && change.selection === undefined) {
+    normalized.target_change = {...change, selection: change.time, time: null};
+    fields.push("target_change.time");
+  } else if (currentContract && Check(monthWindow, change.time) && change.time.end && change.time.end <= businessDate()) {
+    const {end, months} = change.time;
+    normalized.target_change = {...change, time: {expression: `截至${end}，近${months}个月`}};
+    fields.push("target_change.time");
+  }
+  const time = {...inputRecord(change.time)};
+  const calendar = inputRecord(time.calendar);
+  // 并列日的起止由日期集合唯一决定。已有边界不改写，仍由后端核验。
+  if (currentContract && calendar.start === undefined && calendar.end === undefined &&
+      Array.isArray(calendar.dates) && calendar.dates.length >= 2 && calendar.dates.length <= 100 &&
+      calendar.dates.every(day => typeof day === "string")) {
+    const days = [...calendar.dates].sort();
+    time.calendar = {...calendar, start: days[0], end: days.at(-1)};
+    normalized.target_change = {...change, time};
+    fields.push("target_change.time.calendar");
+  }
   if (["exact", "latest", "latest_common", "latest_in_range", "all_in_range", "available_in_range"].includes(String(time.selection)) &&
       (change.selection === undefined || change.selection === time.selection)) {
     const {selection, ...rest} = time;
-    normalized = {...normalized, target_change: {...change, time: rest, selection}};
+    normalized.target_change = {...change, time: rest, selection};
     fields.push("target_change.time.selection");
   }
   const current = currentInquiryTarget(messages, request.operationId);
   if (current && normalized.target_ref === current.ref && normalized.target_change === undefined && !normalized.independent) {
-    const {target_ref: _ref, ...rest} = normalized;
-    normalized = rest;
+    delete normalized.target_ref;
     fields.push("target_ref");
   }
   const update = inputRecord(normalized.target_change), baseline = request.inquiryTargetContext.baseline;
   if (current && update.mode === "continue" && (update.base_ref === undefined || update.base_ref === current.ref) &&
       Object.keys(update).every(key => ["mode", "base_ref", "selection"].includes(key)) &&
       (update.selection === undefined || update.selection === (current.time.date_selection === "latest_snapshot" ? "latest" : current.time.date_selection))) {
-    const {target_change: _continued, ...rest} = normalized;
-    normalized = rest;
+    delete normalized.target_change;
     fields.push("target_change.continue");
   }
-  if (!current && baseline && request.inquiryTargetContext.time_contract === 3 && update.mode === "continue" && update.base_ref === baseline.ref &&
+  if (!current && baseline && currentContract && update.base_ref === baseline.ref &&
+      (update.mode === "continue" || (update.mode === "update" && baseline.time.trend_months && args.method === "trend")) &&
       update.time === undefined && update.date === undefined && update.selection === undefined &&
       ["latest_snapshot", "latest_common"].includes(baseline.time.date_selection)) {
     // latest 是工具协议中的动态策略。单次固定日不代表用户要改写会话主期间。
     if (normalized.date === undefined || (normalized.date === "latest" && !normalized.date_calendar)) {
       const selection = baseline.time.date_selection === "latest_common" ? "latest_common" : "latest";
-      normalized = {...normalized, target_change: {...update, mode: "update", selection}};
-      fields.push("target_change.selection");
+      const months = baseline.time.trend_months;
+      normalized.target_change = {...update, mode: "update", ...(months ? {time: {months}} : {selection})};
+      fields.push(months ? "target_change.time" : "target_change.selection");
     }
   }
   return {args: normalized, fields};
@@ -237,14 +278,13 @@ function collectAttemptBindings(bindings: Map<string, string>, value: unknown) {
     if (typeof binding === "string" && binding) bindings.set(ref, binding);
 }
 
-/** 换算表达偏离原问只说明本轮未能核实期间，不能据此判定用户漏填日期。 */
+/** 解析器不支持或换算偏离原问，不能据此判定用户漏填日期。 */
 function periodRecovery(failure: Record<string, unknown>): "period_unresolved" | "period_confirmation" | undefined {
   if (failure.code !== "ANALYSIS_DATE_UNRESOLVED" || failure.validation_stage !== "target_date") return;
   const resolution = inputRecord(failure.resolution);
   const reason = inputRecord(resolution.metadata).reason;
-  if (reason === "period_expression_not_grounded") return "period_unresolved";
-  if (resolution.status === "needs_confirmation" ||
-      (resolution.status === "invalid" && (reason === "unsupported_expression" || reason === "invalid_calendar")))
+  if (reason === "period_expression_not_grounded" || reason === "unsupported_expression") return "period_unresolved";
+  if (resolution.status === "needs_confirmation" || (resolution.status === "invalid" && reason === "invalid_calendar"))
     return "period_confirmation";
 }
 
@@ -265,7 +305,8 @@ function inquiryAttempts(messages: AgentMessage[]) {
     if ((tool === "metric_query" || tool === "metric_availability") && typeof expression === "string" && expression) {
       // 期间原文在选择取数策略之前校验。仅已确认的原文不符可忽略 selection，其他条件仍须完全一致。
       const resolution = inputRecord(failure?.resolution);
-      const mismatch = failure && resolution.expression === expression && periodRecovery(failure) === "period_unresolved";
+      const mismatch = failure && resolution.expression === expression &&
+        inputRecord(resolution.metadata).reason === "period_expression_not_grounded";
       if (mismatch || ungrounded.size) {
         const target = {...change};
         delete target.selection;
@@ -405,8 +446,20 @@ export function inquiryPayload(
     }
     if (!request?.inquiryTargetContext || request.inquiryAdmission ||
         !["metric_query", "metric_availability"].includes(String(definition.name))) return raw;
-    const {target_ref: _acceptedTarget, ...properties} = originalProperties;
+    const properties = {...originalProperties};
+    delete properties.target_ref;
     if (!properties.target_change) return raw;
+    if (request.inquiryTargetContext.time_contract === 3) {
+      properties.target_change = target || request.inquiryTargetContext.baseline ? modelTargetChange : {
+        ...modelTargetChange,
+        required: ["mode", "topic", "organizations", ...(definition.name === "metric_query" ? ["time"] : [])],
+      };
+      // 局部日期只服务于已有主目标的补查。覆盖工具本身的 start/end 保持独立。
+      if (!target && !request.inquiryTargetContext.baseline) {
+        delete properties.date;
+        delete properties.date_calendar;
+      }
+    }
     const required: unknown[] = Array.isArray(schema.required) ? schema.required : [];
     const parameters = target
       ? {...schema, properties, required: required.filter(name => name !== "target_change" && name !== "target_ref")}
@@ -657,20 +710,26 @@ function repeatsCandidateSearch(
 }
 
 /** 连续两次从同一完整来源筛选，仅改变局部区间不会再找到其他日期。 */
-function repeatsSingleDayProbe(
+function repeatsCoverage(
   calls: Extract<AssistantMessage["content"][number], {type: "toolCall"}>[],
-  saved: ReturnType<typeof receipts>, messages: AgentMessage[], operationId: string,
+  saved: ReturnType<typeof receipts>, messages: AgentMessage[], request: AskMetricRequestContext,
 ) {
   const call = calls[0];
-  if (calls.length !== 1 || call?.name !== "metric_availability" || saved.length < 3) return false;
+  if (request.inquiryAdmission || request.timeOverride ||
+      calls.length !== 1 || call?.name !== "metric_availability" || saved.length < 3) return;
   const key = inputRecord(saved.at(-1)?.details).availability_source_key;
   if (!key || !saved.slice(-2).every(receipt => receipt.toolName === call.name && !receipt.isError &&
-      inputRecord(receipt.details).availability_source_key === key)) return false;
+      inputRecord(receipt.details).availability_source_key === key)) return;
   const previous = currentTurnMessages(messages).flatMap(message => message.role === "assistant"
     ? message.content.filter(block => block.type === "toolCall" && block.id === saved.at(-1)?.toolCallId) : [])[0];
-  if (previous?.type !== "toolCall") return false;
+  if (previous?.type !== "toolCall") return;
   const scope = (args: Record<string, unknown>) => businessKey({...args, start: undefined, end: undefined});
-  return scope(previous.arguments) === scope(call.arguments) && !!singleRecordedDay(messages, operationId);
+  if (scope(previous.arguments) !== scope(call.arguments)) return;
+  const source = saved.find(receipt => !receipt.isError && receipt.toolName === call.name &&
+    inputRecord(receipt.details).availability_key === key);
+  if (!source) return;
+  const probes = [source, ...saved.slice(-2)].map(receipt => inputRecord(receipt.details));
+  return completeRecordedDates(probes, request.operationId) !== undefined;
 }
 
 function settleUnverifiedText(
@@ -703,6 +762,19 @@ export function inquiryResponse(
 ): SettledMessage {
   const truncated = message.stopReason === "length";
   const exhausted = inquiryBudgetExhausted(messages);
+  // 当前提案和已落盘的工具调用使用同一组参数判断重复，保留原始提案审计。
+  if (message.stopReason === "toolUse" && request.inquiryTargetContext) {
+    const content = message.content.map(block => {
+      if (block.type !== "toolCall") return block;
+      const normalized = normalizeInquiryArguments(block.name, block.arguments, request, messages);
+      if (!normalized.fields.length) return block;
+      request.diagnostics?.record("tool.arguments_normalized", {
+        tool_call_id: block.id, tool: block.name, fields: normalized.fields.join(","),
+      }, "info");
+      return {...block, arguments: normalized.args};
+    });
+    if (content.some((block, index) => block !== message.content[index])) message = {...message, content};
+  }
   // 同批要求查询时，独立回复不能抢先终止仍待执行的业务请求。
   const settledCalls = message.content.filter((block) => block.type === "toolCall");
   const standaloneReplies = settledCalls.filter(call => call.name === CONVERSATION_REPLY && isStandaloneReply(call.arguments));
@@ -781,14 +853,17 @@ export function inquiryResponse(
     const failure = attempts.periodFailure;
     if (repeatingFailure && failure && keys.every(key => key === failure.key)) periodReason = failure.reason;
   }
+  if (repeatsCoverage(calls, saved, messages, request)) {
+    // 是否有必要继续调查和能否直接答复是两个判断。已有正式取数时沿用原报告核验。
+    const dates = currentRecordedDates(messages, request);
+    if (dates && dates.length < 2) return recoveryReply(message, request, "date_coverage");
+    repeatingFailure = true;
+  }
   if (!exhausted && !investigationClosed &&
       (repeatingFailure || repeatsCandidateSearch(calls, saved, request.operationId)) &&
       !routeCorrectionAttempted(messages, request.operationId))
     return recoveryReply(message, request, "route_correction");
   const stalledCatalog = !exhausted && catalogSearchStalled(calls, request, messages);
-  if (!request.inquiryAdmission && !request.timeOverride && !hasInquiryEvidence(messages) &&
-      repeatsSingleDayProbe(calls, saved, messages, request.operationId))
-    return recoveryReply(message, request, "date_coverage");
   if (stalledCatalog && !hasInquiryEvidence(messages) && !hasUnresolvedReportEvidenceError(messages))
     return recoveryReply(message, request, "catalog_gap");
   const closingInvestigation = stalledCatalog || targetIncomplete || actionIncomplete || repeatingFailure;
@@ -846,15 +921,18 @@ export function inquiryResponse(
 
 export function inquirySystemPrompt(
   date: string,
-  targetContextEnabled = false,
+  targetContext: boolean | AskMetricRequestContext["inquiryTargetContext"] = false,
   answerStreaming = false,
   topicsEnabled = false,
 ): string {
   const answerChannel = answerStreaming
     ? "已有正式查询结果时，直接调用analysis_answer，普通取值和比较用body，归因分析也写入body，图表按需提供charts。不先输出assistant正文。"
     : "已有正式查询结果时，普通取值和比较直接写正常assistant正文，要求解释原因或贡献时调用analysis_answer。";
-  const targetProtocol = targetContextEnabled
-    ? "普通问数参考资料中的current_target是本轮目标。首次取数用target_change声明，跨轮延续或更新用previous_target.ref作base_ref。同目标补查省略target_change，局部条件用scope/org_names/date；更新本轮目标用current_target.ref。已接纳可信选择用target_ref。首次未指定机构且无需等待补充时用账号机构。仅取最近有数或最近可比期用target_change.time=null和target_change.selection=latest，不同时填固定日期。排名、筛选和家数按同日有值的机构统计并说明缺报，仅明确要求全员全指标均有值时用latest_common。分别查看用organization_alignment=independent。延续最新策略用update指定selection；沿用上次实际统计期时用其实际日填time.expression。明确要求解释变化或下钻时设attribution_request=true，同时在target_change.chart_preference选择none（仅文字或表格）或auto（允许配图），不沿用旧偏好。解释上轮变化用attribution_refs选择comparison_conclusions，默认只取所选期间，inherit可包括其他同向期间。"
+  const latest = typeof targetContext === "object" && targetContext.time_contract === 3
+    ? "target_change.time=latest。按最新有值日回看N个月用trend和time={months:N}，仅指定固定截止日时加end"
+    : "target_change.time=null和target_change.selection=latest";
+  const targetProtocol = targetContext
+    ? "普通问数参考资料中的current_target是本轮目标。首次取数用target_change声明，跨轮延续或更新用previous_target.ref作base_ref。同目标补查省略target_change，局部条件用scope/org_names/date；更新本轮目标用current_target.ref。已接纳可信选择用target_ref。首次未指定机构且无需等待补充时用账号机构。最近有数或最近可比期用" + latest + "。排名、筛选和家数按同日有值的机构统计并说明缺报，仅明确要求全员全指标均有值时用latest_common。分别查看用organization_alignment=independent。延续最新策略用update重新选择；沿用上次实际统计期时用其实际日填time.expression。明确要求解释变化或下钻时设attribution_request=true，同时在target_change.chart_preference选择none（仅文字或表格）或auto（允许配图），不沿用旧偏好。解释上轮变化用attribution_refs选择comparison_conclusions，默认只取所选期间，inherit可包括其他同向期间。"
     : "按旧协议使用scope/org_names/date；连续追问继承未改变条件，已接纳可信选择使用target_ref。";
   const topicProtocol = topicsEnabled
     ? "适用已开启批量方案时可用topic_query；按问题自主选择，明确指标或口径用metric_query。方案执行完成只代表该批取数，完整报告仍需覆盖所问主题。"
@@ -868,7 +946,7 @@ current_question_metrics只匹配text片段。对照完整原问核实来源、�
 每批取数后按原问题判断还缺哪些关键证据，有可行方向时合并补查，否则及时交付。复用已有事实、计算和目录引用。目录候选仍需取数核验，变化须有可比基期或正式变化证据。正常缺数不重复查询，已核实完整日期覆盖后不拆期重查。证据不足时解释判断边界，缺失参数只说明如何取得，不填经验值或举例数值，不替用户作出批准或否决决定。
 
 ${targetProtocol}
-区间边界依赖实际数据时，先用metric_availability查覆盖，核实实际有值的日期，再提交原期间和calendar起止，不能用今天替代最新有数日。指定期间缺数应说明，其他日期只作标明的参考，不同实际日期不得当作同日比较。补充或复述原回答先用analysis_read核验历史来源（answer_source_refs为原正文直接引用的查询），按需补取新指标；仅追问新指标时聚焦该项。较早回指用session_history_read定位；复核榜单或统计用analysis_read的focus回读原范围排名。同日同口径的机构对标用ranking，按回执的有效范围引用均值。与其他机构比较时用{{e1.j1|mean_excluding_self}}和{{e1.j1|difference_from_mean_excluding_self}}，不混入本机构或把缺数当零。自定算法用metric_query取齐原值，再用analysis_calculate测算。核对合计同时算分项和与总项减分项和。逐项引用差额，is_zero=false即有未解释差额，金额再小也不能说完全对平。情景测算写清变化项和不变条件，只引用计算成功的结果。
+按连续期间查月度走势。需自行换算的数据边界先核实有值日。指定期间缺数应说明，其他日期只作标明的参考，不同实际日期不得当作同日比较。补充或复述原回答先用analysis_read核验历史来源（answer_source_refs为原正文直接引用的查询），按需补取新指标；仅追问新指标时聚焦该项。较早回指用session_history_read定位；复核榜单或统计用analysis_read的focus回读原范围排名。同日同口径的机构对标用ranking，按回执的有效范围引用均值。与其他机构比较时用{{e1.j1|mean_excluding_self}}和{{e1.j1|difference_from_mean_excluding_self}}，不混入本机构或把缺数当零。自定算法用metric_query取齐原值，再用analysis_calculate测算。核对合计同时算分项和与总项减分项和。逐项引用差额，is_zero=false即有未解释差额，金额再小也不能说完全对平。情景测算写清变化项和不变条件，只引用计算成功的结果。
 
 按用户指定的篇幅、格式、精度和披露范围作答。简单问题直接给结论、日期和所问值，不重复明细。复杂分析先回答核心判断，各段分别引用依据，说明影响判断的缺口与可执行建议。区分余额变化与实际流量、测算与实绩，不能单凭规模推断效率、风险或因果。整理上文先用analysis_read复核所指来源，保留机构、指标和期间。专题报告通过analysis_answer提交body并传document_kind="report"，首行写 Markdown 一级标题。图表只通过charts提交，量纲不同分图或列表。正文不写内部工具、标签或校验过程。
 正文所有业务数值用{{e1.v1}}等受控占位符，核对机构、指标和期间。reference_usage=magnitude时按实际正负写“同比增加{{e1.v1|magnitude}}”或“同比减少{{e1.v1|magnitude}}”，零值写持平。表格或直接展示带符号数值用{{e1.v1|signed}}。只问升降或回执为direction_only时用{{e1.v1|direction}}。value_only只能引用数值，无正式比较依据时不声称变化。单位由服务端按正式定义换算，不手写换算的数字或单位。单位未维护或比例编码未确认时说明缺口。measurement_period=unconfirmed时不可把报表日累计值当成期间发生额。

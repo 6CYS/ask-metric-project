@@ -66,6 +66,8 @@ from ask_metric.domain.value_presentation import (
 )
 from ask_metric.infrastructure.db.models import ChatConversation, ChatMessage
 
+MAX_TREND_MONTHS = 36
+
 
 class AnalysisRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -83,12 +85,18 @@ class AnalysisRequest(BaseModel):
     end: date | None = None
     dates: list[date] | None = Field(default=None, max_length=100)
     anchor_date: date | None = None
+    trend_months: int | None = Field(default=None, ge=1, le=MAX_TREND_MONTHS, strict=True)
     conversation_id: str = Field(min_length=1, max_length=128)
     calculation_context: CalculationScope
 
     @model_validator(mode="after")
     def validate_range(self):
         latest = self.date_selection in {"latest_snapshot", "latest_common"}
+        if self.trend_months is not None and (
+            self.execution_mode != "inquiry" or self.date_selection != "latest_snapshot"
+            or not self.plan.steps or any(step.method != "trend" for step in self.plan.steps)
+        ):
+            raise ValueError("回看月数仅适用于按最新有效日取数的月度趋势")
         if self.date_selection == "latest_common" and any(
             step.method not in {"observe", "ranking", "filter"} for step in self.plan.steps
         ):
@@ -126,6 +134,8 @@ class AnalysisRequest(BaseModel):
         data = handler(self)
         if self.organization_alignment is None:
             data.pop("organization_alignment", None)
+        if self.trend_months is None:
+            data.pop("trend_months", None)
         return data
 
 
@@ -143,7 +153,7 @@ def month_ranges(start: date, end: date):
         following = shift_month(cursor, 1)
         result.append((max(start, cursor), min(end, date.fromordinal(following.toordinal() - 1))))
         cursor = following
-        if len(result) > 36:
+        if len(result) > MAX_TREND_MONTHS:
             raise ApplicationError(
                 "ANALYSIS_RANGE_LIMIT", "单轮最多分析36个月，请缩小期间。", status_code=422
             )
@@ -1105,13 +1115,16 @@ class GeneralAnalysisService:
                 last = self._latest_valid_date(context, metric, start, end, result)
                 dates = [last] if last else []
             elif step.method == "trend" or payload.date_selection == "available_in_range":
-                if not start:
+                # 指定按最新有值日回看时，未核实截止日就不能从今天逐月查起。
+                if not start and (latest or not payload.trend_months):
                     end = latest or end
-                    start = shift_month(end.replace(day=1), -2)
+                    start = shift_month(end.replace(day=1), 1 - (payload.trend_months or 3))
                     result["notices"].append(
+                        f"{metric['name']}按最新有效日回看：{start}至{end}。"
+                        if payload.trend_months else
                         "未指定趋势窗口，采用截至可用日期所在月的最近三个月；每月仅展示最后有效观测。"
                     )
-                dates = self._monthly_dates(context, metric, start, end, result)
+                dates = self._monthly_dates(context, metric, start, end, result) if start else []
             else:
                 dates = [latest] if latest else []
             if not dates:

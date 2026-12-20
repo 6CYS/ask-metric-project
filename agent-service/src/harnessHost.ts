@@ -60,7 +60,6 @@ import {
   inquiryResponse,
   inquirySystemPrompt,
   inquiryToolAdmission,
-  normalizeInquiryArguments,
 } from "./inquiry/runtime.js";
 import { projectInquiryMessages } from "./inquiry/view.js";
 import { modelPayloadDiagnostics } from "./modelPayloadDiagnostics.js";
@@ -953,23 +952,17 @@ export class HarnessHost {
       const messages = await currentLaneMessages(lane, context);
       const response = inquiryResponse(event.message, request, messages, terminalModelFailure);
       if (response.stopReason !== "toolUse") return {message: response};
-      const content = response.content.map(block => {
-        if (block.type !== "toolCall") return block;
-        const normalized = normalizeInquiryArguments(block.name, block.arguments, request, messages);
-        if (normalized.fields.length) request.diagnostics?.record("tool.arguments_normalized", {
-          tool_call_id: block.id, tool: block.name, fields: normalized.fields.join(","),
-        }, "info");
-        const call = {...block, arguments: normalized.args};
+      for (const call of response.content) {
+        if (call.type !== "toolCall") continue;
         const tool = sessionTools.find(item => item.name === call.name);
         if (tool) try {
           validateToolArguments(tool, {...call, arguments: tool.prepareArguments ? tool.prepareArguments(call.arguments) as Record<string, unknown> : call.arguments});
         } catch (error) {
           const paths = error instanceof Error ? [...error.message.split("\n\nReceived arguments:")[0]!.matchAll(/^\s*- ([A-Za-z0-9_.[\]-]+): /gm)].map(match => match[1]).join(",") : "";
-          request.diagnostics?.record("tool.schema_failed", {tool_call_id: block.id, tool: block.name, error_code: "TOOL_SCHEMA_VALIDATION", fields: paths}, "failed", true);
+          request.diagnostics?.record("tool.schema_failed", {tool_call_id: call.id, tool: call.name, error_code: "TOOL_SCHEMA_VALIDATION", fields: paths}, "failed", true);
         }
-        return call;
-      });
-      return {message: {...response, content}};
+      }
+      return {message: response};
     });
     harness.hooks.on("transform_context", async (event, context) => {
       const request = requireRequestContext(context);
@@ -1092,7 +1085,7 @@ export class HarnessHost {
           systemPrompt:
             inquirySystemPrompt(
               date,
-              Boolean(request.inquiryTargetContext),
+              request.inquiryTargetContext,
               this.runtimeConfig(request).answerStreaming,
               this.runtimeConfig(request).topicQueryEnabled,
             ) +
@@ -1115,7 +1108,7 @@ export class HarnessHost {
           messages: [],
           systemPrompt: inquirySystemPrompt(
             date,
-            Boolean(request.inquiryTargetContext),
+            request.inquiryTargetContext,
             this.runtimeConfig(request).answerStreaming,
             this.runtimeConfig(request).topicQueryEnabled,
           ),
