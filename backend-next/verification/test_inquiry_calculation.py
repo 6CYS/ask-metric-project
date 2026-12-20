@@ -289,6 +289,37 @@ def amount_fixture(*, denominator="30000", basis="当日数"):
     return service, actor, data, source, saved
 
 
+def test_independent_amount_formulas_keep_separate_bases_on_save_replay_and_attach():
+    service, actor, data, source, saved = amount_fixture(basis="较同期")
+    source["metric_descriptors"][1]["value_basis"] = "较上月"
+    data["formulas"] = [{"expression": "a+d"}, {"expression": "sum(b,c)"}]
+    request = AnalysisCalculationRequest.model_validate(data)
+    result = calculate_analysis_results(service, actor, request, "separate")
+    assert result == calculate_analysis_results(service, actor, request, "separate")
+    assert len(saved) == 1
+    items = result["evidence_items"]
+    assert [(item["display"], item["input_refs"]) for item in items] == [
+        ("5万元", ["test-run.f1", "test-run.f4"]),
+        ("12万元", ["test-run.f2", "test-run.f3"]),
+    ]
+    reference = CalculationReference(**result["calculation_ref"])
+    attached = attach_calculation_sources(service, actor, [source], [reference])
+    assert attached[0]["evidence_items"][-2:] == items
+
+
+def test_saved_formula_rechecks_current_bases_on_replay_and_attach():
+    service, actor, data, source, saved = amount_fixture()
+    request = AnalysisCalculationRequest.model_validate(data)
+    result = calculate_analysis_results(service, actor, request, "recheck")
+    reference = CalculationReference(**result["calculation_ref"])
+    source["metric_descriptors"][1]["value_basis"] = "较同期"
+    with pytest.raises(ApplicationError):
+        attach_calculation_sources(service, actor, [source], [reference])
+    with pytest.raises(ApplicationError):
+        calculate_analysis_results(service, actor, request, "recheck")
+    assert len(saved) == 1
+
+
 def test_formula_uses_unrounded_amounts_and_attaches_only_relevant_fact_refs():
     service, actor, data, source, saved = amount_fixture()
     request = AnalysisCalculationRequest.model_validate(data)
@@ -436,6 +467,7 @@ def test_invalid_formulas_do_not_persist_calculations(change):
             item["value_policy"] = "source_raw_v1"
     elif change == "basis":
         second["value_basis"] = "较同期"
+        data["formulas"] = [{"expression": "a+d"}, {"expression": "sum(b,c)-d"}]
     elif change == "date":
         source["actual_dates"].append("2026-07-31")
         source["evidence_items"][1]["date"] = "2026-07-31"

@@ -11,7 +11,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation, localcontext
 from itertools import groupby
 from pathlib import Path
-from typing import Literal, NoReturn
+from typing import Annotated, Literal, NoReturn
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
@@ -85,7 +85,10 @@ class AnalysisRequest(BaseModel):
     end: date | None = None
     dates: list[date] | None = Field(default=None, max_length=100)
     anchor_date: date | None = None
-    trend_months: int | None = Field(default=None, ge=1, le=MAX_TREND_MONTHS, strict=True)
+    trend_months: (
+        Annotated[int, Field(ge=1, le=MAX_TREND_MONTHS, strict=True)]
+        | Literal["latest_year", "current_year"] | None
+    ) = None
     conversation_id: str = Field(min_length=1, max_length=128)
     calculation_context: CalculationScope
 
@@ -1104,7 +1107,10 @@ class GeneralAnalysisService:
             start = payload.start
             latest = None
             if payload.date_selection == "latest_snapshot" or step.method == "trend" and not start:
-                latest = self._latest_valid_date(context, metric, None, end, result)
+                # “今年”限制查找范围；“最新一期所在年”须先找到有效值再确定年界。
+                lower = (end.replace(month=1, day=1)
+                         if payload.trend_months == "current_year" else None)
+                latest = self._latest_valid_date(context, metric, lower, end, result)
             if payload.date_selection == "latest_common":
                 dates = [context["common_day"]]
             elif payload.date_selection == "exact":
@@ -1118,7 +1124,9 @@ class GeneralAnalysisService:
                 # 指定按最新有值日回看时，未核实截止日就不能从今天逐月查起。
                 if not start and (latest or not payload.trend_months):
                     end = latest or end
-                    start = shift_month(end.replace(day=1), 1 - (payload.trend_months or 3))
+                    months = payload.trend_months or 3
+                    start = (shift_month(end.replace(day=1), 1 - months)
+                             if isinstance(months, int) else end.replace(month=1, day=1))
                     result["notices"].append(
                         f"{metric['name']}按最新有效日回看：{start}至{end}。"
                         if payload.trend_months else

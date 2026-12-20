@@ -622,6 +622,30 @@ describe("普通问数目标的原生分支与恢复", () => {
     expect(result.request.inquiryTargetContext?.baseline).toBeUndefined();
   });
 
+  it.each([
+    {days: ["2026-07-31"], expected: "2026-07-31"},
+    {days: ["2026-07-31", "2026-08-27"], expected: undefined},
+    {days: [], expected: undefined},
+  ])("仅冻结上轮主目标唯一有效观测日 $days", async ({days, expected}) => {
+    await appendTurn();
+    const latest = {...target("prior"), time: {date_selection: "latest_snapshot", anchor_date: "2026-08-31"}};
+    for (const day of [...days, "2026-05-31"]) {
+      await session.lane.appendMessage({
+        role: "toolResult", toolName: "metric_query", toolCallId: day, content: [], timestamp: 1, isError: false,
+        details: {
+          kind: "analysis_evidence", status: "succeeded", delivery: "business_evidence_v1", complete: true,
+          scope_id: latest.operationId, execution_turn_id: latest.operationId,
+          inquiry_target_snapshot: latest, inquiry_date: latest.time, actual_dates: [day],
+          ...(day === "2026-05-31" ? {inquiry_scope_role: "reference"} : {}),
+          org_codes: ["O2"], metric_descriptors: [{code: "M"}],
+          evidence_items: [{type: "fact", org_code: "O2", metric_code: "M", value: "0", date: day}],
+        },
+      }, BACKGROUND_CONTEXT);
+    }
+    const result = await admit();
+    expect(result.request.inquiryTargetContext?.baseline_day).toBe(expected);
+  });
+
   it("已接纳声明即使查询失败也保留完整多机构与请求期间", async () => {
     await appendTurn(target("comparison", ["O1", "O2"]), {}, true);
     const result = await admit();

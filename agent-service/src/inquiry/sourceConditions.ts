@@ -7,7 +7,7 @@ export interface QueryDate {
   end?: string;
   dates?: string[];
   anchor_date?: string;
-  trend_months?: number;
+  trend_months?: number | "latest_year" | "current_year";
   organization_alignment?: "per_metric" | "independent" | "strict_reference";
 }
 

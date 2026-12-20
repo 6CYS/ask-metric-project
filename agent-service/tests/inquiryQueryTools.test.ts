@@ -2041,6 +2041,19 @@ describe("普通追问的执行目标绑定", () => {
     expect(normalize(proposal)).toEqual(proposal);
   });
 
+  it.each(["latest_year", "current_year"])("年内趋势 %s 将起点和截止日交给实际取数确定", async months => {
+    const f = fixture();
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3};
+    await f.call("metric_search", {keywords: ["余额"]});
+    f.resolveDate.mockResolvedValue({status: "resolved", value: {preset: "latest"}});
+    const target_change = {mode: "new", topic: "余额", time: {months},
+      organizations: {mode: "replace", scope: "named", names: ["3200"]}};
+    const result = await f.call("metric_query", {...goalQuery, method: "trend", target_change});
+    const time = {date_selection: "latest_snapshot", anchor_date: businessDate(), trend_months: months};
+    expect(readInquiryTargetSnapshot(result.details.inquiry_target_snapshot)?.time).toEqual(time);
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject(time);
+  });
+
   it("按最新有值日回看只传月数，单日快照不能替代整段趋势", async () => {
     const f = fixture();
     f.request.inquiryTargetContext = {version: 1, time_contract: 3};
@@ -2107,6 +2120,10 @@ describe("普通追问的执行目标绑定", () => {
     const normalized = normalize(input);
     expect(normalized).toMatchObject({date: "六月底", date_calendar: input.time.calendar});
     expect(normalized).not.toHaveProperty("time");
+    const split = normalize({...input, time: {expression: "六月底"}, date_calendar: input.time.calendar});
+    expect(split).toEqual(normalized);
+    const mixed = {...input, date_calendar: {start: "2026-07-31", end: "2026-07-31"}};
+    expect(normalize(mixed)).toMatchObject({time: input.time, date_calendar: mixed.date_calendar});
     expect(normalize({...input, date: "2026-01-01"})).toMatchObject({date: "2026-01-01", time: input.time});
     f.resolveDate.mockResolvedValue({status: "resolved", value: input.time.calendar});
     const result = await f.call("metric_query", normalized);
@@ -2550,6 +2567,22 @@ describe("普通追问的执行目标绑定", () => {
     expect(readInquiryTargetSnapshot(result.details.inquiry_target_snapshot)?.time).toMatchObject(calendar);
   });
 
+  it.each(["latest_snapshot", "latest_common"])("跨轮找前一期可直接探查日期，沿用 %s 范围且不锁定统计日", async strategy => {
+    const f = fixture();
+    const baseline = {version: 1 as const, ref: "previous", operationId: "previous-turn", topic: "存款",
+      sourceQuestion: "最新的存款", organizations: {codes: ["3200"], names: ["测试机构"]},
+      time: {date_selection: strategy, anchor_date: "2026-08-28"}};
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3, baseline, baseline_day: "2026-07-31"};
+    await f.call("metric_search", {keywords: ["余额"]});
+    f.resolveDate.mockResolvedValue({status: "resolved", value: {preset: "latest"}});
+    const args = {metric_refs: ["k1"], target_change: {mode: "update", base_ref: baseline.ref}};
+    const probe = await f.call("metric_availability", normalizeInquiryArguments("metric_availability", args, f.request, []).args);
+    expect(probe.details).toMatchObject({kind: "data_availability", status: "succeeded",
+      request: {metric_codes: ["M1"], org_codes: ["3200"], match: strategy === "latest_common" ? "all" : "any"}});
+    expect(probe.details).not.toHaveProperty("inquiry_target_snapshot");
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+  });
+
   it("局部日期失败保留原目标并明确只修正本次日期", async () => {
     const f = await declared();
     f.resolveDate.mockResolvedValue({
@@ -2648,6 +2681,62 @@ describe("普通追问的执行目标绑定", () => {
       expect(f.resolveDate).toHaveBeenCalledOnce();
     }
   });
+  it.each([undefined, "2026-07-31"])("连续追问继承唯一已核实的统计日，兼容局部同日 %s", async date => {
+    const f = fixture();
+    const baseline = {version: 1 as const, ref: "previous", operationId: "previous-turn", topic: "存款",
+      sourceQuestion: "存款余额", organizations: {codes: ["3200"], names: ["测试机构"]},
+      time: {date_selection: "latest_snapshot", anchor_date: "2026-08-28"}};
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3, baseline, baseline_day: "2026-07-31"};
+    await f.call("metric_search", {keywords: ["余额"]});
+    const input = {...goalQuery, ...(date ? {date} : {}),
+      target_change: {mode: "continue", base_ref: baseline.ref}};
+    const normalize = (args: Record<string, unknown>) =>
+      normalizeInquiryArguments("metric_query", args, f.request, f.messages).args;
+    expect(normalize({...input, date: "2026-06-30"})).toEqual({...input, date: "2026-06-30"});
+    const conflict = {...input, target_change: {...input.target_change,
+      organizations: {mode: "replace", scope: "named", names: ["另一机构"]}}};
+    expect(normalize(conflict)).toEqual(conflict);
+    const result = await f.call("metric_query", normalize(input));
+    const time = {date_selection: "exact", start: "2026-07-31", end: "2026-07-31"};
+    expect(result.details.inquiry_target_snapshot).toMatchObject({time});
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({...time, org_codes: ["3200"]});
+    expect(f.resolveDate).toHaveBeenCalledOnce();
+  });
+
+  it("同轮探查重复声明原主题和机构仍按原条件查询，冲突时不丢弃变更", async () => {
+    const f = await declared();
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3};
+    const change = {mode: "continue", base_ref: f.baseline.ref, topic: f.baseline.topic,
+      organizations: {mode: "replace", scope: "named", names: f.baseline.organizations.names}};
+    const probe = (target_change: typeof change) => f.call("metric_availability",
+      normalizeInquiryArguments("metric_availability", {metric_refs: ["k1"], target_change}, f.request, f.messages).args);
+    const accepted = await probe(change);
+    expect(accepted.details).toMatchObject({status: "succeeded", request: {org_codes: ["3200"]}});
+    const rejected = await probe({...change, organizations: {...change.organizations, names: ["3201"]}});
+    expect(rejected.details.code).toBe("INQUIRY_TARGET_INVALID");
+    expect(f.backend.dataAvailability).toHaveBeenCalledOnce();
+  });
+
+  it("归因追问只去除已确认的重复机构，保留权限复核与范围冲突", async () => {
+    const f = fixture();
+    const baseline = {version: 1 as const, ref: "previous", operationId: "previous-turn", topic: "存款",
+      sourceQuestion: "存款余额", organizations: {codes: ["3200"], names: ["测试机构"]},
+      time: {date_selection: "exact", start: "2026-07-31", end: "2026-07-31"}};
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3, baseline};
+    await f.call("metric_search", {keywords: ["余额"]});
+    const tool = createInquiryQueryTools().find(item => item.name === "metric_query");
+    if (!tool) throw new Error("缺少查询工具");
+    const input = {...goalQuery, target_change: {mode: "continue", base_ref: baseline.ref, attribution_request: true},
+      organizations: {mode: "replace", scope: "named", names: ["测试机构"]}};
+    const validate = (args: Record<string, unknown>): unknown => validateToolArguments(tool, {type: "toolCall",
+      id: "follow", name: "metric_query", arguments: normalizeInquiryArguments("metric_query", args, f.request, []).args});
+    expect(() => validate({...input, organizations: {...input.organizations, names: ["另一机构"]}})).toThrow();
+    expect(() => validate({...input, organizations: {...input.organizations, mode: "add"}})).toThrow();
+    const result = await f.call("metric_query", validate(input));
+    expect(result.details.inquiry_target_snapshot).toMatchObject({organizations: {codes: ["3200"]}});
+    expect(f.resolveOrganizations).toHaveBeenCalledWith(["3200"]);
+  });
+
   it("跨轮只给局部日期与沿用最新冲突时不猜主期间，明确改为该日后按固定日查询", async () => {
     const f = fixture();
     const day = "2026-07-31";

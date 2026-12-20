@@ -111,6 +111,31 @@ def test_trend_counts_calendar_months_from_last_valid_value(monkeypatch):
     assert not any("未指定趋势窗口" in note for note in evidence["defaults_applied"])
 
 
+def test_trend_starts_in_the_year_of_the_last_valid_value(monkeypatch):
+    data = {day: {("A", "m1"): value} for day, value in [
+        ("2023-12-31", "9"), ("2024-01-12", "7"), ("2024-02-29", "0"), ("2025-01-02", None)
+    ]}
+    evidence, specs = run_query(monkeypatch, data, selection="latest_snapshot",
+                                method="trend", codes=("m1",), trend_months="latest_year")
+    assert evidence["actual_dates"] == ["2024-01-12", "2024-02-29"]
+    assert [(s.start, s.end) for s in specs if s.start] == [
+        (date(2024, 1, 1), date(2024, 1, 31)), (date(2024, 2, 1), date(2024, 2, 29))
+    ]
+
+
+def test_current_year_trend_never_falls_back_to_last_year(monkeypatch):
+    data = {"2025-12-31": {("A", "m1"): "7"}}
+    evidence, specs = run_query(monkeypatch, data, selection="latest_snapshot",
+                                method="trend", codes=("m1",), trend_months="current_year")
+    assert evidence["actual_dates"] == []
+    assert [s.start for s in specs] == [date(2026, 1, 1)]
+    data["2026-01-17"] = {("A", "m1"): "2"}
+    evidence, specs = run_query(monkeypatch, data, selection="latest_snapshot",
+                                method="trend", codes=("m1",), trend_months="current_year")
+    assert evidence["actual_dates"] == ["2026-01-17"]
+    assert specs[-1].end == date(2026, 1, 17)
+
+
 def test_trend_without_anchor_does_not_probe_months_from_today(monkeypatch):
     evidence, specs = run_query(monkeypatch, {}, selection="latest_snapshot",
                                 method="trend", codes=("m1",), trend_months=6)

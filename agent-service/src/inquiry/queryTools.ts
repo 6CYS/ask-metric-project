@@ -1235,8 +1235,11 @@ async function executeWithInquiryTarget(
   };
   const change = input.target_change ?? (current ? { mode: "continue" as const, base_ref: current.ref } : undefined);
   // 日期探查本身只按 start/end 查覆盖。边界依赖数据时先核验机构与指标，不能让临时策略成为正式期间。
+  const base = change?.base_ref === current?.ref ? current : request.inquiryTargetContext.baseline;
+  const crossTurnLatest = !current && !request.timeOverride && request.inquiryTargetContext.time_contract === 3 &&
+    change && change.mode !== "new" && base && change.base_ref === base.ref && isLatestSelection(base.time.date_selection);
   const discovery = !input.method && !current && !request.timeOverride && request.inquiryTargetContext.time_contract === 3 &&
-    change?.mode === "new" && !change.date && !change.date_calendar &&
+    change && (change.mode === "new" || crossTurnLatest) && !change.date && !change.date_calendar &&
     (!change.time || ("expression" in change.time && !change.time.calendar)) &&
     ((!change.time && !change.selection) || currentTurnMessages(messages).some(message => {
       if (message.role !== "toolResult" || !message.isError) return false;
@@ -1245,9 +1248,6 @@ async function executeWithInquiryTarget(
         change.time && "expression" in change.time && resolution.expression === change.time.expression &&
         record(resolution.metadata).reason === "unsupported_expression";
     }));
-  const base = change?.base_ref === current?.ref ? current : request.inquiryTargetContext.baseline;
-  const crossTurnLatest = !current && !request.timeOverride && request.inquiryTargetContext.time_contract === 3 &&
-    change && change.mode !== "new" && base && change.base_ref === base.ref && isLatestSelection(base.time.date_selection);
   try {
     if (!change)
       throw new InquiryTargetError(
@@ -1255,13 +1255,15 @@ async function executeWithInquiryTarget(
         "本轮首次查询请通过target_change声明新目标、仅改变的字段或沿用目标；不要把历史来源清单当作当前目标。",
       );
     // 跨轮的“最新”是取数策略，不包含上次观测日。由本轮语义选择固定日或重新取最新。
-    if (crossTurnLatest && change.time === undefined && !change.date && !change.selection && !change.organization_alignment) {
+    if (crossTurnLatest && !discovery && change.time === undefined && !change.date && !change.selection && !change.organization_alignment) {
       throw new InquiryTargetError("INQUIRY_TARGET_INVALID",
         "上轮按最新策略查询，本轮请用target_change.mode=update声明期间：指上次那一期时，time.expression填历史来源中与所问对象对应的实际统计日；有多个候选且指向不明时先澄清。沿用取最新的规则则选择latest或latest_common。",
         "target_followup_time");
     }
-    target = await resolveInquiryTarget(discovery
-      ? {...change, time: null, selection: change.selection === "latest_common" ? "latest_common" : "latest"}
+    const common = change.selection === "latest_common" ||
+      (crossTurnLatest && base.time.date_selection === "latest_common" && !change.selection && !change.organization_alignment);
+    target = await resolveInquiryTarget(discovery && change.mode !== "continue"
+      ? {...change, time: null, selection: common ? "latest_common" : "latest"}
       : change, {
       ...(base ? { baseline: base } : {}),
       operationId: request.operationId,

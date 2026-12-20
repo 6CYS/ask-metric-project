@@ -6,6 +6,8 @@ import {
 import type { AskMetricRequestContext } from "../requestContext.js";
 import { catalogBindingView, restoreAnalysisDiscovery, type AnalysisCandidate } from "../analysis/bindings.js";
 import { businessEvidences } from "../answerEvidence.js";
+import type { AnalysisEvidence } from "../analysis/tools.js";
+import { isCalendarDate } from "../tools/shared.js";
 import { BackendApiError } from "../backendClient.js";
 import { scopeAvailable } from "../semantic-task/contextMemory.js";
 import { authenticationFailure } from "../runtime/authentication.js";
@@ -13,7 +15,11 @@ import { inquiryPermissionDenied } from "./authorization.js";
 import { PLAN_METRIC_LIMIT } from "./limits.js";
 import { currentTurnMessages } from "../tools/turnContract.js";
 import {
+  coversTargetPeriod,
   currentInquiryTarget,
+  hasExactDayFacts,
+  inquirySourceContext,
+  isLatestSelection,
   readInquiryTargetSnapshot,
   type InquiryTargetContext,
   type InquiryTargetSnapshot,
@@ -134,6 +140,7 @@ export async function freezeInquiryTargetContext(
 ): Promise<InquiryTargetContext> {
   let cursor: number | undefined;
   let candidate: InquiryTargetSnapshot | undefined;
+  const observedDays = new Set<string | undefined>();
   let permissionFailure = false;
   for (;;) {
     const entries = await lane.findEntries(
@@ -152,8 +159,9 @@ export async function freezeInquiryTargetContext(
         if (targetBarrier(message)) return { version: 1, time_contract: 3 };
         if (candidate) {
           // 最新声明不可访问时停止，不以更早有权目标替代本轮基线。
+          const day = observedDays.size === 1 ? [...observedDays][0] : undefined;
           return (await targetScopeAvailable(request, candidate))
-            ? { version: 1, time_contract: 3, baseline: candidate }
+            ? { version: 1, time_contract: 3, baseline: candidate, ...(day ? {baseline_day: day} : {}) }
             : { version: 1, time_contract: 3 };
         }
         // 权限终态可能没有声明回执；不得穿透失败轮恢复更早机构。
@@ -161,10 +169,24 @@ export async function freezeInquiryTargetContext(
       } else if (message.role === "toolResult") {
         permissionFailure ||=
           authenticationFailure(message.details) || inquiryPermissionDenied(message.details);
-        if (candidate || !["metric_query", "metric_availability", "topic_query"].includes(message.toolName))
+        if (!["metric_query", "metric_availability", "topic_query"].includes(message.toolName))
           continue;
         const details = message.details as { inquiry_target_snapshot?: unknown } | undefined;
-        candidate = readInquiryTargetSnapshot(details?.inquiry_target_snapshot);
+        candidate ??= readInquiryTargetSnapshot(details?.inquiry_target_snapshot);
+        // 仅继承主目标完整观测的唯一实际日。参考取数、趋势和日期覆盖不能提供该日期。
+        if (!candidate || !isLatestSelection(candidate.time.date_selection) || candidate.time.trend_months ||
+            candidate.organizations.unresolved_names?.length || message.isError || message.toolName !== "metric_query") continue;
+        for (const item of businessEvidences(details)) {
+          if (item.kind !== "analysis_evidence" || item.status !== "succeeded") continue;
+          const origin = inquirySourceContext(item, details);
+          if (origin.inquiry_target_snapshot?.ref !== candidate.ref || origin.inquiry_scope_role ||
+              !origin.inquiry_date || !coversTargetPeriod(candidate.time, origin.inquiry_date, false)) continue;
+          const receipt = item as AnalysisEvidence & {actual_dates?: string[]; complete?: boolean};
+          const day = receipt.actual_dates?.length === 1 ? receipt.actual_dates[0] : undefined;
+          const codes = receipt.metric_descriptors?.map(metric => metric.code) ?? [];
+          observedDays.add(receipt.complete && day && isCalendarDate(day) &&
+            hasExactDayFacts(receipt, day, candidate.organizations.codes, codes) ? day : undefined);
+        }
       }
     }
     if (entries.length < 32) return { version: 1, time_contract: 3 };

@@ -2,6 +2,7 @@
 
 import json
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from uuid import uuid4
@@ -79,6 +80,20 @@ def build_calculation_facts(task_id: str, rows: list[dict], catalog: dict) -> li
     return facts
 
 
+@dataclass(frozen=True)
+class AmountBasis:
+    unit: str
+    by_variable: dict[str, str | None]
+
+    def validate(self, variables: list[str]) -> None:
+        # 同批可分别核算同比、环比，只有参与同一公式的取值口径必须一致。
+        bases = {self.by_variable.get(name) for name in variables}
+        if len(bases) != 1 or not all(bases):
+            raise ApplicationError(
+                "ANALYSIS_CALCULATION_SOURCE", "同一公式内的取值口径须明确且一致。", status_code=422
+            )
+
+
 class CalculationApplicationService:
     def __init__(self, execution_service):
         self.execution_service = execution_service
@@ -88,12 +103,12 @@ class CalculationApplicationService:
         self, payload: CalculationRequest, actor, request_id: str, *,
         comparable_metric_codes: frozenset[str] = frozenset(),
         verified_encodings: dict[str, str] | None = None,
-        amount_unit: str | None = None,
+        amount: AmountBasis | None = None,
     ) -> dict:
         try:
             return self._calculate(
                 payload, actor, request_id, comparable_metric_codes, verified_encodings,
-                amount_unit=amount_unit,
+                amount=amount,
             )
         except CalculationError as exc:
             raise ApplicationError("CALCULATION_INVALID", str(exc), status_code=422) from exc
@@ -110,8 +125,9 @@ class CalculationApplicationService:
         self, payload: CalculationRequest, actor, request_id: str,
         comparable_metric_codes: frozenset[str] = frozenset(),
         verified_encodings: dict[str, str] | None = None,
-        amount_unit: str | None = None,
+        amount: AmountBasis | None = None,
     ) -> dict:
+        amount_unit = amount.unit if amount else None
         snapshots = payload.source_policy == "conversation_snapshots"
         if snapshots:
             question = payload.user_question
@@ -297,6 +313,8 @@ class CalculationApplicationService:
             results = []
             for expression in payload.expressions:
                 result = evaluate_expression(expression, values, amount_unit=amount_unit)
+                if amount:
+                    amount.validate(result["variables"])
                 selected = [
                     inputs[name] for name in result["variables"] if name in payload.bindings
                 ]

@@ -43,6 +43,24 @@ describe("已查结果的受控计算", () => {
       ...(index ? {value: "20", unit: "元", display: "20元"} : {value: "1.2", unit: "%", display: "120%"}),
     }))};
 
+  it("同批只绑定公式实际引用的事实，不将多列的总项当作已核算的差额", async () => {
+    const test = fixture();
+    test.request.answerEvidence = () => Promise.resolve([{ref: "e1", evidence: {...source,
+      evidence_items: [...source.evidence_items, {ref: "run-1.f3", type: "fact"}]}}]);
+    test.analysisCalculate.mockResolvedValue(measured);
+    const input = {...calculation, bindings: {...calculation.bindings, total: "e1.v3"}};
+    const reply = await runTool(tool(), input, test.request) as ToolResult;
+    expect(reply.details.status).toBe("succeeded");
+    expect(test.analysisCalculate).toHaveBeenCalledWith(expect.objectContaining({
+      bindings: {a: "run-1.f1", b: "run-1.f2"}, formulas,
+    }), expect.any(String), expect.anything());
+    const invalid = {...input, bindings: {...input.bindings, a: "e1.v99"}};
+    expect(await runTool(tool(), invalid, test.request)).toMatchObject({isError: true});
+    const stale = {...input, bindings: {...input.bindings, total: "previous.f3"}};
+    expect(await runTool(tool(), stale, test.request)).toMatchObject({isError: true});
+    expect(test.analysisCalculate).toHaveBeenCalledOnce();
+  });
+
   it("原值是否严格为零随测算引用传递，不向模型暴露原始小数", async () => {
     const test = fixture();
     test.analysisCalculate.mockResolvedValue({...measured, evidence_items: [

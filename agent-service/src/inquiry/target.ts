@@ -33,8 +33,13 @@ export const inquiryDateCalendarSchema = Type.Object(
 );
 
 const monthCount = Type.Integer({minimum: 1, maximum: 36, description: "含截止月在内的自然月数"});
+const yearWindow = Type.Union([
+  Type.Literal("current_year", {description: "今年年初至今年最新有值日"}),
+  Type.Literal("latest_year", {description: "最新有值日所在年年初至该日"}),
+]);
+const trendMonths = Type.Union([monthCount, yearWindow]);
 const timeRequestSchema = Type.Union([
-  Type.Object({months: monthCount}, {additionalProperties: false}),
+  Type.Object({months: trendMonths}, {additionalProperties: false}),
   Type.Object(
     {
       expression: Type.String({
@@ -157,6 +162,7 @@ export const modelTargetChange = Type.Object({
     Type.Literal("latest", {description: "最近有数或最近可比期，排名按同日有效样本。"}),
     Type.Literal("latest_common", {description: "明确要求全部机构、全部指标均有值的最近共同日。"}),
     monthWindow,
+    Type.Object({months: yearWindow}, {additionalProperties: false}),
     Type.Object({
       expression: Type.String({minLength: 1, maxLength: 200, description: "用户或已确认上下文中的期间原话。"}),
       calendar: Type.Optional(Type.Union([
@@ -189,6 +195,7 @@ export interface InquiryTargetSnapshot {
 export interface InquiryTargetContext {
   version: 1;
   baseline?: InquiryTargetSnapshot;
+  baseline_day?: string;
   time_contract?: 2 | 3;
 }
 export class InquiryTargetError extends Error {
@@ -238,7 +245,7 @@ const snapshotSchema = Type.Object(
       end: Type.Optional(Type.String()),
       dates: Type.Optional(Type.Array(Type.String())),
       anchor_date: Type.Optional(Type.String()),
-      trend_months: Type.Optional(monthCount),
+      trend_months: Type.Optional(trendMonths),
       organization_alignment: inquiryTargetChangeSchema.properties.organization_alignment,
     }),
   },
@@ -774,7 +781,7 @@ export async function resolveInquiryTarget(
   const strategy = change.selection;
   if (change.time && "months" in change.time) {
     if (context.timeContract !== 3 || strategy || time.date_selection !== "latest_snapshot")
-      return invalid("按最新有效日回看只指定月数。", "target_time_selection");
+      return invalid("按最新有效日回看只指定趋势窗口。", "target_time_selection");
     time = {...time, trend_months: change.time.months};
   }
   const keepPeriodHint = "期间已经解析，请保留原时间表达，只修正target_change.selection或省略它以使用解析结果。";

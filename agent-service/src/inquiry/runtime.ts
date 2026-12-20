@@ -30,7 +30,7 @@ import { visibleBusinessSkills } from "../businessSkills.js";
 
 /** 只修正唯一可确定的参数层级及本轮已核验的普通目标引用；完整校验仍由原工具执行。 */
 export function normalizeInquiryArguments(tool: string, args: Record<string, unknown>, request: Pick<AskMetricRequestContext,
-  "operationId" | "inquiryTargetContext" | "inquiryAdmission">, messages: AgentMessage[]) {
+  "operationId" | "inquiryTargetContext" | "inquiryAdmission" | "timeOverride">, messages: AgentMessage[]) {
   if (!request.inquiryTargetContext || request.inquiryAdmission || !["metric_query", "metric_availability"].includes(tool)) return {args, fields: [] as string[]};
   const normalized = {...args};
   const fields: string[] = [];
@@ -46,8 +46,8 @@ export function normalizeInquiryArguments(tool: string, args: Record<string, unk
     }
     if (fields.length) normalized.target_change = change;
   } else if (currentContract && tool === "metric_query" && change.mode === "continue" &&
-      args.date === undefined && args.date_calendar === undefined && args.time &&
-      Check(inquiryTargetChangeSchema.properties.time, args.time) && "expression" in args.time) {
+      args.date === undefined && args.time && Check(inquiryTargetChangeSchema.properties.time, args.time) &&
+      "expression" in args.time && (args.date_calendar === undefined || !args.time.calendar)) {
     normalized.date = args.time.expression;
     if (args.time.calendar) normalized.date_calendar = args.time.calendar;
     delete normalized.time;
@@ -84,19 +84,44 @@ export function normalizeInquiryArguments(tool: string, args: Record<string, unk
     delete normalized.target_ref;
     fields.push("target_ref");
   }
-  const update = inputRecord(normalized.target_change), baseline = request.inquiryTargetContext.baseline;
+  const update = {...inputRecord(normalized.target_change)}, baseline = request.inquiryTargetContext.baseline;
+  const base = current ?? baseline;
+  if (currentContract && base && update.mode === "continue" && update.base_ref === base.ref && !args.independent) {
+    if (update.topic === base.topic) {
+      delete update.topic;
+      fields.push("target_change.topic");
+    }
+    // 同一具名目标仍按原编码重新鉴权。不同机构、局部筛选或多处声明保留原校验。
+    const orgs = update.organizations ?? args.organizations;
+    if (orgs && (args.organizations === undefined || update.organizations === undefined) &&
+        !base.organizations.scope && !base.organizations.unresolved_names?.length &&
+        args.scope === undefined && args.org_names === undefined &&
+        businessKey(orgs) === businessKey({mode: "replace", scope: "named", names: base.organizations.names})) {
+      fields.push(update.organizations ? "target_change.organizations" : "organizations");
+      delete update.organizations;
+      delete normalized.organizations;
+    }
+    normalized.target_change = update;
+  }
   if (current && update.mode === "continue" && (update.base_ref === undefined || update.base_ref === current.ref) &&
       Object.keys(update).every(key => ["mode", "base_ref", "selection"].includes(key)) &&
       (update.selection === undefined || update.selection === (current.time.date_selection === "latest_snapshot" ? "latest" : current.time.date_selection))) {
     delete normalized.target_change;
     fields.push("target_change.continue");
   }
-  if (!current && baseline && currentContract && update.base_ref === baseline.ref &&
-      (update.mode === "continue" || (update.mode === "update" && baseline.time.trend_months && args.method === "trend")) &&
+  if (!current && baseline && currentContract && tool === "metric_query" && !request.timeOverride &&
+      update.base_ref === baseline.ref && !(Array.isArray(update.attribution_refs) && update.attribution_refs.length) &&
+      ((update.mode === "continue" && !update.organizations && !update.topic && !update.organization_alignment) ||
+       (update.mode === "update" && baseline.time.trend_months && args.method === "trend")) &&
       update.time === undefined && update.date === undefined && update.selection === undefined &&
       ["latest_snapshot", "latest_common"].includes(baseline.time.date_selection)) {
-    // latest 是工具协议中的动态策略。单次固定日不代表用户要改写会话主期间。
-    if (normalized.date === undefined || (normalized.date === "latest" && !normalized.date_calendar)) {
+    const day = request.inquiryTargetContext.baseline_day;
+    if (day && !baseline.time.trend_months && !normalized.date_calendar &&
+        (normalized.date === undefined || normalized.date === day)) {
+      normalized.target_change = {...update, mode: "update", time: {expression: day}};
+      delete normalized.date;
+      fields.push("target_change.time");
+    } else if (normalized.date === undefined || (normalized.date === "latest" && !normalized.date_calendar)) {
       const selection = baseline.time.date_selection === "latest_common" ? "latest_common" : "latest";
       const months = baseline.time.trend_months;
       normalized.target_change = {...update, mode: "update", ...(months ? {time: {months}} : {selection})};
@@ -929,10 +954,10 @@ export function inquirySystemPrompt(
     ? "已有正式查询结果时，直接调用analysis_answer，普通取值和比较用body，归因分析也写入body，图表按需提供charts。不先输出assistant正文。"
     : "已有正式查询结果时，普通取值和比较直接写正常assistant正文，要求解释原因或贡献时调用analysis_answer。";
   const latest = typeof targetContext === "object" && targetContext.time_contract === 3
-    ? "target_change.time=latest。按最新有值日回看N个月用trend和time={months:N}，仅指定固定截止日时加end"
+    ? "target_change.time=latest。月度走势用trend，time的months填回看月数、今年至今current_year或最新有数期所在年latest_year"
     : "target_change.time=null和target_change.selection=latest";
   const targetProtocol = targetContext
-    ? "普通问数参考资料中的current_target是本轮目标。首次取数用target_change声明，跨轮延续或更新用previous_target.ref作base_ref。同目标补查省略target_change，局部条件用scope/org_names/date；更新本轮目标用current_target.ref。已接纳可信选择用target_ref。首次未指定机构且无需等待补充时用账号机构。最近有数或最近可比期用" + latest + "。排名、筛选和家数按同日有值的机构统计并说明缺报，仅明确要求全员全指标均有值时用latest_common。分别查看用organization_alignment=independent。延续最新策略用update重新选择；沿用上次实际统计期时用其实际日填time.expression。明确要求解释变化或下钻时设attribution_request=true，同时在target_change.chart_preference选择none（仅文字或表格）或auto（允许配图），不沿用旧偏好。解释上轮变化用attribution_refs选择comparison_conclusions，默认只取所选期间，inherit可包括其他同向期间。"
+    ? "普通问数参考资料中的current_target是本轮目标。首次取数用target_change声明。追问以previous_target.ref作base_ref，continue沿用已确认机构和统计期，update只填变化项。重新取最新时明确选择最新策略。同目标补查省略target_change，局部条件用scope/org_names/date；更新本轮目标用current_target.ref。已接纳可信选择用target_ref。首次未指定机构且无需等待补充时用账号机构。最近有数或最近可比期用" + latest + "。排名、筛选和家数按同日有值的机构统计并说明缺报，仅明确要求全员全指标均有值时用latest_common。分别查看用organization_alignment=independent。明确要求解释变化或下钻时设attribution_request=true，同时在target_change.chart_preference选择none（仅文字或表格）或auto（允许配图），不沿用旧偏好。解释上轮变化用attribution_refs选择comparison_conclusions，默认只取所选期间，inherit可包括其他同向期间。"
     : "按旧协议使用scope/org_names/date；连续追问继承未改变条件，已接纳可信选择使用target_ref。";
   const topicProtocol = topicsEnabled
     ? "适用已开启批量方案时可用topic_query；按问题自主选择，明确指标或口径用metric_query。方案执行完成只代表该批取数，完整报告仍需覆盖所问主题。"

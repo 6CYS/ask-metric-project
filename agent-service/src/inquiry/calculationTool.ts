@@ -53,13 +53,14 @@ function factConditions(value: unknown): Record<string, string> {
     typeof value[key] === "string" ? [[key, value[key]]] : []));
 }
 
+const identifier = /[A-Za-z_][A-Za-z0-9_]*/gu;
+
 /** 续算只展开本轮签发的金额公式。变量分别改名，避免两次计算同名异义；
  * 展开后仍逐项绑定授权原值，由后端按原限额、口径和精度核算。 */
 function expandMeasurements(
   bindings: Record<string, string>, formulas: Array<{expression: string; display: string}>,
   calculations: InquiryCalculation["evidence_items"],
 ) {
-  const identifier = /[A-Za-z_][A-Za-z0-9_]*/gu;
   const reserved = new Set([...Object.keys(bindings), ...formulas.flatMap(f => f.expression.match(identifier) ?? [])]);
   const substitutions = new Map<string, string>();
   const originals = new Map<string, string>();
@@ -89,7 +90,7 @@ function expandMeasurements(
 
 export function createInquiryCalculationTool(): AgentHarnessTool<AskMetricRequestContext, typeof parameters> {
   return {name: "analysis_calculate", label: "计算已有结果", parameters,
-    description: "复用已查询或本轮鉴权读取的原值，二选一。①current_ref和base_ref比较同指标同口径，同机构跨期或同日跨机构，返回差额及支持的相对变化。source_raw_v1不把原值和差额换算成百分数或百分点。②bindings和formulas对同日同单位同取值口径的金额测算，可跨指标、跨机构。比例用a/b（正分母，percent自带百分换算），对标与差额可一起提交c*a/b和d-c*a/b。核对合计时同时算分项和及总项减分项和，差额is_zero为true才表示原值相等。续算可直接绑定本轮测算引用。优先直接引用已有正式指标。测算注明假设，不能代替正式指标或证明因果、实际节约。",
+    description: "优先用正式指标。仅用本轮已查或鉴权回读的事实。跨指标金额用bindings和formulas，同日同单位可批算多期增量，每条公式内口径一致。核对合计同时算分项和及总项减分项和，差额is_zero为true才相等，显示值相同仍可能有差额。比例用a/b（正分母，percent自带百分换算）。可续用本轮测算引用。current_ref和base_ref只比较同一指标同口径的跨期或同日跨机构差额与相对变化，source_raw_v1不换算百分数或百分点。测算注明假设，不能代替正式指标或证明因果、实际节约。",
     execute: async (_id, input, _update, request, _invocation, context) => {
       let calculationKey: string | undefined;
       const inputs: Record<string, Record<string, string>> = {};
@@ -120,13 +121,20 @@ export function createInquiryCalculationTool(): AgentHarnessTool<AskMetricReques
         } else {
           throw new BackendApiError(422, "成对提交current_ref和base_ref，或成对提交bindings和formulas。", "ANALYSIS_CALCULATION_SOURCE");
         }
-        const requested = Object.entries(resolved);
-        const selected = requested.map(([name, ref]) => {
+        const used = formulas && new Set(formulas.flatMap(f => f.expression.match(identifier) ?? []));
+        const selected: string[] = [];
+        for (const [name, ref] of Object.entries(resolved)) {
           const source = sources.find(item => item.evidence.evidence_items?.some(atom => atom.ref === ref && atom.type === "fact"));
           if (!source) throw new BackendApiError(422, "请使用本轮查询或鉴权回读的原始事实引用。", "ANALYSIS_CALCULATION_SOURCE");
+          // 每个声明先核对本轮来源，未参与任何公式的候选不作为计算依据。
+          if (used && !used.has(name)) {
+            delete resolved[name];
+            continue;
+          }
           inputs[name] = factConditions(source.evidence.evidence_items?.find(atom => atom.ref === ref));
-          return source.evidence.run_ref;
-        });
+          selected.push(source.evidence.run_ref);
+        }
+        const requested = Object.entries(resolved);
         const conversationId = await request.commands.getConversationId();
         if (!conversationId || selected.length < 2)
           throw new BackendApiError(422, "请先查询或读取所需事实，再使用本轮回执的引用计算。", "ANALYSIS_CALCULATION_SOURCE");

@@ -7,6 +7,7 @@ from typing import Annotated, Literal, NoReturn, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ask_metric.application.analysis_report_view import validated_report_atoms
+from ask_metric.application.calculation_service import AmountBasis
 from ask_metric.application.metric_semantics import MetricSemantics, digest
 from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.calculation import (
@@ -160,7 +161,7 @@ def comparison_atoms(result, metric, current, base):
     return atoms
 
 
-def _amount_unit(semantics: MetricSemantics, sources: list[dict], inputs: dict) -> str:
+def _amount_basis(semantics: MetricSemantics, sources: list[dict], inputs: dict) -> AmountBasis:
     facts = list(inputs.values())
     if not facts or any(
         not fact or fact.get("type") != "fact" or not fact.get("fact_id")
@@ -189,13 +190,13 @@ def _amount_unit(semantics: MetricSemantics, sources: list[dict], inputs: dict) 
             or fact.get("value_policy") == "source_raw_v1"
         ):
             reject("测算须使用正式金额单位。", code="ANALYSIS_CALCULATION_UNIT_UNCONFIRMED")
-    bases = {m.get("value_basis") for m in metrics.values()}
-    if len(bases) != 1 or not all(bases):
-        reject("金额单位与取值口径须明确且一致。")
-    return unit
+    return AmountBasis(unit, {
+        name: metrics[fact["metric_code"]].get("value_basis") for name, fact in inputs.items()
+    })
 
 
-def _formula_atoms(result, inputs, unit):
+def _formula_atoms(result, inputs, amount: AmountBasis):
+    unit = amount.unit
     if (
         result.get("amount_unit") != unit or result.get("scope_policy") != "cross_org"
         or result.get("source_policy") != "conversation_snapshots" or not result.get("results")
@@ -210,6 +211,8 @@ def _formula_atoms(result, inputs, unit):
             or item["unit"] != ("%" if item["display"] == "percent" else unit)
         ):
             reject("测算结果与已授权输入不一致。")
+        # 幂等重放和报告回读不重新求值，须按现行目录复核每条公式的输入。
+        amount.validate(variables)
         facts = [inputs[name] for name in variables]
         orgs = {fact["org_code"] for fact in facts}
         # 跨行按参照比例测算时没有唯一归属机构，不签发正式指标或单行观测身份。
@@ -276,7 +279,7 @@ def calculate_analysis_results(service, actor, request: AnalysisCalculationReque
         if not set(request.bindings.values()) <= atoms.keys():
             reject("测算引用不属于所选来源。", code="ANALYSIS_CALCULATION_FACT_REQUIRED")
         inputs = {name: atoms[ref] for name, ref in request.bindings.items()}
-        unit = _amount_unit(service.semantics(actor), sources, inputs)
+        amount = _amount_basis(service.semantics(actor), sources, inputs)
         payload = CalculationRequest(
             conversation_id=request.conversation_id,
             scope_id=request.calculation_context.scope_id,
@@ -291,9 +294,9 @@ def calculate_analysis_results(service, actor, request: AnalysisCalculationReque
                 for i, formula in enumerate(request.formulas, 1)
             ],
         )
-        result = service.calculation.calculate(payload, actor, request_key, amount_unit=unit)
+        result = service.calculation.calculate(payload, actor, request_key, amount=amount)
         return _receipt(
-            request, result, inputs, _formula_atoms(result, inputs, unit),
+            request, result, inputs, _formula_atoms(result, inputs, amount),
             ["按所列原始金额和公式测算，不替代正式指标，不证明因果或已实现的收益。"],
         )
     metric, current, base = comparison_inputs(
@@ -356,8 +359,8 @@ def attach_calculation_sources(
         }
         _verify_inputs(result, inputs)
         if result.get("amount_unit"):
-            unit = _amount_unit(semantics or service.semantics(actor), sources, inputs)
-            items = _formula_atoms(result, inputs, unit)
+            amount = _amount_basis(semantics or service.semantics(actor), sources, inputs)
+            items = _formula_atoms(result, inputs, amount)
         else:
             if set(inputs) != {"current", "base"}:
                 reject("所选比较回执缺少原始输入。")
