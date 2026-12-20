@@ -178,7 +178,8 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
       }
       if (type === "clarification") {
         if (!params.missing?.length) return replyNeedsEvidence("请指定真正需要用户补充的查询条件。");
-        const fields = [...new Set(params.missing)].map(field => clarificationFields[field]);
+        const missing = [...new Set(params.missing)];
+        const fields = missing.map(field => clarificationFields[field]);
         const candidates = analysisCandidates(request);
         const choices = [...new Set((params.metric_choices ?? []).flatMap(ref => {
           const candidate = candidates.find(item => item.binding_ref === ref);
@@ -188,7 +189,12 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
           ? `可以分步提供。请先确认${fields[0]}，再提供${fields.slice(1).join("、")}。等条件补齐后再查询。`
           : `请确认${fields[0]}。`;
         const answer = choices.length > 1 ? `${question} 已找到这些候选指标：${choices.join("、")}。` : question;
-        return delivery(answer, request);
+        const reply = delivery(answer, request);
+        // 复用本轮已核验的候选，避免外部接入方从澄清正文猜测指标。
+        const clarification = missing.length === 1 && missing[0] === "metric" && choices.length > 1
+          ? {kind: "metric_choice", prompt: question, names: choices} : undefined;
+        return {...reply, details: {...reply.details, reply_type: type, missing,
+          ...(clarification ? {clarification} : {})}};
       }
       if (type === "runtime_recovery") {
         const recovery = request.conversationReplyRecovery;

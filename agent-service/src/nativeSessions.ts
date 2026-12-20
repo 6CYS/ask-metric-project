@@ -104,8 +104,8 @@ export class NativeSessionStore {
     }
   }
 
-  async create(ownerUserId: string, context: Context = BACKGROUND_CONTEXT): Promise<Session<JsonlSessionMetadata>> {
-    const session = await this.repoFor(ownerUserId).create({ cwd: this.rootDir }, context);
+  async create(ownerUserId: string, context: Context = BACKGROUND_CONTEXT, id?: string): Promise<Session<JsonlSessionMetadata>> {
+    const session = await this.repoFor(ownerUserId).create({ cwd: this.rootDir, ...(id ? {id} : {}) }, context);
     this.openSessions.set(this.key(ownerUserId, session.metadata.id), session);
     return session;
   }

@@ -363,8 +363,8 @@ export class HarnessHost {
       .map(({ name, label }) => ({ name, label }));
   }
 
-  async createSession(actor: BackendUser): Promise<HostedSession> {
-    const session = await this.store.create(actor.id);
+  async createSession(actor: BackendUser, assignedId?: string): Promise<HostedSession> {
+    const session = await this.store.create(actor.id, BACKGROUND_CONTEXT, assignedId);
     await session.setValue(businessProtocolValue, "semantic_v2", BACKGROUND_CONTEXT);
     const hosted = await this.attach(actor, session);
     this.touch(hosted.sessionId);

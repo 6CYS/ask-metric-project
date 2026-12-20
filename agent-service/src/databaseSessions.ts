@@ -168,8 +168,8 @@ export class DatabaseSessionStore extends NativeSessionStore {
     return Boolean(this.opened.get(id) && !this.opened.get(id)!.lease.lost);
   }
 
-  override async create(owner: string): Promise<Session<JsonlSessionMetadata>> {
-    const id = randomUUID(),
+  override async create(owner: string, _context?: Context, assignedId?: string): Promise<Session<JsonlSessionMetadata>> {
+    const id = assignedId ?? randomUUID(),
       now = await this.database.now();
     await this.database.execute(
       "INSERT INTO agent_sessions (session_id, owner_user_id, created_ms, modified_ms, next_seq, stats_json, deleted, lease_owner, lease_token, lease_until_ms, event_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

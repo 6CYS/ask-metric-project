@@ -9,6 +9,7 @@ import {
 } from "./sm4ConfigCrypto.js";
 
 export interface AgentServiceConfig {
+  sceneKey?: string;
   host: string;
   port: number;
   /** FastAPI 后端内网地址，agent 工具调用经由此处并透传用户 Bearer */
@@ -101,13 +102,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentServiceCo
     }
   }
   // 存在任一密文时必须先加载主密钥；密钥缺失或密文被篡改时拒绝启动
-  const sensitiveNames = ["AGENT_MODEL_API_KEY", "AGENT_SESSION_DATABASE_URL"] as const;
+  const sensitiveNames = ["AGENT_MODEL_API_KEY", "AGENT_SESSION_DATABASE_URL", "AGENT_SCENE_KEY"] as const;
   const needsKey = sensitiveNames.some((name) => isEncryptedConfigValue(env[name]));
   const masterKey = needsKey ? loadConfigSm4Key(env) : undefined;
   const resolve = (value: string): string =>
     isEncryptedConfigValue(value) ? decryptConfigValue(value, masterKey) : value;
 
   const apiKey = resolve(env.AGENT_MODEL_API_KEY?.trim() ?? "");
+  const sceneKey = resolve(env.AGENT_SCENE_KEY?.trim() ?? "");
+  if (sceneKey && !/^[!-~]{32,256}$/.test(sceneKey))
+    throw new Error("AGENT_SCENE_KEY 必须为 32–256 个非空白 ASCII 字符");
   const sessionMode = env.AGENT_SESSION_STORAGE?.trim() || "jsonl";
   if (sessionMode !== "jsonl" && sessionMode !== "database")
     throw new Error("AGENT_SESSION_STORAGE 必须是 jsonl/database");
@@ -144,6 +148,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentServiceCo
     throw new Error("AGENT_COMPACTION_RESERVE_TOKENS + AGENT_COMPACTION_KEEP_RECENT_TOKENS 必须小于 AGENT_MODEL_CONTEXT_WINDOW");
   }
   return {
+    ...(sceneKey ? {sceneKey} : {}),
     host: (env.AGENT_SERVICE_HOST ?? "127.0.0.1").trim() || "127.0.0.1",
     port: parsePositiveInt(env.AGENT_SERVICE_PORT, 8020, "AGENT_SERVICE_PORT"),
     backendBaseUrl: (env.BACKEND_BASE_URL ?? "http://127.0.0.1:8010").replace(/\/+$/, ""),

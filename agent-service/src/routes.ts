@@ -8,6 +8,7 @@ import { Hono } from "hono";
 import { questionsForSession, storedQuestions } from "./historyQuestions.js";
 import { businessEvent, businessSnapshot } from "./businessView.js";
 import { hasModule } from "./moduleAccess.js";
+import { newSceneSessionId, sessionInScene, verifiedScene } from "./sceneSessions.js";
 import { streamSSE } from "hono/streaming";
 import { BackendClient, BackendApiError, type BackendUser } from "./backendClient.js";
 import type { ModelWaitPhase } from "./models.js";
@@ -21,6 +22,7 @@ import { projectEntries, projectSnapshot, projectWatchEvent, projectBusinessTask
 import {AnswerStreamProjector} from "./answerStream.js";
 import { createInquiryReportPreview } from "./inquiry/reportTool.js";
 import { receiptDelivery } from "./runtime/delivery.js";
+import { authenticationFailure } from "./runtime/authentication.js";
 import {historySources, resolveHistoryOrganizationScopes, type HistoryQuestionReader, type HistorySelections} from "./historySources.js";
 import {isCalendarDate} from "./tools/shared.js";
 import { createEvaluationRoutes } from "./evaluation/routes.js";
@@ -35,7 +37,7 @@ import { createDiagnosticRoutes } from "./diagnosticRoutes.js";
 import type {RoundExecution, RoundExecutionSnapshot} from "./roundExecution.js";
 import {isAnswerDeliveryTool} from "./executionPresentation.js";
 
-type Variables = { user: BackendUser; token: string; startedAt: number; receivedAt: number; authMs: number };
+type Variables = { user: BackendUser; token: string; startedAt: number; receivedAt: number; authMs: number; scene?: string };
 
 // 仅供同进程测评调用，文件配置没有版本快照。请求头和请求体均不能设置此标识。
 type RouteEnvironment = {
@@ -91,7 +93,14 @@ export function createApp(
   });
 
   app.get("/health", (c) => c.json({ status: "ok" }));
-  app.get("/health/ready", async (c) => {
+  app.use("/internal/scenes/:scene/*", async (c, next) => {
+    const scene = c.req.param("scene");
+    if (!verifiedScene(scene, c.req.header("X-Ask-Scene-Key"), config.sceneKey))
+      return c.json({detail: "接口不存在"}, 404);
+    c.set("scene", scene);
+    await next();
+  });
+  app.on("GET", ["/health/ready", "/internal/scenes/:scene/health/ready"], async (c) => {
     try {
       if (await readiness()) return c.json({ status: "ready" });
     } catch { /* 探针不输出连接错误和敏感内部信息。 */ }
@@ -110,6 +119,8 @@ export function createApp(
     const client = new BackendClient(config.backendBaseUrl, token, config.backendTimeoutMs);
     try {
       const user = await client.getMe();
+      if (c.get("scene") && (!user.id || !user.org_code?.trim()))
+        return c.json({detail: "当前用户缺少机构归属"}, 403);
       c.set("authMs", Math.round(performance.now() - c.get("startedAt")));
       c.set("user", user);
       c.set("token", token);
@@ -125,9 +136,15 @@ export function createApp(
   app.route("/model-diagnostics", createModelDiagnosticRoutes(config));
   if (skills || config.businessConfigurationStorage === "database")
     app.route("/skills", createBusinessSkillRoutes(skills, config, backend => host.inquiryToolCatalog(backend)));
-  app.use("/sessions/*", async (c, next) => {
-    const id = c.req.path.split("/")[2];
-    if (!id) return next();
+  const sessions = new Hono<RouteEnvironment>();
+  sessions.use("/sessions/:id/*", async (c, next) => {
+    const scene = c.get("scene");
+    const id = c.req.param("id");
+    if (scene && (c.req.method === "PATCH" || /\/(stream|cancel)$/.test(c.req.path)))
+      return c.json({detail: "接口不存在"}, 404);
+    // 只接受规范 ID，避免数据库大小写折叠或路径编码绕开场景边界。
+    if (!/^[a-zA-Z0-9._:-]+$/.test(id) || !sessionInScene(id, scene))
+      return c.json({detail: "会话不存在"}, 404);
     const release = host.retain(id);
     try { await next(); }
     finally { release(); await host.releaseIdle(id); }
@@ -154,9 +171,10 @@ export function createApp(
   app.route("/query-logs/diagnostics", createDiagnosticRoutes(host, store, readLog, evaluations));
   app.route("/query-logs", createQueryLogRoutes(config, host, store, redactLog, legacyMessagesWithVerifiableAnswers, evaluations));
 
-  app.post("/sessions", async (c) => {
+  sessions.post("/sessions", async (c) => {
     const user = c.get("user");
-    const hosted = await host.createSession(user);
+    const scene = c.get("scene");
+    const hosted = await host.createSession(user, scene ? newSceneSessionId(scene) : undefined);
     await hosted.harness.setName("问数会话", BACKGROUND_CONTEXT);
     await host.releaseIdle(hosted.sessionId);
     return c.json({ session_id: hosted.sessionId, title: "问数会话", created_at: hosted.createdAt }, 201);
@@ -170,7 +188,7 @@ export function createApp(
     const items = store.cluster ? await storedQuestions(store.cluster.database, user.id, excluded) : [];
     if (!store.cluster) for (const metadata of await store.list(user.id)) {
       if (c.req.raw.signal.aborted) break;
-      if (excluded.has(metadata.id)) continue;
+      if (!sessionInScene(metadata.id) || excluded.has(metadata.id)) continue;
       const questions = await host.readSession(user, metadata.id, async session => {
         const entries = await session.findEntries({ order: "asc" }, BACKGROUND_CONTEXT);
         return projectEntries(entries.filter(entry => entry.type === "message" && entry.message.role === "user"));
@@ -179,20 +197,28 @@ export function createApp(
     }
     const archived = store.cluster ? await store.cluster.listLegacy(user.id) : listLegacySessions(config.dataDir, user.id);
     for (const legacy of archived) {
-      if (!excluded.has(legacy.id)) items.push(...questionsForSession(legacy.id, legacy.createdAt, projectLegacyMessages(legacy, true)));
+      if (sessionInScene(legacy.id) && !excluded.has(legacy.id)) items.push(...questionsForSession(legacy.id, legacy.createdAt, projectLegacyMessages(legacy, true)));
     }
     items.sort((a, b) => b.asked_at - a.asked_at || b.turn - a.turn);
-    return c.json({ items });
+    return c.json({ items: items.filter(item => sessionInScene(item.session_id)) });
   });
 
-  app.get("/sessions", async (c) => {
+  sessions.get("/sessions", async (c) => {
     const user = c.get("user");
+    const scene = c.get("scene");
+    c.header("Cache-Control", "no-store");
     // 状态核对不打开历史会话、不恢复执行，也不逐个查询标题。
     if (c.req.query("view") === "active") {
       const active = await host.activeSessions(user.id);
       const excluded = new Set(active.length ? await evaluations?.listSessionIds(user.id) : []);
       c.header("Cache-Control", "no-store");
-      return c.json({ active: active.filter(item => !excluded.has(item.session_id)) });
+      return c.json({ active: active.filter(item => sessionInScene(item.session_id, scene) && !excluded.has(item.session_id)) });
+    }
+    if (scene) {
+      // 场景列表只提供本人的原生会话索引，详情仍走逐轮授权的历史接口。
+      const items = (await store.list(user.id)).filter(item => sessionInScene(item.id, scene))
+        .map(item => ({session_id: item.id, created_at: item.createdAt, last_active_at: item.modifiedAt}));
+      return c.json({ items });
     }
     const items: Array<Record<string, unknown>> = [];
     let evaluationSessions = new Set<string>();
@@ -203,7 +229,7 @@ export function createApp(
       console.warn("测评会话索引不可读取，暂按原生会话列表展示");
     }
     for (const metadata of await store.list(user.id)) {
-      if (evaluationSessions.has(metadata.id)) continue;
+      if (!sessionInScene(metadata.id) || evaluationSessions.has(metadata.id)) continue;
       // 标题存在原生会话 name 里；未打开的会话临时读取后即释放，不因浏览列表常驻内存。
       // 运行状态只可能来自本宿主已打开的会话
       const title = store.cluster ? await host.sessionTitle(user.id, metadata)
@@ -219,6 +245,7 @@ export function createApp(
     }
     // 旧 JSON 会话以只读形式并入列表，标记 legacy 供前端区分
     for (const legacy of store.cluster ? await store.cluster.listLegacy(user.id) : listLegacySessions(config.dataDir, user.id)) {
+      if (!sessionInScene(legacy.id)) continue;
       items.push({
         session_id: legacy.id,
         title: legacy.title,
@@ -237,9 +264,9 @@ export function createApp(
     return c.json({ items });
   });
 
-  app.get("/sessions/:id", async (c) => {
+  sessions.get("/sessions/:id", async (c) => {
     const user = c.get("user");
-    const history = c.req.query("view") === "history";
+    const history = Boolean(c.get("scene")) || c.req.query("view") === "history";
     const resume = !history && c.req.query("resume") !== "false";
     const present = (data: Record<string, unknown>) => c.json(
       history || (!hasModule(user, "query-runs") && !c.env?.evaluationRequest) ? businessSnapshot(data) : data,
@@ -265,6 +292,7 @@ export function createApp(
         };
       });
       if (detail) return present(detail);
+      if (c.get("scene")) return c.json({ detail: "会话不存在" }, 404);
     }
     const hosted = history ? undefined : await host.viewSession(user, id, resume);
     if (!hosted) {
@@ -314,7 +342,7 @@ export function createApp(
     } finally { await host.releaseView(hosted); }
   });
 
-  app.patch("/sessions/:id", async (c) => {
+  sessions.patch("/sessions/:id", async (c) => {
     const body: unknown = await c.req.json().catch(() => null);
     const title = body && typeof body === "object" && "title" in body
       && typeof body.title === "string" ? body.title.trim() : "";
@@ -329,10 +357,10 @@ export function createApp(
     return c.json({ session_id: hosted.sessionId, title });
   });
 
-  app.delete("/sessions/:id", async (c) => {
+  sessions.delete("/sessions/:id", async (c) => {
     const deleted = await host.deleteSession(c.get("user"), c.req.param("id"));
     if (deleted === "missing") {
-      if (store.cluster && await store.cluster.deleteLegacy(c.get("user").id, c.req.param("id"))) return c.body(null, 204);
+      if (!c.get("scene") && store.cluster && await store.cluster.deleteLegacy(c.get("user").id, c.req.param("id"))) return c.body(null, 204);
       return c.json({ detail: "会话不存在" }, 404);
     }
     if (deleted === "busy") {
@@ -342,7 +370,7 @@ export function createApp(
   });
 
   /** 显式停止：原生取消指定 operation；业务任务取消由工具层按 created/mutated 处理 */
-  app.post("/sessions/:id/cancel", async (c) => {
+  sessions.post("/sessions/:id/cancel", async (c) => {
     const user = c.get("user");
     const body: Record<string, unknown> = await c.req.json<Record<string, unknown>>().catch(() => ({}));
     const operationId = typeof body.operation_id === "string" ? body.operation_id : "";
@@ -369,7 +397,7 @@ export function createApp(
   });
 
   /** 断线重连的只读观察流：快照 + 实时事件直至活动操作结束；不接纳新输入 */
-  app.get("/sessions/:id/stream", async (c) => {
+  sessions.get("/sessions/:id/stream", async (c) => {
     const user = c.get("user");
     const hosted = await host.viewSession(user, c.req.param("id"));
     if (!hosted) return c.json({ detail: "会话不存在" }, 404);
@@ -607,7 +635,7 @@ export function createApp(
     });
   });
 
-  app.post("/sessions/:id/prompt", async (c) => {
+  sessions.post("/sessions/:id/prompt", async (c) => {
     const user = c.get("user");
     const hosted = await host.openSession(user, c.req.param("id"));
     if (!hosted) {
@@ -659,7 +687,7 @@ export function createApp(
         if (store.cluster) await store.cluster.publish(user.id, sessionId, operationId, type,
           { operation_id: operationId, request_id: input.request_id, ...data });
         if (stream.aborted) return;
-        const output = hasModule(user, "query-runs") || c.env?.evaluationRequest
+        const output = !c.get("scene") && (hasModule(user, "query-runs") || c.env?.evaluationRequest)
           ? { event: type, data } : businessEvent(type, data);
         await stream.writeSSE({
           event: output.event,
@@ -736,12 +764,15 @@ export function createApp(
           .finally(() => projector.close());
         const record = driven.ok && driven.outcome.kind === "settled" ? driven.outcome.outcome : undefined;
         const messages = projectEntries(await hosted.lane.findEntries({ order: "oldestFirst" }, BACKGROUND_CONTEXT), await storedOperationResults(hosted));
+        // 工具因登录失效主动结束时，执行器仍可能正常结算。场景协议需要明确的失败终态。
+        const sceneAuthFailed = c.get("scene") && messages.slice(currentTurnStart(messages))
+          .some(message => message.role === "tool" && authenticationFailure(message.details));
         await send("snapshot", { messages, running: false, operation_id: null, answer_stream: null }).catch(() => {});
         await send("run_terminal", {
           run_status: record?.status ?? (driven.ok ? "unknown" : "failed"),
-          answer_status: record?.status === "completed" ? "ok" : "failed",
+          answer_status: record?.status === "completed" && !sceneAuthFailed ? "ok" : "failed",
           // 失败原因透传（如模型网关 402 配额不足），由前端转成通俗提示
-          error_code: record?.error?.code ?? null,
+          error_code: sceneAuthFailed ? "AUTHENTICATION_REQUIRED" : record?.error?.code ?? null,
           // 错误码无法覆盖所有模型侧失败；带上服务端已脱敏的原因摘要，避免前端只看到“失败了”
           error_message: driven.ok ? null : driven.message,
           ...(record?.status === "failed" ? projectedModelFailure(messages) : {}),
@@ -763,6 +794,8 @@ export function createApp(
     });
   });
 
+  app.route("/", sessions);
+  app.route("/internal/scenes/:scene", sessions);
   return app;
 }
 
