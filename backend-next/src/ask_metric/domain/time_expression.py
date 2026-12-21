@@ -54,6 +54,11 @@ CALENDAR_PERIOD_PATTERN = (
     r"(?:(?P<year>\d{4})年|(?P<relative>今年|本年|去年|上年|前年))?"
     r"(?P<period>(?:第)?[一二三四1-4]季度|[上下]半年)"
 )
+PERIOD_MONTH = re.compile(
+    rf"(?P<parent>上个?季度|本季度|{CALENDAR_PERIOD_PATTERN})(?:内)?的?"
+    rf"第(?P<ordinal>{_CALENDAR_MONTH_TOKEN})个?月(?P<month_end>末)?"
+)
+LATEST_PERIOD = re.compile(r"latest|最新一期|最近一期|当前最新|最新|最近")
 
 
 _LATEST_DATA_DATE_QUALIFIER = re.compile(
@@ -99,7 +104,7 @@ def parse_time_expression(
         return result
     # 期间限定不改变日历含义；相对年份由服务端确定，不要求模型改写为年份数字。
     value = re.sub(r"(?:期间|之间)$", "", value).strip()
-    if value in {"latest", "最新", "最近", "最新一期", "最近一期", "当前最新"}:
+    if LATEST_PERIOD.fullmatch(value):
         return LogicalTimeRange(preset="latest")
     value = re.sub(r"^(?:最近|过去)(?=[\d一二两三四五六七八九十])", "近", value)
     year_to_cutoff = re.fullmatch(
@@ -198,11 +203,7 @@ def parse_time_expression(
         end = current_quarter_start - timedelta(days=1)
         start_month = ((end.month - 1) // 3) * 3 + 1
         return LogicalTimeRange(start=date(end.year, start_month, 1), end=end)
-    ordinal = re.fullmatch(
-        rf"(?P<parent>上个?季度|本季度|{CALENDAR_PERIOD_PATTERN})(?:内)?的?"
-        rf"第(?P<ordinal>{_CALENDAR_MONTH_TOKEN})个?月(?P<month_end>末)?",
-        value,
-    )
+    ordinal = PERIOD_MONTH.fullmatch(value)
     if ordinal:
         # 序号相对所属期间计算，不能跨到下一期间，也不能用模型日期替换越界序号。
         parent = parse_time_expression(

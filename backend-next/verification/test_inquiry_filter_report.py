@@ -4,6 +4,13 @@ import pytest
 from test_analysis_report_claims import evidence, report
 
 
+@pytest.mark.parametrize("preview", [False, True])
+def test_summary_only_filter_gives_count_without_supplementary_names(preview):
+    result = report("{{matched}}", source=filtered_source(), summary_only=True, preview=preview)
+    answer = result["preview_text" if preview else "public_answer"]
+    assert "甲行" not in answer and "乙行" not in answer and "1家" in answer
+
+
 def filtered_source(*, with_result=True):
     source = evidence()
     metric = source["metric_descriptors"][0]

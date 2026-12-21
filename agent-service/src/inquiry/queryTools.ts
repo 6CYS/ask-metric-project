@@ -41,6 +41,7 @@ import { availabilityScopeKey, isLatestRecordedDate, reusableAvailability } from
 import {
   inquiryAttributionSource,
   inquiryTargetChangeSchema,
+  inquirySummaryOnlySchema,
   inquiryDateCalendarSchema,
   currentInquiryTarget,
   coversTargetPeriod,
@@ -274,6 +275,7 @@ const availabilityParameters = Type.Object(
 const readParameters = Type.Object(
   {
     run_ref: Type.String({ minLength: 1, maxLength: 128 }),
+    summary_only: inquirySummaryOnlySchema,
     focus: Type.Optional(Type.Object({
       org_code: Type.String({ minLength: 1, maxLength: 200 }),
       metric_codes: Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { minItems: 1, maxItems: 4, uniqueItems: true }),
@@ -390,13 +392,20 @@ function bindingSnapshot(request: AskMetricRequestContext) {
 }
 
 /** 失败仍保留正式目录身份，便于核对部分纠正；不把它转为成功取数证据。 */
-function preserveFailureBindings(
+function queryReceipt(
   result: AgentToolResult<unknown>,
   request: AskMetricRequestContext,
+  summaryOnly?: boolean,
 ) {
-  return "isError" in result && result.isError === true
-    ? { ...result, details: { ...record(result.details), ...bindingSnapshot(request) } }
-    : result;
+  const failed = "isError" in result && result.isError === true;
+  if (summaryOnly === true) request.inquirySummaryOnly = true;
+  if (!failed && !request.inquirySummaryOnly) return result;
+  // 本轮展示偏好随回执投影，参数修正也不能将它写入下一轮继承的业务目标。
+  return { ...result, details: {
+    ...record(result.details),
+    ...(failed ? bindingSnapshot(request) : {}),
+    ...(request.inquirySummaryOnly ? { inquiry_summary_only: true } : {}),
+  } };
 }
 
 interface CatalogSearchPage {
@@ -1212,6 +1221,14 @@ async function executeWithInquiryTarget(
       ...(calendar ? [calendar] : []),
     );
     const date = resolution.status === "resolved" ? dateValue(resolution.value) : undefined;
+    // 探查有数日不能消除原问的月序冲突，正式取数前仍须确认期间。
+    const invalid = resolution.metadata?.invalid_month_ordinal;
+    if (!discovery && !request.timeOverride && date &&
+        typeof invalid === "string" && hasInputEvidence(request.originalMessage, invalid)) {
+      const rejected = {status: "invalid", metadata: {reason: "invalid_calendar", invalid_month_ordinal: invalid}} as const;
+      throw new InquiryTargetError("ANALYSIS_DATE_UNRESOLVED", dateResolutionMessage(rejected),
+        undefined, {...rejected, expression: invalid});
+    }
     if (!date)
       throw new InquiryTargetError(
         "ANALYSIS_DATE_UNRESOLVED",
@@ -2466,7 +2483,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
         result.details = {...record(result.details), inquiry_attribution_anchors:
           selected.map(({metric_code, org_code, date}) => ({metric_code, org_code, date}))};
       }
-      return preserveFailureBindings(result, request);
+      return queryReceipt(result, request, change?.summary_only);
     },
   };
   const availability: AgentHarnessTool<AskMetricRequestContext, typeof availabilityParameters> = {
@@ -2636,7 +2653,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           };
         },
       );
-      return preserveFailureBindings(result, request);
+      return queryReceipt(result, request, input.target_change?.summary_only);
     },
   };
   const read: AgentHarnessTool<AskMetricRequestContext, typeof readParameters> = {
@@ -2756,5 +2773,10 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
       };
     },
   };
-  return [search, query, availability, read];
+  // 分页、同轮复用和首次回读走同一展示契约，不改变历史来源的内容。
+  const scopedRead: typeof read = {
+    ...read,
+    execute: async (...args) => queryReceipt(await read.execute(...args), args[3], args[1].summary_only),
+  };
+  return [search, query, availability, scopedRead];
 }

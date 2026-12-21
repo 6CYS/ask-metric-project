@@ -86,7 +86,7 @@ def evidence(comparison="3", personal_comparison=None):
 def report(
     body, *, source=None, sections=None, fallback=False, fallback_summary=False, organizations=(), bindings=None,
     explicit_comparison_values=False, value_formats=(), value_refs=(), focus_refs=(), presentation=None, preview=False,
-    preserve_valid_conclusions=False,
+    preserve_valid_conclusions=False, summary_only=False, context_run_refs=(),
 ):
     source = source or evidence()
     semantics = SimpleNamespace(
@@ -109,12 +109,14 @@ def report(
         object(),
         AnalysisReportRequest(
             run_refs=["run-1"],
+            context_run_refs=list(context_run_refs),
             summary=body,
             fact_bindings=bindings or [],
             sections=sections or [],
             fallback=fallback,
             fallback_summary=fallback_summary,
             preserve_valid_conclusions=preserve_valid_conclusions,
+            summary_only=summary_only,
             explicit_comparison_values=explicit_comparison_values,
             value_formats=list(value_formats),
             value_refs=list(value_refs), focus_refs=list(focus_refs), presentation=presentation, preview=preview,

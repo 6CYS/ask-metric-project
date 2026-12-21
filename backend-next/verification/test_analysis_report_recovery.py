@@ -13,6 +13,103 @@ from ask_metric.core.errors import ApplicationError
 from ask_metric.domain.semantics import MetricCatalogItem
 
 
+def summary_source():
+    source = evidence()
+    source.update(
+        execution_mode="inquiry", complete=False, org_codes=["O1", "O2"],
+        org_names=["测试机构", "乙地农商银行"], gaps=["乙地农商银行未取得有效数值。"],
+        tasks=[{"task_id": "q1", "status": "succeeded", "request": {
+            "org_codes": ["O1", "O2"], "metric_codes": ["total"],
+            "time": {"start": "2026-08-27", "end": "2026-08-27"},
+        }}],
+        data_availability={"status": "partial"},
+        metric_descriptors=source["metric_descriptors"][:1],
+        evidence_items=source["evidence_items"][:1],
+    )
+    source["plan"]["steps"][0]["metric_refs"] = ["total"]
+    return source
+
+
+def test_summary_only_hides_single_missing_name_and_scope_without_changing_audit():
+    source = summary_source()
+    body = "已核实。{{total|cite}}"
+    normal = report(body, source=source)
+    assert "乙地农商银行" in normal["public_answer"]
+    result = report(body, source=source, summary_only=True)
+    assert result["gaps"] == normal["gaps"]
+    assert "已核实" in result["public_answer"]
+    assert "测试机构" not in result["public_answer"] and "乙地" not in result["public_answer"]
+    assert "2家" in result["public_answer"] and "1家" in result["public_answer"]
+
+
+@pytest.mark.parametrize("preview", [False, True])
+@pytest.mark.parametrize("name", ["乙地农商银行", "乙地农商"])
+def test_summary_only_history_checks_authorized_names_before_focusing_facts(name, preview):
+    options = dict(
+        source=summary_source(), summary_only=True, context_run_refs=["run-1"],
+        focus_refs=["total"], preview=preview,
+        organizations=[SimpleNamespace(code="O2", name="乙地农商银行", aliases=["乙地农商"])],
+    )
+    with pytest.raises(ApplicationError) as exc:
+        report(f"列出{name}。{{{{total|cite}}}}", **options)
+    assert exc.value.code == "ANALYSIS_REPORT_SUMMARY_ONLY"
+    result = report("已核实。{{total|cite}}", **options)
+    if not preview:
+        assert result["org_codes"] == ["O1"]
+        assert "2家" not in result["public_answer"]
+
+
+@pytest.mark.parametrize("preview", [False, True])
+@pytest.mark.parametrize("name", ["测试机构", "乙地农商"])
+def test_summary_only_rejects_named_drafts_and_reuses_authorized_counts(name, preview):
+    source = summary_source()
+    organizations = [SimpleNamespace(code="O2", name="乙地农商银行", aliases=["乙地农商"])]
+    body = f"列出{name}。{{{{total|cite}}}}"
+    with pytest.raises(ApplicationError) as exc:
+        report(body, source=source, organizations=organizations, summary_only=True, preview=preview)
+    assert exc.value.code == "ANALYSIS_REPORT_SUMMARY_ONLY"
+    result = report(body, source=source, organizations=organizations, summary_only=True,
+                    fallback=True, preserve_valid_conclusions=True, focus_refs=["total"])
+    assert "测试机构" not in result["public_answer"] and "乙地" not in result["public_answer"]
+    assert "2家" in result["public_answer"] and "1家" in result["public_answer"]
+    assert result["partial_analysis"] is True
+
+
+@pytest.mark.parametrize("partial", [
+    "truncated", "failed", "incomplete", "different_day", "different_metric",
+])
+def test_summary_only_recovery_never_counts_unverified_coverage_as_missing(partial):
+    source = summary_source()
+    task = source["tasks"][0]
+    if partial == "truncated":
+        task["truncated"] = True
+    elif partial == "failed":
+        task["status"] = "failed"
+    elif partial == "incomplete":
+        task["request"]["org_codes"] = ["O1"]
+    elif partial == "different_day":
+        task["request"]["time"]["start"] = "2026-08-26"
+    else:
+        task["request"]["metric_codes"] = ["other"]
+    result = report("列出测试机构。{{total|cite}}", source=source, fallback=True,
+                    preserve_valid_conclusions=True, summary_only=True)
+    assert "1家" not in result["public_answer"]
+    assert "测试机构" not in result["public_answer"] and "乙地" not in result["public_answer"]
+    assert "无法核实" in result["public_answer"]
+
+
+def test_summary_only_recovery_counts_zero_once_per_organization_and_preserves_independent_notes():
+    source = summary_source()
+    source["evidence_items"][0].update(value="0", display="0元")
+    source["evidence_items"].append(dict(source["evidence_items"][0], ref="duplicate"))
+    source["gaps"].append("本次未包含其他统计期间。")
+    result = report("列出测试机构。{{total|cite}}", source=source, fallback=True,
+                    preserve_valid_conclusions=True, summary_only=True)
+    assert "1家有" in result["public_answer"] and "1家未取得有效值" in result["public_answer"]
+    assert "本次未包含其他统计期间。" in result["public_answer"]
+    assert "测试机构" not in result["public_answer"] and "乙地" not in result["public_answer"]
+
+
 @pytest.mark.parametrize("bad", [
     "2026-08-27 | 减少{{total|magnitude}}",
     "2026-08-26 | {{total}}",

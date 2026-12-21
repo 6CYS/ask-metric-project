@@ -463,6 +463,8 @@ export function buildReportChart(sources: Source[], selection?: ReportChartSelec
   }
   const chart = seriesChart(values, selection);
   if (chart) return {charts: [chart]};
+  if (selection.type === "bar" && unique(values, "unit").size > 1)
+    return {charts: [], notice: "所选指标单位不同，无法共用一张柱状图。"};
   if (selection?.type === "bar" && values.length <= 24 && unique(values, "metric").size > 1
     && unique(values, "org").size > 1 && unique(values, "date").size === 1
     && unique(values, "unit").size === 1 && unique(values, "period").size === 1) {

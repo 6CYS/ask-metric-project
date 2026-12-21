@@ -65,7 +65,7 @@ import { composeQuestion, selectedClarificationAnswer, type ComposerEntity } fro
 import { friendlyQueryError, withFailureNotice } from "@/lib/queryErrors"
 import { currentRetryReason, isRunningModelRetry } from "@/lib/executionStagePresentation"
 import type { ToolCallSummary } from "@/lib/toolCallSummary"
-import { projectToolReceipt, type ToolCallDisplay } from "@/lib/chatToolProgress"
+import { isSummaryOnly, projectToolReceipt, type ToolCallDisplay } from "@/lib/chatToolProgress"
 import type {RoundExecutionSnapshot} from "@/types/roundExecution"
 
 /**
@@ -515,6 +515,7 @@ function responseFromMetricAsk(details: MetricAskDetails, answer: string): ChatR
 }
 
 function showIndividualResults(message: DisplayMessage) {
+  if (isSummaryOnly(message.toolCalls)) return false
   const count = message.queryResults?.length ?? 0
   if (message.metricAskDetails?.fallback_reason === "model_timeout")
     return count > 0 && !message.response?.result?.table
@@ -1734,12 +1735,14 @@ function pendingAnswer(chatMessage: DisplayMessage): string | undefined {
                 <p v-else-if="chatMessage.status === 'pending' && !pendingAnswer(chatMessage)" class="mb-2 text-sm text-muted-foreground" role="status">
                   {{ history ? "本轮问答尚未完成" : "正在处理您的问题…" }}
                 </p>
-                <div v-if="isBodyPending(chatMessage) && chatMessage.response?.result" class="mt-2">
+                <div v-if="isBodyPending(chatMessage) && chatMessage.response?.result && !isSummaryOnly(chatMessage.toolCalls)" class="mt-2">
                   <p class="mb-2 text-xs text-muted-foreground">已取得步骤结果，正在继续处理本轮问题…</p>
                   <ChatResultContent :response="{ ...chatMessage.response, answer: '', answer_blocks: undefined }" :question="questionForMessage(chatMessage)" />
                 </div>
-                <CalculationResult v-for="(calculation, index) in chatMessage.calculations" :key="calculation.calculation_id ?? index" :calculation="calculation" />
-                <ChatResultContent :response="chatMessage.response" :verify-export="() => verifyExport(chatMessage)" :report-export-enabled="chatMessage.status === 'done' && !chatMessage.clarification && chatMessage.exportSourceRequestId === undefined" :pending="isBodyPending(chatMessage)" :provisional-text="pendingAnswer(chatMessage)" :provisional-charts="chatMessage.provisionalCharts" :fallback-text="chatMessage.content" :show-data-details="showAnswerDetails(chatMessage)" :clarification-resolved="!chatMessage.clarification" :question="questionForMessage(chatMessage)">
+                <template v-if="!isSummaryOnly(chatMessage.toolCalls)">
+                  <CalculationResult v-for="(calculation, index) in chatMessage.calculations" :key="calculation.calculation_id ?? index" :calculation="calculation" />
+                </template>
+                <ChatResultContent :response="chatMessage.response" :summary-only="isSummaryOnly(chatMessage.toolCalls)" :verify-export="() => verifyExport(chatMessage)" :report-export-enabled="chatMessage.status === 'done' && !chatMessage.clarification && chatMessage.exportSourceRequestId === undefined" :pending="isBodyPending(chatMessage)" :provisional-text="pendingAnswer(chatMessage)" :provisional-charts="chatMessage.provisionalCharts" :fallback-text="chatMessage.content" :show-data-details="showAnswerDetails(chatMessage)" :clarification-resolved="!chatMessage.clarification" :question="questionForMessage(chatMessage)">
                   <template v-if="chatMessage.status !== 'pending' && chatMessage.querySqlReferences?.length" #actions>
                     <QuerySqlButton :references="chatMessage.querySqlReferences" />
                   </template>

@@ -130,8 +130,12 @@ export interface AskMetricRequestContext {
   timeOverride?: { start: string; end: string };
   /** 宿主从已发布澄清和可信选择绑定的本轮条件；模型参数不能创建或覆盖。 */
   inquiryAdmission?: import("./inquiry/admission.js").InquiryAdmission;
+  /** 仅从上一轮已交付的分步澄清中扣除本次补齐的机构，其余缺项仍需用户确认。 */
+  pendingInquiryFields?: (keyof typeof import("./tools/turnContract.js").clarificationFields)[];
   /** 普通问数声明的入场基线；与可信点击分开冻结，旧请求缺省不自动升级。 */
   inquiryTargetContext?: import("./inquiry/target.js").InquiryTargetContext;
+  /** 仅当前请求的交付偏好，不写入可继承目标。 */
+  inquirySummaryOnly?: true;
   frames?: import("./business-context/types.js").FrameStore;
   businessResults?: Pick<
     import("./business-context/store.js").NativeBusinessResultStore,

@@ -1,7 +1,10 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { businessEvidences } from "../answerEvidence.js";
+import { normalizeInputEvidence } from "../business-context/inputEvidence.js";
+import { orgCatalog, organizationValues } from "../business-context/orgCatalog.js";
 import type { AskMetricRequestContext } from "../requestContext.js";
 import { safeWorkingHistory } from "../semantic-task/contextMemory.js";
+import { clarificationFields, CONVERSATION_REPLY } from "../tools/turnContract.js";
 import { preparePreviousAnswerReferences } from "./comparisonConclusions.js";
 import { sourceConditions } from "./sourceConditions.js";
 import { inquiryCatalogView } from "./view.js";
@@ -207,6 +210,34 @@ function compactTurn(messages: AgentMessage[]): { messages: AgentMessage[]; refe
   };
 }
 
+type ClarificationField = keyof typeof clarificationFields;
+
+/** 只消费上轮已交付的缺项。整条输入须为授权目录中的机构清单，带有其他条件或改口时交由模型判断。 */
+async function continueClarification(request: AskMetricRequestContext, previous: AgentMessage[]) {
+  delete request.pendingInquiryFields;
+  if (!request.inquiryTargetContext || request.inquiryAdmission || request.timeOverride || request.trustedAnswers?.length) return;
+  const reply = [...previous].reverse().find(message => message.role === "toolResult");
+  if (!reply || reply.isError || reply.toolName !== CONVERSATION_REPLY || !record(reply.details)) return;
+  const {kind, status, reply_type, missing} = reply.details;
+  if (kind !== "conversation_reply" || status !== "answered" || reply_type !== "clarification" ||
+      !Array.isArray(missing) || !missing.includes("organization") || !missing.includes("period") ||
+      !missing.every((field): field is ClarificationField => typeof field === "string" && Object.hasOwn(clarificationFields, field))) return;
+  if (!request.orgCatalog && typeof request.backend.orgCatalog !== "function") return;
+  const catalog = await orgCatalog(request);
+  if (!catalog.items.length) return;
+  const members = await organizationValues(request, request.originalMessage.trim().replace(/[。.!?！？]+$/u, ""));
+  if (!members.length) return;
+  let ambiguous = false;
+  for (const member of members) {
+    const normalized = normalizeInputEvidence(member);
+    const matches = catalog.items.filter(item =>
+      [item.code, item.name, ...item.aliases].some(term => normalizeInputEvidence(term) === normalized));
+    if (!matches.length) return;
+    if (matches.length > 1) ambiguous = true;
+  }
+  request.pendingInquiryFields = ambiguous ? missing : missing.filter(field => field !== "organization");
+}
+
 /** 先核验最近回合的原始来源，再压缩已完成轮；本轮完整保留，历史目录大小不再决定是否失忆。 */
 export async function prepareInquiryHistory(
   request: AskMetricRequestContext,
@@ -220,6 +251,7 @@ export async function prepareInquiryHistory(
     active = checked.pop() ?? [];
   const history = checked.map(compactTurn);
   const previous = checked.at(-1) ?? [];
+  await continueClarification(request, previous);
   const reference = history.at(-1)?.reference;
   const answerReferences = preparePreviousAnswerReferences(request, previous, historicalAnswer(previous), rows(reference?.sources));
   if (reference) Object.assign(reference, answerReferences);

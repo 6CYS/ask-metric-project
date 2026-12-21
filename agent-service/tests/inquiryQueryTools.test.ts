@@ -21,7 +21,7 @@ import { createInquiryQueryTools, type InquiryEvidence } from "../src/inquiry/qu
 import { createTopicQueryTool } from "../src/inquiry/topics/tool.js";
 import { testLoanPlan, testPlanMetrics } from "./topicPlanFixture.js";
 import { inquiryPayload, inquiryResponse, inquiryToolAdmission, normalizeInquiryArguments } from "../src/inquiry/runtime.js";
-import { CONVERSATION_REPLY } from "../src/tools/turnContract.js";
+import { CONVERSATION_REPLY, createConversationReplyTool } from "../src/tools/turnContract.js";
 import { projectInquiryMessages } from "../src/inquiry/view.js";
 import type { InquiryAcceptedTarget } from "../src/inquiry/admission.js";
 import { sourceConditions } from "../src/inquiry/sourceConditions.js";
@@ -1813,6 +1813,30 @@ describe("普通追问的执行目标绑定", () => {
     expect(followup.details).not.toHaveProperty("inquiry_chart_preference");
     expect(currentInquiryAnswerIntent(next.messages, next.request.operationId).chartPreference).toBeUndefined();
   });
+  it("仅汇总只影响本轮展示，不写入可继承目标或改变取数权限", async () => {
+    const { baseline } = await declared();
+    const f = fixture();
+    f.request.operationId = "op-summary";
+    f.request.inquiryTargetContext = { version: 1, baseline };
+    await f.call("metric_search", { keywords: ["余额"] });
+    const result = await f.call("metric_query", { ...goalQuery, target_change: {
+      mode: "continue", base_ref: baseline.ref, summary_only: true,
+    } });
+    expect(result.details).toMatchObject({ inquiry_summary_only: true, org_codes: ["3200"] });
+    const target = readInquiryTargetSnapshot(result.details.inquiry_target_snapshot);
+    if (!target) throw new Error("未发布查询目标");
+    expect(target).not.toHaveProperty("summary_only");
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).not.toHaveProperty("summary_only");
+    const next = fixture([...f.messages, { role: "user", content: "展开明细", timestamp: 2 }]);
+    next.request.operationId = "op-full";
+    next.request.inquiryTargetContext = { version: 1, baseline: target };
+    await next.call("metric_search", { keywords: ["余额"] });
+    const followup = await next.call("metric_query", { ...goalQuery, target_change: {
+      mode: "continue", base_ref: target.ref,
+    } });
+    expect(followup.isError).not.toBe(true);
+    expect(followup.details).not.toHaveProperty("inquiry_summary_only");
+  });
   it("先查数再问为什么啊，正式取数回执将本轮主项引用送入归因图", async () => {
     const first = await declared();
     const question = "为什么啊";
@@ -2399,6 +2423,25 @@ describe("普通追问的执行目标绑定", () => {
     expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({date_selection: selected});
   });
 
+  it("修改已确认目标日期也不能用最新替换用户的越界月序", async () => {
+    const f = fixture();
+    const expression = "上半年内第七个月";
+    f.request.originalMessage = "那" + expression + "呢？";
+    const baseline = {
+      version: 1 as const, ref: "prior", operationId: "previous-turn", topic: "余额",
+      sourceQuestion: "最近的余额", organizations: {codes: ["3200"], names: ["3200"]},
+      time: {date_selection: "latest_snapshot"},
+    };
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3, baseline};
+    f.resolveDate.mockResolvedValue({status: "resolved", value: {preset: "latest"},
+      metadata: {resolution_source: "deterministic", invalid_month_ordinal: expression}});
+    await f.call("metric_search", {keywords: ["余额"]});
+    const result = await f.call("metric_query", {...goalQuery,
+      target_change: {mode: "update", base_ref: baseline.ref, time: null, selection: "latest"}});
+    expect(result.details).toMatchObject({code: "ANALYSIS_DATE_UNRESOLVED", validation_stage: "target_date"});
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+  });
+
   it("跨轮固定日与最新策略冲突时只反馈冲突，允许清空旧期间后取最新", async () => {
     const f = fixture();
     const day = "2026-08-27";
@@ -2616,6 +2659,39 @@ describe("普通追问的执行目标绑定", () => {
       details: { code: "ANALYSIS_DATE_UNRESOLVED", correction_fields: ["date", "date_calendar"] },
     });
     expect(f.backend.analysisExecute).toHaveBeenCalledTimes(before);
+  });
+  it.each(["latest", "2026-07-31"])("原文月序越界时允许探查覆盖，不得改用 %s", async selection => {
+    const f = fixture();
+    const expression = "上个季度内第四个月";
+    f.request.originalMessage = "测试分行" + expression + "的余额是多少？";
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3};
+    const target = {mode: "new", topic: "余额", organizations: {mode: "replace", scope: "named", names: ["3200"]}};
+    f.resolveDate.mockResolvedValue({status: "resolved", value: {preset: "latest"},
+      metadata: {resolution_source: "deterministic", invalid_month_ordinal: expression}});
+    await f.call("metric_search", {keywords: ["余额"]});
+    const probe = await f.call("metric_availability", {metric_refs: ["k1"], target_change: target});
+    expect(probe.details).toMatchObject({status: "succeeded"});
+    const latest = selection === "latest";
+    f.resolveDate.mockResolvedValue({status: "resolved",
+      value: latest ? {preset: "latest"} : {start: selection, end: selection},
+      metadata: {resolution_source: "deterministic", invalid_month_ordinal: expression}});
+    const period = latest ? {time: null, selection} : {time: {expression: selection}};
+    const result = await f.call("metric_query", {...goalQuery, target_change: {...target, ...period}});
+    expect(result.details).toMatchObject({code: "ANALYSIS_DATE_UNRESOLVED", validation_stage: "target_date",
+      resolution: {status: "invalid", expression, metadata: {reason: "invalid_calendar"}}});
+    const retry = inquiryResponse({
+      role: "assistant", api: "openai-completions", provider: "isolated", model: "isolated", timestamp: 0,
+      usage: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0}},
+      stopReason: "toolUse", content: [{type: "toolCall", id: "retry", name: "metric_query",
+        arguments: {...goalQuery, target_change: {...target, time: {expression: "2026-07-31"}}}}],
+    }, f.request, f.messages);
+    expect(retry.content).toMatchObject([{name: CONVERSATION_REPLY, arguments: {reply_type: "clarification", missing: ["period"]}}]);
+    const call = retry.content[0];
+    if (call?.type !== "toolCall") throw new Error("未收到期间澄清调用");
+    const reply = await runTool(createConversationReplyTool(), call.arguments, f.request) as InquiryToolTestResult;
+    expect(reply.details.answer).toContain("超出所属期间");
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
   });
   it.each([
     {question: "查上个月月末，也就是上上个月月末的余额", source: "model", accepted: false},
@@ -5102,6 +5178,19 @@ describe("inquiry direct query tools", () => {
       execution_turn_id: "old-op",
     });
     expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+  });
+
+  it("回读已授权历史来源可单独声明本轮只展示汇总", async () => {
+    const f = fixture();
+    await f.bridge.setConversationId("conv-1");
+    f.request.history = { ...f.request.history,
+      analysisSource: () => Promise.resolve({ run_ref: "analysis:old", scope_id: "old-op" }),
+    };
+    f.backend.analysisEvidence.mockResolvedValue(evidence({ run_ref: "analysis:old", scope_id: "old-op" }));
+    const result = await f.call("analysis_read", { run_ref: "analysis:old", summary_only: true });
+    expect(result.details).toMatchObject({ inquiry_summary_only: true, result_reused: true, org_codes: ["3200"] });
+    const reused = await f.call("analysis_read", { run_ref: "analysis:old", summary_only: true });
+    expect(reused.details).toMatchObject({ kind: "inquiry_query_reuse", inquiry_summary_only: true });
   });
 
   it("历史排名按机构回读保留全榜统计和原始编号，不重新筛选", async () => {

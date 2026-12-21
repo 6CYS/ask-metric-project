@@ -5,7 +5,8 @@ import {
   type AgentMessage,
 } from "@earendil-works/pi-agent-core";
 import { BackendApiError, type BackendClient } from "../src/backendClient.js";
-import { createInquiryAnswerTool, inquiryAnswerAttempts } from "../src/inquiry/runtime.js";
+import { preparePreviousAnswerReferences } from "../src/inquiry/comparisonConclusions.js";
+import { createInquiryAnswerTool, inquiryAnswerAttempts, inquiryPayload } from "../src/inquiry/runtime.js";
 import {
   createInquiryReportTool,
   executeInquiryReport,
@@ -323,6 +324,29 @@ describe("报告收尾复用主目标实际执行覆盖", () => {
   }
 
   const diagnosis = "甲行净利润较同期{{e1.v1|change}}。";
+  it("仅汇总的具名原稿退修后仍有名单，只交付正式回执的核验家数", async () => {
+    const query = queryReceipt(["A", "B"]);
+    query.message.details = { ...query.evidence, inquiry_target_snapshot: target, inquiry_summary_only: true };
+    const test = withQueries([query]);
+    const correction = new BackendApiError(422, "只报告汇总。", "ANALYSIS_REPORT_SUMMARY_ONLY");
+    const verified = "本轮查询2家机构，其中1家取得有效值。";
+    test.analysisReport.mockRejectedValueOnce(correction).mockRejectedValueOnce(correction)
+      .mockResolvedValue({ ...test.reportResponse, partial_analysis: true, public_answer: verified,
+        report: { ...test.reportResponse.report, summary: verified } });
+    const submit = (): Promise<unknown> =>
+      runTool(createInquiryAnswerTool(), { body: "甲行已核实。{{e1.v1|cite}}" }, test.request);
+    const failed = await submit();
+    if (!failed || typeof failed !== "object" || !("details" in failed)) throw new Error("缺少退修回执");
+    expect(failed.details).toMatchObject({ status: "ARGUMENT_ERROR", error_code: "ANALYSIS_REPORT_SUMMARY_ONLY" });
+    test.request.turnMessages = () => Promise.resolve([query.message, { ...failedAnswer, details: failed.details }]);
+    const delivered = await submit();
+    expect(test.analysisReport.mock.calls.map(([payload]) => payload.summary_only)).toEqual([true, true, true]);
+    expect(test.analysisReport.mock.calls.at(-1)?.[0]).toHaveProperty("fallback", true);
+    expect(delivered).toMatchObject({ details: { inquiry_summary_only: true, public_answer: verified },
+      content: [{ text: verified }] });
+    expect(test.analysisExecute).not.toHaveBeenCalled();
+  });
+
   function lineageInquiry(question: string, attributionRequest?: string) {
     const query = queryReceipt(["A", "B"]);
     query.message.details = {...query.evidence, inquiry_target_snapshot: {...target, sourceQuestion: question},
@@ -548,6 +572,116 @@ describe("报告收尾复用主目标实际执行覆盖", () => {
 
   const empty = {...source(), execution_mode: "inquiry", row_count: 0, evidence_items: [],
     query_execution: {status: "completed"}, data_availability: {status: "no_records"}};
+
+  it("报告补查全空时由后端核实正文，纠正耗尽只交付本次缺口", async () => {
+    const test = harness([{ ref: "e1", evidence: empty }]);
+    const correction = new BackendApiError(422, "请回读保留段的数据。", "ANALYSIS_REPORT_NUMBER");
+    test.analysisReport.mockRejectedValueOnce(correction).mockRejectedValueOnce(correction);
+    const submit = () =>
+      runTool(
+        createInquiryAnswerTool(),
+        {
+          body: "# 经营简报\n\n原数据为18万元。\n\n当日无值。",
+          document_kind: "report",
+        },
+        test.request,
+      );
+    expect(await submit()).toMatchObject({
+      details: { status: "ARGUMENT_ERROR", error_code: "ANALYSIS_REPORT_NUMBER" },
+    });
+    test.request.turnMessages = () => Promise.resolve([failedAnswer]);
+    await submit();
+    expect(test.analysisReport.mock.calls.at(-1)?.[0]).toMatchObject({
+      run_refs: ["run-1"],
+      context_run_refs: [],
+      fallback: true,
+      summary: "",
+    });
+    expect(test.analysisExecute).not.toHaveBeenCalled();
+  });
+
+  it("续问补查全空时可回读保留段，交付只加入正文选中的历史来源", async () => {
+    const query = queryReceipt(["A", "B"]);
+    Object.assign(query.evidence, {
+      execution_mode: "inquiry",
+      row_count: 0,
+      evidence_items: [],
+      query_execution: empty.query_execution,
+      data_availability: empty.data_availability,
+    });
+    query.message.details = {
+      ...query.evidence,
+      inquiry_target_snapshot: { ...target, parentRef: "prior" },
+    };
+    const test = withQueries([query]);
+    const { name, parameters } = createInquiryAnswerTool();
+    const tools = [{ name: "analysis_read" }, { name, parameters }];
+    const withoutHistory = inquiryPayload({ tools }, [query.message], true, "native", test.request);
+    expect(withoutHistory.tools).not.toHaveProperty("1.parameters.properties.document_kind");
+    const previous = source("retained", "prior");
+    const receipt = (details: unknown): AgentMessage => ({
+      ...query.message,
+      details,
+    });
+    preparePreviousAnswerReferences(test.request, [
+      receipt(previous),
+      receipt({
+        kind: "business_report",
+        status: "succeeded",
+        public_answer: "已查得上期数据。",
+        run_refs: ["retained"],
+        report: { body_evidence: [{ paragraph: 1, evidence_refs: ["retained.f1"] }] },
+      }),
+    ], "已查得上期数据。", [previous]);
+    const payload = inquiryPayload({ tools }, [query.message], true, "native", test.request);
+    expect(payload.tools).toMatchObject([
+      { name: "analysis_read" },
+      {
+        name,
+        parameters: {
+          properties: {
+            body: parameters.properties.body,
+            document_kind: parameters.properties.document_kind,
+          },
+        },
+      },
+    ]);
+    expect(payload.tools).toHaveProperty("1.description", expect.stringContaining("analysis_read"));
+    // 标题前误写统计范围时，第一次纠正就要告知如何核验未改段落。
+    const invalidHeading = await executeInquiryReport({
+      body: "统计日期 2026-08-27\n\n# 简报\n\n原数据为18万元。\n\n指定日期无值。", document_kind: "report",
+    }, test.request);
+    expect(invalidHeading).toHaveProperty("details.error_code", "ANALYSIS_REPORT_FORMAT");
+    expect(invalidHeading.content[0]?.text).toContain("analysis_read");
+    expect(test.analysisReport).not.toHaveBeenCalled();
+    const current = query.evidence.run_ref;
+    await executeInquiryReport({ body: "原数据为18万元。\n\n指定日期缺数。" }, test.request);
+    expect(test.analysisReport.mock.lastCall?.[0]).toMatchObject({
+      run_refs: [current],
+      context_run_refs: [],
+      history_available: true,
+    });
+    test.request.answerEvidence = () =>
+      Promise.resolve([
+        { ref: "e1", evidence: query.evidence },
+        { ref: "e2", evidence: previous },
+        { ref: "e3", evidence: source("replaced", "prior") },
+      ]);
+    await executeInquiryReport({ body: "原数据为18万元。\n\n指定日期缺数。" }, test.request);
+    expect(test.analysisReport.mock.lastCall?.[0]).toMatchObject({
+      run_refs: [current],
+      context_run_refs: [],
+      history_available: true,
+    });
+    const body = "# 简报\n\n原比较为{{e2.v1}}。\n\n新查询当日无值。";
+    await executeInquiryReport({ body, document_kind: "report" }, test.request);
+    expect(test.analysisReport.mock.lastCall?.[0]).toMatchObject({
+      run_refs: [current, "retained"],
+      context_run_refs: ["retained"],
+      summary: body.replace("e2.v1", "retained.f1"),
+    });
+  });
+
   it("归因稿没有引用时先指明修正方式，再失败只交本轮事实给后端复核", async () => {
     const query = queryReceipt(["A", "B"]);
     query.message.details = {...query.evidence, inquiry_target_snapshot: target,
@@ -852,6 +986,18 @@ describe("问数正文预览复用报告来源转换", () => {
     status: "succeeded",
     preview_text: "甲行净利润较同期减少5.00元。",
   };
+
+  it("仅汇总预览沿用当前请求的明确偏好，拒绝具名前缀且不读取其他历史", async () => {
+    const test = harness();
+    test.request.inquirySummaryOnly = true;
+    const messages = vi.fn(() => Promise.resolve([]));
+    test.request.turnMessages = messages;
+    test.analysisReport.mockRejectedValueOnce(new BackendApiError(422, "仅汇总。", "ANALYSIS_REPORT_SUMMARY_ONLY"));
+    const result = await createInquiryReportPreview()("甲行{{e1.v1}}。", test.request);
+    expect(result).toBeUndefined();
+    expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({ summary_only: true, preview: true });
+    expect(messages).not.toHaveBeenCalled();
+  });
 
   it.each(["未声明目标", "已可信受理"])("%s的预览不读取无用历史，正式报告仍读取", async (mode) => {
     const test = harness();

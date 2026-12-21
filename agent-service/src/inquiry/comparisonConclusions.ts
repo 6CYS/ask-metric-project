@@ -39,11 +39,20 @@ export interface ComparisonConclusion {
   direction: ReturnType<typeof changeDirection>;
 }
 
-const prior = new WeakMap<AskMetricRequestContext, readonly ComparisonConclusion[]>();
+type RequestIdentity = Pick<AskMetricRequestContext, "operationId">;
+const prior = new WeakMap<RequestIdentity, {
+  conclusions: readonly ComparisonConclusion[];
+  hasAnswerSources: boolean;
+}>();
 export function getPriorComparisonConclusions(
   request: AskMetricRequestContext,
 ): readonly ComparisonConclusion[] {
-  return prior.get(request) ?? [];
+  return prior.get(request)?.conclusions ?? [];
+}
+
+/** 仅提示续问可回读，不能代替 analysis_read 的分支归属及权限复核。 */
+export function hasPreviousAnswerSources(request: RequestIdentity) {
+  return prior.get(request)?.hasAnswerSources === true;
 }
 
 function conclusion(
@@ -169,7 +178,7 @@ export function preparePreviousAnswerReferences(
       if (!supports.includes(parent.ref)) supports.push(parent.ref);
     }
   }
-  prior.set(request, selected);
+  prior.set(request, { conclusions: selected, hasAnswerSources: answerSources.size > 0 });
   // 工具根据事实引用恢复签名，模型无需接收或传回签名。
   const conclusions = selected.map((item) => ({
     ref: item.ref,

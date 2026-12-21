@@ -59,6 +59,51 @@ def test_out_of_period_ordinal_cannot_be_replaced_by_a_model_date(expression):
     assert result["metadata"]["reason"] == "invalid_calendar"
 
 
+@pytest.mark.parametrize(("question", "period"), [
+    ("测试机构上个季度内第四个月的净利润是多少？", "上个季度内第四个月"),
+    ("下半年第7个月末的余额", "下半年第7个月末"),
+    ("上个季度内第二个月的净利润", None),
+    ("上半年第4个月的余额", None),
+    ("最近一期净利润", None),
+    ("上个季度第四个月说错了，改查最新一期", None),
+    ("本季度第四个月改为近期", None),
+    ("上个季度内第四个月改为上个月", None),
+    ("本月，不查上季度的第四个月", None),
+    ("本季度第四个月不对，查上季度", None),
+    ("上个季度内第四个月改为第二季度第二个月", None),
+])
+def test_latest_preserves_unambiguous_invalid_month_ordinal(question, period):
+    payload = ResolveFieldRequest(
+        entity="date", raw_values=["latest"], business_date=TODAY, source_question=question,
+    )
+    result = resolve_field(
+        payload, actor=object(), uow=object(), permissions=object(), include_source_calendar=False,
+    )
+    assert result["value"] == {"preset": "latest"}
+    assert result["metadata"].get("invalid_month_ordinal") == period
+
+
+@pytest.mark.parametrize("strategy", [
+    "最新", "最近", "最新一期", "这阵子", "上个季度内第四个月", "2026-07-31", "2026年7月",
+])
+def test_invalid_month_ordinal_survives_latest_alias_and_explicit_invalid_period(strategy):
+    expression = "上个季度内第四个月"
+    result = resolve_date_field(strategy, TODAY, source_question=f"我要查{expression}的利润")
+    assert result["metadata"]["invalid_month_ordinal"] == expression
+    if strategy == expression:
+        assert result["status"] == "invalid"
+    elif strategy.startswith("2026"):
+        assert result["value"]["end"] == "2026-07-31"
+    else:
+        assert result["value"] == {"preset": "latest"}
+
+
+def test_invalid_parent_year_in_source_does_not_escape_calendar_validation():
+    result = resolve_date_field("2026-07-31", TODAY, source_question="0000年第一季度第四个月")
+    assert result["status"] == "invalid"
+    assert result["metadata"]["reason"] == "invalid_calendar"
+
+
 def test_resolve_field_preserves_month_range_for_existing_record_selection():
     payload = ResolveFieldRequest(
         entity="date", raw_values=["2026-08"], business_date=TODAY,

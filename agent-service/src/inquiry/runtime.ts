@@ -10,6 +10,7 @@ import {
   conversationRouteCorrectionId,
   currentTurnMessages,
   incompleteReply,
+  invalidMonthOrdinal,
   isConversationRouteCorrection,
   isStandaloneReply,
   currentRecordedDates,
@@ -27,6 +28,7 @@ import { catalogSearchStalled, inquiryRepeatedInvestigation } from "./queryTools
 import { currentInquiryTarget, inquiryTargetChangeSchema, modelTargetChange, monthWindow } from "./target.js";
 import { completeRecordedDates } from "./availabilityReuse.js";
 import { visibleBusinessSkills } from "../businessSkills.js";
+import { hasPreviousAnswerSources } from "./comparisonConclusions.js";
 
 /** 只修正唯一可确定的参数层级及本轮已核验的普通目标引用；完整校验仍由原工具执行。 */
 export function normalizeInquiryArguments(tool: string, args: Record<string, unknown>, request: Pick<AskMetricRequestContext,
@@ -460,12 +462,16 @@ export function inquiryPayload(
       delete original.diagnosis;
       delete original.missing_inputs;
       const empty = request && onlyEmptyObservations(currentTurnEvidence(messages), request.operationId);
-      const properties = empty ? {body: {
+      // 续问只查了变动项，保留段仍可通过历史回读取得本轮引用。
+      const followup = empty && target?.parentRef && hasPreviousAnswerSources(request);
+      const properties = empty && !followup ? {body: {
         ...inputRecord(original.body),
         description: "只查数时用一句话说明本次未取得结果，不附建议。需要判断时解释缺什么、为什么算不了。要求补数或测算时分行说明岗位、资料和用途。系统列出查空范围，正文不重复，不写数值、表格、引用或编码。",
       }} : original;
       const updated = {...definition,
-        ...(empty ? {description: "本轮取数均已查空，用正文回应原问题。系统会列明实际查空范围。"} : {}),
+        ...(empty ? {description: followup
+          ? "本次补查未取得有效值。只问新项就说明缺口；局部改写先用analysis_read回读保留段的来源，重新引用事实。按本次指定范围更新变动段及依赖它的判断。用户限定只看指定日时，缺数只说明该日缺口，其他日期连参考也不列。"
+          : "本轮取数均已查空，用正文回应原问题。系统会列明实际查空范围。"} : {}),
         [field]: {...schema, properties, required: ["body"]}};
       return definition === fn ? {...wrapper, function: updated} : updated;
     }
@@ -598,7 +604,7 @@ export function inquiryIncomplete(
 ) {
   const answer =
     failure?.error_code &&
-    ["ANALYSIS_REPORT_FORMAT", "ANALYSIS_REPORT_NUMBER", "ANALYSIS_REPORT_REFERENCE"].includes(
+    ["ANALYSIS_REPORT_FORMAT", "ANALYSIS_REPORT_NUMBER", "ANALYSIS_REPORT_REFERENCE", "ANALYSIS_REPORT_SUMMARY_ONLY"].includes(
       failure.error_code,
     )
       ? "本次回答整理未完成，请稍后重试。"
@@ -616,9 +622,19 @@ export function createInquiryAnswerTool(): ReturnType<typeof createInquiryReport
       const details = result.details as {
         error_code?: string; status?: string; draft_reference_error?: boolean; empty_draft_run_ref?: string;
       } | undefined;
+      // 只纠正本次显式选图失败，自动配图和纯文字照常交付；不追加正文预算。
+      if ("chartFailure" in result && typeof result.chartFailure === "string" && !context.abortSignal?.aborted) {
+        const messages = await request.turnMessages?.() ?? [];
+        if (inquiryAnswerAttempts(messages) < MAX_ANSWER_ATTEMPTS - 1 && !inquiryBudgetExhausted(messages))
+          return {
+            content: [{type: "text" as const, text: result.chartFailure +
+              "保留已核实的正文和引用，按同单位、同口径的可比数据重新选图。若没有足够的点，请分列展示已有数值和缺项，说明未成图并提交 charts=[]。不重复取数。"}],
+            details: {kind: "analysis_answer", status: "ARGUMENT_ERROR", retryable: true, error_code: "ANALYSIS_CHART_SELECTION"},
+          };
+      }
       if (
         details?.status !== "ARGUMENT_ERROR" ||
-        (details.error_code !== "ANALYSIS_REPORT_NUMBER" && !details.draft_reference_error) ||
+        (details.error_code !== "ANALYSIS_REPORT_NUMBER" && details.error_code !== "ANALYSIS_REPORT_SUMMARY_ONLY" && !details.draft_reference_error) ||
         context.abortSignal?.aborted
       )
         return result;
@@ -787,6 +803,15 @@ export function inquiryResponse(
 ): SettledMessage {
   const truncated = message.stopReason === "length";
   const exhausted = inquiryBudgetExhausted(messages);
+  const saved = receipts(messages);
+  if ((message.stopReason === "toolUse" || message.stopReason === "stop") && !exhausted) {
+    const missing = !saved.length ? request.pendingInquiryFields
+      : saved.some(invalidMonthOrdinal) && !hasInquiryEvidence(messages) && ["period"];
+    if (missing) return {...message, stopReason: "toolUse", content: [{
+      type: "toolCall", id: `clarification-${request.operationId}`, name: CONVERSATION_REPLY,
+      arguments: {reply_type: "clarification", missing},
+    }]};
+  }
   // 当前提案和已落盘的工具调用使用同一组参数判断重复，保留原始提案审计。
   if (message.stopReason === "toolUse" && request.inquiryTargetContext) {
     const content = message.content.map(block => {
@@ -809,7 +834,6 @@ export function inquiryResponse(
     message = {...message, content: message.content.filter(block => block.type !== "toolCall" || !standaloneReplies.includes(block))};
   }
   const calls = message.content.filter((block) => block.type === "toolCall");
-  const saved = receipts(messages);
   const investigationClosed = saved.length >= MAX_INVESTIGATION_CALLS;
   const investigationOnly =
     calls.length > 0 &&
@@ -957,7 +981,7 @@ export function inquirySystemPrompt(
     ? "target_change.time=latest。月度走势用trend，time的months填回看月数、今年至今current_year或最新有数期所在年latest_year"
     : "target_change.time=null和target_change.selection=latest";
   const targetProtocol = targetContext
-    ? "普通问数参考资料中的current_target是本轮目标。首次取数用target_change声明。追问以previous_target.ref作base_ref，continue沿用已确认机构和统计期，update只填变化项。重新取最新时明确选择最新策略。同目标补查省略target_change，局部条件用scope/org_names/date；更新本轮目标用current_target.ref。已接纳可信选择用target_ref。首次未指定机构且无需等待补充时用账号机构。最近有数或最近可比期用" + latest + "。排名、筛选和家数按同日有值的机构统计并说明缺报，仅明确要求全员全指标均有值时用latest_common。分别查看用organization_alignment=independent。明确要求解释变化或下钻时设attribution_request=true，同时在target_change.chart_preference选择none（仅文字或表格）或auto（允许配图），不沿用旧偏好。解释上轮变化用attribution_refs选择comparison_conclusions，默认只取所选期间，inherit可包括其他同向期间。"
+    ? "普通问数参考资料中的current_target是本轮目标。本轮明确只报合计、不列名时，首个查询设target_change.summary_only=true，直接回读时设analysis_read的summary_only=true。首次取数用target_change声明。追问以previous_target.ref作base_ref，continue沿用已确认机构和统计期，update只填变化项。重新取最新时明确选择最新策略。同目标补查省略target_change，局部条件用scope/org_names/date；更新本轮目标用current_target.ref。已接纳可信选择用target_ref。首次未指定机构且无需等待补充时用账号机构。最近有数或最近可比期用" + latest + "。排名、筛选和家数按同日有值的机构统计并说明缺报，仅明确要求全员全指标均有值时用latest_common。分别查看用organization_alignment=independent。明确要求解释变化或下钻时设attribution_request=true，同时在target_change.chart_preference选择none（仅文字或表格）或auto（允许配图），不沿用旧偏好。解释上轮变化用attribution_refs选择comparison_conclusions，默认只取所选期间，inherit可包括其他同向期间。"
     : "按旧协议使用scope/org_names/date；连续追问继承未改变条件，已接纳可信选择使用target_ref。";
   const topicProtocol = topicsEnabled
     ? "适用已开启批量方案时可用topic_query；按问题自主选择，明确指标或口径用metric_query。方案执行完成只代表该批取数，完整报告仍需覆盖所问主题。"
@@ -971,9 +995,9 @@ current_question_metrics只匹配text片段。对照完整原问核实来源、�
 每批取数后按原问题判断还缺哪些关键证据，有可行方向时合并补查，否则及时交付。复用已有事实、计算和目录引用。目录候选仍需取数核验，变化须有可比基期或正式变化证据。正常缺数不重复查询，已核实完整日期覆盖后不拆期重查。证据不足时解释判断边界，缺失参数只说明如何取得，不填经验值或举例数值，不替用户作出批准或否决决定。
 
 ${targetProtocol}
-按连续期间查月度走势。需自行换算的数据边界先核实有值日。指定期间缺数应说明，其他日期只作标明的参考，不同实际日期不得当作同日比较。补充或复述原回答先用analysis_read核验历史来源（answer_source_refs为原正文直接引用的查询），按需补取新指标；仅追问新指标时聚焦该项。较早回指用session_history_read定位；复核榜单或统计用analysis_read的focus回读原范围排名。同日同口径的机构对标用ranking，按回执的有效范围引用均值。与其他机构比较时用{{e1.j1|mean_excluding_self}}和{{e1.j1|difference_from_mean_excluding_self}}，不混入本机构或把缺数当零。自定算法用metric_query取齐原值，再用analysis_calculate测算。核对合计同时算分项和与总项减分项和。逐项引用差额，is_zero=false即有未解释差额，金额再小也不能说完全对平。情景测算写清变化项和不变条件，只引用计算成功的结果。
+按连续期间查月度走势。需自行换算的数据边界先核实有值日。指定期间缺数应说明，其他日期只作标明的参考，不同实际日期不得当作同日比较。补充或复述原回答先用analysis_read核验历史来源（answer_source_refs为原正文直接引用的查询），按需补取新指标；仅追问新指标时聚焦该项。较早回指用session_history_read定位；复核榜单或统计用analysis_read的focus回读原范围排名。同日同口径的机构对标用ranking，按回执的有效范围引用均值。与其他机构比较时用{{e1.j1|mean_excluding_self}}和{{e1.j1|difference_from_mean_excluding_self}}，不混入本机构或把缺数当零。自定算法用metric_query取齐原值，再用analysis_calculate测算。核对合计同时算分项和与总项减分项和。逐项引用差额，is_zero=false即有未解释差额，金额再小也不能说完全对平。情景测算从正式实绩出发，只替换假设改变的影响，保持其他条件和未解释差额。不能以单个分项代替假设下的总量。只引用计算成功的结果。
 
-按用户指定的篇幅、格式、精度和披露范围作答。简单问题直接给结论、日期和所问值，不重复明细。复杂分析先回答核心判断，各段分别引用依据，说明影响判断的缺口与可执行建议。区分余额变化与实际流量、测算与实绩，不能单凭规模推断效率、风险或因果。整理上文先用analysis_read复核所指来源，保留机构、指标和期间。专题报告通过analysis_answer提交body并传document_kind="report"，首行写 Markdown 一级标题。图表只通过charts提交，量纲不同分图或列表。正文不写内部工具、标签或校验过程。
+按用户指定的篇幅、格式、精度和披露范围作答。简单问题直接给结论、日期和所问值，不重复明细。复杂分析先回答核心判断，各段分别引用依据，说明影响判断的缺口与可执行建议。区分余额变化与实际流量、测算与实绩，不能单凭规模推断效率、风险或因果。局部修改用analysis_read核验未改段落的来源，原文与引用一起保留。对已改部分只保留新范围内有依据的内容，删除依赖被排除事实的判断，明确限期时不加异期参考。专题报告通过analysis_answer提交body并传document_kind="report"，首行写 Markdown 一级标题。为已有回答配图先用analysis_read复核已有值和缺项，不重查相同事实，不带回已排除的期间。用户明确要求绘图时，普通图先用analysis_chart核实能否成图。成功后省略charts沿用选图。单位不同分图，每组不足两个可比点时改为分列展示并说明未成图和缺项，不补零。正文不写内部工具、标签或校验过程。
 正文所有业务数值用{{e1.v1}}等受控占位符，核对机构、指标和期间。reference_usage=magnitude时按实际正负写“同比增加{{e1.v1|magnitude}}”或“同比减少{{e1.v1|magnitude}}”，零值写持平。表格或直接展示带符号数值用{{e1.v1|signed}}。只问升降或回执为direction_only时用{{e1.v1|direction}}。value_only只能引用数值，无正式比较依据时不声称变化。单位由服务端按正式定义换算，不手写换算的数字或单位。单位未维护或比例编码未确认时说明缺口。measurement_period=unconfirmed时不可把报表日累计值当成期间发生额。
 
 ${answerChannel} 调用analysis_answer只提交一份body。筛选名单和家数由程序根据查询结果生成，正文按需解释筛选结果、说明局限并给出建议，不重复罗列。最终自然正文由服务端核验。按实际校验反馈纠正引用、条件或内容，必要时定向补查，不重新调查已取得的事实。用户仅要求将刚才的回答导出或下载为 PDF 时，直接调用respond_without_business_action，reply_type=export_previous_pdf。若同时要求调整范围、补充分析、改写或生成报告，先按本轮业务要求交付新回答，供用户下载。只有整轮仅寒暄等普通对话时才用respond_without_business_action的greeting等类型；需补充查询条件时用respond_without_business_action的clarification，已读取正式资料的解释用business_explanation和answer，已检索无适用资料用catalog_gap；业务数值须有正式查询证据。`;

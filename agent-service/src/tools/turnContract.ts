@@ -37,12 +37,26 @@ export function isStandaloneReply(args: unknown): boolean {
     (isFixedReplyType(args.reply_type) || args.reply_type === "export_previous_pdf");
 }
 
-const clarificationFields = {
+export const clarificationFields = {
   metric: "指标名称",
   organization: "机构或范围",
   period: "查询日期或期间",
   definition: "指标统计口径",
 } as const;
+
+/** 只有本轮目标日期的正式校验失败才说明月序越界，不能从模型正文推断原因。 */
+export function invalidMonthOrdinal(message: AgentMessage): boolean {
+  if (message.role !== "toolResult" || !message.isError) return false;
+  const failure = message.details as {
+    kind?: string; code?: string; validation_stage?: string;
+    resolution?: {status?: string; metadata?: {reason?: string; invalid_month_ordinal?: unknown}};
+  } | undefined;
+  return failure?.kind === "inquiry_query_error" && failure.code === "ANALYSIS_DATE_UNRESOLVED" &&
+    failure.validation_stage === "target_date" && failure.resolution?.status === "invalid" &&
+    failure.resolution.metadata?.reason === "invalid_calendar" &&
+    typeof failure.resolution.metadata.invalid_month_ordinal === "string";
+}
+
 const recoveryReplies = {
   incomplete: CONVERSATION_INCOMPLETE,
   period_confirmation: "请确认要查询的统计日期或起止期间。如果要比较多个时点，请分别列出日期。",
@@ -187,7 +201,9 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
         }))];
         const question = fields.length > 1
           ? `可以分步提供。请先确认${fields[0]}，再提供${fields.slice(1).join("、")}。等条件补齐后再查询。`
-          : `请确认${fields[0]}。`;
+          : missing[0] === "period" && currentTurnMessages(await request.turnMessages?.() ?? []).some(invalidMonthOrdinal)
+            ? "所问的月份超出所属期间的范围，请确认要查询的月份。"
+            : `请确认${fields[0]}。`;
         const answer = choices.length > 1 ? `${question} 已找到这些候选指标：${choices.join("、")}。` : question;
         const reply = delivery(answer, request);
         // 复用本轮已核验的候选，避免外部接入方从澄清正文猜测指标。

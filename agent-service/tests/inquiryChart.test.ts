@@ -3,6 +3,7 @@ import {describe, expect, it, vi} from "vitest";
 import {BackendApiError, type BackendClient} from "../src/backendClient.js";
 import {createInquiryChartTool} from "../src/inquiry/chartTool.js";
 import {createInquiryReportTool} from "../src/inquiry/reportTool.js";
+import {createInquiryAnswerTool} from "../src/inquiry/runtime.js";
 import {MemoryCommandBridge, runTool, testRequestContext} from "../src/tools/testUtils.js";
 
 function fixture() {
@@ -76,12 +77,46 @@ describe("普通调查图表选择", () => {
     expect(result.details).not.toHaveProperty("selection");
   });
 
+  it("同日金额和比率各只有一个值时，预检指出单位不一致并给出分列展示途径", async () => {
+    const test = fixture();
+    Object.assign(test.evidence.evidence_items[1] ?? {}, {
+      org_code: "A", org_name: "甲行", metric_code: "R", metric_name: "变化率",
+      unit: "%", value_encoding: "percent", display: "-3.25%",
+    });
+    const preview: unknown = await prepareChart(test, ["e1.v1", "e1.v2"]);
+    expect(preview).toMatchObject({details: {status: "ARGUMENT_ERROR", error_code: "ANALYSIS_CHART_SELECTION"}});
+    expect(preview).toHaveProperty("content.0.text", expect.stringMatching(/单位不同.*分列/u));
+    const final: unknown = await runTool(createInquiryReportTool(), {
+      body: "| 金额 | 变化率 |\n| --- | --- |\n| {{e1.v1}} | {{e1.v2}} |", charts: [],
+    }, test.request);
+    expect(final).toMatchObject({details: {status: "succeeded", report: {charts: []}}});
+    expect(test.queryMetric).not.toHaveBeenCalled();
+  });
+
   it("失败来源不能签发图表", async () => {
     const test = fixture();
     test.evidence.status = "failed";
     const result = await prepareChart(test);
     expect(result.details.status).toBe("ARGUMENT_ERROR");
     expect(result.details).not.toHaveProperty("selection");
+  });
+
+  it("直接提交不可比柱图时允许一次更正，重复选错仍交付已核验正文和缺口", async () => {
+    const test = fixture();
+    Object.assign(test.evidence.evidence_items[1] ?? {}, {
+      metric_code: "R", metric_name: "比率", unit: "%", value_encoding: "percent", display: "-3.25%",
+    });
+    const input = {body: "比较{{e1.v1}}与{{e1.v2}}。", charts: [{type: "bar", evidence_refs: ["e1.v1", "e1.v2"]}]};
+    const first: unknown = await runTool(createInquiryAnswerTool(), input, test.request);
+    expect(first).toMatchObject({details: {kind: "analysis_answer", status: "ARGUMENT_ERROR",
+      error_code: "ANALYSIS_CHART_SELECTION", retryable: true}});
+    const receipt = first as {content: {type: "text"; text: string}[]; details: unknown};
+    test.messages.push({role: "toolResult", toolName: "analysis_answer", toolCallId: "first",
+      content: receipt.content, details: receipt.details, isError: true, timestamp: 1});
+    const second: unknown = await runTool(createInquiryAnswerTool(), input, test.request);
+    expect(second).toMatchObject({terminate: true, details: {status: "succeeded",
+      partial_analysis: true, report: {charts: []}}});
+    expect(second).toHaveProperty("details.public_answer", expect.stringContaining("已核验正文"));
   });
 });
 

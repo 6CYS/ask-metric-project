@@ -92,7 +92,12 @@ export function createInquiryChartTool(): AgentHarnessTool<AskMetricRequestConte
         if (selection.evidence_refs.some(ref => !known.has(ref)))
           throw new BackendApiError(422, "图表包含不属于本轮成功来源的引用，请使用取数回执中的真实引用。", "ANALYSIS_CHART_REFERENCE");
         const generated = await buildInquiryChart(sources, selection, request, undefined, context.abortSignal);
-        if (!generated.charts.length) throw new BackendApiError(422, generated.notice ?? "当前事实不足以绘制所选图表。", "ANALYSIS_CHART_SELECTION");
+        if (!generated.charts.length) {
+          const reason = generated.notice ?? "当前事实不足以绘制所选图表。";
+          throw new BackendApiError(422,
+            reason + "只使用已核验的可比点。无法成图时分列展示原引用，说明缺项，提交 charts=[]，不要描述未生成的图或重复取数。",
+            "ANALYSIS_CHART_SELECTION");
+        }
         const sourceRefs = [...new Set(generated.charts.flatMap(chart => chart.source_refs))];
         const runRefs = [...new Set(sources.filter(item => item.evidence.evidence_items?.some(atom => sourceRefs.includes(atom.ref)))
           .map(item => item.evidence.run_ref))];

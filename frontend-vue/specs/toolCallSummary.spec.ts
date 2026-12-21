@@ -218,6 +218,8 @@ describe("工具回执进度摘要", () => {
   })
 
   it.each([
+    ["ANALYSIS_CALCULATION_IDENTITY", "公式仅引用已有数据，无需另算"],
+    ["ANALYSIS_CALCULATION_FORMULA", "公式实际使用的输入不足，请核对计算条件"],
     ["ANALYSIS_CALCULATION_FACT_REQUIRED", "缺少可用于计算的原始数据"],
     ["ANALYSIS_CALCULATION_METRIC_MISMATCH", "所选指标或口径不同，不能直接比较"],
     ["ANALYSIS_CALCULATION_UNIT_UNCONFIRMED", "指标单位或百分比口径尚未确认"],

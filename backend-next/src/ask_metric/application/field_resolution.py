@@ -23,6 +23,8 @@ from ask_metric.application.text_correction import (
 from ask_metric.domain.metric_matching import _normalize_with_index, normalize_semantic_text
 from ask_metric.domain.semantics import MetricCatalogItem, OrganizationCatalogItem
 from ask_metric.domain.time_expression import (
+    LATEST_PERIOD,
+    PERIOD_MONTH,
     SemanticValidationError,
     normalize_calendar_text,
     parse_discrete_dates,
@@ -380,6 +382,9 @@ def validate_calendar_value(value: dict, business_date: date) -> dict | None:
     return normalized
 
 
+_RECENT_PERIOD = re.compile(r"最近|近期|近来|最新|这段时间|这阵子|这阵儿")
+
+
 def resolve_date_field(
     raw: str,
     today: date,
@@ -396,11 +401,15 @@ def resolve_date_field(
     模型换算结果。解析命中确定性规则时忽略 model_value。
     """
     try:
+        # 探查到有数日后，模型可能改交具体日期。原问的月序约束独立于候选日期。
+        metadata = {"resolution_source": "deterministic", "businessDate": today.isoformat()}
+        invalid = _invalid_month_ordinal(source_question, today) if source_question else None
+        if invalid:
+            metadata["invalid_month_ordinal"] = invalid
+
         # 无界近期是数据覆盖策略，不能采纳模型猜测的日历日期。
-        if re.fullmatch(r"(?:最近|近期|近来|最新|这段时间|这阵子|这阵儿)", raw.strip()):
-            return {"status": "resolved", "value": {"preset": "latest"}, "metadata": {
-                "resolution_source": "deterministic", "businessDate": today.isoformat(),
-            }}
+        if _RECENT_PERIOD.fullmatch(raw.strip()):
+            return {"status": "resolved", "value": {"preset": "latest"}, "metadata": metadata}
         recent_years = re.fullmatch(r"(?:近|最近|过去)\s*(\d+|[一二两三四五六七八九十]+)\s*个?年", raw.strip())
         if recent_years:
             amount = recent_years.group(1)
@@ -413,18 +422,14 @@ def resolve_date_field(
             }, "alternative": {
                 "label": f"最近{amount}个完整年度",
                 "start": complete.start.isoformat(), "end": complete.end.isoformat(),
-            }, "metadata": {
-                "resolution_source": "deterministic", "businessDate": today.isoformat(),
-            }}
+            }, "metadata": metadata}
         discrete = parse_discrete_dates(raw, today=today, reference_year=reference_year)
         if discrete:
             return {"status": "resolved", "value": {
                 "start": discrete[0].isoformat(),
                 "end": discrete[-1].isoformat(),
                 "dates": [item.isoformat() for item in discrete],
-            }, "metadata": {
-                "resolution_source": "deterministic", "businessDate": today.isoformat(),
-            }}
+            }, "metadata": metadata}
         anchor_day = today
         window = _cutoff_month_window(raw, field=True)
         if not window and source_question and (months := recent_month_count(raw)) is not None:
@@ -439,9 +444,7 @@ def resolve_date_field(
             anchor_day = point.end
         result = parse_time_expression(raw, today=anchor_day, reference_year=reference_year)
         if result.preset == "latest":
-            return {"status": "resolved", "value": {"preset": "latest"}, "metadata": {
-                "resolution_source": "deterministic", "businessDate": today.isoformat(),
-            }}
+            return {"status": "resolved", "value": {"preset": "latest"}, "metadata": metadata}
         if result.start is None or result.end is None or result.start > result.end:
             return {"status": "invalid", "metadata": {
                 "reason": "incomplete_range" if incomplete_calendar_range(raw) else "unsupported_expression",
@@ -449,7 +452,7 @@ def resolve_date_field(
             }}
         return {"status": "resolved", "value": {
             "start": result.start.isoformat(), "end": result.end.isoformat(),
-        }, "metadata": {"resolution_source": "deterministic", "businessDate": today.isoformat()}}
+        }, "metadata": metadata}
     except SemanticValidationError as error:
         # 表达不支持时给模型换算一次兜底机会；日历值非法（含 N 越界）不兜底。
         # 只给出一端的区间（“到2026年9月末”）先按确定性形状判为不完整：即使模型
@@ -459,11 +462,13 @@ def resolve_date_field(
             normalized = validate_calendar_value(model_value, today)
             if normalized is not None:
                 return {"status": "resolved", "value": normalized, "metadata": {
-                    "resolution_source": "model", "businessDate": today.isoformat(),
+                    **metadata, "resolution_source": "model",
                 }}
         return {"status": "invalid", "metadata": {
             "reason": "incomplete_range" if incomplete else error.reason,
             "businessDate": today.isoformat(),
+            **({"invalid_month_ordinal": invalid}
+               if invalid and invalid == normalize_calendar_text(raw) else {}),
         }}
     except (ValueError, OverflowError):
         return {"status": "invalid", "metadata": {
@@ -566,6 +571,7 @@ def typo_organization_matches(
 
 
 _SOURCE_MONTH = r"[0-9一二两三四五六七八九十]{1,3}月份?(?:末|底)?"
+_RELATIVE_MONTH_OR_QUARTER = re.compile(r"(?:本|上个?)(?:月|季度?)")
 _SOURCE_YEAR = r"(?:\d{4}年|今年|本年|去年|上年|前年)"
 _SOURCE_POINT = rf"(?:(?:{_SOURCE_YEAR})?(?:(?:第)?[一二三四1-4]季度|[上下]半年)|\d{{4}}-\d{{1,2}}-\d{{1,2}}|(?:{_SOURCE_YEAR})?{_SOURCE_MONTH}(?:\d{{1,2}}(?:日|号))?|{_SOURCE_YEAR}(?:末|底|初)?)"
 _SOURCE_CALENDAR = re.compile(
@@ -574,6 +580,26 @@ _SOURCE_CALENDAR = re.compile(
     rf"{_SOURCE_POINT}\s*(?:至|到|~|～)\s*{_SOURCE_POINT}|{_SOURCE_POINT}|"
     r"(?:近|最近|过去)\s*(?:\d+|[一二两三四五六七八九十]+)\s*个?(?:完整)?[年月天]|今天|今日|昨天"
 )
+
+
+def _invalid_month_ordinal(question: str, today: date) -> str | None:
+    """只标记原文唯一且确定越界的从属月份。另有日期或最新策略时不替用户选择。"""
+    text = normalize_calendar_text(question)
+    match = PERIOD_MONTH.search(text)
+    if not match:
+        return None
+    periods = (
+        PERIOD_MONTH, LATEST_PERIOD, _RECENT_PERIOD, _SOURCE_CALENDAR, _RELATIVE_MONTH_OR_QUARTER,
+    )
+    for other in (text[:match.start()], text[match.end():]):
+        if any(pattern.search(other) for pattern in periods):
+            return None
+    try:
+        parse_time_expression(match.group(), today=today)
+    except SemanticValidationError as error:
+        if error.reason == "invalid_calendar":
+            return match.group()
+    return None
 
 
 def _cutoff_month_window(text: str, *, field: bool = False) -> tuple[str, str] | None:

@@ -40,9 +40,9 @@ const parameters = Type.Object({
   base_ref: Type.Optional(Type.String({minLength: 1, maxLength: 200, description: "同指标比较的基准事实引用。"})),
   bindings: Type.Optional(Type.Record(Type.String({pattern: "^[A-Za-z][A-Za-z0-9_]{0,31}$"}),
     Type.String({minLength: 1, maxLength: 200}), {minProperties: 2, maxProperties: 20, additionalProperties: false,
-      description: '原始事实或本轮金额测算的引用，如 {"a":"e1.v1","b":"e1.v2"}。'})),
+      description: '原始事实或本轮金额测算的引用，如 {"a":"e1.v1","b":"e1.v2"}。测算总量情景必须绑定正式总项和变化分项。缺少总项时先回读含总项的来源或补查，分项之和不能代替实绩。'})),
   formulas: Type.Optional(Type.Array(Type.Object({
-    expression: Type.String({minLength: 1, maxLength: 512, description: "只用绑定变量、括号、四则、abs/sum/avg/min/max，不填数字。"}),
+    expression: Type.String({minLength: 1, maxLength: 512, description: "只用绑定变量、括号、四则、abs/sum/avg/min/max，不填数字。只改变一项时用 actual-original+assumed，原贡献变为零时用 actual-original。实绩直接引用，不另算。"}),
     display: Type.Union([Type.Literal("percent"), Type.Literal("decimal")], {description: "比值用percent，金额用decimal。"}),
   }, {additionalProperties: false}), {minItems: 1, maxItems: 10})),
 }, {additionalProperties: false});
@@ -136,8 +136,18 @@ export function createInquiryCalculationTool(): AgentHarnessTool<AskMetricReques
         }
         const requested = Object.entries(resolved);
         const conversationId = await request.commands.getConversationId();
-        if (!conversationId || selected.length < 2)
+        if (!conversationId)
           throw new BackendApiError(422, "请先查询或读取所需事实，再使用本轮回执的引用计算。", "ANALYSIS_CALCULATION_SOURCE");
+        // 逐项核验来源后，再分辨引用与测算。同批其他算式不能让原值变成新测算。
+        if (formulas?.some(formula => Object.hasOwn(resolved, formula.expression)))
+          throw new BackendApiError(422,
+            "有公式仅重复原值。请移除该式，展示原值时直接引用原回执。假设测算从正式实绩中扣除原影响、加入假设影响，保留未解释差额，不以单个分项替代总量。",
+            "ANALYSIS_CALCULATION_IDENTITY");
+        if (selected.length < 2) {
+          throw new BackendApiError(422,
+            "公式实际使用的已绑定输入不足两项。请核对变量名与表达式，无需重复查询已取得的事实。",
+            "ANALYSIS_CALCULATION_FORMULA");
+        }
         const payload = {conversation_id: conversationId, run_refs: [...new Set(selected)],
           ...(formulas ? {bindings: resolved, formulas} : {current_ref: resolved.current, base_ref: resolved.base}),
           calculation_context: {scope_id: request.operationId, user_question: request.originalMessage}};

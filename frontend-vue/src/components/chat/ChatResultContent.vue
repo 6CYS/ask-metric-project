@@ -47,6 +47,7 @@ const props = withDefaults(defineProps<{
   clarificationResolved?: boolean
   showDebugButton?: boolean
   showDataDetails?: boolean
+  summaryOnly?: boolean
   reportExportEnabled?: boolean
   verifyExport?: () => Promise<boolean>
 }>(), { pending: false, fallbackText: "", question: "", clarificationResolved: false, showDebugButton: false, showDataDetails: true })
@@ -120,14 +121,18 @@ const answerMarkdown = computed(() => responseBlocks.value
 const resultRows = computed(() => getResultDetailRows(response.value.result?.table?.rows ?? []))
 const resultRowCount = computed(() => resultRows.value.length)
 const hasResultRows = computed(() => resultRowCount.value > 0)
-const hasDataToolbar = computed(() => props.showDataDetails
+const hasDataToolbar = computed(() => !props.summaryOnly && props.showDataDetails
   && Boolean(response.value.result?.table) && hasResultRows.value)
 // 版本化报告按语义区块展示；旧消息与普通查数仍沿用原来的正文路径。
-const analysisReport = computed(() => response.value.analysis_report)
+const analysisReport = computed(() => {
+  const report = response.value.analysis_report
+  // 汇总只沿用正式正文，自动范围标题和图表都可能带有机构名。
+  return report && props.summaryOnly ? { ...report, scope: "", charts: [], lineage: undefined } : report
+})
 const canDownloadAnswer = computed(() => props.reportExportEnabled && !props.pending
   && showAnswer.value && Boolean(displayAnswer.value.trim() || analysisReport.value || response.value.result || response.value.download))
 const reportContent = computed(() => props.pending && props.provisionalText
-  ? layoutReportCharts({ summary: props.provisionalText, sections: [], charts: props.provisionalCharts })
+  ? layoutReportCharts({ summary: props.provisionalText, sections: [], charts: props.summaryOnly ? [] : props.provisionalCharts })
   : analysisReport.value ? layoutReportCharts(analysisReport.value) : undefined)
 // 流式前缀和无分节终态共用同一图文列表，位置修正时只移动图表，不重新挂载。
 const summaryParts = computed<ReturnType<typeof layoutReportCharts>["summary"]>((previous) => {
@@ -277,8 +282,8 @@ async function copyAnswer() {
     <!-- 正文始终位于同一父节点；预览、普通回答和自然报告只切换来源及现有样式。 -->
     <section v-show="showBody" :style="reportBlockStyle(analysisReport ? 'summary' : 'analysis')" :class="bodyClass" :aria-label="analysisReport ? '经营分析结论' : undefined" :aria-live="!pending && response.answer && !analysisReport ? 'polite' : undefined" :data-provisional-answer="pending && provisionalText ? '' : undefined">
       <h3 data-answer-pdf v-if="analysisReport && !narrativeReport" data-report-block="h3" class="font-semibold">{{ reportLabel('summary', '主要结论') }}</h3>
-      <p v-if="analysisReport" data-answer-pdf data-report-block="p" class="break-words text-xs leading-6 text-muted-foreground">{{ analysisReport.scope }}</p>
-      <BaseDisclosure v-if="!analysisReport && response.analysis_plan?.length" class="mb-3 rounded-md border bg-muted/30 px-3 py-2 text-sm" trigger-class="font-medium">
+      <p v-if="analysisReport?.scope" data-answer-pdf data-report-block="p" class="break-words text-xs leading-6 text-muted-foreground">{{ analysisReport.scope }}</p>
+      <BaseDisclosure v-if="!summaryOnly && !analysisReport && response.analysis_plan?.length" class="mb-3 rounded-md border bg-muted/30 px-3 py-2 text-sm" trigger-class="font-medium">
         <template #trigger="{ open }"><span :data-answer-pdf="open ? 'heading' : undefined">分析思路</span></template>
         <ul class="mt-2 list-disc space-y-1 pl-5"><li data-answer-pdf v-for="question in [...new Set(response.analysis_plan)]" :key="question">{{ question }}</li></ul>
       </BaseDisclosure>
@@ -336,11 +341,11 @@ async function copyAnswer() {
       </BaseDisclosure>
     </div>
 
-    <div v-else-if="showDataDetails && response.result?.table && !analysisReport && !response.download" :style="reportBlockStyle('data')" class="flex items-start gap-2 border-y border-[#DCE3EF] py-2.5 text-xs text-[#66759B]" role="status">
+    <div v-else-if="!summaryOnly && showDataDetails && response.result?.table && !analysisReport && !response.download" :style="reportBlockStyle('data')" class="flex items-start gap-2 border-y border-[#DCE3EF] py-2.5 text-xs text-[#66759B]" role="status">
       <Search class="mt-0.5 size-3.5 shrink-0" />
       <span data-answer-pdf><strong class="font-medium text-[#52638F]">当前条件下暂未查询到数据。</strong>{{ response.time_variants?.length ? "可以切换下方备选口径重新查询。" : "可以确认统计日期或机构名称，也可以扩大时间范围重新查询。" }}</span>
     </div>
-    <div v-else-if="response.download" class="border-y border-border/70 py-3">
+    <div v-else-if="!summaryOnly && response.download" class="border-y border-border/70 py-3">
       <p data-answer-pdf class="font-medium">查询结果共 {{ response.download.row_count }} 条</p>
       <p data-answer-pdf class="mt-1 text-sm text-muted-foreground">数据量较大，完整明细请下载 Excel 查看。</p>
       <BaseButton class="mt-2" variant="ghost" size="sm" :disabled="isDownloading" @click="downloadResult"><LoaderCircle v-if="isDownloading" class="animate-spin" /><Download v-else />{{ isDownloading ? "正在生成..." : "下载 Excel" }}</BaseButton>
@@ -365,7 +370,7 @@ async function copyAnswer() {
     </div>
     <p v-if="answerCopyError" class="text-xs text-[#78663E]">{{ answerCopyError }}</p>
     <div v-if="!pending && !hasDataToolbar && ($slots.actions || canDownloadAnswer)" class="order-last flex flex-wrap items-center gap-3 text-xs">
-      <slot name="actions" />
+      <slot v-if="!summaryOnly" name="actions" />
       <ReportDownloadButton v-if="canDownloadAnswer" :verify-export="verifyExport" :title="analysisReport?.document_title || question" :scope="analysisReport?.scope" />
     </div>
 

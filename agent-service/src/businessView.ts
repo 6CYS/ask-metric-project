@@ -44,7 +44,29 @@ function attachment(value: unknown): Fields {
   // 知识检索、技能读取等内部工具既不返回类型，也不返回工具专用载荷。
   if (!displayKinds.has(String(source.kind))) {
     const feedback = record(source.semantic_task) ?? source;
-    return pick(feedback, ["pending_questions", "answer_receipts"]);
+    return { ...pick(feedback, ["pending_questions", "answer_receipts"]),
+      ...(source.inquiry_summary_only === true ? {inquiry_summary_only: true} : {}) };
+  }
+  if (source.inquiry_summary_only === true) {
+    // 完整查询明细、缺报名单和原计划留在受控回执，普通会话只读取已核验正文和状态。
+    const out = pick(source, ["kind", "status", "inquiry_summary_only", "row_count", "error_code",
+      "retryable", "partial_analysis", "delivery", "answer_selected", "public_answer", "outcome",
+      "metric_names", "actual_dates", "analysis_date", "requested_date", "org_count"]);
+    if (Array.isArray(source.org_codes)) out.org_count = new Set(source.org_codes).size;
+    if (Array.isArray(source.metric_descriptors)) {
+      out.metric_names = source.metric_descriptors.map(item => record(item)?.name).filter(Boolean);
+    }
+    const report = record(source.report);
+    if (report) {
+      const view = record(report.presentation);
+      out.report = { ...pick(report, ["summary", "sections"]),
+        ...(view ? {presentation: {...view, source_notices: [], limitations: []}} : {}) };
+    }
+    for (const key of ["query_execution", "data_availability"]) {
+      const state = record(source[key]);
+      if (state) out[key] = pick(state, ["status"]);
+    }
+    return out;
   }
   const out = pick(source, [
     "kind", "status", "task_id", "run_id", "result_id", "version", "operation_id", "answer_selected",

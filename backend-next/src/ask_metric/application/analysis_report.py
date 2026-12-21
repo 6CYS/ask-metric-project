@@ -29,6 +29,7 @@ from ask_metric.application.analysis_report_view import (
     validated_report_atoms,
 )
 from ask_metric.application.data_availability import AvailabilityRequest, execute_availability
+from ask_metric.application.field_resolution import source_organization_codes
 from ask_metric.application.metric_candidates import conflicting_metric_references
 from ask_metric.application.ports import PermissionDeniedError
 from ask_metric.application.query_result_status import (
@@ -58,6 +59,7 @@ from ask_metric.domain.metric_value_semantics import (
     catalog_comparison_role,
     is_raw_amount_difference,
 )
+from ask_metric.domain.semantics import OrganizationCatalogItem
 from ask_metric.domain.value_formatting import ValueFormat, format_value, value_presentations
 from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES, money_reply_fields
 
@@ -114,11 +116,14 @@ class AnalysisReportRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     run_refs: list[str] = Field(min_length=1, max_length=REPORT_SOURCE_LIMIT)
     context_run_refs: list[str] = Field(default_factory=list, max_length=REPORT_SOURCE_LIMIT)
+    # 仅提示续问可回读，不能作为已读取、授权或引用历史事实的凭据。
+    history_available: bool = Field(default=False, strict=True)
     focus_refs: list[str] = Field(default_factory=list)
     attribution_refs: list[str] = Field(default_factory=list, max_length=100)
     lineage_ref: str | None = Field(default=None, min_length=1, max_length=200)
     calculation_refs: list[CalculationReference] = Field(default_factory=list, max_length=16)
     summary: str = Field(default="", max_length=32000)
+    summary_only: bool = Field(default=False, strict=True)
     missing_inputs: str = Field(default="", max_length=1000)
     fact_bindings: list[ReportFactBinding] = Field(default_factory=list, max_length=300)
     sections: list[ReportSection] = Field(default_factory=list, max_length=12)
@@ -336,7 +341,42 @@ def report_table_rows(text: str):
         offset += len(line)
 
 
-def _empty_inquiry_narrative(service, actor, sources, coverages):
+def _inquiry_coverage_counts(sources):
+    """只统计同日单指标的完整执行范围，聚焦引用或补查不能把其他机构当作缺报。"""
+    if len(sources) != 1:
+        return None
+    source = sources[0]
+    if (source.get("execution_mode") != "inquiry" or len(source["metric_descriptors"]) != 1
+            or len(source["actual_dates"]) != 1 or source.get("withdrawn_refs")
+            or any(step["method"] != "observe" for step in source["plan"]["steps"])):
+        return None
+    metric, day = source["metric_descriptors"][0], source["actual_dates"][0]
+    scope = set(source["org_codes"])
+    queried = set()
+    for task in source["tasks"]:
+        query = task.get("request") or {}
+        period = query.get("time") or {}
+        if (task["status"] != "succeeded" or task.get("truncated")
+                or query.get("metric_codes") != [metric["code"]]
+                or period.get("start") != day or period.get("end") != day
+                or period.get("dates") and period["dates"] != [day]):
+            return None
+        queried.update(query.get("org_codes", []))
+    facts = [item for item in source["evidence_items"]
+             if item["type"] == "fact" and item.get("value") is not None]
+    if not facts or scope != queried or any(
+        item.get("metric_code") != metric["code"] or item.get("date") != day
+        or item.get("org_code") not in scope for item in facts
+    ):
+        return None
+    count = len({item["org_code"] for item in facts})
+    text = f"{day}，本次可查的{len(scope)}家机构中，{count}家有{metric['name']}的有效记录"
+    if count < len(scope):
+        text += f"，另有{len(scope) - count}家未取得有效值"
+    return text + "。", {item["ref"] for item in facts}
+
+
+def _empty_inquiry_narrative(service, actor, sources, coverages, *, summary_only=False):
     """只用已授权零行或日期覆盖快照说明缺数，不把未执行视为无记录。"""
 
     def reject():
@@ -385,7 +425,7 @@ def _empty_inquiry_narrative(service, actor, sources, coverages):
             names = "、".join(metrics[code] for code in spec.metric_codes)
             scope = (
                 "、".join(organizations.values())
-                if len(organizations) <= 5
+                if not summary_only and len(organizations) <= 5
                 else f"所查{len(organizations)}家机构"
             )
             period = f"在{spec.start}至{spec.end}" if spec.start else f"截至{spec.end}"
@@ -445,7 +485,9 @@ def _empty_inquiry_narrative(service, actor, sources, coverages):
                 reject()
             conflicts = result.evidence.get("data_conflict_notices", [])
             if conflicts:
-                paragraphs.extend(conflicts)
+                paragraphs.extend(
+                    ["源记录取值存在冲突，暂无法核实。"] if summary_only else conflicts
+                )
                 read_tasks.add(task["task_id"])
                 continue
             days = (dsl.get("options") or {}).get("target_dates")
@@ -456,7 +498,7 @@ def _empty_inquiry_narrative(service, actor, sources, coverages):
             names = "、".join(metrics[code] for code in codes)
             scope = (
                 "、".join(organizations[code] for code in orgs)
-                if len(orgs) <= 5
+                if not summary_only and len(orgs) <= 5
                 else f"所查{len(orgs)}家机构"
             )
             result_note = ("返回的记录中指标字段为空，未取得可用数值" if null_values
@@ -592,6 +634,11 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             "报告来源的会话、回合或统计范围不匹配。",
             status_code=422,
         )
+    # 名称识别覆盖聚焦前全部已鉴权来源，家数仍按本轮实际选取的事实范围核验。
+    authorized_names = {
+        code: name for source in sources
+        for code, name in zip(source["org_codes"], source["org_names"], strict=True)
+    } if request.summary_only else {}
     focus_changed = False
     lost_focus = False
     if current and not request.preview and any("withdrawn_refs" in source for source in sources):
@@ -661,6 +708,30 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         filter_report_sources(current)
         if not lost_focus else []
     )
+
+    def direct_observations(items):
+        return not (request.sections or request.calculation_refs or filter_sources) and all(
+            not source.get("topic_execution") and not source["plan"].get("inquiry")
+            and source["plan"]["steps"]
+            and all(step["method"] == "observe" for step in source["plan"]["steps"])
+            for source in items
+        )
+
+    # 历史事实不能改变本轮补查是否查空，先按本轮实际执行判断，再分别核验缺口和引用。
+    empty_followup = (
+        bool(current and (context_refs or request.history_available))
+        and direct_observations(current)
+        and combined_query_execution(current)["status"] == "completed"
+        and all(
+            source.get("execution_mode") == "inquiry"
+            and not (source.get("has_fact_conflicts") or source.get("inquiry_issues")
+                     or source.get("common_date_status"))
+            and not any(
+                atom["type"] in {"fact", "calculation"} for atom in source["evidence_items"]
+            )
+            for source in current
+        )
+    )
     if request.fallback or reuse_view:
         expanded_refs(atoms)
     if lost_focus:
@@ -696,12 +767,41 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             }
             # 跨运行计算在完整来源中展开父链；本轮目标保持完整，历史只保留所选依据。
             history = []
-            if selected & history_refs and any(
+            history_focus = []
+            if any(
                 atom["type"] == "fact" and atom.get("value") is not None
                 for source in current for atom in source["evidence_items"]
             ):
+                history_focus = request.focus_refs
+            elif empty_followup and selective_recovery:
+                # 补查全空时仅恢复原稿明确引用且被选中的背景，不因加载过或选图而带回旧数。
+                cited = {ref for ref, _ in REFERENCE_TOKEN.findall(request.summary)}
+                # 常规交付允许用户要求的跨期参考。纠错耗尽后无法确认用途，
+                # 指定日已查空的同机构同指标及其派生判断不从历史恢复。
+                missing = {
+                    (org, metric["code"])
+                    for source in current
+                    if source["date_selection"] == "exact" and source["requested_start"]
+                    and source["requested_start"] == source["requested_end"]
+                    for org in source["org_codes"] for metric in source["metric_descriptors"]
+                }
+                excluded = {
+                    ref for ref in history_refs
+                    if (atoms[ref].get("org_code"), atoms[ref].get("metric_code")) in missing
+                }
+                history_focus = [
+                    ref for ref in request.focus_refs if ref in cited and ref in history_refs
+                    and not expanded_refs([ref]).intersection(excluded)
+                ]
+                request = request.model_copy(update={
+                    "value_refs": [ref for ref in request.value_refs if ref in history_focus],
+                    "value_formats": [
+                        spec for spec in request.value_formats if spec.ref in history_focus
+                    ],
+                })
+            if history_focus and selected & history_refs:
                 history = [
-                    source for source in focused_sources(sources, request.focus_refs)
+                    source for source in focused_sources(sources, history_focus)
                     if source["run_ref"] in context_refs
                 ]
             sources = [*current, *history]
@@ -749,11 +849,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     value_refs = list(dict.fromkeys(request.value_refs))
     diagnostic = bool(request.presentation and request.presentation.profile == "diagnostic")
     # 取值清单只用于普通观测的数值格式与引用核对。
-    direct_observation = not (request.sections or request.calculation_refs or filter_sources) and all(
-        not source.get("topic_execution") and not source["plan"].get("inquiry")
-        and source["plan"]["steps"] and all(step["method"] == "observe" for step in source["plan"]["steps"])
-        for source in (coverage_sources or sources)
-    )
+    direct_observation = direct_observations(coverage_sources or sources)
     if diagnostic and direct_observation and not (
         value_refs or strict_reference or selective_recovery
     ):
@@ -786,6 +882,14 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         for source in filter_sources for item in source["observations"]
         if item["type"] == "filter" and item.get("count_text") and not item.get("ranking_step_id")
     } if not (compact_fallback or request.preview or selective_recovery) else {}
+    if request.summary_only:
+        filter_counts = {
+            item["ref"]: item.get("count_text") or (
+                f"{item['date']}，符合筛选条件的机构共{len(set(item['matched_org_codes']))}家。"
+            )
+            for source in filter_sources for item in source["observations"]
+            if item["type"] == "filter"
+        }
     # 排名和计算沿用已核验的顺序、输入与精度；普通取值可压缩为少量观测值。
     compact_observations = compact_fallback and all(
         step["method"] == "observe" for source in sources for step in source["plan"]["steps"]
@@ -818,9 +922,12 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             "ANALYSIS_REPORT_REFERENCE", "计算依据不完整，请重新取数。", status_code=422
         )
     verified_coverages = []
-    if request.availability_requests and not request.preview:
+    organizations = []
+    if request.summary_only or (request.availability_requests and not request.preview):
         with service.tasks.uow_factory() as uow:
-            org_names = {item.code: item.name for item in uow.organization_catalog.list_enabled()}
+            organizations = uow.organization_catalog.list_enabled()
+    if request.availability_requests and not request.preview:
+        org_names = {item.code: item.name for item in organizations}
         for spec in request.availability_requests:
             if (
                 spec.dimension != "dates"
@@ -1499,6 +1606,27 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             text,
         ) if amounts else text
 
+    def plain_explanation(text):
+        return not re.search(QUANTITY_OR_SHORT_AMOUNT, plain_cell(text))
+
+    def check_followup_numbers(text, amounts):
+        # 保留已核验的显式引用和提问中的假设金额。其余手写数值交原模型纠正，
+        # 避免按行静默删掉依据，却留下依赖它的结论。
+        fragments, offset = [], 0
+        for match in REFERENCE_TOKEN.finditer(text):
+            bound = CITED_QUANTITY.search(text, 0, match.start()) if match[2] == "cite" else None
+            verified = bound and match[1] in atoms and citation_has_value(text, match)
+            fragments.append(text[offset:bound.start() if verified else match.start()])
+            offset = match.end()
+        fragments.append(text[offset:])
+        if not plain_explanation(refer_to_amounts(" ".join(fragments), amounts)):
+            raise ApplicationError(
+                "ANALYSIS_REPORT_NUMBER",
+                "本次补查无有效值，正文仍有未核实的数值。请回读需要保留的历史来源并重新引用，"
+                "按本轮实际缺口修正相关段落及依赖它们的判断，不要重复查询。",
+                status_code=422,
+            )
+
     def verified_rows(lines, rows, amounts, *, unbound):
         header = "\n".join(lines[:2])
         kept = []
@@ -1556,6 +1684,13 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         and any(source.get("execution_mode") == "inquiry" for source in sources)
         and not any(atom.get("type") in {"fact", "calculation"} for atom in atoms.values())
     )
+    followup_gap = (
+        _empty_inquiry_narrative(
+            service, actor, current, verified_coverages, summary_only=request.summary_only,
+        )
+        if empty_followup and not empty_inquiry else ""
+    )
+    followup_amounts = requested_amounts() if followup_gap else set()
     filter_views: list[dict] | None = None
     companion_gaps: list[str] = []
     delivery_recovery_incomplete = False
@@ -1653,7 +1788,9 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             filter_views.append({**source, "rows": rows})
             for item in detail:
                 # 超时摘要保留筛选结论和依据，逐行名单由同一批明细呈现。
-                if compact_fallback and any(report_table_rows(item["text"])):
+                if (compact_fallback or request.summary_only) and any(
+                    report_table_rows(item["text"])
+                ):
                     continue
                 if len(item["evidence_refs"]) == 1 and item["evidence_refs"][0] in displayed:
                     continue
@@ -1672,6 +1809,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     paragraph_evidence["chart_refs"] = item["chart_refs"]
                     has_compound_filter_table = True
                 body_evidence.append(paragraph_evidence)
+        if request.summary_only:
+            return
         # 子问共享事实时分别交付其计算和判断；名单之外的数值只按独立取数范围展示。
         selected = set(atoms) - original_refs
         filter_refs = set(request.focus_refs).union(draft_refs)
@@ -1800,7 +1939,9 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         summary, sections = "\n\n".join(paragraphs), []
     elif (request.fallback and not selective_recovery) or empty_inquiry:
         if empty_inquiry:
-            summary = _empty_inquiry_narrative(service, actor, sources, verified_coverages)
+            summary = _empty_inquiry_narrative(
+                service, actor, sources, verified_coverages, summary_only=request.summary_only,
+            )
             sections = []
             repaired = {"missing_count": 1, "replaced_gaps": [], "coverage": []}
         else:
@@ -1854,6 +1995,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             try:
                 # 各段沿用自己的数值口径。单独成段的换算没有引用时才回看原稿。
                 claim_refs = [*prose_refs(text), *(references or [])]
+                if followup_gap:
+                    check_followup_numbers(text, followup_amounts)
                 if selective_recovery and used_refs is not None and not claim_refs:
                     raise ApplicationError(
                         "ANALYSIS_REPORT_REFERENCE", "该段结论未关联本轮已核实事实。",
@@ -1992,6 +2135,41 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     # 文案先通过原事实校验，再精简共同时点；不同截至日不能相互替代。
     if not strict_reference:
         summary = shared_date_text(summary, dates)
+    counts, named = None, False
+    if request.summary_only:
+        # 只识别已授权的正式实体及目录别名，不根据提问措辞猜偏好，不切改模型段落。
+        catalog = {item.code: item for item in organizations if item.code in authorized_names}
+        entities = [
+            OrganizationCatalogItem(code=code, name=name, aliases=[
+                catalog[code].name, *getattr(catalog[code], "aliases", []),
+            ] if code in catalog else [])
+            for code, name in authorized_names.items()
+        ]
+        draft = "\n".join([
+            summary, request.missing_inputs, REFERENCE_TOKEN.sub("", request.summary),
+            *(item["title"] + "\n" + item["text"] for item in sections),
+        ])
+        named = bool(source_organization_codes(draft, entities))
+        if named and not request.fallback:
+            raise ApplicationError(
+                "ANALYSIS_REPORT_SUMMARY_ONLY",
+                "本轮只报告汇总。请移除机构名称和名单，保留统计日期、口径、家数和必要限制，无需重复查询。",
+                status_code=422,
+            )
+        if completed_query and not empty_inquiry:
+            counts = _inquiry_coverage_counts(
+                [source for source in coverage_sources if source["run_ref"] not in context_refs]
+                or coverage_sources
+            )
+        if request.fallback and not empty_inquiry and (named or request.concise_incomplete):
+            # 退修后仍列名时仅保留完整执行范围可证明的统计，不沿用具名原稿及其排版锚点。
+            summary, summary_refs = counts or ("本轮无法核实汇总家数，暂不形成结论。", set())
+            sections = []
+            body_evidence = [{
+                "paragraph": 1, "evidence_refs": sorted(summary_refs), "chart_refs": [],
+            }]
+            change_anchors.clear()
+            delivery_recovery_incomplete = True
     if request.preview:
         # 流式前缀共用来源、引用和结构化展示校验；全题覆盖与正式展示等正文完成后再处理。
         return {
@@ -2176,7 +2354,11 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 for code, name in zip(source["org_codes"], source["org_names"], strict=False)
                 if code in cited_orgs
             )
-    scope = f"{len(report_orgs)}家机构" if len(report_orgs) > 5 else "、".join(report_orgs.values())
+    if request.summary_only:
+        for source in coverage_current:
+            report_orgs.update(zip(source["org_codes"], source["org_names"], strict=True))
+    scope = (f"{len(report_orgs)}家机构" if request.summary_only or len(report_orgs) > 5
+             else "、".join(report_orgs.values()))
     requested_start, requested_end = first["requested_start"], first["requested_end"]
     separate_snapshots = len(dates) > 1 and all(
         source.get("execution_mode") == "inquiry" and len(source["actual_dates"]) == 1
@@ -2243,6 +2425,13 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     if repaired:
         replaced = set(repaired["replaced_gaps"])
         visible_gaps = [gap for gap in gaps if gap not in replaced] + repaired["coverage"]
+    if followup_gap:
+        # 已有历史事实时，直接披露本轮已复核的查空范围，避免把本轮覆盖计数当成整篇结论。
+        replaced = {
+            public_analysis_gap(gap, metric_names) for source in current for gap in source["gaps"]
+        }.difference(request.planning_gaps)
+        visible_gaps = [gap for gap in visible_gaps if gap not in replaced]
+        visible_gaps.extend(followup_gap.split("\n\n"))
     if not filter_sources and not execution_uncertain and (
         empty_inquiry or all(
             source.get("execution_mode") == "inquiry"
@@ -2258,7 +2447,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     visible_body = visible_body.translate(quotes)
     missing_gaps = [gap for gap in dict.fromkeys(visible_gaps)
                     if gap.translate(quotes) not in visible_body]
-    if validate_draft and completed_query and empty_inquiry and not filter_sources:
+    if validate_draft and completed_query and empty_inquiry and not filter_sources and not named:
         # 实际缺口只由核验过的查询生成。普通查空保留模型对限制与后续核对的说明，
         # 旧协议的独立建议优先，不能把失败草稿或历史分析当作本次说明。
         explanation = request.missing_inputs
@@ -2266,8 +2455,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             explanation = request.summary
         amounts = requested_amounts() if explanation and not request.missing_inputs else set()
 
-        def plain_explanation(text):
-            return not re.search(QUANTITY_OR_SHORT_AMOUNT, plain_cell(text))
+        if empty_followup and not request.missing_inputs:
+            check_followup_numbers(explanation, amounts)
 
         parts = []
         for table, block in groupby(explanation.splitlines(), key=lambda line: "|" in line):
@@ -2293,7 +2482,19 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             summary = f"现有数据不足以得出结论。\n\n{summary}"
             if public:
                 summary += "\n\n**补数建议**\n\n" + public
-    if not request.fallback and completed_query and len(missing_gaps) > 1:
+    if request.summary_only and missing_gaps:
+        # 原始逐项缺口仍在审计回执中。仅汇总的公开说明即使只有一条缺口也不附名单。
+        unnamed = [
+            gap for gap in missing_gaps
+            if gap not in request.planning_gaps and not source_organization_codes(gap, entities)
+        ]
+        if len(unnamed) != len(missing_gaps):
+            note = (counts[0] if counts else "部分查询范围或指标口径尚未核实。"
+                    if completed_query else "查询未能全部核实，不能据此判断完整范围。")
+            if note not in visible_body:
+                unnamed.append(note)
+        missing_gaps = unnamed
+    elif not request.fallback and completed_query and len(missing_gaps) > 1:
         # 正文合并同轮缺数，逐项记录仍在“数据范围与说明”。任务失败和口径限制单独披露。
         data_gaps = {
             public_analysis_gap(gap, metric_names)
@@ -2386,7 +2587,9 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         "analysis_protocol": "general-analysis-v1",
         "query_execution": execution,
         "data_availability": {
-            "status": "partial" if rows and data_statuses.intersection(EMPTY_DATA_STATUSES | {"partial"})
+            "status": "partial" if rows and (
+                followup_gap or data_statuses.intersection(EMPTY_DATA_STATUSES | {"partial"})
+            )
             else "available" if rows
             else "null_values" if data_statuses == {"null_values"}
             else "no_records" if empty_inquiry and not execution_uncertain and

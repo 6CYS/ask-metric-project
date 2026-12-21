@@ -8,7 +8,11 @@ import pytest
 from test_analysis_report_availability import setup_report
 from test_analysis_report_claims import evidence
 
-from ask_metric.application.analysis_report import AnalysisReportRequest, compose_analysis_report
+from ask_metric.application.analysis_report import (
+    AnalysisReportRequest,
+    PresentationRequest,
+    compose_analysis_report,
+)
 from ask_metric.application.calculation_service import build_calculation_facts
 from ask_metric.application.ports import PermissionDeniedError
 from ask_metric.application.query_result_status import query_data_status
@@ -49,6 +53,15 @@ def test_inquiry_empty_delivery_uses_authorized_zero_rows_and_verified_available
     assert "取得有效值0家" not in result["public_answer"]
     assert "已取得的数据" not in result["public_answer"]
     service.tasks.get_task_result.assert_called_once_with("task-1", actor, limit=1)
+
+
+def test_summary_only_empty_delivery_uses_scope_count_without_names():
+    source, service, request, _ = empty_delivery()
+    request.summary_only = True
+    result = compose_analysis_report(service, object(), request)
+    assert source["org_names"][0] not in result["public_answer"]
+    assert "1家" in result["public_answer"] and "未取得可用数值" in result["public_answer"]
+    service.tasks.get_task_result.assert_called_once()
 
 
 def test_value_query_distinguishes_returned_null_and_missing_coordinate():
@@ -174,6 +187,138 @@ def empty_observation():
                                 "metric_refs": ["total"]}]
     request.fallback = False
     return source, service, request
+
+
+@pytest.mark.parametrize("heading", ["# 经营简报\n\n", "## 经营简报\n\n", ""])
+def test_empty_followup_returns_unbound_values_for_correction_before_dropping_paragraphs(heading):
+    _, service, request = empty_observation()
+    request.history_available = True
+    request.summary = (
+        f"{heading}原余额为18万元。\n\n指定日期未取到值，上月为3%。\n\n两者共同改善。"
+    )
+    with pytest.raises(ApplicationError) as caught:
+        compose_analysis_report(service, object(), request)
+    assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
+    assert caught.value.status_code == 422
+    assert "回读" in caught.value.message
+
+    request.fallback = True
+    request.preserve_valid_conclusions = True
+    result = compose_analysis_report(service, object(), request)
+    assert "未取得可用数值" in result["public_answer"]
+    assert all(text not in result["public_answer"] for text in ("18万元", "3%", "共同改善"))
+
+
+@pytest.mark.parametrize("history_available", [True, False])
+def test_empty_report_without_unverified_values_keeps_the_question_and_advice(history_available):
+    source, service, request = empty_observation()
+    request.history_available = history_available
+    source["plan"]["requirements"][0]["question"] = "如果增加12亿元，需要哪些资料？"
+    request.summary = "# 审核说明\n\n无法评估拟增加12亿元的影响。\n\n请补充同日余额。"
+    result = compose_analysis_report(service, object(), request)
+    assert "请补充同日余额" in result["public_answer"]
+    assert "未取得可用数值" in result["public_answer"]
+    assert "12亿元" not in result["public_answer"]
+
+
+def empty_observation_with_history():
+    current, service, request = empty_observation()
+    history = evidence()
+    history.update(execution_mode="inquiry", run_ref="old", scope_id="old-turn")
+    for atom in history["evidence_items"]:
+        if atom["type"] == "fact":
+            atom["unit"] = "元"
+            history["rows"].append({
+                "metric_name": atom["metric_name"], "org_name": atom["org_name"],
+                "stat_date": atom["date"], "metric_value": atom["display"],
+                "value_role": "分析时点",
+            })
+    by_ref = {current["run_ref"]: current, "old": history}
+    service.authorized_evidence = Mock(side_effect=lambda _actor, ref: deepcopy(by_ref[ref]))
+    request.run_refs.append("old")
+    request.context_run_refs = ["old"]
+    request.availability_requests = []
+    return service, request
+
+
+def test_corrected_report_retains_referenced_history_and_the_empty_target():
+    service, request = empty_observation_with_history()
+    request.summary = "# 经营简报\n\n个人存款余额为{{personal}}。\n\n指定日期没有可用数据。"
+    result = compose_analysis_report(service, object(), request)
+    assert "个人存款余额为60元" in result["public_answer"]
+    assert "指定日期没有可用数据" in result["public_answer"]
+    assert "未取得可用数值" in result["public_answer"]
+    assert "取得有效值0家" not in result["public_answer"]
+    assert result["data_availability"]["status"] == "partial"
+    assert result["partial_analysis"]
+    assert result["report"]["body_evidence"][1]["evidence_refs"] == ["personal"]
+    assert [call.args[1] for call in service.authorized_evidence.call_args_list] == request.run_refs
+
+
+@pytest.mark.parametrize("stale", ["新项没有有效数据，原值为3%。", "原值为3%{{personal|cite}}。"])
+def test_empty_followup_with_history_corrects_unbound_numbers_and_recovers_only_cited_facts(stale):
+    service, request = empty_observation_with_history()
+    request.presentation = PresentationRequest(document_kind="report")
+    request.explicit_comparison_values = True
+    request.summary = f"# 简报\n\n原余额为{{{{personal}}}}。\n\n{stale}\n\n两者共同改善。"
+    with pytest.raises(ApplicationError) as caught:
+        compose_analysis_report(service, object(), request)
+    assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
+    assert "第3段" in caught.value.message
+
+    request.fallback = True
+    request.preserve_valid_conclusions = True
+    request.focus_refs = ["personal", "corporate"]
+    result = compose_analysis_report(service, object(), request)
+    assert result["partial_analysis"]
+    displayed = result["value_presentations"]["personal"]["display"]
+    assert f"原余额为{displayed}" in result["public_answer"]
+    assert "未取得可用数值" in result["public_answer"]
+    assert "2026-04-30" in result["public_answer"]
+    assert all(text not in result["public_answer"] for text in ("3%", "共同改善", "40元"))
+    assert {atom["ref"] for atom in result["evidence_items"] if atom["type"] == "fact"} == {
+        "personal"
+    }
+
+
+def test_empty_followup_rechecks_task_permission_before_using_the_prior_answer():
+    service, request = empty_observation_with_history()
+    request.summary = "原余额为{{personal}}。"
+    service.tasks.get_task_result.side_effect = PermissionDeniedError()
+    with pytest.raises(ApplicationError) as caught:
+        compose_analysis_report(service, object(), request)
+    assert caught.value.status_code == 403
+
+
+def test_empty_followup_keeps_a_correct_citation_and_separately_requested_historical_reference():
+    service, request = empty_observation_with_history()
+    request.summary = "原个人余额为60元{{personal|cite}}。\n\n指定日期缺数，前期参考为{{total}}。"
+    result = compose_analysis_report(service, object(), request)
+    assert "原个人余额为60元" in result["public_answer"]
+    assert "指定日期缺数，前期参考为100元" in result["public_answer"]
+
+
+def test_empty_followup_recovery_cannot_substitute_the_same_metric_from_another_period():
+    service, request = empty_observation_with_history()
+    request.summary = "独立的个人余额为{{personal}}。\n\n指定日的合计为{{total}}。"
+    request.focus_refs = ["personal", "total"]
+    request.fallback = True
+    request.preserve_valid_conclusions = True
+    result = compose_analysis_report(service, object(), request)
+    assert "独立的个人余额为60元" in result["public_answer"]
+    assert "未取得可用数值" in result["public_answer"]
+    assert "指定日的合计" not in result["public_answer"]
+    assert "取得有效值0家" not in result["public_answer"]
+    assert "100元" not in result["public_answer"]
+    assert "total" not in {atom["ref"] for atom in result["evidence_items"]}
+
+
+def test_empty_observation_without_usable_history_retains_independent_advice_even_with_title():
+    _, service, request = empty_observation()
+    request.summary = "# 核对事项\n\n未经核实的金额为99万元。\n\n请提供同日余额。"
+    result = compose_analysis_report(service, object(), request)
+    assert "请提供同日余额" in result["public_answer"]
+    assert "99万元" not in result["public_answer"]
 
 
 @pytest.mark.parametrize("body", [

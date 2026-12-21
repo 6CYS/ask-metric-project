@@ -69,7 +69,7 @@ async function fetchOrgCatalog(request: AskMetricRequestContext, signal?: AbortS
 
 /** 目录中的完整名称/别名优先于连接词，避免把“和盛银行”等正式身份拆坏。 */
 export async function organizationValues(request: AskMetricRequestContext, text: string): Promise<string[]> {
-  const catalog = typeof request.backend.orgCatalog === "function" ? await orgCatalog(request) : undefined;
+  const catalog = request.orgCatalog || typeof request.backend.orgCatalog === "function" ? await orgCatalog(request) : undefined;
   const terms = [...new Set(catalog?.items.flatMap(item => [item.name, ...item.aliases]) ?? [])]
     .filter(Boolean).sort((a, b) => b.length - a.length);
   const values: string[] = [];

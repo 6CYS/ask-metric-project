@@ -31,6 +31,27 @@ it("历史、实时及重连显示同源结果和 SQL 身份，移除模型工�
   expect(businessEvent("run_terminal", { run_status: "failed", timings_ms: {} }).data).toEqual({ run_status: "failed" });
 });
 
+it("业务用户的实时和历史回执保留本轮汇总偏好", () => {
+  const details = { kind: "analysis_evidence", status: "succeeded", inquiry_summary_only: true };
+  expect(businessEvent("tool_end", { tool: "metric_query", details }).data).toMatchObject({ details });
+  expect(businessSnapshot({ messages: [{ role: "tool", details }] }).messages).toMatchObject([{ details }]);
+});
+
+it.each(["inquiry_query_error", "inquiry_query_reuse", "business_report", "analysis_evidence"])(
+  "仅汇总的 %s 业务视图保留偏好，不投影机构明细与缺报名单", (kind) => {
+    const details = { kind, inquiry_summary_only: true, org_names: ["甲行"], gaps: ["甲行缺报"],
+      rows: [{ org_name: "甲行" }], evidence_items: [{ org_name: "甲行" }], report: {
+        summary: "已汇总", presentation: { scope: "1家机构", source_notices: ["甲行"], limitations: ["甲行"] },
+      } };
+    const live = businessEvent("tool_end", { tool: "metric_query", details }).data;
+    const history = businessSnapshot({ messages: [{ role: "tool", details }] });
+    expect(live).toMatchObject({ details: { inquiry_summary_only: true } });
+    expect(history.messages).toMatchObject([{ details: { inquiry_summary_only: true } }]);
+    expect(JSON.stringify([live, history])).not.toContain("甲行");
+    expect(details.gaps).toEqual(["甲行缺报"]);
+  },
+);
+
 it("报表、旧版 SQL 证据和计算失败在业务投影后仍能回放", () => {
   const source = { task_id: "task-1", run_id: 20, result_id: "r1" };
   const report = { kind: "business_report", tasks: [source], report: {

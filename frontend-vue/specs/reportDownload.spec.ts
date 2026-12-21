@@ -33,6 +33,41 @@ async function show(summary: string, kind?: "answer" | "operating_report" | "rep
 }
 
 describe("报告下载入口", () => {
+  it.each([true, false])("历史查询的汇总偏好只控制本条回答的附加展示，汇总=%s", async summaryOnly => {
+    const text = "授权范围内合计有一家报数。"
+    const session: AgentSessionDetail = {
+      session_id: "summary", created_at: 1, running: false, messages: [
+        { role: "user", text: "核对报数家数", timestamp: 1 },
+        { role: "assistant", text: "", tools: ["metric_query"], timestamp: 2 },
+        { role: "tool", tool: "metric_query", is_error: false, timestamp: 3, details: {
+          kind: "analysis_evidence", status: "succeeded", inquiry_summary_only: summaryOnly,
+        } },
+        { role: "assistant", text: "", tools: ["analysis_answer"], timestamp: 4 },
+        { role: "tool", tool: "analysis_answer", is_error: false, timestamp: 5, details: {
+          kind: "business_report", status: "succeeded", public_answer: text, columns: ["org_name"],
+          row_count: 1, rows: [{ org_name: "甲机构" }], report: { summary: text, sections: [], plans: [],
+            presentation: { version: 1, body_mode: "narrative", scope: "甲机构 · 2026-07-31",
+              source_notices: [], limitations: [] } },
+        } },
+        { role: "assistant", text, timestamp: 6 },
+      ],
+    }
+    const app = createSSRApp(BackendNextChatPanel as Component)
+    app.mixin({ created(this: ComponentPublicInstance) {
+      if (this.$parent !== null) return
+      const state = Reflect.get(this.$, "setupState") as {
+        conversations: unknown[]
+        conversationFromDetail(detail: AgentSessionDetail): { messages: unknown[] }
+      }
+      state.conversations = [{ id: session.session_id, title: "报数", loaded: true, persisted: true,
+        questionStates: [], ...state.conversationFromDetail(session) }]
+    } })
+    const html = await renderToString(app)
+    expect(html).toContain(text)
+    expect(html.includes("甲机构")).toBe(!summaryOnly)
+    expect(html.includes("条数据明细")).toBe(!summaryOnly)
+    expect(html).toContain("导出查询结果")
+  })
   it("导出读取这条回答的所有行，保留同名机构编码、列对齐和空值", async () => {
     const rows = Array.from({ length: 24 }, (_, i) => ({
       org_name: "分行", org_code: String(i + 1), metric_name: "余额", metric_value: i === 23 ? null : i,

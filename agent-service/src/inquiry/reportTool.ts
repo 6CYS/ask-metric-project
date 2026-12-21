@@ -34,6 +34,7 @@ import { isInquiryCalculation, type InquiryCalculation } from "./calculationTool
 import type { TimeAlternative } from "../business-context/types.js";
 import { currentInquiryAnswerIntent, currentInquiryTarget, inquirySourceContext, inquiryTargetCoverage, readInquiryTargetSnapshot } from "./target.js";
 import { commonDateGapRefs } from "./view.js";
+import { hasPreviousAnswerSources } from "./comparisonConclusions.js";
 
 const lineageChartSchema = Type.Object({
   type: Type.Literal("lineage"),
@@ -255,9 +256,9 @@ async function prepareInquiryReport(
   if (body && /<\/?(?:[｜|]DSML[｜|]|tool_calls?\b|analysis_chart\b|invoke\s+name\s*=)/iu.test(body))
     throw new NarrativeReferenceError("正文含工具标签。保留已有分析，图表用 charts 和已有引用提交，正文只写给用户的内容。");
   const turnEvidence = (await request.answerEvidence?.()) ?? [];
-  const empty = !topicalReport && !input.chart && !input.charts?.length &&
-    onlyEmptyObservations(turnEvidence, request.operationId);
-  const legacyAdvice = empty && !preview && body === undefined && input.missing_inputs !== undefined;
+  const textOnly = !input.chart && !input.charts?.length;
+  const legacyAdvice = textOnly && !topicalReport && !preview && body === undefined &&
+    input.missing_inputs !== undefined && onlyEmptyObservations(turnEvidence, request.operationId);
   if (!legacyAdvice && !body?.trim())
     throw new BackendApiError(422, "请提交完整回答正文。", "ANALYSIS_REPORT_SUMMARY");
   if (input.chart && input.charts !== undefined)
@@ -270,7 +271,8 @@ async function prepareInquiryReport(
   const messages = !preview || needsTargetCoverage || topicalReport
     ? ((await request.turnMessages?.()) ?? []) : [];
   const target = needsTargetCoverage ? currentInquiryTarget(messages, request.operationId) : undefined;
-  const {attributionRequest, chartPreference} = currentInquiryAnswerIntent(messages, request.operationId);
+  const {attributionRequest, chartPreference, summaryOnly = request.inquirySummaryOnly} =
+    currentInquiryAnswerIntent(messages, request.operationId);
   const targetCoverage = target ? inquiryTargetCoverage(messages, target, request) : undefined;
   const commonRun = targetCoverage?.common_run_ref;
   const commonRefs = targetCoverage?.common_run_refs ?? (commonRun ? [commonRun] : undefined);
@@ -318,11 +320,9 @@ async function prepareInquiryReport(
   );
   const rawRef = (ref: string) => aliases.get(ref) ?? ref;
   const narrative = body === undefined ? {summary: "", sections: []} : normalizeReportNarrative({ body });
-  if (topicalReport && !preview && !fallback && !reportHeading(narrative.summary))
-    throw new NarrativeReferenceError("专题报告首行使用“# 标题”，换行后填写报告正文。");
   let refs = [...new Set(narrativeEvidenceRefs(narrative.summary).map(rawRef))];
   let unknownDraftRefs = refs.filter((ref) => !known.has(ref));
-  const explicitSelections = chartPreference === "none"
+  const explicitSelections = summaryOnly || chartPreference === "none"
     ? [] : input.charts ?? (input.chart ? [input.chart] : undefined);
   const lineageRefs = new Set(explicitSelections?.filter(selection => selection.type === "lineage")
     .flatMap(selection => selection.evidence_refs).map(rawRef));
@@ -406,7 +406,21 @@ async function prepareInquiryReport(
   } = selectReportSources(available, request.operationId, referenced);
   const historical = usable.filter((item) => contextRefs.includes(item.evidence.run_ref));
   const reuseOnly = historical.length === usable.length;
-  if (!refs.length && ((topicalReport && !fallback) || (reuseOnly && !gapRefs.length) || preview))
+  // 已回读但正文未选用的历史不属于交付来源，也不能掩盖本次查空。
+  const empty = textOnly && onlyEmptyObservations(usable, request.operationId);
+  const historyAvailable = empty && (
+    (target?.parentRef && hasPreviousAnswerSources(request)) ||
+    available.some(({ evidence }) => !isCurrentAnalysisEvidence(evidence, request.operationId))
+  );
+  // 同一次纠正提示格式与回读要求，避免只挪动标题就用完保留段的纠正机会。
+  if (topicalReport && !preview && !fallback && !reportHeading(narrative.summary)) {
+    const guidance = historyAvailable && !refs.length
+      ? "本次补查为空。如要保留前文数据，先用 analysis_read 回读对应来源，将手写数值改为本轮引用，再提交完整报告。"
+      : "";
+    throw new NarrativeReferenceError("专题报告首行使用“# 标题”，换行后填写报告正文。" + guidance);
+  }
+  // 缺数报告没有可引用的本期数值，交由后端核实原始快照并指出需要回读的段落。
+  if (!refs.length && ((topicalReport && !empty && !fallback) || (reuseOnly && !gapRefs.length) || preview))
     throw new BackendApiError(
       422,
       "请用真实引用明确本次关注的指标。将正文中手写的数值和单位替换为{{e1.v1}}等回执引用。cite不显示数值，不能用它替换金额。",
@@ -571,7 +585,9 @@ async function prepareInquiryReport(
   // 服务端重读不可变运行并校验权限、来源、范围、数字、单位和日期。
   const payload = {
     run_refs: runRefs,
+    ...(summaryOnly ? { summary_only: true } : {}),
     context_run_refs: contextRefs,
+    ...(historyAvailable ? { history_available: true } : {}),
     focus_refs: reuseOnly ? focusRefs : fallbackFocus,
     ...(!preview && parentRefs.length ? {attribution_refs: parentRefs} : {}),
     ...(!preview && lineageRef ? {lineage_ref: lineageRef} : {}),
@@ -770,6 +786,7 @@ export function createInquiryReportPreview() {
             "ANALYSIS_REPORT_NUMBER",
             "ANALYSIS_REPORT_REFERENCE",
             "ANALYSIS_REPORT_SUMMARY",
+            "ANALYSIS_REPORT_SUMMARY_ONLY",
             "ANALYSIS_REPORT_EVIDENCE",
             "INQUIRY_TARGET_INCOMPLETE",
           ].includes(error.code ?? ""))
@@ -912,6 +929,7 @@ export async function executeInquiryReport(
     details = {
       ...details,
       public_answer: publicAnswer,
+      ...(payload.summary_only ? { inquiry_summary_only: true } : {}),
       ...(targetCoverage ? { target_coverage: targetCoverage } : {}),
       ...(timeAlternatives.length ? { time_variants: timeAlternatives } : {}),
       ...(notice ? { partial_analysis: true } : {}),
@@ -947,6 +965,7 @@ export async function executeInquiryReport(
     return {
       content: [{ type: "text" as const, text: details.public_answer as string }],
       details,
+      ...(notice && !charts.length && (input.charts?.length || input.chart) ? { chartFailure: notice } : {}),
       terminate: true,
     };
   } catch (caught) {
@@ -976,6 +995,7 @@ export async function executeInquiryReport(
       );
     }
     return {
+      terminate: false,
       content: [
         {
           type: "text" as const,

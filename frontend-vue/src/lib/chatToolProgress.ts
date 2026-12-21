@@ -8,7 +8,12 @@ export type ToolCallDisplay = {
   occurredAt?: number
   elapsedMs?: number
   summary?: ToolCallSummary
+  summaryOnly?: boolean
   label?: string
+}
+
+export function isSummaryOnly(calls: readonly ToolCallDisplay[] | undefined) {
+  return calls?.some(call => call.summaryOnly === true) ?? false
 }
 
 interface ToolReceipt {
@@ -64,19 +69,27 @@ export function projectToolReceipt(
     receipt.elapsed_ms ??
     (previous?.startedAt === undefined ? undefined : Math.max(0, Date.now() - previous.startedAt))
   const details = resultDetails(receipt.details)
+  const previousSummaryOnly = isSummaryOnly(calls)
+  const summaryOnly = previousSummaryOnly || details.some(item => item && typeof item === "object"
+    && "inquiry_summary_only" in item && item.inquiry_summary_only === true)
   const steps = details.map((result, batch): ToolCallDisplay => {
-    const summary = toolCallSummary(result, receipt.isError)
+    const summary = toolCallSummary(result, receipt.isError, summaryOnly)
     return {
       id: batch === 0 ? id : JSON.stringify([id, batch]),
       tool: receipt.tool,
       status: receipt.isError || summary?.failed ? "error" : "done",
       label: toolCallLabel(receipt.tool, result),
       summary,
+      ...(summaryOnly ? { summaryOnly: true } : {}),
       occurredAt: receipt.occurred_at,
       elapsedMs: batch === 0 ? elapsedMs : undefined,
     }
   })
-  const toolCalls = [...calls]
+  // 纠正参数或补查时才收到偏好，前面的具名条件也不应继续展示。
+  const toolCalls = summaryOnly && !previousSummaryOnly
+    ? calls.map(call => call.summary?.conditions
+      ? { ...call, summary: { ...call.summary, conditions: undefined } } : call)
+    : [...calls]
   if (index >= 0) toolCalls.splice(index, 1, ...steps)
   else toolCalls.push(...steps)
   return { toolCalls, details }

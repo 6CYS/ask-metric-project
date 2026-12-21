@@ -3,6 +3,7 @@ import { createSSRApp, type Component } from "vue"
 import { renderToString } from "vue/server-renderer"
 import AgentMessageDiagnostics from "../src/components/chat/AgentMessageDiagnostics.vue"
 import { toolCallSummary, type ToolCallStep } from "../src/lib/toolCallSummary"
+import { projectToolReceipt } from "../src/lib/chatToolProgress"
 import type { RoundExecutionSnapshot } from "../src/types/roundExecution"
 
 function render(tools: ToolCallStep[], props: Record<string, unknown> = {}) {
@@ -34,6 +35,76 @@ const execution: RoundExecutionSnapshot = {
 }
 
 describe("执行过程展示", () => {
+  it("业务用户汇总回执只保留核实过的机构家数时，查询范围仍可读", async () => {
+    const step = projectToolReceipt([], {
+      details: { kind: "analysis_evidence", status: "succeeded", inquiry_summary_only: true, org_count: 2 },
+      tool: "result", isError: false,
+    }, () => "count")
+    expect(await render(step?.toolCalls ?? [])).toContain("2 家机构")
+  })
+
+  it("补查才收到仅汇总时收起前序名单，后续查询沿用到本轮结束，拒绝状态仍展示", async () => {
+    const details = { kind: "analysis_evidence", status: "succeeded", org_names: ["甲机构"] }
+    const first = projectToolReceipt([], { details, tool: "metric_query", isError: false }, () => "first")
+    const second = projectToolReceipt(first?.toolCalls ?? [], {
+      details: { ...details, inquiry_summary_only: true }, tool: "analysis_read", isError: false,
+    }, () => "read")
+    const next = projectToolReceipt(second?.toolCalls ?? [], {
+      details: { ...details, org_names: ["乙机构"] }, tool: "metric_query", isError: false,
+    }, () => "next")
+    const denied = projectToolReceipt(next?.toolCalls ?? [], {
+      details: { kind: "inquiry_query_error", code: "PERMISSION_DENIED" }, tool: "metric_query", isError: true,
+    }, () => "denied")
+    expect(await render(first?.toolCalls ?? [])).toContain("甲机构")
+    const html = await render(denied?.toolCalls ?? [])
+    expect(html).not.toMatch(/甲机构|乙机构/)
+    expect(html).toContain("当前账号无权查询这项数据")
+  })
+
+  it("仅汇总时实时和历史步骤均不列机构，下一轮恢复普通查询与缺报名单", async () => {
+    const query = { kind: "analysis_evidence", status: "succeeded", org_codes: ["A", "B"],
+      org_names: ["甲机构", "乙机构"], metric_names: ["指标甲"], actual_dates: ["2026-08-31"] }
+    const report = { kind: "business_report", status: "succeeded", partial_analysis: true,
+      gaps: ["乙机构当日无可用数值"], data_availability: { sources: [{ queries: [
+        { missing_scope_truncated: false, missing: [
+          { org_code: "B", metric_code: "M" }, { org_code: "B", metric_code: "N" },
+        ] },
+      ] }] } }
+    for (const only of [true, false]) {
+      const step = projectToolReceipt([], {
+        details: { ...query, ...(only ? { inquiry_summary_only: true } : {}) },
+        tool: "metric_query", isError: false,
+      }, () => "query")
+      const progress = await render(step?.toolCalls ?? [], { pending: true })
+      const final = projectToolReceipt(step?.toolCalls ?? [], {
+        details: report, tool: "analysis_answer", isError: false,
+      }, () => "report")
+      const html = await render(final?.toolCalls ?? [])
+      expect(html).toContain("指标甲")
+      expect(html).toContain("2026-08-31")
+      expect(html).toContain("已生成部分结果说明")
+      expect(step?.details[0]).toMatchObject(query)
+      expect(final?.details[0]).toEqual(report)
+      if (only) {
+        expect(progress).not.toMatch(/甲机构|乙机构/)
+        expect(html).not.toMatch(/甲机构|乙机构/)
+        expect(html).toContain("2 家")
+        expect(html).toContain("1 家")
+        const partial = projectToolReceipt(step?.toolCalls ?? [], {
+          details: { ...report, data_availability: { sources: [{ queries: [
+            { missing_scope_truncated: true, missing: [{ org_code: "B" }] },
+          ] }] } }, tool: "analysis_answer", isError: false,
+        }, () => "partial")
+        const partialHtml = await render(partial?.toolCalls ?? [])
+        expect(partialHtml).toContain("数据范围与说明")
+        expect(partialHtml).not.toMatch(/甲机构|乙机构|1 家机构/)
+      } else {
+        expect(progress).toContain("甲机构、乙机构")
+        expect(html).toContain("乙机构当日无可用数值")
+      }
+    }
+  })
+
   it("执行中默认展开已结束的步骤，标题只显示当前动作", async () => {
     const html = await render(
       [

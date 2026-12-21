@@ -5,8 +5,10 @@ import { BackendApiError, type BackendClient } from "../src/backendClient.js";
 import { selectAttributionConclusions } from "../src/inquiry/attributionQuery.js";
 import { getPriorComparisonConclusions } from "../src/inquiry/comparisonConclusions.js";
 import { prepareInquiryHistory } from "../src/inquiry/history.js";
+import { inquiryResponse } from "../src/inquiry/runtime.js";
+import { CONVERSATION_REPLY, createConversationReplyTool } from "../src/tools/turnContract.js";
 import { catalogBindingState, restoreAnalysisDiscovery } from "../src/analysis/bindings.js";
-import { MemoryCommandBridge, testRequestContext } from "../src/tools/testUtils.js";
+import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
 
 const user = (content: string): AgentMessage => ({ role: "user", content, timestamp: 0 });
 const assistant = (content: AssistantMessage["content"]): AssistantMessage => ({
@@ -107,6 +109,47 @@ function request(allowed = true) {
 }
 
 describe("inquiry 历史问答投影", () => {
+  it.each([
+    ["测试分行。", true],
+    ["乙行。", true],
+    ["测试分行，乙行", true],
+    ["测试分行和乙行", true],
+    ["和兴行", true],
+    ["A", true],
+    ["。", false],
+    ["测试分行，按最新一期", false],
+    ["乙行 2026年8月末", false],
+    ["改查乙行的贷款余额", false],
+    ["不查了", false],
+  ] as const)("分步澄清仅承接相邻轮次且本次只补机构：%s", async (input, wait) => {
+    const req = request();
+    req.originalMessage = input;
+    req.inquiryTargetContext = {version: 1, time_contract: 3};
+    req.orgCatalog = Promise.resolve({items: [
+      {code: "A", name: "测试分行", aliases: []},
+      {code: "B", name: "测试乙行", aliases: ["乙行"]},
+      {code: "C", name: "和兴行", aliases: []},
+    ]});
+    const reply = createConversationReplyTool();
+    const prior = await runTool(reply, {reply_type: "clarification", missing: ["organization", "period"]}, req) as {details: unknown};
+    const previous = [user("查余额，我先给机构，再给日期。"), assistant([]), tool(CONVERSATION_REPLY, prior.details)];
+    const proposed = {...assistant([{type: "toolCall", name: "metric_search", id: "search",
+      arguments: {keywords: ["余额"]}}]), stopReason: "toolUse" as const};
+    await prepareInquiryHistory(req, [...previous, user(input)]);
+    const decision = inquiryResponse(proposed, req, [user(input)]);
+    if (!wait) {
+      expect(decision.content).toEqual(proposed.content);
+      return;
+    }
+    const call = decision.content[0];
+    if (call?.type !== "toolCall") throw new Error("未收到澄清调用");
+    expect(call.name).toBe(CONVERSATION_REPLY);
+    const result = await runTool(reply, call.arguments, req) as {details: {answer: string}};
+    expect(result.details).toMatchObject({reply_type: "clarification", missing: ["period"]});
+    expect(result.details.answer).not.toContain("机构");
+    await prepareInquiryHistory(req, [...previous, user("取消"), assistant([]), user(input)]);
+    expect(inquiryResponse(proposed, req, [user(input)]).content).toEqual(proposed.content);
+  });
   it("补充原回答时能定位正文实际引用的查询，排除仅查过的结果", async () => {
     const unused = {...source, run_ref: "analysis:unused", evidence_items: [{...source.evidence_items[0], ref: "other.f1"}]};
     const messages = [

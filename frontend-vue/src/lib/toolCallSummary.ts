@@ -91,6 +91,8 @@ const queryFailureNotes = new Map([
 ])
 
 const calculationFailureNotes = new Map([
+  ["ANALYSIS_CALCULATION_IDENTITY", "公式仅引用已有数据，无需另算"],
+  ["ANALYSIS_CALCULATION_FORMULA", "公式实际使用的输入不足，请核对计算条件"],
   ["ANALYSIS_CALCULATION_SOURCE", "指标口径或数据来源不符合计算要求"],
   ["ANALYSIS_CALCULATION_FACT_REQUIRED", "缺少可用于计算的原始数据"],
   ["ANALYSIS_CALCULATION_METRIC_MISMATCH", "所选指标或口径不同，不能直接比较"],
@@ -111,6 +113,9 @@ type Details = {
   issues?: unknown
   delivery?: unknown
   display_conditions?: unknown
+  org_codes?: unknown
+  org_count?: unknown
+  data_availability?: unknown
   org_name?: unknown
   org_names?: unknown
   metric_descriptors?: unknown
@@ -275,7 +280,7 @@ function stringsOf(value: unknown): string[] {
 }
 
 /** 只使用本次回执的实际条件；目录候选和计划目标不代表已经查询的对象。 */
-function queryConditions(details: Details) {
+function queryConditions(details: Details, summaryOnly = false) {
   const descriptors = Array.isArray(details.metric_descriptors) ? details.metric_descriptors : []
   const metrics = stringsOf(descriptors.map(item => (item as { name?: unknown } | null)?.name))
   const names = metrics.length ? metrics : stringsOf(details.metric_names)
@@ -286,10 +291,38 @@ function queryConditions(details: Details) {
     if (values.length) conditions.push({ label, value: values.join("、") })
   }
   add("指标", names)
-  add("机构", orgs.length ? orgs : stringsOf([details.org_name]))
+  if (summaryOnly) {
+    const count = stringsOf(details.org_codes).length ||
+      (typeof details.org_count === "number" && Number.isSafeInteger(details.org_count) && details.org_count > 0 ? details.org_count : 0)
+    if (count) add("查询范围", [`${count} 家机构`])
+  } else add("机构", orgs.length ? orgs : stringsOf([details.org_name]))
   add("数据日期", dates.length ? dates : stringsOf([details.analysis_date]))
   if (!dates.length && !details.analysis_date) add("请求日期", stringsOf([details.requested_date]))
-  return conditions.length ? conditions : conditionsOf(details)
+  return conditions.length ? conditions : summaryOnly ? undefined : conditionsOf(details)
+}
+
+function isRecordList(value: unknown): value is Record<string, unknown>[] {
+  return Array.isArray(value) && value.every((item: unknown) =>
+    item !== null && typeof item === "object" && !Array.isArray(item))
+}
+
+/** 只汇总正式缺口中的机构编码，不从缺报文案或查询行数推断家数。 */
+function gapSummary(availability: unknown): string {
+  const codes = new Set<string>()
+  const fallback = "部分结果未完整提供，仅展示汇总。"
+  if (!availability || typeof availability !== "object" || !("sources" in availability)
+    || !isRecordList(availability.sources)) return fallback
+  for (const source of availability.sources) {
+    if (!isRecordList(source.queries)) return fallback
+    for (const query of source.queries) {
+      if (query.missing_scope_truncated !== false || !isRecordList(query.missing)) return fallback
+      for (const item of query.missing) {
+        if (typeof item.org_code !== "string" || !item.org_code.trim()) return fallback
+        codes.add(item.org_code)
+      }
+    }
+  }
+  return codes.size ? `${codes.size} 家机构存在缺数，仅展示汇总。` : fallback
 }
 
 function calculationConditions(details: Details) {
@@ -384,22 +417,23 @@ function businessContextNote(details: Details) {
  * 由工具回执生成步骤摘要；只读取回执里面向用户的状态、行数和已确定条件，
  * 不展示编码、SQL 或模型参数。无法识别的回执只返回失败提示或空摘要。
  */
-export function toolCallSummary(details: unknown, isError = false): ToolCallSummary | undefined {
+export function toolCallSummary(details: unknown, isError = false, summaryOnly = false): ToolCallSummary | undefined {
   const value = asDetails(details)
   if (permissionDenied(details)) return {permissionDenied: true, failed: true, note: "当前账号无权查询这项数据"}
   const kind = typeof value.kind === "string" ? value.kind : ""
-  let conditions: ToolCallSummary["conditions"] = conditionsOf(value)
+  let conditions: ToolCallSummary["conditions"] = summaryOnly ? undefined : conditionsOf(value)
   let note: string | undefined
   let catalogSearch: CatalogSearchSummary | undefined
   if (metricResultKinds.has(kind)) note = resultNote(value)
   else if (["business_overview", "business_report", "analysis_evidence"].includes(kind)) {
-    conditions = queryConditions(value)
+    conditions = queryConditions(value, summaryOnly)
     const count = analysisRowCount(value)
     note = analysisResultNote(value, count)
     if (kind === "business_report" && value.status === "succeeded" && value.partial_analysis === true) {
       // 报告 gaps 已经由服务端转换为可见业务说明，与正式正文使用相同来源。
       const gaps = stringsOf(value.gaps)
-      if (gaps.length) conditions = [...(conditions ?? []), { label: "数据范围与说明", value: gaps.join("\n"), wrap: true }]
+      if (gaps.length) conditions = [...(conditions ?? []), { label: "数据范围与说明",
+        value: summaryOnly ? gapSummary(value.data_availability) : gaps.join("\n"), wrap: true }]
     }
   }
   else if (kind === "semantic_results") note = batchResultNote(value)
@@ -428,11 +462,11 @@ export function toolCallSummary(details: unknown, isError = false): ToolCallSumm
   else if (kind === "conversation_reply") note = value.status === "answered" ? "已生成说明或澄清问题" : "说明或澄清未完成"
   else if (kind === "business_context") note = businessContextNote(value)
   else if (kind === "data_availability") {
-    conditions = queryConditions(value)
+    conditions = queryConditions(value, summaryOnly)
     note = value.status === "succeeded" ? "已查看数据覆盖范围" : "数据覆盖查询未完成"
   }
   else if (kind === "metric_calculate") {
-    conditions = calculationConditions(value)
+    if (!summaryOnly) conditions = calculationConditions(value)
     note = calculationNote(value)
   }
   else if (kind === "catalog_overview") note = "已读取目录概览"

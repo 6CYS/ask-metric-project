@@ -75,11 +75,15 @@ export function inquiryAttributionSource(
   return typeof declaration === "string" && hasInputEvidence(originalMessage, declaration)
     ? declaration.trim() : undefined;
 }
+export const inquirySummaryOnlySchema = Type.Optional(Type.Boolean({
+  description: "仅本轮用户明确要求只报汇总、不列机构名称或明细时填 true。只影响展示，不改变取数权限或统计范围。",
+}));
 export const inquiryTargetChangeSchema = Type.Object(
   {
     mode: Type.Union([Type.Literal("new"), Type.Literal("update"), Type.Literal("continue")]),
     base_ref: Type.Optional(Type.String({ minLength: 1 })),
     attribution_request: attributionRequestSchema,
+    summary_only: inquirySummaryOnlySchema,
     chart_preference: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("none")], {
       description: "本轮交付是否允许配图。按用户表达判断，仅需文字或表格时选none，允许配图时选auto。只决定本轮展示形式。",
     })),
@@ -355,13 +359,16 @@ export function currentInquiryTarget(messages: readonly AgentMessage[], operatio
 
 /** 展示偏好和归因声明属于本轮，不继承历史查询的交付方式。 */
 export function currentInquiryAnswerIntent(messages: readonly AgentMessage[], operationId: string) {
-  const intent: {attributionRequest?: string; chartPreference?: "auto" | "none"} = {};
+  const intent: {attributionRequest?: string; chartPreference?: "auto" | "none"; summaryOnly?: true} = {};
   for (const message of currentTurnMessages(messages)) {
     if (message.role !== "toolResult" ||
-        !["metric_query", "metric_availability", "topic_query"].includes(message.toolName)) continue;
+        !["metric_query", "metric_availability", "topic_query", "analysis_read"].includes(message.toolName)) continue;
     const receipt = message.details as {inquiry_attribution_request?: unknown; inquiry_chart_preference?: unknown;
-      inquiry_target_snapshot?: unknown} | undefined;
-    if (!receipt || readInquiryTargetSnapshot(receipt.inquiry_target_snapshot)?.operationId !== operationId) continue;
+      inquiry_target_snapshot?: unknown; inquiry_summary_only?: unknown} | undefined;
+    // 历史回读携带旧来源，但展示偏好只能由本轮工具声明。首次失败后更正参数也要延续。
+    if (receipt?.inquiry_summary_only === true) intent.summaryOnly = true;
+    if (!receipt || message.toolName === "analysis_read" ||
+        readInquiryTargetSnapshot(receipt.inquiry_target_snapshot)?.operationId !== operationId) continue;
     if (typeof receipt.inquiry_attribution_request === "string") intent.attributionRequest ??= receipt.inquiry_attribution_request;
     const preference = receipt.inquiry_chart_preference;
     if (preference === "auto" || preference === "none") intent.chartPreference ??= preference;

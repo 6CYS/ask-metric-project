@@ -61,6 +61,42 @@ describe("已查结果的受控计算", () => {
     expect(test.analysisCalculate).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    ["a", "ANALYSIS_CALCULATION_IDENTITY"],
+    ["abs(a)", "ANALYSIS_CALCULATION_FORMULA"],
+    ["a + missing", "ANALYSIS_CALCULATION_FORMULA"],
+  ])("有效事实已取得时按实际公式 %s 提示修正，不要求重复查询", async (expression, code) => {
+    const test = fixture();
+    const reply = await runTool(tool(), {bindings: calculation.bindings, formulas: [{expression, display: "decimal"}]},
+      test.request) as ToolResult;
+    expect(reply).toMatchObject({isError: true, details: {error_code: code, retryable: false, inputs: {a: {}}}});
+    expect(reply.details).not.toHaveProperty("evidence_items");
+    const receipt: unknown = JSON.parse(reply.content[0].text);
+    expect(receipt).toMatchObject({error_code: code});
+    expect(receipt).toHaveProperty("message", expect.not.stringContaining("请先查询"));
+    expect(test.analysisCalculate).not.toHaveBeenCalled();
+  });
+
+  it("只引用原事实时仍先核验未参与公式的候选", async () => {
+    const test = fixture();
+    const input = {bindings: {a: "e1.v1", b: "other.f1"}, formulas: [{expression: "a", display: "decimal"}]};
+    expect(await runTool(tool(), input, test.request)).toMatchObject({
+      isError: true, details: {error_code: "ANALYSIS_CALCULATION_SOURCE"},
+    });
+    expect(test.analysisCalculate).not.toHaveBeenCalled();
+  });
+
+  it("其他算式用足两个输入也不能把单个原值签发为新测算", async () => {
+    const test = fixture();
+    const reply: unknown = await runTool(tool(), {...calculation, formulas: [
+      {expression: "a", display: "decimal"}, {expression: "a+b", display: "decimal"},
+    ]}, test.request);
+    expect(reply).toMatchObject({isError: true, details: {
+      error_code: "ANALYSIS_CALCULATION_IDENTITY", retryable: false,
+    }});
+    expect(test.analysisCalculate).not.toHaveBeenCalled();
+  });
+
   it("原值是否严格为零随测算引用传递，不向模型暴露原始小数", async () => {
     const test = fixture();
     test.analysisCalculate.mockResolvedValue({...measured, evidence_items: [
