@@ -25,7 +25,7 @@ import { businessDate } from "../business-context/resolvers.js";
 import { businessKey } from "../business-context/service.js";
 import { inquiryMetadataBlockers } from "./view.js";
 import { catalogSearchStalled, inquiryRepeatedInvestigation } from "./queryTools.js";
-import { currentInquiryTarget, inquiryTargetChangeSchema, modelTargetChange, monthWindow } from "./target.js";
+import { currentInquiryAnswerIntent, currentInquiryTarget, inquiryTargetChangeSchema, inquiryTargetCoverage, modelTargetChange, monthWindow } from "./target.js";
 import { completeRecordedDates } from "./availabilityReuse.js";
 import { visibleBusinessSkills } from "../businessSkills.js";
 import { hasPreviousAnswerSources } from "./comparisonConclusions.js";
@@ -320,7 +320,7 @@ function inquiryAttempts(messages: AgentMessage[]) {
   const current = currentTurnMessages(messages);
   const saved = new Map(receipts(messages).map((message) => [message.toolCallId, message]));
   const correctionIds = new Set(current.filter(isRouteCorrectionReceipt).map(message => message.toolCallId));
-  const requests = new Map<string, {count: number; failures: number}>(),
+  const requests = new Map<string, {count: number; failures: number; unchanged: boolean}>(),
     deliveries = new Map<string, number>();
   const bindings = new Map<string, string>();
   const ungrounded = new Set<string>();
@@ -351,7 +351,7 @@ function inquiryAttempts(messages: AgentMessage[]) {
     const calls = message.content.filter(block => block.type === "toolCall")
       .filter(block => !correctionIds.has(block.id));
     if (!calls.length || calls.some((call) => !saved.has(call.id))) continue;
-    const repeated = new Map<string, boolean>(),
+    const repeated = new Map<string, {failed: boolean; unchanged: boolean}>(),
       failures: string[] = [];
     let progress = false;
     for (const call of calls) {
@@ -368,8 +368,14 @@ function inquiryAttempts(messages: AgentMessage[]) {
         const reason = periodRecovery(details);
         periodFailure = key && reason ? {key, reason} : undefined;
       }
-      if (key !== undefined && !["analysis_answer", CONVERSATION_REPLY].includes(call.name))
-        repeated.set(key, failed && repeated.get(key) !== false);
+      if (key !== undefined && !["analysis_answer", CONVERSATION_REPLY].includes(call.name)) {
+        // 已复用的原查询和因当前目标被拒的原请求，只有补齐证据或改变条件才值得再试。
+        const unchanged = (details.kind === "inquiry_query_reuse" && details.no_new_evidence === true) ||
+          (details.kind === "inquiry_query_error" &&
+            (details.code === "INQUIRY_TARGET_INCOMPLETE" || details.code === "INQUIRY_TARGET_CHANGED"));
+        const prior = repeated.get(key);
+        repeated.set(key, {failed: failed && prior?.failed !== false, unchanged: unchanged && prior?.unchanged !== false});
+      }
       failures.push(
         JSON.stringify([
           call.name,
@@ -388,9 +394,9 @@ function inquiryAttempts(messages: AgentMessage[]) {
       deliveries.clear();
       continue;
     }
-    for (const [key, failed] of repeated) {
+    for (const [key, {failed, unchanged}] of repeated) {
       const previous = requests.get(key);
-      requests.set(key, {count: (previous?.count ?? 0) + 1, failures: failed ? (previous?.failures ?? 0) + 1 : 0});
+      requests.set(key, {count: (previous?.count ?? 0) + 1, failures: failed ? (previous?.failures ?? 0) + 1 : 0, unchanged});
     }
     if (calls.some((call) => ["analysis_answer", CONVERSATION_REPLY].includes(call.name))) {
       const signature = businessKey([...new Set(failures)].sort());
@@ -434,8 +440,10 @@ export function inquiryPayload(
   const readSkills = visibleBusinessSkills(turn, skills);
   const last = turn.at(-1);
   const correctingRoute = last !== undefined && isRouteCorrectionReceipt(last);
-  // 已核实重复调查后，用现有的纠正轮先答一次。交付反馈若指出缺项，下一轮仍可补查。
-  const answerFirst = correctingRoute && hasEvidence && inquiryAnswerAttempts(messages) === 0;
+  // 目标尚未查完时，纠正轮仍须允许回读或补查其他机构和期间。
+  const target = request && currentInquiryTarget(messages, request.operationId);
+  const answerFirst = correctingRoute && hasEvidence && inquiryAnswerAttempts(messages) === 0 &&
+    (!target || inquiryTargetCoverage(messages, target).complete);
   const tools: unknown[] = Array.isArray(payload.tools)
     ? payload.tools.filter((raw) => {
         const tool = raw as { name?: string; function?: { name?: string } };
@@ -451,7 +459,6 @@ export function inquiryPayload(
     : [];
   // 生成阶段就公开当前协议的必填项，避免可选 schema 与执行层必填约束互相矛盾。
   // 只改发送副本；历史在途请求、点击确认及无目标旧协议继续由原工具校验。
-  const target = request && currentInquiryTarget(messages, request.operationId);
   const visibleTools = tools.map(raw => {
     const wrapper = inputRecord(raw), fn = inputRecord(wrapper.function);
     const definition = typeof fn.name === "string" ? fn : wrapper;
@@ -895,10 +902,15 @@ export function inquiryResponse(
   // 不按工具名封禁，混合批中新输入及取得进展后的重试仍走正常准入。
   let repeatingFailure = false;
   let periodReason: ReturnType<typeof periodRecovery>;
-  if (!exhausted && !investigationClosed && investigationOnly && saved.length > MAX_ANSWER_ATTEMPTS) {
+  if (!exhausted && !investigationClosed && investigationOnly && saved.length >= 2) {
     const attempts = inquiryAttempts(messages);
     const keys = calls.map(call => attempts.attemptKey(call.name, call.arguments));
-    repeatingFailure = keys.every(key => key !== undefined && (attempts.requests.get(key)?.failures ?? 0) > MAX_ANSWER_ATTEMPTS);
+    const prior = keys.map(key => key === undefined ? undefined : attempts.requests.get(key));
+    // 仅提前收敛正式查空的普通取数。部分执行、历史回读和仅汇总请求保持原来的恢复路径。
+    repeatingFailure = prior.every(item => item && item.failures > MAX_ANSWER_ATTEMPTS) ||
+      (prior.every(item => item?.unchanged) && onlyEmptyObservations(currentTurnEvidence(messages), request.operationId) &&
+        !request.inquirySummaryOnly && !currentInquiryAnswerIntent(messages, request.operationId).summaryOnly &&
+        inquiryRecoveryAvailable(messages, request.operationId));
     const failure = attempts.periodFailure;
     if (repeatingFailure && failure && keys.every(key => key === failure.key)) periodReason = failure.reason;
   }
@@ -981,7 +993,7 @@ export function inquirySystemPrompt(
     ? "target_change.time=latest。月度走势用trend，time的months填回看月数、今年至今current_year或最新有数期所在年latest_year"
     : "target_change.time=null和target_change.selection=latest";
   const targetProtocol = targetContext
-    ? "普通问数参考资料中的current_target是本轮目标。本轮明确只报合计、不列名时，首个查询设target_change.summary_only=true，直接回读时设analysis_read的summary_only=true。首次取数用target_change声明。追问以previous_target.ref作base_ref，continue沿用已确认机构和统计期，update只填变化项。重新取最新时明确选择最新策略。同目标补查省略target_change，局部条件用scope/org_names/date；更新本轮目标用current_target.ref。已接纳可信选择用target_ref。首次未指定机构且无需等待补充时用账号机构。最近有数或最近可比期用" + latest + "。排名、筛选和家数按同日有值的机构统计并说明缺报，仅明确要求全员全指标均有值时用latest_common。分别查看用organization_alignment=independent。明确要求解释变化或下钻时设attribution_request=true，同时在target_change.chart_preference选择none（仅文字或表格）或auto（允许配图），不沿用旧偏好。解释上轮变化用attribution_refs选择comparison_conclusions，默认只取所选期间，inherit可包括其他同向期间。"
+    ? "普通问数参考资料中的current_target是本轮目标。本轮明确只报合计、不列名时，首个查询设target_change.summary_only=true，直接回读时设analysis_read的summary_only=true。首次取数用target_change声明。追问以previous_target.ref作base_ref，continue沿用已确认机构和统计期，update只填变化项。previous_target只代表上轮主目标，answer_organizations是上轮正文引用的具名机构和来源。延续比较时从正文引用中选出用户要保留的成员，与新增成员一并声明完整名单（专题用org_names）。只换机构时不带入其他对象。上轮取最新时，跨轮用update明确选择原统计日或重新取最新。同目标补查省略target_change，局部条件用scope/org_names/date；更新本轮目标用current_target.ref。target_coverage.missing_queries是尚未覆盖的机构和期间，回读后仍列为缺项的要补查，正常查空不重查。已接纳可信选择用target_ref。首次未指定机构且无需等待补充时用账号机构。最近有数或最近可比期用" + latest + "。排名、筛选和家数按同日有值的机构统计并说明缺报，仅明确要求全员全指标均有值时用latest_common。分别查看用organization_alignment=independent。明确要求解释变化或下钻时设attribution_request=true，同时在target_change.chart_preference选择none（仅文字或表格）或auto（允许配图），不沿用旧偏好。解释上轮变化用attribution_refs选择comparison_conclusions，默认只取所选期间，inherit可包括其他同向期间。"
     : "按旧协议使用scope/org_names/date；连续追问继承未改变条件，已接纳可信选择使用target_ref。";
   const topicProtocol = topicsEnabled
     ? "适用已开启批量方案时可用topic_query；按问题自主选择，明确指标或口径用metric_query。方案执行完成只代表该批取数，完整报告仍需覆盖所问主题。"

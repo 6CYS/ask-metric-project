@@ -712,6 +712,26 @@ describe("明确日期集合按机构累计查询覆盖", () => {
       ],
     });
   });
+  it("普通问数上下文提前只提示待查机构和期间，补齐后移除", async () => {
+    const request = testRequestContext({
+      resolveBusinessField: (_field: string, codes: string[]) => Promise.resolve({status: "resolved", value: {codes}}),
+      matchMetricQuestion: () => Promise.resolve({mentions: []}),
+    } as unknown as BackendClient, new MemoryCommandBridge(), {
+      operationId: target.operationId, inquiryTargetContext: {version: 1},
+    });
+    const messages = [receipt(["A", "B"], day(dates[0]!))];
+    const reference = async (): Promise<unknown> => JSON.parse((await inquiryTargetReference(request, messages)).split("\n").at(-1)!);
+    expect(await reference()).toHaveProperty("target_coverage.missing_queries", [
+      {org_code: "A", org_name: "甲行", time: {...day(dates[1]!), dates: [dates[1]!]}},
+      {org_code: "B", org_name: "乙行", time: {...day(dates[1]!), dates: [dates[1]!]}},
+    ]);
+    messages.push(receipt(["A"], day(dates[1]!)));
+    expect(await reference()).toHaveProperty("target_coverage.missing_queries", [
+      {org_code: "B", org_name: "乙行", time: {...day(dates[1]!), dates: [dates[1]!]}},
+    ]);
+    messages.push(receipt(["B"], day(dates[1]!)));
+    expect(await reference()).not.toHaveProperty("target_coverage");
+  });
   it("非目标日期、失败回执和未枚举的宽区间不能补足缺少日期", () => {
     const messages = [
       receipt(["A", "B"], day(dates[0]!)),

@@ -1024,6 +1024,51 @@ describe("连续无进展的原生工具批次", () => {
     ).toEqual(next);
   });
 
+  it("正式查空后交替重复目标拒绝和原结果时只纠正一次，保留未覆盖机构的补查", () => {
+    const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
+    const target = {version: 1, ref: "target:current", operationId: request.operationId,
+      sourceQuestion: "两行存款余额", topic: "存款余额", organizations: {codes: ["A", "B"], names: ["甲行", "乙行"]},
+      time: {date_selection: "latest_snapshot", anchor_date: "2026-08-27"}};
+    const result = {kind: "analysis_evidence", status: "succeeded", execution_turn_id: request.operationId,
+      inquiry_target_snapshot: target, inquiry_date: target.time, run_ref: "empty", org_codes: ["B"],
+      metric_descriptors: [], evidence_items: [], execution_mode: "inquiry", plan: {steps: [{method: "observe"}]},
+      query_execution: {status: "completed"}, data_availability: {status: "no_records"}};
+    const probe = {name: "metric_availability", args: {metric_refs: ["k1"], independent: true, org_names: ["乙行"]},
+      details: {kind: "inquiry_query_error", status: "error", code: "INQUIRY_TARGET_INCOMPLETE"}};
+    const reuse = {name: "metric_query", args: {metric_refs: ["k1"], org_names: ["乙行"]}, failed: false,
+      details: {kind: "inquiry_query_reuse", status: "succeeded", no_new_evidence: true}};
+    const sequence = (details: unknown) => [
+      ...batch("empty", [{failed: false, details}]), ...batch("blocked", [probe]), ...batch("reuse", [reuse]),
+    ];
+    const messages = sequence(result);
+    const propose = (...calls: Parameters<typeof batch>[1]) => {
+      const next = batch("next", calls)[0];
+      if (next?.role !== "assistant") throw new Error("缺少模型动作");
+      return inquiryResponse({...next, stopReason: "toolUse"}, request, messages).content;
+    };
+    const next = batch("probe", [probe])[0];
+    if (next?.role !== "assistant") throw new Error("缺少待核对的探查");
+    for (const other of [
+      {data_availability: {status: "available"}, evidence_items: [{type: "fact", value: "1"}]},
+      {query_execution: {status: "partial"}}, {query_execution: {status: "failed"}},
+      {inquiry_summary_only: true}, {execution_turn_id: "previous", result_reused: true},
+    ]) {
+      expect(inquiryResponse({...next, stopReason: "toolUse"}, request, sequence({...result, ...other}))).toEqual(next);
+    }
+    expect(propose(probe)).toMatchObject([{name: CONVERSATION_REPLY, id: conversationRouteCorrectionId(request.operationId)}]);
+    messages.push({role: "toolResult", toolName: CONVERSATION_REPLY, toolCallId: conversationRouteCorrectionId(request.operationId),
+      isError: false, content: [], timestamp: 0, details: {kind: CONVERSATION_ROUTE_CORRECTION, status: "retry"}});
+    const tools = ["analysis_read", "metric_query", "analysis_answer"].map(name => ({name}));
+    expect(inquiryPayload({tools}, messages, true, "native", request).tools).toEqual(tools);
+    expect(propose(reuse)).toMatchObject([{name: PARTIAL_ANALYSIS}]);
+    for (const changes of [{org_names: ["甲行"]}, {metric_refs: ["k2"]}, {date: "2026-07-31"}]) {
+      const args = {...reuse.args, ...changes};
+      expect(propose(reuse, {args})).toMatchObject([{name: "metric_query"}, {name: "metric_query", arguments: args}]);
+    }
+    messages.push(...batch("new", [{failed: false, details: {...result, org_codes: ["A"], run_ref: "new"}}]));
+    expect(propose(probe)).toMatchObject([{name: probe.name}]);
+  });
+
   it("第三次原输入失败不结束整轮，预算内仍能换工具和修正参数", () => {
     const messages = [...batch("first", [{}]), ...batch("second", [{}])];
     const next = batch("third", [{}])[0];

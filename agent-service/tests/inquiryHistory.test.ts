@@ -168,6 +168,61 @@ describe("inquiry 历史问答投影", () => {
     expect(history.referenceContext[0]?.answer_source_refs).toEqual(["analysis:previous"]);
   });
 
+  function comparedOrganizations() {
+    const result = (code: string, name: string) => ({
+      ...source, run_ref: "run-" + code, org_codes: [code], org_names: [name],
+      inquiry_scope: {codes: [code], names: [name]},
+      plan: {steps: [{method: "observe"}]},
+      evidence_items: source.evidence_items.map(fact => ({
+        ...fact, ref: code + fact.ref, org_code: code, org_name: name,
+      })),
+    });
+    const current = result("B", "乙行"), prior = result("A", "甲行");
+    const report = {
+      kind: "business_report", status: "succeeded", public_answer: "甲行与乙行的存款比较。",
+      tasks: [], org_codes: ["B", "A"], run_refs: ["run-B", "run-A"],
+      report: {body_evidence: [{paragraph: 1, evidence_refs: ["Braw.f1", "Araw.f1", "Araw.f2"]}]},
+    };
+    const req = request();
+    vi.spyOn(req.backend, "resolveBusinessField").mockImplementation((_field, codes) =>
+      Promise.resolve({status: "resolved", value: {codes}}));
+    const history = async (context = req) => (await prepareInquiryHistory(context, [
+      user("和乙行对比"), assistant([]), tool("topic_query", current),
+      tool("analysis_read", prior), tool("analysis_answer", report), user("再加上丙行"),
+    ])).referenceContext[0];
+    return {history, current, prior, report};
+  }
+
+  it("引用新查和回读两家时分别标明可选对象与来源，同一机构的多个指标只列一次", async () => {
+    const {history, prior} = comparedOrganizations();
+    prior.org_codes.push("D");
+    prior.org_names.push("丁行");
+    prior.evidence_items.push(...prior.evidence_items.map(fact => ({
+      ...fact, org_code: "D", org_name: "丁行", ref: "unused." + fact.ref,
+    })));
+    expect((await history())?.answer_organizations).toEqual([
+      {org_code: "B", org_name: "乙行", run_refs: ["run-B"]},
+      {org_code: "A", org_name: "甲行", run_refs: ["run-A"]},
+    ]);
+    expect((await history(request(false)))?.answer_organizations).toBeUndefined();
+  });
+
+  it.each([
+    {plan: {steps: [{method: "ranking"}]}},
+    {plan: {steps: [{method: "filter"}]}},
+    {inquiry_scope: {scope: {kind: "authorized_cohort", cohort: "rural_commercial_banks"}}},
+    {inquiry_scope_role: "reference"},
+    {inquiry_summary_only: true},
+  ])("回读的集合、参考或仅汇总来源不扩大具名对象 %j", async excluded => {
+    const {history, prior, report} = comparedOrganizations();
+    Object.assign(prior, excluded);
+    expect((await history())?.answer_organizations).toEqual([
+      {org_code: "B", org_name: "乙行", run_refs: ["run-B"]},
+    ]);
+    Object.assign(report, {inquiry_summary_only: true});
+    expect((await history())?.answer_organizations).toBeUndefined();
+  });
+
   it.each(["coded", "legacy-distinct", "legacy-ambiguous"])(
     "同名机构和同名指标的比较基期不会混入另一项现期（%s）", async (mode) => {
       const recent = "2026-09-30", earlier = "2026-08-31";

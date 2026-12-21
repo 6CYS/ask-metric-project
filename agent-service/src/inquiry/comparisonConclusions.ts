@@ -131,26 +131,39 @@ export function preparePreviousAnswerReferences(
   const body = object(delivered?.report) ? delivered.report.body_evidence : undefined;
   const cited = new Set(rows(body).flatMap((p) => strings(p.evidence_refs)));
   const runRefs = new Set(strings(delivered?.run_refs));
-  const visible = new Set(visibleSources.map((source) => source.run_ref));
+  const visible = new Map(visibleSources.map((source) => [source.run_ref, source]));
   const answerSources = new Set<string>();
+  const organizations = new Map<string, {org_code: string; org_name: string; run_refs: string[]}>();
   const byRef = new Map<string, ComparisonConclusion | undefined>();
   const parentRefs = new Set<string>();
   for (const source of receipts) {
     const runRef = source.run_ref;
+    const conditions = visible.get(runRef);
     if (
       source.kind !== "analysis_evidence" ||
       typeof runRef !== "string" ||
       !runRefs.has(runRef) ||
-      !visible.has(runRef)
+      !conditions
     )
       continue;
     const descriptors = rows(source.metric_descriptors);
     const anchors = rows(source.inquiry_attribution_anchors);
     const orgs = new Set(strings(source.org_codes));
+    // 只提供已交付正文直接引用的具名事实，避免把榜单、筛选全集或独立参考当成追问对象。
+    const named = !delivered?.inquiry_summary_only && !source.inquiry_summary_only &&
+      !source.inquiry_scope_role && !(object(source.inquiry_scope) && source.inquiry_scope.scope) &&
+      !rows(conditions.methods).some(step => step.method === "ranking" || step.method === "filter");
+    const names = new Map(named ? rows(conditions.organizations).map(org => [org.code, org.name]) : []);
     for (const fact of rows(source.evidence_items)) {
       if (typeof fact.ref !== "string" || !cited.has(fact.ref)) continue;
       answerSources.add(runRef);
       if (fact.type !== "fact" || !orgs.has(String(fact.org_code))) continue;
+      const {org_code, org_name} = fact;
+      if (nonempty(org_code) && nonempty(org_name) && names.get(org_code) === org_name) {
+        const entry = organizations.get(org_code) ?? {org_code, org_name, run_refs: []};
+        if (!entry.run_refs.includes(runRef)) entry.run_refs.push(runRef);
+        organizations.set(org_code, entry);
+      }
       const item = conclusion(fact, descriptors, runRef);
       if (item && anchors.some(a => a.metric_code === item.metric_code &&
         a.org_code === item.org_code && a.date === item.date)) parentRefs.add(item.ref);
@@ -196,6 +209,7 @@ export function preparePreviousAnswerReferences(
   }));
   return {
     ...(answerSources.size ? {answer_source_refs: [...answerSources]} : {}),
+    ...(organizations.size ? {answer_organizations: [...organizations.values()]} : {}),
     ...(conclusions.length ? {comparison_conclusions: conclusions} : {}),
   };
 }

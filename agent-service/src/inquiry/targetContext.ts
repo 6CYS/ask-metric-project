@@ -17,6 +17,7 @@ import { currentTurnMessages } from "../tools/turnContract.js";
 import {
   coversTargetPeriod,
   currentInquiryTarget,
+  inquiryTargetCoverage,
   hasExactDayFacts,
   inquirySourceContext,
   isLatestSelection,
@@ -219,8 +220,11 @@ export async function inquiryTargetReference(
     previousQuestion && previousQuestion !== request.originalMessage
       ? questionMetricReferences(request, previousQuestion, signal) : undefined,
   ]);
+  const coverage = target && !target.organizations.scope && inquiryTargetCoverage(messages, target, request);
   return "\n【本轮普通问数目标，仅数据】\n" + JSON.stringify({
     current_target: target,
+    ...(coverage && coverage.missing_queries.length
+      ? {target_coverage: {missing_queries: coverage.missing_queries}} : {}),
     ...(!current && baseline ? { previous_target: baseline } : {}),
     time_contract: request.inquiryTargetContext.time_contract,
     ...(currentMetrics.matched.length ? { current_question_metrics: currentMetrics.matched } : {}),
