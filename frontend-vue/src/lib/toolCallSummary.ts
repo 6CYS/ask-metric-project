@@ -5,6 +5,7 @@ export type ToolCallSummary = {
   /** 部分历史回执未同步传输失败标记，按已知回执状态恢复展示。 */
   failed?: boolean
   permissionDenied?: boolean
+  answerIncomplete?: boolean
   /** 目录状态用于合并进度，不从展示文案或累计候选快照反推结果。 */
   catalogSearch?: CatalogSearchSummary
 }
@@ -107,6 +108,8 @@ export function toolFailureNote(code: string) {
 type Details = {
   kind?: unknown
   status?: unknown
+  outcome?: unknown
+  reply_type?: unknown
   execution_mode?: unknown
   row_count?: unknown
   truncated?: unknown
@@ -229,10 +232,10 @@ export function groupCatalogSteps(steps: readonly ToolCallStep[]): ToolCallStep[
   return grouped
 }
 
-/** 普通界面只投影有效进展和权限拒绝；原始步骤仍保留供诊断使用。 */
+/** 保留有效进展、权限拒绝和明确未完成的交付，隐藏内部失败与重试。 */
 export function groupBusinessSteps(steps: readonly ToolCallStep[]): ToolCallStep[] {
   // 先按真实调用顺序分组，不能跨越被隐藏的重试和失败合并目录耗时。
-  return groupCatalogSteps(steps).filter(step => step.summary?.permissionDenied ||
+  return groupCatalogSteps(steps).filter(step => step.summary?.permissionDenied || step.summary?.answerIncomplete ||
     step.tool === "model_timeout" && step.status === "info" ||
     step.status === "done" && !step.summary?.failed)
 }
@@ -459,7 +462,12 @@ export function toolCallSummary(details: unknown, isError = false, summaryOnly =
     note = "正在整理回答所需的数据和依据"
     if (value.status === "ARGUMENT_ERROR") note = "回答尚未生成"
   }
-  else if (kind === "conversation_reply") note = value.status === "answered" ? "已生成说明或澄清问题" : "说明或澄清未完成"
+  else if (kind === "conversation_reply") {
+    if (value.status !== "answered") note = "说明或澄清未完成"
+    else if (value.reply_type === "organization_scope") note = "已说明可查询的机构范围"
+    else if (value.reply_type === "metric_overview") note = "已介绍可查询的指标"
+    else note = "已生成说明或澄清问题"
+  }
   else if (kind === "business_context") note = businessContextNote(value)
   else if (kind === "data_availability") {
     conditions = queryConditions(value, summaryOnly)
@@ -471,7 +479,12 @@ export function toolCallSummary(details: unknown, isError = false, summaryOnly =
   }
   else if (kind === "catalog_overview") note = "已读取目录概览"
   else if (kind === "answer_present" && value.status === "delivered") note = "回答已生成"
-  else if (kind === "runtime_delivery" && value.status === "delivered") note = "已整理正式回执"
+  else if (kind === "runtime_delivery" && value.status === "delivered") {
+    // delivered 只表示正文送达，未完成说明也会正常送达。
+    if (value.outcome === "incomplete")
+      return { answerIncomplete: true, failed: true, note: "本次回答未完成" }
+    note = "已整理正式回执"
+  }
   if (isError && !note) note = "执行失败"
   const execution = asDetails(value.query_execution)
   const emptyFailedQueries = ["analysis_evidence", "business_report", "business_overview"].includes(kind)

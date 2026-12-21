@@ -1,6 +1,8 @@
 import {Type} from "@earendil-works/pi-ai";
 import type {AgentHarnessTool, AgentMessage} from "@earendil-works/pi-agent-core";
 import type {AskMetricRequestContext} from "../requestContext.js";
+import {BackendApiError} from "../backendClient.js";
+import {orgCatalog} from "../business-context/orgCatalog.js";
 import {publicTextProblem, receiptDelivery, readRuntimeDelivery} from "../runtime/delivery.js";
 import {receiptRole} from "../runtime/control.js";
 import {missingCatalogDefinitionAnswer} from "../runtime/queryDefinitions.js";
@@ -34,7 +36,8 @@ function isFixedReplyType(value: unknown): value is keyof typeof fixedReplies {
 
 export function isStandaloneReply(args: unknown): boolean {
   return args !== null && typeof args === "object" && "reply_type" in args &&
-    (isFixedReplyType(args.reply_type) || args.reply_type === "export_previous_pdf");
+    (isFixedReplyType(args.reply_type) || args.reply_type === "export_previous_pdf" ||
+      args.reply_type === "organization_scope" || args.reply_type === "metric_overview");
 }
 
 export const clarificationFields = {
@@ -82,9 +85,11 @@ const pendingClarificationFields = {
 const replyParameters = Type.Object({
   reply_type: Type.Union([
     Type.Literal("greeting"), Type.Literal("thanks"), Type.Literal("capabilities"), Type.Literal("out_of_scope"),
+    Type.Literal("organization_scope"), Type.Literal("metric_overview"),
     Type.Literal("clarification"), Type.Literal("catalog_gap"), Type.Literal("business_explanation"),
     Type.Literal("export_previous_pdf"), Type.Literal("runtime_recovery"),
-  ], {description: "只有整轮没有业务请求时才用前四类。需要用户补充条件用clarification；已检索无适用资料用catalog_gap；已读正式资料的解释用business_explanation。仅要求原样导出上一条回答为PDF时用export_previous_pdf，不传正文或标识。runtime_recovery由服务端使用。"}),
+  ], {description: "前四类只用于普通对话。询问当前账号的数据权限或可查机构用organization_scope，了解已启用的指标种类、总数或示例用metric_overview。两者由系统读取正式目录，不传answer。需要用户补充条件用clarification；已检索无适用资料用catalog_gap；已读正式资料的解释用business_explanation。仅要求原样导出上一条回答为PDF时用export_previous_pdf，不传正文或标识。runtime_recovery由服务端使用。"}),
+  summary_only: Type.Optional(Type.Boolean({description: "目录问答仅要数量、不列机构或指标示例时填 true。"})),
   missing: Type.Optional(Type.Array(Type.Union([
     Type.Literal("metric"), Type.Literal("organization"), Type.Literal("period"), Type.Literal("definition"),
   ]), {minItems: 1, maxItems: 4, description: "仅用于clarification。分步提供时按约定顺序列出尚缺条件，后续只问未给出的部分。"})),
@@ -175,12 +180,63 @@ export function currentRecordedDates(messages: readonly AgentMessage[], request:
   return completeRecordedDates(probes, request.operationId);
 }
 
+// 目录字段只作普通文本，不能改变回答的 Markdown 结构。
+function catalogText(name: string) {
+  return name.trim().replace(/\s+/gu, " ").replace(/[\\`*_[\]<>|]/gu, "\\$&");
+}
+
+/** 目录问答只交付本次重新鉴权的范围，不接受模型自填的名单，也不作为任意业务说明的依据。 */
+async function organizationScope(request: AskMetricRequestContext, summaryOnly: boolean, signal?: AbortSignal) {
+  const catalog = await orgCatalog(request, signal);
+  if (catalog.status === "temporary_error")
+    return incompleteReply(request, "机构目录暂时不可用，未能核实当前账号的查询范围。", "ORG_CATALOG_UNAVAILABLE");
+  const names = new Map(catalog.items.map(item => [item.code, catalogText(item.name)]));
+  const codes = [...names.keys()];
+  const lines = [codes.length ? `当前账号可查询 **${codes.length}** 家机构的数据。` : "当前账号暂无可查询的已启用机构。"];
+  if (codes.length && !summaryOnly) {
+    const list = [...names.values()];
+    for (let i = 0; i < list.length; i += 5) lines.push(list.slice(i, i + 5).join("、"));
+    lines.push("具体指标在所选统计日是否有数据，以实际查询结果为准。");
+  }
+  // 历史回读按 resolve-field 的单次上限分批复核，汇总数量也须绑定同一范围。
+  const scopes: string[][] = [];
+  for (let i = 0; i < codes.length; i += 100) scopes.push(codes.slice(i, i + 100));
+  const reply = delivery(lines.join("\n\n"), request);
+  return {...reply, details: {...reply.details, reply_type: "organization_scope",
+    history_sources: {tasks: [], organizationScopes: scopes}}};
+}
+
+async function metricOverview(request: AskMetricRequestContext, summaryOnly: boolean, signal?: AbortSignal) {
+  const unavailable = () => incompleteReply(request, "指标目录暂时不可用，未能核实已启用的指标。", "METRIC_CATALOG_UNAVAILABLE");
+  try {
+    const {total, groups} = await request.backend.metricCatalogOverview({signal});
+    if (!Number.isSafeInteger(total) || total < 0 || !Array.isArray(groups) ||
+        groups.some(group => !Number.isSafeInteger(group.count) || group.count <= 0 ||
+          !group.unit.trim() || !Array.isArray(group.examples) || !group.examples.length ||
+          group.examples.some(item => !item.name.trim())) ||
+        groups.reduce((sum, group) => sum + group.count, 0) !== total) return unavailable();
+    const lines = [total ? `当前目录共启用 **${total}** 个指标。` : "当前目录暂无已启用的指标。"];
+    if (total && !summaryOnly) {
+      lines.push("以下按单位列出指标示例。", groups.map(group =>
+        `- ${catalogText(group.unit)}（${group.count} 个） ${group.examples.map(item => catalogText(item.name)).join("、")}`).join("\n"));
+    }
+    if (total) lines.push("实际可查的数据取决于机构权限和统计日。你可以指定机构、指标和日期继续查询。");
+    const reply = delivery(lines.join("\n\n"), request);
+    return {...reply, details: {...reply.details, reply_type: "metric_overview"}};
+  } catch (error) {
+    if (signal?.aborted || (error instanceof BackendApiError && [401, 403].includes(error.status))) throw error;
+    return unavailable();
+  }
+}
+
 export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequestContext, typeof replyParameters> {
   return {name: CONVERSATION_REPLY, label: "普通对话回答",
     description: "交付无需取数的普通回复或有依据的业务说明。整轮仅寒暄、致谢、询问助手能力或提出无关指令时，只传reply_type。夹带无关指令的业务问题仍使用业务工具处理，包括复述已授权的查询事实。需要用户补充条件时用clarification和missing。读到正式目录定义、业务知识或已授权任务状态后可用business_explanation和answer。已检索但无法确认适用资料时用catalog_gap。已有查询结果（含零行）通过正式证据交付。",
     parameters: replyParameters,
-    execute: async (id, params, _update, request) => {
+    execute: async (id, params, _update, request, _invocation, context) => {
       const type = params.reply_type;
+      if (type === "organization_scope") return organizationScope(request, params.summary_only === true, context.abortSignal);
+      if (type === "metric_overview") return metricOverview(request, params.summary_only === true, context.abortSignal);
       if (type === "export_previous_pdf") {
         const source = previousAnswerRequestId(await request.turnMessages?.() ?? [], request.requestId);
         const reply = delivery(source ? "点击下方按钮，下载上一条回答的 PDF。" : "上一轮没有可导出的回答。", request);
@@ -228,6 +284,8 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
           return coverageReply(await request.turnMessages?.() ?? [], request) ?? incompleteReply(request, CONVERSATION_INCOMPLETE);
         if (recovery.reason === "period_unresolved")
           return incompleteReply(request, "本次未能核实查询期间，取数未完成。可以按原问题重试。", "ANALYSIS_DATE_UNRESOLVED");
+        if (recovery.reason === "no_result" || recovery.reason === "catalog_unavailable")
+          return incompleteReply(request, recoveryReplies[recovery.reason]);
         if (recovery.reason === "clarification") {
           const fields = new Set(request.inquiryAdmission?.targets.flatMap(target =>
             target.pending.map(item => pendingClarificationFields[item.field])));
@@ -245,7 +303,7 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
         (receipt.details as {code?: unknown} | undefined)?.code === "ANALYSIS_CATALOG_UNAVAILABLE");
       if (type !== "business_explanation" && type !== "catalog_gap")
         return replyNeedsEvidence("请选择本轮实际需要的回复类型。");
-      if (catalogUnavailable) return delivery(recoveryReplies.catalog_unavailable, request);
+      if (catalogUnavailable) return incompleteReply(request, recoveryReplies.catalog_unavailable, "ANALYSIS_CATALOG_UNAVAILABLE");
       if (type === "catalog_gap") {
         if (turnReceipts.some(receipt => {
           const status = (receipt.details as {status?: string} | undefined)?.status;

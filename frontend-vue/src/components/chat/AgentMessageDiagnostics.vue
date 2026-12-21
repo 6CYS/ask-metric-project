@@ -212,7 +212,7 @@ function toggle(next: "timing" | "debug") { mode.value = mode.value === next ? n
         <li v-for="(call, index) in finishedSteps" :key="call.id ?? index" class="relative py-1">
           <span class="absolute -left-4 top-3 flex size-3 -translate-x-1/2 -translate-y-1/2 items-center justify-center bg-background" aria-hidden="true">
             <Clock3 v-if="call.tool === 'model_timeout'" class="size-3" />
-            <CircleAlert v-else-if="call.summary?.permissionDenied" class="size-3" />
+            <CircleAlert v-else-if="call.summary?.permissionDenied || call.summary?.answerIncomplete" class="size-3" />
             <Check v-else-if="call.status === 'done'" class="size-3 text-muted-foreground/70" />
             <span v-else class="size-1 rounded-full bg-muted-foreground/45" />
           </span>

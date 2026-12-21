@@ -35,6 +35,55 @@ const execution: RoundExecutionSnapshot = {
 }
 
 describe("执行过程展示", () => {
+  it.each(["respond_without_business_action", "result"])(
+    "正式送达的未完成说明在实时和历史步骤均不显示成功（%s）",
+    async (tool) => {
+      const details = {
+        kind: "runtime_delivery",
+        version: 1,
+        operation_id: "turn",
+        status: "delivered",
+        outcome: "incomplete",
+        public_answer: "本次未能完成回答，请稍后重试。",
+      }
+      const receipt = { tool, tool_call_id: "reply", details, isError: false }
+      const live = projectToolReceipt(
+        [{ id: "reply", tool, status: "running" }],
+        receipt,
+        () => "new",
+      )
+      const restored = projectToolReceipt([], receipt, () => "history")
+      for (const step of [live, restored]) {
+        expect(step?.toolCalls[0]?.status).toBe("error")
+        const html = await render(step?.toolCalls ?? [])
+        expect(html).toContain("本次回答未完成")
+        expect(html).toContain("lucide-circle-alert")
+        expect(html).not.toMatch(/已整理正式回执|lucide-check/)
+      }
+    },
+  )
+
+  it.each([
+    [{ kind: "runtime_delivery", status: "delivered", outcome: "result" }, "已整理正式回执"],
+    [{ kind: "runtime_delivery", status: "delivered", outcome: "explanation" }, "已整理正式回执"],
+    [{ kind: "runtime_delivery", status: "delivered" }, "已整理正式回执"],
+    [{ kind: "conversation_reply", status: "answered" }, "已生成说明或澄清问题"],
+    [
+      { kind: "conversation_reply", status: "answered", reply_type: "organization_scope" },
+      "已说明可查询的机构范围",
+    ],
+    [
+      { kind: "conversation_reply", status: "answered", reply_type: "metric_overview" },
+      "已介绍可查询的指标",
+    ],
+  ] as const)("按已交付的说明类型显示成功步骤（%j）", async (details, note) => {
+    const step = projectToolReceipt([], { tool: "result", details, isError: false }, () => "reply")
+    const html = await render(step?.toolCalls ?? [])
+    expect(html).toContain(note)
+    expect(html).toContain("lucide-check")
+    expect(html).not.toContain("本次回答未完成")
+  })
+
   it("业务用户汇总回执只保留核实过的机构家数时，查询范围仍可读", async () => {
     const step = projectToolReceipt([], {
       details: { kind: "analysis_evidence", status: "succeeded", inquiry_summary_only: true, org_count: 2 },

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { BackendApiError, type BackendClient } from "../src/backendClient.js";
+import { BackendApiError, BackendClient } from "../src/backendClient.js";
 import { selectAttributionConclusions } from "../src/inquiry/attributionQuery.js";
 import { getPriorComparisonConclusions } from "../src/inquiry/comparisonConclusions.js";
 import { prepareInquiryHistory } from "../src/inquiry/history.js";
@@ -107,6 +107,110 @@ function request(allowed = true) {
   };
   return testRequestContext(backend as unknown as BackendClient, new MemoryCommandBridge());
 }
+
+describe("账号范围与指标概览", () => {
+  function setup() {
+    const backend = new BackendClient("https://backend.test.invalid", "test", 100);
+    const orgs = vi.spyOn(backend, "orgCatalog").mockResolvedValue({items: [
+      {code: "A", name: "甲行", aliases: ["甲行别名"]},
+      {code: "B", name: "乙行", aliases: []},
+      {code: "A", name: "甲行", aliases: []},
+    ]});
+    const metrics = vi.spyOn(backend, "metricCatalogOverview").mockResolvedValue({total: 7, groups: [
+      {unit: "元", count: 5, examples: [{code: "M1", name: "存款余额"}]},
+      {unit: "%", count: 2, examples: [{code: "M2", name: "不良贷款比率"}]},
+    ]});
+    const req = testRequestContext(backend, new MemoryCommandBridge(), {
+      originalMessage: "我能查看哪些机构的数据？", executionFlow: "inquiry_v1",
+    });
+    const ask = async (reply_type: string, extra = {}) =>
+      await runTool(createConversationReplyTool(), {reply_type, ...extra}, req) as {details: unknown};
+    return {backend, orgs, metrics, req, ask};
+  }
+
+  it("仅按本轮授权机构去重列名，忽略模型自填名单，历史失权后不能复述", async () => {
+    const {ask, req, orgs, metrics, backend} = setup();
+    req.orgCatalog = backend.orgCatalog();
+    const {details} = await ask("organization_scope", {answer: "丙行有权限。"});
+    expect(details).toMatchObject({kind: "conversation_reply", status: "answered", reply_type: "organization_scope",
+      history_sources: {organizationScopes: [["A", "B"]]}});
+    expect(details).toHaveProperty("answer", expect.stringMatching(/2[\s\S]*甲行[\s\S]*乙行/));
+    expect(JSON.stringify(details)).not.toMatch(/丙行|甲行别名/);
+    expect(orgs).toHaveBeenCalledTimes(1);
+    expect(metrics).not.toHaveBeenCalled();
+    vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({status: "resolved", value: {codes: ["A"]}});
+    const history = await prepareInquiryHistory(req, [
+      user(req.originalMessage), assistant([]), tool(CONVERSATION_REPLY, details), user("再列一遍"),
+    ]);
+    expect(JSON.stringify(history.messages)).not.toContain("乙行");
+    expect(await ask("business_explanation", {answer: "未核验的业务说明"})).toMatchObject({isError: true});
+  });
+
+  it("只问数量时隐藏名单，目录超过单次历史鉴权限额时保留完整权限来源", async () => {
+    const {ask, orgs} = setup();
+    orgs.mockResolvedValue({items: Array.from({length: 101}, (_, i) => ({code: String(i), name: "机构名称" + i, aliases: []}))});
+    const {details} = await ask("organization_scope", {summary_only: true});
+    expect(details).toHaveProperty("answer", expect.stringContaining("101"));
+    expect(details).toHaveProperty("history_sources.organizationScopes", [
+      Array.from({length: 100}, (_, i) => String(i)), ["100"],
+    ]);
+    expect(JSON.stringify(details)).not.toContain("机构名称");
+  });
+
+  it("无授权机构、目录临时不可用和鉴权拒绝分别处理", async () => {
+    const {ask, req, orgs} = setup();
+    req.orgCatalog = Promise.resolve({items: []});
+    const {details} = await ask("organization_scope");
+    expect(details).toMatchObject({status: "answered"});
+    expect(details).toHaveProperty("answer", expect.stringContaining("暂无"));
+    req.orgCatalog = Promise.resolve({items: [], status: "temporary_error"});
+    expect((await ask("organization_scope")).details).toMatchObject({outcome: "incomplete"});
+    delete req.orgCatalog;
+    orgs.mockRejectedValue(new BackendApiError(403, "拒绝"));
+    await expect(ask("organization_scope")).rejects.toMatchObject({status: 403});
+  });
+
+  it("指标概览引用启用目录的数量和样例，不能将目录当成有数据或全部授权", async () => {
+    const {ask, metrics, orgs, req} = setup();
+    req.originalMessage = "我可以问哪些指标的数据？";
+    const {details} = await ask("metric_overview");
+    expect(details).toMatchObject({status: "answered", reply_type: "metric_overview"});
+    expect(details).toHaveProperty("answer", expect.stringMatching(/7[\s\S]*存款余额[\s\S]*不良贷款比率[\s\S]*权限/));
+    const summary = await ask("metric_overview", {summary_only: true});
+    expect(summary.details).toHaveProperty("answer", expect.stringContaining("7"));
+    expect(JSON.stringify(summary)).not.toContain("存款余额");
+    expect(orgs).not.toHaveBeenCalled();
+    metrics.mockResolvedValue({total: 3, groups: []});
+    expect((await ask("metric_overview")).details).toMatchObject({outcome: "incomplete"});
+    metrics.mockRejectedValue(new BackendApiError(401, "登录失效"));
+    await expect(ask("metric_overview")).rejects.toMatchObject({status: 401});
+  });
+
+  it.each(["organization_scope", "metric_overview"])("同批 %s 不能抢在真实查询前结束问数", reply_type => {
+    const {req} = setup();
+    const next = {...assistant([
+      {type: "toolCall", id: "reply", name: CONVERSATION_REPLY, arguments: {reply_type}},
+      {type: "toolCall", id: "query", name: "metric_query", arguments: {metric_refs: ["M1"]}},
+    ]), stopReason: "toolUse" as const};
+    expect(inquiryResponse(next, req, []).content).toMatchObject([{name: "metric_query"}]);
+  });
+
+  it.each(["no_result", "catalog_unavailable"] as const)("恢复时 %s 如实标记未完成", async reason => {
+    const {ask, req} = setup();
+    req.conversationReplyRecovery = {reason, toolCallId: "tc-1"};
+    expect((await ask("runtime_recovery")).details).toMatchObject({kind: "runtime_delivery", outcome: "incomplete"});
+  });
+
+  it("区分指标检索服务异常和正常检索无匹配", async () => {
+    const {ask, req} = setup();
+    req.turnMessages = () => Promise.resolve([{...tool("metric_search", {
+      kind: "inquiry_query_error", code: "ANALYSIS_CATALOG_UNAVAILABLE",
+    }), isError: true}]);
+    expect((await ask("catalog_gap")).details).toMatchObject({outcome: "incomplete"});
+    req.turnMessages = () => Promise.resolve([tool("metric_search", {kind: "analysis_catalog", status: "succeeded"})]);
+    expect((await ask("catalog_gap")).details).toMatchObject({kind: "conversation_reply", status: "answered"});
+  });
+});
 
 describe("inquiry 历史问答投影", () => {
   it.each([
