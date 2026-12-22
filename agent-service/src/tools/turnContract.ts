@@ -1,4 +1,5 @@
 import {Type} from "@earendil-works/pi-ai";
+import {Check} from "typebox/value";
 import type {AgentHarnessTool, AgentMessage} from "@earendil-works/pi-agent-core";
 import type {AskMetricRequestContext} from "../requestContext.js";
 import {BackendApiError} from "../backendClient.js";
@@ -89,6 +90,10 @@ const replyParameters = Type.Object({
     Type.Literal("clarification"), Type.Literal("catalog_gap"), Type.Literal("business_explanation"),
     Type.Literal("export_previous_pdf"), Type.Literal("runtime_recovery"),
   ], {description: "前四类只用于普通对话。询问助手能力、使用方法或提问示例用capabilities。询问当前账号的数据权限或可查机构用organization_scope，了解已启用的指标种类、总数或示例用metric_overview。两者由系统读取正式目录，不传answer。需要用户补充条件用clarification；已检索无适用资料用catalog_gap；已读正式资料的解释用business_explanation。仅要求原样导出上一条回答为PDF时用export_previous_pdf，不传正文或标识。runtime_recovery由服务端使用。"}),
+  org_names: Type.Optional(Type.Array(Type.String({minLength: 1, maxLength: 200}), {
+    minItems: 1, maxItems: 100, uniqueItems: true,
+    description: "仅用于organization_scope。核实指定机构权限时填写用户所指的机构名称或别名，保留原称。泛问账号权限时省略，不能填入整份目录。",
+  })),
   summary_only: Type.Optional(Type.Boolean({description: "目录问答只要数量、只说范围或不列名单时填 true；要具体机构名称或指标示例时省略。"})),
   missing: Type.Optional(Type.Array(Type.Union([
     Type.Literal("metric"), Type.Literal("organization"), Type.Literal("period"), Type.Literal("definition"),
@@ -185,12 +190,42 @@ function catalogText(name: string) {
   return name.trim().replace(/\s+/gu, " ").replace(/[\\`*_[\]<>|]/gu, "\\$&");
 }
 
-/** 目录问答只交付本次重新鉴权的范围，不接受模型自填的名单，也不作为任意业务说明的依据。 */
-async function organizationScope(request: AskMetricRequestContext, summaryOnly: boolean, signal?: AbortSignal) {
+function organizationReply(request: AskMetricRequestContext, codes: string[], answer: string) {
+  // 历史回读只复核本次回答涉及的机构，按 resolve-field 的单次上限分批。
+  const scopes: string[][] = [];
+  for (let i = 0; i < codes.length; i += 100) scopes.push(codes.slice(i, i + 100));
+  const reply = delivery(answer, request);
+  return {...reply, details: {...reply.details, reply_type: "organization_scope",
+    history_sources: {tasks: [], organizationScopes: scopes}}};
+}
+
+/** 模型只选择要核实的对象，授权结论与展示名称都来自本轮正式目录。 */
+async function organizationScope(request: AskMetricRequestContext, summaryOnly: boolean, orgNames?: string[], signal?: AbortSignal) {
   const catalog = await orgCatalog(request, signal);
   if (catalog.status === "temporary_error")
     return incompleteReply(request, "机构目录暂时不可用，未能核实当前账号的查询范围。", "ORG_CATALOG_UNAVAILABLE");
   const names = new Map(catalog.items.map(item => [item.code, catalogText(item.name)]));
+  if (orgNames) {
+    const unavailable = () => incompleteReply(request, "暂时无法核实所问机构的查询权限，请稍后重试。", "ORG_SCOPE_UNAVAILABLE");
+    let resolved;
+    try {
+      resolved = await request.backend.resolveBusinessField("organization", orgNames, {signal});
+    } catch (error) {
+      // 401/403 交给统一鉴权处理，权限拒绝后不能回退到先前查询的机构。
+      if (signal?.aborted || !(error instanceof BackendApiError) || [401, 403].includes(error.status)) throw error;
+      return unavailable();
+    }
+    if (resolved.status === "temporary_error") return unavailable();
+    if (resolved.status !== "resolved" || resolved.metadata?.resolution_source === "corrected") {
+      const reply = delivery("未能准确识别所问机构，请提供机构全称或机构编码。", request);
+      return {...reply, details: {...reply.details, reply_type: "clarification", missing: ["organization"]}};
+    }
+    const value = resolved.value;
+    if (!Check(Type.Object({codes: Type.Array(Type.String(), {minItems: 1, uniqueItems: true})}), value) ||
+        !value.codes.every(code => names.has(code))) return unavailable();
+    const target = summaryOnly ? `所问的 **${value.codes.length}** 家机构` : value.codes.map(code => names.get(code)).join("、");
+    return organizationReply(request, value.codes, `可以，当前账号有权查询${target}的数据。`);
+  }
   const codes = [...names.keys()];
   const lines = [codes.length ? `当前账号可查询 **${codes.length}** 家机构的数据。` : "当前账号暂无可查询的已启用机构。"];
   if (codes.length && !summaryOnly) {
@@ -198,12 +233,7 @@ async function organizationScope(request: AskMetricRequestContext, summaryOnly: 
     for (let i = 0; i < list.length; i += 5) lines.push(list.slice(i, i + 5).join("、"));
     lines.push("具体指标在所选统计日是否有数据，以实际查询结果为准。");
   }
-  // 历史回读按 resolve-field 的单次上限分批复核，汇总数量也须绑定同一范围。
-  const scopes: string[][] = [];
-  for (let i = 0; i < codes.length; i += 100) scopes.push(codes.slice(i, i + 100));
-  const reply = delivery(lines.join("\n\n"), request);
-  return {...reply, details: {...reply.details, reply_type: "organization_scope",
-    history_sources: {tasks: [], organizationScopes: scopes}}};
+  return organizationReply(request, codes, lines.join("\n\n"));
 }
 
 async function metricOverview(request: AskMetricRequestContext, summaryOnly: boolean, signal?: AbortSignal) {
@@ -235,7 +265,7 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
     parameters: replyParameters,
     execute: async (id, params, _update, request, _invocation, context) => {
       const type = params.reply_type;
-      if (type === "organization_scope") return organizationScope(request, params.summary_only === true, context.abortSignal);
+      if (type === "organization_scope") return organizationScope(request, params.summary_only === true, params.org_names, context.abortSignal);
       if (type === "metric_overview") return metricOverview(request, params.summary_only === true, context.abortSignal);
       if (type === "export_previous_pdf") {
         const source = previousAnswerRequestId(await request.turnMessages?.() ?? [], request.requestId);

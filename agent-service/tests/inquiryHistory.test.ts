@@ -4,6 +4,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { BackendApiError, BackendClient } from "../src/backendClient.js";
 import { selectAttributionConclusions } from "../src/inquiry/attributionQuery.js";
 import { getPriorComparisonConclusions } from "../src/inquiry/comparisonConclusions.js";
+import { inquiryPermissionDenied, withInquiryAuthorization } from "../src/inquiry/authorization.js";
 import { prepareInquiryHistory } from "../src/inquiry/history.js";
 import { inquiryResponse } from "../src/inquiry/runtime.js";
 import { CONVERSATION_REPLY, createConversationReplyTool } from "../src/tools/turnContract.js";
@@ -144,6 +145,67 @@ describe("账号范围与指标概览", () => {
     ]);
     expect(JSON.stringify(history.messages)).not.toContain("乙行");
     expect(await ask("business_explanation", {answer: "未核验的业务说明"})).toMatchObject({isError: true});
+  });
+
+  it("按别名询问一家时只确认该机构，历史权限也只绑定该机构", async () => {
+    const {ask, req, backend} = setup();
+    req.originalMessage = "我能问甲行别名的数据吗？";
+    vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({
+      status: "resolved", value: {codes: ["A"], names: ["甲行"]},
+    });
+    const {details} = await ask("organization_scope", {org_names: ["甲行别名"], answer: "乙行也可查。"});
+    expect(details).toMatchObject({reply_type: "organization_scope", history_sources: {organizationScopes: [["A"]]}});
+    expect(details).toHaveProperty("answer", expect.stringMatching(/可以.*甲行/));
+    expect(JSON.stringify(details)).not.toMatch(/乙行|甲行别名/);
+  });
+
+  it("仅统计点名的机构，自动纠错的名称先确认", async () => {
+    const {ask, backend} = setup();
+    vi.spyOn(backend, "resolveBusinessField")
+      .mockResolvedValueOnce({status: "resolved", value: {codes: ["A"], names: ["甲行"]}})
+      .mockResolvedValueOnce({status: "resolved", value: {codes: ["A"], names: ["甲行"]},
+        metadata: {resolution_source: "corrected"}});
+    const count = await ask("organization_scope", {org_names: ["甲行", "甲行别名"], summary_only: true});
+    expect(count.details).toMatchObject({history_sources: {organizationScopes: [["A"]]}});
+    expect(count.details).toHaveProperty("answer", expect.stringContaining("1"));
+    expect(JSON.stringify(count.details)).not.toMatch(/甲行|乙行/);
+    const corrected = await ask("organization_scope", {org_names: ["假行"]});
+    expect(corrected.details).toMatchObject({reply_type: "clarification", missing: ["organization"]});
+  });
+
+  it("指定机构被拒时保留权限终态，阻止后续追问恢复更早的机构", async () => {
+    const {req, backend} = setup();
+    vi.spyOn(backend, "resolveBusinessField").mockRejectedValue(new BackendApiError(403, "拒绝", "PERMISSION_DENIED"));
+    const reply = withInquiryAuthorization(createConversationReplyTool());
+    for (const org_names of [["丙行"], ["甲行", "丙行"]]) {
+      const {details} = await runTool(reply, {reply_type: "organization_scope", org_names}, req) as {details: unknown};
+      expect(inquiryPermissionDenied(details)).toBe(true);
+      expect(details).toMatchObject({history_sources: {organizationScopes: []}});
+      expect(details).toHaveProperty("public_answer", expect.stringMatching(/无权|仅可查询/));
+      expect(JSON.stringify(details)).not.toMatch(/甲行|乙行|丙行/);
+    }
+  });
+
+  it.each(["ambiguous", "not_found", "needs_confirmation"] as const)("机构 %s 时请用户确认，不报无权或展示全部", async status => {
+    const {ask, backend} = setup();
+    vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({status});
+    const {details} = await ask("organization_scope", {org_names: ["某行"]});
+    expect(details).toMatchObject({reply_type: "clarification", missing: ["organization"]});
+    expect(JSON.stringify(details)).not.toMatch(/无权|甲行|乙行/);
+  });
+
+  it("解析服务不可用和目录权限变化时均不能确认有权，登录失效继续上抛", async () => {
+    const {ask, backend} = setup();
+    vi.spyOn(backend, "resolveBusinessField")
+      .mockRejectedValueOnce(new BackendApiError(503, "暂时不可用"))
+      .mockResolvedValueOnce({status: "resolved", value: {codes: ["C"], names: ["丙行"]}})
+      .mockRejectedValueOnce(new BackendApiError(401, "登录失效"));
+    const check = () => ask("organization_scope", {org_names: ["丙行"]});
+    for (const {details} of [await check(), await check()]) {
+      expect(details).toMatchObject({outcome: "incomplete"});
+      expect(JSON.stringify(details)).not.toMatch(/无权|甲行|乙行|丙行/);
+    }
+    await expect(check()).rejects.toMatchObject({status: 401});
   });
 
   it("只问数量时隐藏名单，目录超过单次历史鉴权限额时保留完整权限来源", async () => {
