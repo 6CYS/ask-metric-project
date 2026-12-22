@@ -2,7 +2,7 @@
 
 import hashlib
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from itertools import combinations
 
@@ -205,6 +205,50 @@ def comparison_label(metric):
     return re.sub(r"(?:较上月|较同期|较年初)(?:增幅)?$", "", metric.get("name", ""))
 
 
+def _direction_groups(evidence, measures):
+    """按正式差额的实际方向合并同组机构，不枚举指标组合，也不从摘要推断全体。"""
+    codes = list(dict.fromkeys(evidence.get("org_codes", [])))
+    if (evidence.get("execution_mode") != "inquiry" or len(codes) < 2
+            or evidence.get("inquiry_issues") or evidence.get("has_fact_conflicts")):
+        return []
+    steps = {s["id"] for s in evidence.get("plan", {}).get("steps", [])
+             if s["method"] == "observe" and not s.get("ranking_scope_step")}
+    organizations = set(codes)
+    by_period: defaultdict[tuple[str, str], defaultdict[str, list[dict]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for item in measures:
+        if (item["type"] == "fact" and item["role"] == "difference"
+                and steps.intersection(item.get("step_ids", []))):
+            by_period[item["date"], item["period"]][item["metric_code"]].append(item)
+
+    result = []
+    for (day, period), series in by_period.items():
+        # 缺数、重复或日期不同的列不参与家数判断，原始事实和缺口仍照常展示。
+        changes = {}
+        refs: list[str] = []
+        for code, items in series.items():
+            if len(items) != len(organizations) or {i["org_code"] for i in items} != organizations:
+                continue
+            values = {i["org_code"]: Decimal(i["value"]) for i in items}
+            if all(value.is_finite() for value in values.values()):
+                changes[code] = {org: comparison_direction(v) for org, v in values.items()}
+                refs.extend(i["ref"] for i in items)
+        if not changes:
+            continue
+        groups = defaultdict(list)
+        for org in codes:
+            groups[tuple(column[org] for column in changes.values())].append(org)
+        result.append({
+            "date": day, "period": period, "input_refs": refs,
+            "counts": {code: dict(Counter(column.values())) for code, column in changes.items()},
+            "groups": [{"directions": dict(zip(changes, pattern, strict=True)),
+                        "org_codes": members, "count": len(members)}
+                       for pattern, members in groups.items()],
+        })
+    return result
+
+
 def attach_analysis_findings(evidence):
     descriptors = {item["code"]: item for item in evidence["metric_descriptors"]}
     measures = []
@@ -230,4 +274,7 @@ def attach_analysis_findings(evidence):
                 "role": role,
             }
         )
-    return _compile(evidence, measures)
+    result = _compile(evidence, measures)
+    if groups := _direction_groups(evidence, measures):
+        result["verified_findings"]["direction_groups"] = groups
+    return result

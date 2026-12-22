@@ -254,7 +254,8 @@ export function inquiryEvidenceView(
       ...pick(task.data_availability,["row_count","value_count","null_value_count"])} : {}),
     ...(record(task.request) ? {request: pick(task.request, ["metric_codes", "org_codes", "time", "selection", "operation"])} : {}),
   })));
-  let boundary = record(evidence.verified_findings) ? text(evidence.verified_findings.boundary) : "";
+  const verified = record(evidence.verified_findings) ? evidence.verified_findings : {};
+  let boundary = text(verified.boundary);
   if (codes.length > 1 && evidence.execution_mode === "inquiry")
     boundary += "结果只含本次授权范围。不能声称已计入无权机构，缺报不补零、不排名。只问合计时不列名单。";
   if (rankingOrder.size)
@@ -306,6 +307,22 @@ export function inquiryEvidenceView(
   if (queryExecution.status === "completed" && availability?.status === "partial" && !evidence.common_date_status)
     recovery.push("已查范围内部分有数。用现有结果回答并说明缺口，不为正常缺数改期或重复探查；用户另问日期覆盖或还有未查目标时才补查。");
   const missingScopes = rows(availability?.queries).flatMap(query=>rows(query.missing));
+  // 回读或聚焦可能只保留部分事实，不把原集合的家数和名单带入局部视图。
+  const summaries = rows(verified.direction_groups);
+  const visible = new Set(summaries.length ? projection.tables.flatMap(table => table.rows.map(row => row[0])) : []);
+  const metricName = (code: string) => text(descriptors.get(code)?.name) || code;
+  const directionGroups = summaries.flatMap(summary => {
+    const refs = strings(summary.input_refs).map(ref => aliases.get(ref));
+    if (!refs.length || !refs.every(ref => ref && visible.has(ref)) || !record(summary.counts)) return [];
+    // 模型直接看到同组机构与正式指标名，数值仍按原表引用，保留后端签发的家数。
+    return [{date: summary.date, period: summary.period,
+      metrics: Object.entries(summary.counts).map(([code, counts]) => ({code, name: metricName(code), counts})),
+      groups: rows(summary.groups).map(group => ({
+        directions: Object.entries(record(group.directions) ? group.directions : {}).map(([code, value]) => [code, metricName(code), value]),
+        count: group.count, organizations: strings(group.org_codes).map(code => [code, organizations[code]]),
+      })),
+    }];
+  });
   // 原始缺数范围仍在回执；模型仅接收有界摘要，避免缺数名单挤占上下文。
   return {...scope, ...(availability ? {data_availability:{status:availability.status,
       missing_scope:missingScopes.slice(0,12),missing_scope_truncated:missingScopes.length>12 || rows(availability.queries).some(q=>q.missing_scope_truncated===true)}} : {}),
@@ -313,6 +330,7 @@ export function inquiryEvidenceView(
     query_execution: queryExecution, ...(boundary ? {finding_boundary: boundary} : {}),
     ...(recovery.length ? {recovery} : {}),
     evidence_ref: evidenceRef, ...projection,
+    ...(directionGroups.length ? {direction_groups: directionGroups} : {}),
     ...(followupMetrics.length ? {followup_metrics: followupMetrics} : {})};
 }
 

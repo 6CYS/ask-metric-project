@@ -9,6 +9,7 @@ from ask_metric.domain.analysis_methods import AnalysisStep, FilterCriterion
 from ask_metric.domain.metric_value_semantics import (
     AMOUNT_DIFFERENCE_PERIODS,
     COMPARISON_PERIODS,
+    catalog_comparison_role,
     is_ordinal_metric,
     raw_amount_difference_base,
 )
@@ -38,10 +39,13 @@ def source_threshold(
         basis = metric.get("value_basis") or ""
         period = COMPARISON_PERIODS.get(basis.removesuffix("增幅"))
         hint = metric.get("analysis_hint") or {}
-        if (basis.endswith("增幅") and period and (raw or source_unit in {"%", "％"})
+        # 比率的正式差额也能按正负筛选，不能把当期比率或口径冲突的指标当变化。
+        role = "rate" if basis.endswith("增幅") else "difference"
+        declared = hint.get("comparison_role") or catalog_comparison_role({"type": "fact"}, metric)
+        if (period and (raw or source_unit in {"%", "％"})
                 and encoding in {"ratio", "percent"}
                 and hint.get("comparison", period) == period
-                and hint.get("comparison_role", "rate") == "rate"):
+                and (declared or "rate") == role):
             return Decimal(0)
         return None
     with localcontext() as ctx:

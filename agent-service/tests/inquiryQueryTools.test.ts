@@ -2199,6 +2199,37 @@ describe("普通追问的执行目标绑定", () => {
     expect(f.backend.analysisExecute).toHaveBeenCalledTimes(1);
   });
 
+  it("指定日查空后误把临时期间写进 continue，首次即指出局部参数且不重查", async () => {
+    const f = fixture();
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3};
+    await f.call("metric_search", {keywords: ["余额"]});
+    f.backend.analysisExecute.mockResolvedValueOnce(evidence({
+      evidence_items: [], actual_dates: [], analysis_date: null, data_availability: "empty",
+    }));
+    const first = await f.call("metric_query", {...goalQuery, target_change: {
+      mode: "new", topic: "余额", time: {expression: "2026-07-31"},
+      organizations: {mode: "replace", scope: "named", names: ["3200"]},
+    }});
+    const target = readInquiryTargetSnapshot(first.details.inquiry_target_snapshot);
+    if (!target) throw new Error("缺少已确认目标");
+    const change = {mode: "continue", time: {expression: "latest"}};
+    const query = await f.call("metric_query", {...goalQuery, target_change: change});
+    expect(query.details).toMatchObject({code: "INQUIRY_TARGET_CHANGED", validation_stage: "target_date"});
+    expect(query.content[0].text).toMatch(/\bdate\b/);
+    const probe = await f.call("metric_availability", {
+      metric_refs: ["k1"], target_change: {...change, base_ref: target.ref},
+    });
+    expect(probe.details.code).toBe("INQUIRY_TARGET_CHANGED");
+    expect(probe.content[0].text).toMatch(/start.*end/);
+    const stale = await f.call("metric_query", {...goalQuery, target_change: {...change, base_ref: "old"}});
+    expect(stale.details.code).toBe("INQUIRY_TARGET_STALE");
+    expect(f.backend.dataAvailability).not.toHaveBeenCalled();
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(1);
+    f.resolveDate.mockResolvedValue({status: "resolved", value: {start: "2026-06-30", end: "2026-06-30"}});
+    const extra = await f.call("metric_query", {...goalQuery, date: "2026-06-30"});
+    expect(extra.details).toMatchObject({inquiry_date: {start: "2026-06-30"}, inquiry_target_snapshot: target});
+  });
+
   it("同轮更新目标可换主题补查，已生效的机构和确切日期不能被覆盖", async () => {
     const f = await declared();
     f.backend.analysisCatalog.mockResolvedValue({items:[secondDescriptor]});
@@ -4438,6 +4469,30 @@ describe("机构阈值筛选", () => {
     expect(edit.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({plan:{steps:[{criteria:[
       {...balance, metric_ref:"signed:M1", value:"350"}, {...income, metric_ref:"signed:M2"},
     ]}]}});
+  });
+
+  it.each(["五家", "5家"])("已确认的机构范围%s不应成为正式差额的额外阈值", async size => {
+    const f = fixture();
+    const rateChange = "不良贷款率较年初下降";
+    const balanceChange = "不良贷款余额较年初增加";
+    f.request.originalMessage = `从刚才这${size}里，筛选${rateChange}且${balanceChange}的银行。`;
+    f.backend.analysisCatalog.mockResolvedValueOnce({items: [
+      {...descriptor, name: "不良贷款率较年初", value_basis: "较年初", unit: "%", value_encoding: "ratio"},
+      {...secondDescriptor, name: "不良贷款余额较年初", value_basis: "较年初"},
+    ], total: 2});
+    await f.call("metric_search", {keywords: ["不良贷款"]});
+    const banks = ["甲行", "乙行", "丙行", "丁行", "戊行"];
+    const criteria = [
+      {metric_ref: "k1", operator: "lt", value: "0", unit: "%", source: {kind: "negative_change", excerpt: rateChange}},
+      {metric_ref: "k2", operator: "gt", value: "0", unit: "元", source: {kind: "positive_change", excerpt: balanceChange}},
+    ];
+    await f.call("metric_query", {...args, org_names: banks, criteria});
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({
+      org_codes: [...banks].sort(), plan: {steps: [{method: "filter", criteria: [
+        {metric_ref: "signed:M1", operator: "lt", value: "0", unit: "原值", basis: "sign"},
+        {metric_ref: "signed:M2", operator: "gt", value: "0", unit: "原值", basis: "sign"},
+      ]}]},
+    });
   });
 
   it("正式同比差额的下降按零边界执行，普通金额指标不能借此编造阈值", async () => {

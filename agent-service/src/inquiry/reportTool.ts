@@ -47,7 +47,7 @@ const lineageChartSchema = Type.Object({
 const parameters = Type.Object(
   {
     document_kind: Type.Optional(Type.Literal("report", {
-      description: "用户要求专题报告时设置。body首行写# 加纯文本标题，空行后填写报告内容并引用真实依据。",
+      description: "用户要求专题报告时设置。body首行写# 加纯文本标题，空行后分段引用本轮依据。限字简报按用户要点分配篇幅，每点用一句话和最关键的数据，避免重复引用。",
     })),
     diagnosis: Type.Optional(Type.String({minLength: 1, maxLength: 24000})),
     // 共同日缺失时，建议与不可直接比较的正文分开提交。旧会话仍可沿用此字段。
@@ -423,13 +423,18 @@ async function prepareInquiryReport(
     throw new NarrativeReferenceError("专题报告首行使用“# 标题”，换行后填写报告正文。" + guidance);
   }
   // 缺数报告没有可引用的本期数值，交由后端核实原始快照并指出需要回读的段落。
-  if (!refs.length && ((topicalReport && !empty && !fallback) || (reuseOnly && !gapRefs.length) || preview))
+  if (!refs.length && ((topicalReport && !empty && !fallback) || (reuseOnly && !gapRefs.length) || preview)) {
+    const lengthHint = topicalReport && !preview
+      ? `本稿去除空白和标记后约${[...narrative.summary.replace(/[\s*#_~|]/gu, "")].length}个字符。对照用户要求，若超限先压缩篇幅，再替换引用。未回读的旧数值须先回读或省略。`
+      : "";
     throw new BackendApiError(
       422,
-      "请用真实引用明确本次关注的指标。将正文中手写的数值和单位替换为{{e1.v1}}等回执引用。cite不显示数值，不能用它替换金额。",
+      "请用真实引用明确本次关注的指标。将正文中手写的数值和单位替换为{{e1.v1}}等回执引用。cite不显示数值，不能用它替换金额。" + lengthHint,
       "ANALYSIS_REPORT_REFERENCE",
-      { reason: "missing_body_reference" },
+      // 纯回读漏选事实只影响本稿。修订稿须重新选取并核验引用，预览仍等待后续段落。
+      { reason: reuseOnly && !preview ? "missing_draft_reference" : "missing_body_reference" },
     );
+  }
   const factBindings: Array<{
     ref: string;
     org_code: string;

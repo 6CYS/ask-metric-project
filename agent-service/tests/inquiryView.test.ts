@@ -52,6 +52,21 @@ const loanTopic = readKnowledgePlan({
 }, "loan");
 
 describe("调查模型紧凑证据视图", () => {
+  it("回读变动分组时只保留当前可见的完整事实集合，名单与计数均来自同一回执", () => {
+    const group = {date: "2026-07-31", period: "ytd", input_refs: ["r.f1", "r.f3"],
+      counts: {M1: {增加: 2}}, groups: [{directions: {M1: "增加"}, org_codes: ["A", "B"], count: 2}]};
+    const source = {...evidence(), verified_findings: {direction_groups: [group]}};
+    expect(view(source)).toMatchObject({direction_groups: [{
+      date: group.date, period: group.period,
+      metrics: [{code: "M1", name: "测试金额", counts: {增加: 2}}],
+      groups: [{directions: [["M1", "测试金额", "增加"]], organizations: [["A", "机构A"], ["B", "机构B"]], count: 2}],
+    }]});
+    for (const missing of ["r.f2", "not-visible"]) {
+      const hidden = {...group, input_refs: ["r.f1", missing]};
+      expect(view({...source, verified_findings: {direction_groups: [hidden]}})).not.toHaveProperty("direction_groups");
+    }
+  });
+
   it("接收管理员保存的七组有向比较，并拒绝同向重复与超额", () => {
     const pairs = [["B","A"],["C","D"],["D","C"],["C","B"],["D","A"],["A","D"],["A","B"]];
     const read = (selected: string[][]) => readKnowledgePlan({version: "a".repeat(64), entry: {

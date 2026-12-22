@@ -85,6 +85,7 @@ function decimalToken(token: string): string | undefined {
 type Operator = AnalysisCriterion["operator"];
 type MetricNames = ReadonlyMap<string, readonly string[]>;
 type RankingScope = {metricRef: string; topN: number; baseName: string; unit: string};
+type FilterScope = RankingScope | {organizationCount: number; units: ReadonlyMap<string, string | null | undefined>};
 interface Threshold {
   key: string;
   family: string;
@@ -98,7 +99,7 @@ const symbols = new Map<string, Operator>([
   [">=", "gte"], ["≥", "gte"], ["<=", "lte"], ["≤", "lte"], [">", "gt"], ["<", "lt"],
 ]);
 
-function catalogMetric(text: string, names: MetricNames): string | undefined {
+function catalogMetric(text: string, names: MetricNames): string | null | undefined {
   const matches = new Set<string>();
   let longest = 0;
   for (const [ref, terms] of names) {
@@ -109,10 +110,12 @@ function catalogMetric(text: string, names: MetricNames): string | undefined {
       matches.add(ref);
     }
   }
-  return matches.size === 1 ? [...matches][0] : undefined;
+  // 只有完全未匹配时才可排除这个量纲。多个同名指标仍可能对应真实门槛。
+  return matches.size > 1 ? null : [...matches][0];
 }
 
-function statedThresholds(question: string, criteria: AnalysisCriterion[], names: MetricNames, ranking?: RankingScope) {
+function statedThresholds(question: string, criteria: AnalysisCriterion[], names: MetricNames, scope?: FilterScope) {
+  const ranking = scope && "topN" in scope ? scope : undefined;
   const text = question.normalize("NFKC");
   const units = new Set([
     "亿元",
@@ -158,13 +161,14 @@ function statedThresholds(question: string, criteria: AnalysisCriterion[], names
 
   // 只让正式排名指标对应的唯一名额分隔条件。日期、计数门槛和区间不能因同值而被抵扣。
   const tokens = [...text.matchAll(expression)];
+  const comparisonSymbol = /[<>≥≤=]\s*$/u;
   const sizes = ranking && dimension(ranking.unit) !== "家" ? tokens.filter((match, i) => {
     const g = match.groups;
     const count = g?.size ?? (g?.unit === "家" ? g.value : undefined);
     if (!count || g?.from || decimalToken(count) !== String(ranking.topN)) return false;
     const prior = tokens[i - 1];
     const before = text.slice(prior ? prior.index + prior[0].length : 0, match.index);
-    if (/[<>≥≤=]\s*$/u.test(before)) return false;
+    if (comparisonSymbol.test(before)) return false;
     const metric = catalogMetric(before, names);
     return metric === ranking.metricRef || (metric && names.get(metric)?.includes(ranking.baseName));
   }) : [];
@@ -179,13 +183,27 @@ function statedThresholds(question: string, criteria: AnalysisCriterion[], names
   parts.push(text.slice(last.index + last[0].length));
   // 只比对数量两侧的目录原名或别名，不按连接词推断指标或分组。
   const labels = parts.map(part => catalogMetric(part, names));
-  const offset = !size && !labels[0] && labels.at(-1) ? 1 : 0;
+  // 已核实的机构数不能向后绑定给金额或比率，否则还会错移后续门槛的指标归属。
+  const first = matches[0]?.groups;
+  let offset = !size && !labels[0] && labels.at(-1) ? 1 : 0;
+  if (labels[0] === undefined && labels.at(-1) !== undefined && scope && "organizationCount" in scope &&
+      first?.unit === "家" && first.value &&
+      !first.from && !comparisonSymbol.test(parts[0] ?? "") && decimalToken(first.value) === String(scope.organizationCount)) {
+    // 同一段有多个指标时，先核对量纲相符的门槛，避免被更长的金额指标名遮住。
+    const counts = new Map([...names].filter(([ref]) => scope.units.get(ref) === first.unit));
+    const count = catalogMetric(parts[1] ?? "", counts);
+    if (count === null) return undefined;
+    if (count) {
+      labels[1] = count;
+      offset = 1;
+    } else if (labels[1] && scales.has(canonicalFilterUnit(scope.units.get(labels[1]) ?? ""))) offset = 0;
+  }
   for (const [i, match] of matches.entries()) {
     const g = match.groups;
     if (!g || match === size) continue;
     const symbol = /(?:[<>]=?|[≥≤])\s*$/u.exec(parts[i] ?? "");
     const operator = symbols.get(symbol?.[0].trim() ?? "");
-    const metric = labels[i + offset];
+    const metric = labels[i + offset] ?? undefined;
     const unit = g.unit ?? (g.prefix === "百分之" ? "%" : "比值");
     const value = decimalToken(g.value ?? g.ratio!);
     if (value === undefined) continue;
@@ -230,7 +248,7 @@ export function planFilterCriteria(
   names: MetricNames,
   groups?: readonly number[][],
   comparisonMetrics: ReadonlySet<string> = new Set(),
-  ranking?: RankingScope,
+  scope?: FilterScope,
 ): AnalysisCriterion[][] | undefined {
   const previous = previousGroups.flat();
   criteria = criteria.map(c => {
@@ -247,7 +265,8 @@ export function planFilterCriteria(
   if (preserveConditions && previous.some(old =>
     distinctCount(criteria, old.metric_ref) < distinctCount(previous, old.metric_ref))) return undefined;
 
-  const stated = statedThresholds(question, criteria, names, ranking);
+  const stated = statedThresholds(question, criteria, names, scope);
+  if (!stated) return undefined;
   function matches(t: Threshold, c: SourcedCriterion) {
     if (t.key !== valueKey(c) || t.metric && t.metric !== c.metric_ref) return false;
     // 区间只核对两端方向，是否包含端点由模型按问意选择。
@@ -278,8 +297,8 @@ export function planFilterCriteria(
             c.operator !== (kind === "positive_change" ? "gt" : "lt")) return undefined;
         continue;
       }
-      const quoted = statedThresholds(excerpt, criteria, names, ranking).filter(t => matches(t, c));
-      if (!quoted.length) return undefined;
+      const quoted = statedThresholds(excerpt, criteria, names, scope)?.filter(t => matches(t, c));
+      if (!quoted?.length) return undefined;
       const family = dimension(canonicalFilterUnit(c.unit));
       const soleMetric = criteria.every(other => other.metric_ref === c.metric_ref ||
         dimension(canonicalFilterUnit(other.unit)) !== family) &&

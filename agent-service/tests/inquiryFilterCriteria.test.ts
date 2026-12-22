@@ -211,6 +211,44 @@ describe("筛选条件对应各自的原文与已核实条件", () => {
     expect(plan("存款>=10家")).toBeUndefined();
     expect(plan("存款5至10家")).toBeUndefined();
   });
+  it("已确认的机构数不移位后续金额门槛，不抵扣同值的真实计数、符号或区间", () => {
+    const labels = new Map([...names, ["C", ["网点数"]], ["H", ["客户数"]]]);
+    const scope = {organizationCount: 3, units: new Map([["D", "元"], ["L", "元"], ["C", "家"], ["H", "户"]])};
+    const plan = (text: string) => planFilterCriteria([deposit, loan], text, [], false, labels,
+      undefined, undefined, scope);
+    const question = "这3家中，存款超5亿元且贷款超3亿元";
+    expect(plan(question)).toEqual([[deposit, loan]]);
+    expect(plan(question + "且网点数超过3家")).toBeUndefined();
+    expect(plan(question + "且客户数超过3户")).toBeUndefined();
+    expect(plan("3到5家网点数，存款超5亿元且贷款超3亿元")).toBeUndefined();
+    expect(plan(">=3家，存款超5亿元且贷款超3亿元")).toBeUndefined();
+    const growth = {...loan, value: "0", unit: "元",
+      source: {kind: "positive_change" as const, excerpt: "贷款增加"}};
+    const mixed = (prefix: string) => planFilterCriteria([deposit, growth],
+      prefix + "存款超5亿元且贷款增加", [], false, labels, undefined, new Set(["L"]), scope);
+    expect(mixed("这三家里")).toEqual([[deposit, {...loan, value: "0", unit: "原值", basis: "sign"}]]);
+    expect(mixed("四家里")).toBeUndefined();
+    expect(mixed("=3家，")).toBeUndefined();
+    expect(mixed("1至3家，")).toBeUndefined();
+    const count: AnalysisCriterion = {metric_ref: "C", operator: "gte", value: "3", unit: "家"};
+    const threshold = {...count, value: "4"};
+    const scoped = "这3家中，网点数至少4家";
+    expect(planFilterCriteria([threshold], scoped, [], false, labels, undefined, undefined, scope))
+      .toEqual([[threshold]]);
+    expect(planFilterCriteria([threshold, deposit], scoped + "且存款余额超过5亿元", [], false, labels,
+      undefined, undefined, scope)).toEqual([[threshold, deposit]]);
+    for (const excerpt of ["贷款增加", "各项贷款余额增加"]) {
+      const countQuestion = "至少3家网点数且" + excerpt;
+      const change = {...growth, source: {...growth.source, excerpt}};
+      expect(planFilterCriteria([change], countQuestion, [], false, labels, undefined, new Set(["L"]), scope))
+        .toBeUndefined();
+      expect(planFilterCriteria([count, change], countQuestion, [], false, labels, undefined, new Set(["L"]), scope))
+        .toEqual([[count, {...loan, value: "0", unit: "原值", basis: "sign"}]]);
+      const ambiguous = new Map(labels).set("C2", ["网点数"]);
+      expect(planFilterCriteria([change], countQuestion, [], false, ambiguous, undefined, new Set(["L"]),
+        {...scope, units: new Map(scope.units).set("C2", "家")})).toBeUndefined();
+    }
+  });
   it("带数量级的户数按原量纲核对", () => {
     const refs = new Map([...names, ["C", ["客户数"]] as const]);
     const q = "存款超5亿且客户数至少3.2万户";

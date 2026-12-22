@@ -522,6 +522,31 @@ def test_sign_filter_requires_formal_change_identity_and_never_needs_a_currency_
         assert rows[0]["criteria"] == [criterion] and "0原值" not in rows[0]["text"]
 
 
+def test_intersect_balance_increase_and_rate_decrease_by_formal_differences():
+    metrics = {
+        "cash": {**METRICS["cash"], "value_basis": "较年初", "name": "余额较年初"},
+        "rate": {"code": "R", "name": "比率较年初", "unit": "%", "value_encoding": "ratio",
+                 "value_basis": "较年初", "value_policy": "catalog_units_v1",
+                 "analysis_hint": {"comparison": "ytd", "comparison_role": "difference"}},
+    }
+    values = {"M": [("A", "1"), ("B", "-3"), ("C", "2")],
+              "R": [("C", "0"), ("B", "-0.1"), ("A", "-0.000001")]}
+    sign = {"value": "0", "unit": "原值", "basis": "sign"}
+    conditions = [{**sign, "metric_ref": "rate", "operator": "lt"},
+                  {**sign, "metric_ref": "cash", "operator": "gt"}]
+    rows, gaps = execute(conditions, values, metrics=metrics)
+    assert not gaps and rows[0]["matched_org_codes"] == ["A"] and rows[0]["count"] == 1
+    catalog = {**metrics, "rate": {**metrics["rate"], "analysis_hint": None}}
+    rows, gaps = execute(conditions, values, metrics=catalog)
+    assert not gaps and rows[0]["matched_org_codes"] == ["A"]
+    for invalid in ({"value_basis": "当日数"}, {"value_encoding": None},
+                    {"analysis_hint": {"comparison": "mom", "comparison_role": "difference"}},
+                    {"analysis_hint": {"comparison": "ytd", "comparison_role": "rate"}}):
+        bad = {**metrics, "rate": {**metrics["rate"], **invalid}}
+        rows, gaps = execute(conditions, values, metrics=bad)
+        assert not rows and gaps
+
+
 @pytest.mark.parametrize("change", [{"value": "1"}, {"unit": "万元"}, {"operator": "gte"}])
 def test_sign_filter_cannot_bypass_an_explicit_quantity_or_nonstrict_bound(change):
     with pytest.raises(ValidationError):

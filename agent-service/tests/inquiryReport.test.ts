@@ -2431,14 +2431,46 @@ describe("普通调查的事实回答出口", () => {
     );
   });
 
-  it.each(["已有结果可以参考。", "**关键数据**"])("只读历史正文%s缺少关注引用时仍拒绝正式交付", async (body) => {
+  it("历史简报首稿漏标引用，修订稿仍有局部数字错误时只复核所选事实", async () => {
+    const test = harness([
+      { ref: "e1", evidence: source("run-1", "old-op") },
+      { ref: "e2", evidence: source("unused", "earlier-op") },
+    ]);
+    const submit = (body: string): Promise<unknown> =>
+      runTool(createInquiryAnswerTool(), { document_kind: "report", body }, test.request);
+    const draft = "# 经营简报\n\n甲行净利润下降5元。";
+    const first = await submit(draft);
+    expect(first).toHaveProperty("details.error_code", "ANALYSIS_REPORT_REFERENCE");
+    expect(first).toHaveProperty("content.0.text", expect.stringContaining("14"));
+    expect(test.analysisReport).not.toHaveBeenCalled();
+    if (!first || typeof first !== "object" || !("details" in first)) throw new Error("缺少纠错回执");
+    test.request.turnMessages = () =>
+      Promise.resolve([{ ...failedAnswer, isError: true, details: first.details }]);
+    test.analysisReport
+      .mockRejectedValueOnce(new BackendApiError(422, "末段数字未核实", "ANALYSIS_REPORT_NUMBER"))
+      .mockResolvedValueOnce({ ...test.reportResponse, partial_analysis: true });
+    const body = "# 经营简报\n\n甲行净利润较同期变化{{e1.v1}}。\n\n另有损失999元。";
+    const result = await submit(body);
+    expect(test.analysisReport).toHaveBeenCalledTimes(2);
+    expect(test.analysisReport.mock.calls[1]?.[0]).toMatchObject({
+      run_refs: ["run-1"], context_run_refs: ["run-1"], focus_refs: ["run-1.f1"],
+      summary: body.replace("e1.v1", "run-1.f1"), fallback: true, preserve_valid_conclusions: true,
+    });
+    expect(result).toMatchObject({
+      terminate: true, details: { public_answer: answer, partial_analysis: true },
+    });
+  });
+
+  it.each(["已有结果可以参考。", "**关键数据**", "甲行{{e1.v99}}。"])("只读历史正文%s缺少有效引用时仍拒绝正式交付", async (body) => {
     const test = harness([{ ref: "e1", evidence: source("run-1", "old-op") }]);
+    test.request.turnMessages = () => Promise.resolve([failedAnswer]);
     const result: unknown = await runTool(
-      createInquiryReportTool(),
+      createInquiryAnswerTool(),
       { body },
       test.request,
     );
     expect(result).toHaveProperty("details.error_code", "ANALYSIS_REPORT_REFERENCE");
+    expect(result).not.toHaveProperty("terminate", true);
     expect(test.analysisReport).not.toHaveBeenCalled();
   });
 

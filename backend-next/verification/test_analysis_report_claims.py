@@ -14,6 +14,48 @@ from ask_metric.application.verified_findings import (
 from ask_metric.core.errors import ApplicationError
 
 
+def test_direction_groups_cover_the_whole_same_day_cohort_beyond_finding_preview():
+    codes = list("ABCDE")
+    amounts = ["1", "2", "-1", "-2", "0"]
+    ratios = ["0.02", "-0.0000001", "-0.5", "-1", "-0"]
+    source = {
+        "execution_mode": "inquiry", "org_codes": codes,
+        "plan": {"steps": [{"method": "observe", "id": "s1"}]},
+        "metric_descriptors": [
+            {"code": "M", "name": "余额较年初", "value_basis": "较年初", "unit": "元"},
+            {"code": "R", "name": "比率较年初", "value_basis": "较年初",
+             "unit": "%", "value_encoding": "ratio"},
+        ],
+        "evidence_items": [
+            {"ref": code + org, "type": "fact", "org_code": org, "metric_code": code,
+             "value": value, "display": "0.00", "date": "2026-08-27", "step_ids": ["s1"]}
+            for code, values in (("M", amounts), ("R", ratios))
+            for org, value in zip(codes, values, strict=True)
+        ],
+    }
+
+    def summaries(data):
+        findings = attach_analysis_findings(deepcopy(data))["verified_findings"]
+        return findings.get("direction_groups", [])
+
+    summary, = summaries(source)
+    assert summary["counts"]["M"] == {"增加": 2, "减少": 2, "持平": 1}
+    assert summary["counts"]["R"]["减少"] == 3
+    assert len(summary["input_refs"]) == 10
+    assert {"directions": {"M": "增加", "R": "减少"},
+            "org_codes": ["B"], "count": 1} in summary["groups"]
+    assert {"directions": {"M": "减少", "R": "减少"},
+            "org_codes": ["C", "D"], "count": 2} in summary["groups"]
+    assert summaries({**source, "org_codes": [*codes, "B"]}) == [summary]
+    for changed in ({"date": "2026-08-26"}, {"value": None}, {"value": "NaN"}):
+        partial = deepcopy(source)
+        partial["evidence_items"][-1].update(changed)
+        assert all("R" not in item["counts"] for item in summaries(partial))
+    source["metric_descriptors"][1]["value_basis"] = "较同期"
+    assert all(len(item["counts"]) == 1 for item in summaries(source))
+    assert not summaries({**source, "inquiry_issues": [{"status": "unfinished"}]})
+
+
 def evidence(comparison="3", personal_comparison=None):
     metrics = [
         ("total", "各项存款余额当日数", "100", None),
