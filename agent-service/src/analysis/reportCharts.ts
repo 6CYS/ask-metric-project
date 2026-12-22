@@ -212,7 +212,7 @@ function rankingComparisons(sources: Source[]): RankingComparison[] {
     const steps = rows(record(source.plan).steps);
     // 与筛选报告一致：排名仅给同一子问提供候选机构时，以筛选结果决定展示。
     const scopeOnlySteps = new Set(steps.filter(step => {
-      const children = steps.filter(child => child.ranking_scope_step === step.id);
+      const children = steps.filter(child => child.method === "filter" && child.ranking_scope_step === step.id);
       return children.length && Array.isArray(step.answers) && step.answers.every(answer =>
         children.some(child => Array.isArray(child.answers) && child.answers.includes(answer)));
     }).map(step => step.id));

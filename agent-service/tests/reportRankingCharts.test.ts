@@ -117,6 +117,17 @@ describe("排名回答的自动机构对比", () => {
     );
   });
 
+  it("仅补充榜内取值时仍按主榜名次展示", () => {
+    const source = rankingSource();
+    const steps = [
+      {id: "s1", method: "ranking", answers: ["q1"]},
+      {id: "s2", method: "observe", ranking_scope_step: "s1", answers: ["q1"]},
+    ];
+    const input = {...source, evidence: {...source.evidence, plan: {steps}}};
+    expect(buildReportChart([input], undefined, ["M.B", "M.A"]).charts[0]?.source_refs)
+      .toEqual(["M.A", "M.B"]);
+  });
+
   it("范围未全覆盖时按已签发序号保留同值机构，两个方向分别成榜", () => {
     const source = rankingSource();
     const facts = source.evidence.evidence_items.map((fact) => ({

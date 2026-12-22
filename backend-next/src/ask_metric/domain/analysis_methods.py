@@ -103,10 +103,11 @@ class AnalysisPlan(BaseModel):
                 raise ValueError("依赖必须指向前置节点，回答的子问题必须存在")
             if step.ranking_scope_step:
                 parent = seen.get(step.ranking_scope_step)
-                if (step.method != "filter" or step.ranking_scope_step not in step.depends_on
+                if (step.method not in {"filter", "observe"}
+                        or step.ranking_scope_step not in step.depends_on
                         or parent is None or parent.method != "ranking"
                         or len(parent.metric_refs) != 1):
-                    raise ValueError("榜内筛选必须引用已声明依赖的单指标排名节点")
+                    raise ValueError("榜内取值或筛选必须引用已声明依赖的单指标排名节点")
             if len(set(step.metric_refs)) != len(step.metric_refs):
                 raise ValueError("节点指标引用重复")
             if step.method == "compare" and not step.comparisons:

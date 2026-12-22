@@ -10,7 +10,11 @@ from typing import NoReturn, NotRequired, TypedDict
 
 from ask_metric.application.verified_findings import PERIODS, analysis_comparison
 from ask_metric.core.errors import ApplicationError
-from ask_metric.domain.metric_value_semantics import is_raw_amount_base, is_raw_amount_difference
+from ask_metric.domain.metric_value_semantics import (
+    is_ordinal_metric,
+    is_raw_amount_base,
+    is_raw_amount_difference,
+)
 from ask_metric.domain.value_presentation import MONEY_UNIT_SCALES
 
 
@@ -317,18 +321,33 @@ def fact_narrative(
     groups: dict[NarrativeGroupKey, _NarrativeGroup] = {}
     for source in sources:
         organizations = dict(zip(source["org_codes"], source["org_names"], strict=True))
+        steps = source["plan"]["steps"]
+        # 榜内取值只核对当日已签发的名单，不能把榜外机构算成缺报。
+        parents = {s["ranking_scope_step"] for s in steps
+                   if s["method"] == "observe" and s.get("ranking_scope_step")}
+        members: dict[tuple[str, str], set[str]] = defaultdict(set)
+        for row in source["observations"]:
+            if row["type"] == "ranking" and row.get("step_id") in parents:
+                members[row["step_id"], row["date"]].add(row["org_code"])
         for metric in source["metric_descriptors"]:
             metric_atoms = [atom for atom in source["evidence_items"]
                      if atom["type"] == "fact" and atom.get("metric_code") == metric["code"]]
-            days = sorted({atom["date"] for atom in metric_atoms} or set(source["actual_dates"]))
-            ranking_options = {
-                (step["position"], step["top_n"])
-                for step in source["plan"]["steps"]
-                if step["method"] == "ranking" and metric["binding_ref"] in step["metric_refs"]
-                and step.get("position") in {"top", "bottom"}
-                and isinstance(step.get("top_n"), int) and 1 <= step["top_n"] <= 100
-            }
-            for day in days or [None]:
+            uses = [s for s in steps if metric["binding_ref"] in s["metric_refs"]]
+            scopes = {s.get("ranking_scope_step") for s in uses}
+            scoped = bool(scopes) and scopes <= parents
+            days = {atom["date"] for atom in metric_atoms}
+            if scoped:
+                # 历史投影可能只保留附带事实，未携带父榜单。
+                days.update(day for parent, day in members if parent in scopes)
+            elif not days:
+                days.update(source["actual_dates"])
+            for day in sorted(days) or [None]:
+                ranking_options = {
+                    (step["position"], step["top_n"]) for step in uses
+                    if step["method"] == "ranking" and step.get("position") in {"top", "bottom"}
+                    and isinstance(step.get("top_n"), int) and 1 <= step["top_n"] <= 100
+                    and (step.get("id") not in parents or (step["id"], day) in members)
+                }
                 day_atoms = {atom["ref"]: atom for atom in metric_atoms if atom["date"] == day}
                 # 精确历史不构造未选中的指标、日期、机构组合；本轮仍按完整目标核对缺数。
                 group_organizations = organizations
@@ -336,6 +355,11 @@ def fact_narrative(
                     selected_orgs = {atom["org_code"] for atom in day_atoms.values()}
                     group_organizations = {
                         code: name for code, name in organizations.items() if code in selected_orgs
+                    }
+                elif scoped:
+                    group_organizations = {
+                        code: name for code, name in organizations.items()
+                        if any(code in members.get((parent, day), ()) for parent in scopes)
                     }
                 # 同一正式绑定、时点和范围才可合并补查；冲突已在来源校验中拒绝。
                 key = (metric["binding_ref"], day, tuple(sorted(group_organizations)))
@@ -366,10 +390,11 @@ def fact_narrative(
         selected_groups = []
         if group["rankings"]:
             for position, top_n in sorted(group["rankings"]):
+                descending = (position == "top") != is_ordinal_metric(metric)
                 selected = sorted(ordered, key=lambda item: (
-                    item[0].copy_negate() if position == "top" else item[0], item[1]["org_code"],
+                    item[0].copy_negate() if descending else item[0], item[1]["org_code"],
                 ))[:top_n]
-                label = "按已确认排序列示（从高到低）" if position == "top" \
+                label = "按已确认排序列示（从高到低）" if descending \
                     else "按已确认排序列示（从低到高）"
                 selected_groups.append((label, selected))
         elif is_comparison:

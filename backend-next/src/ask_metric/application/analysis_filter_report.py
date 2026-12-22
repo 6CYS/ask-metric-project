@@ -19,7 +19,8 @@ def filter_report_sources(sources: list[dict]) -> list[dict]:
 def ranking_filter_steps(source: dict) -> set[str]:
     """榜内筛选及仅为这些子问提供候选名单的排名步骤。"""
     steps = source["plan"]["steps"]
-    children = [step for step in steps if step.get("ranking_scope_step")]
+    children = [step for step in steps
+                if step["method"] == "filter" and step.get("ranking_scope_step")]
     requirements: dict[str, set[str]] = {}
     for child in children:
         requirements.setdefault(child["ranking_scope_step"], set()).update(child["answers"])

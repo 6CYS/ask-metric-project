@@ -3756,6 +3756,18 @@ describe("机构范围与正式目录的部分失败", () => {
     expect(inquiryTargetCoverage(f.messages, target)).toMatchObject({complete: false, missing_org_names: ["乙行"]});
   });
 
+  it("比较机构身份未确认时不把榜内取值扩大到所有可确认机构", async () => {
+    const f = withMissingBank();
+    f.request.originalMessage = "甲行和乙行谁余额最高？只看第一名的收入。";
+    await discoverBoth(f);
+    const result = await f.call("metric_query", {...query, date, org_names: ["甲行"],
+      target_change: firstChange, method: "ranking", top_n: 1, metric_refs: ["k1", "k2"], rank_by: "k1"});
+    expect(result.details).toMatchObject({
+      code: "ANALYSIS_SCOPE_UNRESOLVED", resolution: {unresolved_names: ["乙行"]},
+    });
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+  });
+
   it("已知全集中的机构漏传时可直接补齐范围，不把局部排名留作证据", async () => {
     const f = fixture();
     f.request.inquiryTargetContext = {version: 1};
@@ -3837,6 +3849,41 @@ describe("机构范围与正式目录的部分失败", () => {
     expect(result.details).toMatchObject({complete: false, unavailable_target_metrics: ["利润（M3）"], unavailable_target_metric_codes: ["M3"],
       catalog_service_metric_codes: ["M2"], catalog_service_notice: expect.stringContaining("收入（M2）") as unknown});
     expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({plan: {steps: [{metric_refs: ["signed:M1"]}]}});
+  });
+});
+
+describe("按一个指标排名并列示同日其他指标", () => {
+  const ranked = {...query, method: "ranking", metric_refs: ["k1", "k2"], rank_by: "M2",
+    top_n: 5, position: "bottom", date: "2026-07-31"};
+
+  it("主排序指标决定名单，互换排序依据时不能复用上一份榜单", async () => {
+    const f = fixture();
+    await discoverBoth(f);
+    await f.call("metric_query", ranked);
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({plan: {steps: [
+      {id: "rank", method: "ranking", metric_refs: ["signed:M2"], position: "bottom", top_n: 5},
+      {method: "observe", metric_refs: ["signed:M1"], depends_on: ["rank"], ranking_scope_step: "rank"},
+    ]}});
+    await f.call("metric_query", {...ranked, rank_by: "k1"});
+    expect(f.backend.analysisExecute.mock.calls[1]?.[0]).toMatchObject({plan: {steps: [
+      {method: "ranking", metric_refs: ["signed:M1"]},
+      {method: "observe", metric_refs: ["signed:M2"], ranking_scope_step: "rank"},
+    ]}});
+  });
+
+  it("保留无主指标的独立排名，拒绝榜外指标与未处理的筛选条件", async () => {
+    const f = fixture();
+    await discoverBoth(f);
+    const invalid = await f.call("metric_query", {...ranked, metric_refs: ["k1"]});
+    expect(invalid.details.code).toBe("ANALYSIS_BINDING_INVALID");
+    const filtered = await f.call("metric_query", {...ranked,
+      criteria: [{metric_ref: "k1", operator: "gt", value: "1", unit: "元"}]});
+    expect(filtered.details.code).toBe("ANALYSIS_METHOD_INVALID");
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+    await f.call("metric_query", {...query, method: "ranking", metric_refs: ["k1", "k2"]});
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({plan: {steps: [
+      {method: "ranking", metric_refs: ["signed:M1", "signed:M2"]},
+    ]}});
   });
 });
 

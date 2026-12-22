@@ -1077,7 +1077,7 @@ class GeneralAnalysisService:
                               and context["common_day"] is None)
         if step.ranking_scope_step and not missing_common_day:
             parent = next(p for p in payload.plan.steps if p.id == step.ranking_scope_step)
-            return self._filter_rank_members(context, step, parent, result)
+            return self._execute_for_rank_members(context, step, parent, result)
         result["gaps"].extend(context["state"].get("step_gaps", {}).get(step.id, []))
         if context["state"].get("scope_gap"):
             result["gaps"].append(context["state"]["scope_gap"])
@@ -1409,14 +1409,14 @@ class GeneralAnalysisService:
                         )
         return result
 
-    def _filter_rank_members(self, context, step, parent, result):
+    def _execute_for_rank_members(self, context, step, parent, result):
         completed = context["state"]["completed_steps"].get(parent.id, {})
         by_date = defaultdict(list)
         for row in completed.get("observations", []):
             if row["type"] == "ranking":
                 by_date[row["date"]].append(row)
         if not by_date:
-            result["gaps"].append("前置排名尚未取得可核验的榜单，无法确定榜内达标机构。")
+            result["gaps"].append("前置排名尚未取得可核验的榜单，无法确定榜内机构。")
             return result
         for day, members in by_date.items():
             codes = [row["org_code"] for row in members]

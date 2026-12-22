@@ -29,14 +29,15 @@ import {
 type MetricReference = Pick<AnalysisCandidate,
   "code" | "name" | "binding_ref" | "unit" | "value_basis" | "value_encoding" | "source_value_encoding" | "value_policy"
 >;
-type ComparisonMetricReference = MetricReference & {
-  base_metric_code: string;
+type RelatedMetricReference = MetricReference & { base_metric_code: string };
+type ComparisonMetricReference = RelatedMetricReference & {
   comparison_period: "yoy" | "mom" | "ytd";
 };
 type QuestionMetric = MetricReference & {
   text: string;
   description?: string;
   comparisons?: Array<MetricReference & { period: "yoy" | "mom" | "ytd" }>;
+  growth_rates?: MetricReference[];
 };
 type QuestionMetrics = { matched: QuestionMetric[]; unresolved: string[] };
 const questionMetrics = new WeakMap<AskMetricRequestContext, Map<string, Promise<QuestionMetrics>>>();
@@ -74,34 +75,40 @@ function questionMetricReferences(request: AskMetricRequestContext, question: st
       if (matches.size >= PLAN_METRIC_LIMIT) break;
     }
     if (!matches.size) return metrics;
-    const bound = await request.backend.analysisBindMetrics([...matches.keys()], { signal, includeComparisons: true });
+    const bound = await request.backend.analysisBindMetrics([...matches.keys()], {
+      signal, includeComparisons: true, includeGrowthRates: true,
+    });
     if (!Array.isArray(bound.items)) return metrics;
     const items = bound.items.filter((item: unknown) =>
       !!item && typeof item === "object" && "code" in item
         && typeof item.code === "string" && matches.has(item.code),
     );
-    const comparisons = (Array.isArray(bound.comparison_items) ? bound.comparison_items : []).filter(
-      (item: unknown): item is ComparisonMetricReference =>
+    const relatedItems = (values: unknown): RelatedMetricReference[] => (Array.isArray(values) ? values : []).filter(
+      (item: unknown): item is RelatedMetricReference =>
         !!item && typeof item === "object"
           && "base_metric_code" in item && typeof item.base_metric_code === "string" && matches.has(item.base_metric_code)
-          && "comparison_period" in item && ["yoy", "mom", "ytd"].some(period => period === item.comparison_period)
           && "code" in item && typeof item.code === "string"
           && "name" in item && typeof item.name === "string"
           && "binding_ref" in item && typeof item.binding_ref === "string",
     );
+    const comparisons = relatedItems(bound.comparison_items).filter((item): item is ComparisonMetricReference =>
+      "comparison_period" in item && ["yoy", "mom", "ytd"].some(period => period === item.comparison_period));
+    const rates = relatedItems(bound.growth_rate_items);
     const view = catalogBindingView(request, items) as MetricReference[];
-    catalogBindingView(request, comparisons);
+    catalogBindingView(request, [...comparisons, ...rates]);
     metrics.matched = view.flatMap(metric => {
       if (!metric.code || !metric.name || !metric.binding_ref) return [];
       const text = matches.get(metric.code);
       const related = comparisons.filter(item => item.base_metric_code === metric.code).map(item => ({
         period: item.comparison_period, ...questionMetricReference(item),
       }));
+      const growthRates = rates.filter(item => item.base_metric_code === metric.code).map(questionMetricReference);
       // 精确命中只覆盖原问片段，主项定义里的数据来源仍需与原问限定核对。
       return text === undefined ? [] : [{ text, ...questionMetricReference(metric),
         ...("description" in metric && typeof metric.description === "string" && metric.description
           ? { description: metric.description } : {}),
         ...(related.length ? { comparisons: related } : {}),
+        ...(growthRates.length ? { growth_rates: growthRates } : {}),
       }];
     });
     return metrics;

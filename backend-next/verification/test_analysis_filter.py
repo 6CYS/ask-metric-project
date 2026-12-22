@@ -304,7 +304,7 @@ def test_unmaintained_amount_unit_has_no_filter_even_for_previously_registered_m
 
 
 def ranked_source(*, rank_status="succeeded", truncated=False, rank_limit=3, use_members=True,
-                  sign_difference=False):
+                  sign_difference=False, observe=False, missing=None):
     service, semantics, actor = setup_service()
     service.execution.planner = SimpleNamespace(max_limit=100)
     metrics = deepcopy(METRICS)
@@ -320,6 +320,8 @@ def ranked_source(*, rank_status="succeeded", truncated=False, rank_limit=3, use
         {**filter_step([criterion]).model_dump(),
          "depends_on": ["rank"], **({"ranking_scope_step": "rank"} if use_members else {})},
     ]
+    if observe:
+        steps[1].update(method="observe", criteria=[], rationale="列示榜内同日比率")
     payload = request(semantics, date_selection="exact", start=DAY, end=DAY,
                       plan={"objective": "榜内正增长", "scope_notice": "机构集合",
                             "requirements": [{"id": "q1", "question": "榜内正增长"}],
@@ -339,7 +341,8 @@ def ranked_source(*, rank_status="succeeded", truncated=False, rank_limit=3, use
         calls.append((code, list(orgs), days))
         return {"facts": [{"fact_id": f"{code}-{org}", "metric_code": code, "org_code": org,
                            "org_name": ctx["org_names"][org], "date": str(DAY),
-                           "value": values[code][org], "unit": None} for org in orgs],
+                           "value": values[code][org], "unit": None} for org in orgs
+                          if (code, org) != missing],
                 "tasks": [{"task_id": code, "status": rank_status if code == "M" else "succeeded",
                            "truncated": code == "M" and truncated,
                            "request": {"metric_codes": [code], "org_codes": list(orgs),
@@ -350,6 +353,65 @@ def ranked_source(*, rank_status="succeeded", truncated=False, rank_limit=3, use
     for step in payload.plan.steps:
         context["state"]["completed_steps"][step.id] = service._execute_step(context, step)
     return service, actor, calls, service._finish(context)
+
+
+def test_ranked_observation_keeps_members_when_an_extra_metric_is_missing():
+    from ask_metric.application.analysis_filter_report import ranking_filter_steps
+    from ask_metric.application.analysis_report_view import fact_narrative
+
+    _, _, calls, source = ranked_source(observe=True, missing=("R", "B"))
+    assert calls[1:] == [("R", ["A", "B", "C"], [DAY])]
+    assert [o["org_code"] for o in source["observations"] if o["type"] == "ranking"] == [
+        "A", "B", "C",
+    ]
+    assert {a["org_code"] for a in source["evidence_items"]
+            if a["type"] == "fact" and a["metric_code"] == "R"} == {"A", "C"}
+    assert source["gaps"] and not ranking_filter_steps(source)
+    assert fact_narrative([source])["missing_count"] == 1
+
+
+def test_ranked_observation_summary_does_not_count_nonmembers_as_missing():
+    from test_analysis_report_claims import report
+
+    _, _, _, source = ranked_source(observe=True, rank_limit=1)
+    source["run_ref"] = "run-1"
+    summary = report("", source=source, fallback=True)["report"]["summary"]
+    assert "暂无数据" not in summary
+    assert "质量比率" in summary and "-0.02" in summary and "0.99" not in summary
+
+
+def test_ranked_summary_keeps_a_focused_companion_fact_without_expanding_the_ranking():
+    from test_analysis_report_claims import report
+
+    _, _, _, source = ranked_source(observe=True, rank_limit=1)
+    source["run_ref"] = "run-1"
+    ref = next(a["ref"] for a in source["evidence_items"]
+               if a["type"] == "fact" and a["metric_code"] == "R")
+    result = report("", source=source, fallback=True, focus_refs=[ref], context_run_refs=["run-1"])
+    summary = result["report"]["summary"]
+    assert "-0.02" in summary and "正式余额" not in summary
+
+
+def test_ranked_summary_preserves_the_issued_order_for_an_ordinal_metric(monkeypatch):
+    from test_analysis_report_claims import report
+
+    monkeypatch.setitem(METRICS["cash"], "unit", "名")
+    _, _, _, source = ranked_source(observe=True, rank_limit=1)
+    source["run_ref"] = "run-1"
+    assert [o["org_code"] for o in source["observations"] if o["type"] == "ranking"] == ["D"]
+    summary = report("", source=source, fallback=True)["report"]["summary"]
+    assert "10.00名" in summary and "100.00名" not in summary and "0.99" in summary
+
+
+def test_truncated_ranking_cannot_authorize_companion_observations():
+    from test_analysis_report_claims import report
+
+    _, _, calls, source = ranked_source(observe=True, truncated=True)
+    assert [code for code, _, _ in calls] == ["M"]
+    assert source["gaps"]
+    source["run_ref"] = "run-1"
+    summary = report("", source=source, fallback=True)["report"]["summary"]
+    assert "已确认排序" not in summary and "无法确认" in summary
 
 
 def test_dependent_filter_queries_only_issued_rank_members_and_reports_original_places():

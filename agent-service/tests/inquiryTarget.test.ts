@@ -95,7 +95,7 @@ describe("普通问数目标变更", () => {
       metric_terms_to_verify: ["交易金额", "费用"], current_question_metrics: [{code: "C"}],
     });
     expect(context).not.toContain("MAYBE");
-    expect(analysisBindMetrics).toHaveBeenCalledExactlyOnceWith(["C"], {signal: undefined, includeComparisons: true});
+    expect(analysisBindMetrics).toHaveBeenCalledExactlyOnceWith(["C"], {signal: undefined, includeComparisons: true, includeGrowthRates: true});
     expect(await inquiryTargetReference(request, [])).toBe(context);
     expect(matchMetricQuestion).toHaveBeenCalledTimes(2);
   });
@@ -150,16 +150,27 @@ describe("普通问数目标变更", () => {
         const metric = question === baseline.sourceQuestion ? balance : rate;
         return {mentions: [{text: metric.name, resolution: {status: "resolved", value: {codes: [metric.code]}, metadata: {match: "exact"}}}]};
       },
-      analysisBindMetrics: async ([metricCode]: string[]) => metricCode === rate.code ? {items: [rate]} : {items: [balance], comparison_items: [change]},
+      analysisBindMetrics: ([metricCode]: string[]) => Promise.resolve(metricCode === rate.code ? {items: [rate]} : {
+        items: [balance], comparison_items: [change],
+        growth_rate_items: [{...rate, base_metric_code: "BAL"}, {...rate, code: "OTHER", base_metric_code: "X"}],
+      }),
     } as unknown as BackendClient, new MemoryCommandBridge(), {
       originalMessage: `${rate.name}呢`, inquiryTargetContext: {version: 1, baseline},
     });
-    const reference = JSON.parse((await inquiryTargetReference(request, [])).split("\n").at(-1)!);
-    expect(reference.current_question_metrics).toMatchObject([{binding_ref: rate.code, unit: "%", value_basis: basis}]);
-    expect(reference.current_question_metrics[0].value_encoding ?? null).toBe(encoding);
-    expect(reference.previous_question_metrics).toMatchObject([{binding_ref: "BAL", unit: "元", value_basis: "当日数",
-      comparisons: [{binding_ref: "CHANGE", period: "yoy", unit: "元", value_basis: "较同期"}]}]);
-    expect(reference.previous_question_metrics[0]).not.toHaveProperty("value_encoding");
+    const reference: unknown = JSON.parse((await inquiryTargetReference(request, [])).split("\n").at(-1) ?? "");
+    const expectedRate = {binding_ref: code, unit: "%", value_basis: basis, ...(encoding && {value_encoding: encoding})};
+    expect(reference).toMatchObject({
+      current_question_metrics: [expectedRate],
+      previous_question_metrics: [{binding_ref: "BAL", unit: "元", value_basis: "当日数",
+        comparisons: [{binding_ref: "CHANGE", period: "yoy", unit: "元", value_basis: "较同期"}],
+        growth_rates: [expectedRate]}],
+    });
+    if (!encoding) {
+      expect(reference).not.toHaveProperty("current_question_metrics.0.value_encoding");
+      expect(reference).not.toHaveProperty("previous_question_metrics.0.growth_rates.0.value_encoding");
+    }
+    expect(catalogBindingState(request)).not.toHaveProperty("code:OTHER");
+    expect(reference).not.toHaveProperty("previous_question_metrics.0.value_encoding");
   });
 
   it("只换机构时单独保留继承的分析要求，新主题不继承", async () => {
@@ -240,7 +251,7 @@ describe("普通问数目标变更", () => {
     expect(catalogBindingState(request).k1).toBe("signed-other");
     expect(await inquiryTargetReference(request, messages)).toBe(first);
     expect(matchMetricQuestion).toHaveBeenCalledTimes(2);
-    expect(analysisBindMetrics).toHaveBeenCalledExactlyOnceWith(["D"], { signal: undefined, includeComparisons: true });
+    expect(analysisBindMetrics).toHaveBeenCalledExactlyOnceWith(["D"], { signal: undefined, includeComparisons: true, includeGrowthRates: true });
   });
 
   it("目录参考临时不可用时沿用普通问数，认证错误仍传播", async () => {
@@ -328,7 +339,7 @@ describe("普通问数目标变更", () => {
     expect(catalogBindingState(request).k1).toBe("signed-other");
     expect(await inquiryTargetReference(request, messages)).toBe(first);
     expect(matchMetricQuestion).toHaveBeenCalledTimes(2);
-    expect(analysisBindMetrics).toHaveBeenCalledExactlyOnceWith(["D"], { signal: undefined, includeComparisons: true });
+    expect(analysisBindMetrics).toHaveBeenCalledExactlyOnceWith(["D"], { signal: undefined, includeComparisons: true, includeGrowthRates: true });
   });
 
   it("目录参考临时不可用时沿用普通问数，认证错误仍传播", async () => {
