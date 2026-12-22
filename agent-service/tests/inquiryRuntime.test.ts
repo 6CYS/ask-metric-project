@@ -130,6 +130,30 @@ describe("计算工具按已有事实提供", () => {
   });
   const visible = (messages: AgentMessage[]) => inquiryPayload({tools}, messages).tools;
 
+  it("只在本轮确认缺少整组共同日时提供独立补数建议，不放宽正文要求", () => {
+    const answer = createInquiryAnswerTool();
+    const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
+    const missing = source([fact("f1")], {
+      execution_mode: "inquiry", plan: {steps: [{method: "observe"}]},
+      common_date_status: "missing", query_execution: {status: "completed"},
+    });
+    const project = (overrides: Record<string, unknown>) => inquiryPayload({
+      tools: [{name: answer.name, parameters: answer.parameters}],
+    }, [receipt({...missing, ...overrides})], true, "native", request).tools;
+    expect(project({})).toMatchObject([{parameters: {required: ["missing_inputs", "body"], properties: {
+      missing_inputs: {type: "string", maxLength: 1000}, body: {minLength: 1},
+    }}}]);
+    for (const other of [
+      {common_date_status: "unverified"}, {common_date_status: undefined},
+      {execution_turn_id: "previous"}, {query_execution: {status: "partial"}},
+      {tasks: [{status: "succeeded", truncated: true}]},
+    ]) {
+      expect(project(other)).not.toHaveProperty("0.parameters.properties.missing_inputs");
+      expect(project(other)).toHaveProperty("0.parameters.required", ["body"]);
+    }
+    expect(answer.parameters.required ?? []).not.toContain("missing_inputs");
+  });
+
   it("查空也使用非空正文，解释判断边界和后续要求，其他状态保留原有取证能力", () => {
     const answer = createInquiryAnswerTool();
     const empty = source([], {rows: [], row_count: 0, execution_mode: "inquiry", plan: {steps: [{method: "observe"}]},

@@ -50,8 +50,11 @@ const parameters = Type.Object(
       description: "用户要求专题报告时设置。body首行写# 加纯文本标题，空行后填写报告内容并引用真实依据。",
     })),
     diagnosis: Type.Optional(Type.String({minLength: 1, maxLength: 24000})),
-    // 旧会话仍可能单独提交补数建议，新请求统一使用 body。
-    missing_inputs: Type.Optional(Type.String({maxLength: 1000})),
+    // 共同日缺失时，建议与不可直接比较的正文分开提交。旧会话仍可沿用此字段。
+    missing_inputs: Type.Optional(Type.String({
+      maxLength: 1000,
+      description: "分行写向谁索取哪些同日资料及用途，不写数值、引用、表格或比较结论。用户未要求补数建议时填空字符串。",
+    })),
     body: Type.Optional(
       Type.String({
         minLength: 1,

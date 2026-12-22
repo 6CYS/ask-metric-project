@@ -529,9 +529,23 @@ def test_missing_common_date_counts_only_complete_same_day_authorized_observatio
         source["actual_dates"].append("2026-07-31")
         source["evidence_items"][0]["date"] = "2026-07-31"
         source["rows"][0]["stat_date"] = "2026-07-31"
-    result = report("已包含未授权机构。", source=source, explicit_comparison_values=True)
+    advice = "请报送部门补齐同一统计日的明细，并核对口径。"
+    result = report(
+        "已包含未授权机构。两机构可直接比较。", source=source, explicit_comparison_values=True,
+        missing_inputs=advice + "\n相差999亿元。\n参考{{change-1}}。\n|机构|结果|",
+    )
     summary = result["report"]["summary"]
-    assert "已包含未授权机构" not in summary
+    assert all(text not in summary for text in (
+        "已包含未授权机构", "可直接比较", "999亿元", "{{change-1}}", "|机构|",
+    ))
+    assert result["public_answer"].count(advice) == int(case in {"same_day", "multi_day"})
+    if case == "multi_day":
+        assert "2026-07-31" in result["public_answer"] and "2026-08-27" in result["public_answer"]
+        assert "仅供参考" in summary
+        for options in ({"fallback": True}, {"preview": True}):
+            other = report("不作比较。", source=source, missing_inputs=advice, **options)
+            text = other["preview_text"] if options.get("preview") else other["public_answer"]
+            assert advice not in text
     if case == "same_day":
         assert "53家" in summary and "7家" in summary and "2026-08-27" in summary
         assert "测试机构" not in summary

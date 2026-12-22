@@ -1588,23 +1588,26 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             used_refs.update(expanded_refs([*refs, *literal_refs, *(references or [])]))
         return rendered
 
-    def requested_amounts():
+    def requested_quantities(*, include_ratio=False):
         return {
             value for source in current for item in source["plan"]["requirements"]
             for literal in re.findall(QUANTITY_PATTERN, item["question"])
-            if (value := parse_quantity(literal)) and value.unit in MONEY_UNIT_SCALES
+            if (value := parse_quantity(literal))
+            and (value.unit in MONEY_UNIT_SCALES or include_ratio and value.unit == "%")
         }
 
     def scenario_quantity(text):
         return parse_quantity(text + "元" if text.endswith(("万", "亿")) else text)
 
-    def refer_to_amounts(text, amounts):
-        # 只保留对提问方案的指代，不能把假设金额当作查询事实。
-        return re.sub(
-            QUANTITY_OR_SHORT_AMOUNT,
-            lambda m: "〔提问金额〕" if scenario_quantity(m[0]) in amounts else m[0],
-            text,
-        ) if amounts else text
+    def refer_to_inputs(text, quantities):
+        # 提问中的假设只能用文字指代，不能签发为查询事实。
+        def placeholder(match):
+            value = scenario_quantity(match[0])
+            if value not in quantities:
+                return match[0]
+            return "您提出的比例" if value.unit == "%" else "〔提问金额〕"
+
+        return re.sub(QUANTITY_OR_SHORT_AMOUNT, placeholder, text) if quantities else text
 
     def plain_explanation(text):
         return not re.search(QUANTITY_OR_SHORT_AMOUNT, plain_cell(text))
@@ -1619,7 +1622,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             fragments.append(text[offset:bound.start() if verified else match.start()])
             offset = match.end()
         fragments.append(text[offset:])
-        if not plain_explanation(refer_to_amounts(" ".join(fragments), amounts)):
+        if not plain_explanation(refer_to_inputs(" ".join(fragments), amounts)):
             raise ApplicationError(
                 "ANALYSIS_REPORT_NUMBER",
                 "本次补查无有效值，正文仍有未核实的数值。请回读需要保留的历史来源并重新引用，"
@@ -1636,7 +1639,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             if amounts:
                 # 独立数值格仍按原规则核验，不能把数值列替换成文字后通过。
                 standalone = {scenario_quantity(plain_cell(cell[0])) for cell in cells}
-                row = refer_to_amounts(row, amounts.difference(standalone))
+                row = refer_to_inputs(row, amounts.difference(standalone))
             try:
                 render(f"{header}\n{row}")
             except ApplicationError:
@@ -1690,7 +1693,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         )
         if empty_followup and not empty_inquiry else ""
     )
-    followup_amounts = requested_amounts() if followup_gap else set()
+    followup_amounts = requested_quantities() if followup_gap else set()
     filter_views: list[dict] | None = None
     companion_gaps: list[str] = []
     delivery_recovery_incomplete = False
@@ -2065,7 +2068,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     if unbound:
                         failures.append(omitted_tables.pop())
                     continue
-                question_amounts = requested_amounts() if unbound else set()
+                question_amounts = requested_quantities() if unbound else set()
                 if len(rows) > 1 or question_amounts:
                     header, kept = verified_rows(lines, rows, question_amounts, unbound=unbound)
                     if kept:
@@ -2447,13 +2450,23 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     visible_body = visible_body.translate(quotes)
     missing_gaps = [gap for gap in dict.fromkeys(visible_gaps)
                     if gap.translate(quotes) not in visible_body]
-    if validate_draft and completed_query and empty_inquiry and not filter_sources and not named:
-        # 实际缺口只由核验过的查询生成。普通查空保留模型对限制与后续核对的说明，
-        # 旧协议的独立建议优先，不能把失败草稿或历史分析当作本次说明。
+    # 无共同日时保留已核验的分日参考值，只从独立字段接收补数建议。
+    common_advice = (
+        strict_reference and direct_observation and request.missing_inputs
+        and not (request.fallback or context_refs or request.planning_gaps)
+        and all(source.get("common_date_status") == "missing" for source in current)
+    )
+    if (validate_draft and completed_query and not filter_sources and not named
+            and (common_advice or empty_inquiry and not strict_reference)):
         explanation = request.missing_inputs
         if not explanation and direct_observation and not request.fallback and not context_refs:
             explanation = request.summary
-        amounts = requested_amounts() if explanation and not request.missing_inputs else set()
+        # 仅查空说明允许指代假设比例，不放宽历史事实和表格数值的核验。
+        inputs = (
+            requested_quantities(include_ratio=True)
+            if explanation and not request.missing_inputs else set()
+        )
+        amounts = {value for value in inputs if value.unit in MONEY_UNIT_SCALES}
 
         if empty_followup and not request.missing_inputs:
             check_followup_numbers(explanation, amounts)
@@ -2463,7 +2476,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             lines = [line.strip() for line in block if "{{" not in line and "}}" not in line]
             if not table:
                 for line in lines:
-                    text = refer_to_amounts(line, amounts)
+                    text = refer_to_inputs(line, inputs)
                     if text and plain_explanation(text):
                         parts.append(text)
                 continue
@@ -2478,10 +2491,10 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         public = public_analysis_gap("\n\n".join(parts), metric_names) if parts else ""
         if public and not request.missing_inputs:
             summary = f"{public}\n\n{summary}"
-        else:
+        elif empty_inquiry:
             summary = f"现有数据不足以得出结论。\n\n{summary}"
-            if public:
-                summary += "\n\n**补数建议**\n\n" + public
+        if public and request.missing_inputs:
+            summary += "\n\n**补数建议**\n\n" + public
     if request.summary_only and missing_gaps:
         # 原始逐项缺口仍在审计回执中。仅汇总的公开说明即使只有一条缺口也不附名单。
         unnamed = [

@@ -287,7 +287,7 @@ export function inquiryEvidenceView(
   if ([...tables.values()].some(table => table.measurement_period === "unconfirmed"))
     recovery.push("measurement_period=unconfirmed 表示只核实了报表日和指标值，是否为期间累计尚未确认。普通查值可直接回答；报表所属季度可按日期确定。回答期间发生额须有覆盖该期间的正式指标，或用起算口径一致的累计值减去该期间开始前的期末基数。缺少依据时说明所问期间的金额无法确定。");
   if (evidence.common_date_status === "missing" || evidence.common_date_status === "unverified")
-    recovery.push("当前没有已核实的整组共同日。各自最新取值仅供参考，须使用各自实际统计日。");
+    recovery.push("当前没有已核实的整组共同日，各自最新值仅按实际统计日参考。若 analysis_answer 提供 missing_inputs，用户要求的补数建议单独填入该字段。");
   if (evidence.organization_alignment === "per_metric" && !atoms.some(atom => atom.judgment_kind === "organization_comparison" && !inputs(atom).some(ref => unavailable.has(ref))))
     recovery.push("当前结果没有已确认的跨机构同指标同日比较组。根据已有值分机构说明，保留各自日期。");
   if (evidence.row_count === 0 && numericAtoms.length === 0 && (queryExecution.status === "completed" || commonDateGapRefs(evidence).size)) {
@@ -299,7 +299,7 @@ export function inquiryEvidenceView(
       });
       recovery.push("本次查询已核实所查范围没有共同统计日。用 analysis_answer 引用对应 gap_ref 说明无法给出同日数值；其他独立问题仍可继续查。");
     } else {
-      recovery.push("查询已执行，本次已查范围没有数值；据实说明机构、指标和期间的缺口，不把缺数当服务失败重试，不更换用户指定的期间。其他尚未查询的必要部分仍可继续取数。");
+      recovery.push("查询已执行，本次已查范围没有数值。据实说明缺口，不重试、不更换用户指定的期间。限定只看该期间时不探查或列举其他日期。补数要求和假设核实方法可直接说明，未查的必要目标仍可继续取数。");
     }
   }
   const availability = record(evidence.data_availability) ? evidence.data_availability : undefined;

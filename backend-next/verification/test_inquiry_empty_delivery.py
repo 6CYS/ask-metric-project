@@ -366,6 +366,36 @@ def test_empty_observation_keeps_text_checklist_and_rejects_unverified_table_val
     assert result["evidence_items"] == []
 
 
+def test_empty_observation_keeps_guidance_for_user_ratio_without_claiming_a_value():
+    source, service, request = empty_observation()
+    source["plan"]["requirements"][0]["question"] = "请核实假设上限80％的适用条件。"
+    request.summary = (
+        "请向制度管理部门核对80.0%的适用范围与生效时间。\n"
+        "未经核实的上限是81%。\n两者相差80个百分点。\n"
+        "按80%可增加99万元。\n请确认报表口径。"
+    )
+    answer = compose_analysis_report(service, object(), request)["public_answer"]
+    assert "制度管理部门" in answer and "适用范围与生效时间" in answer and "报表口径" in answer
+    assert "您提出的比例" in answer
+    assert all(text not in answer for text in ("80.0%", "81%", "80个百分点", "99万元", "可增加"))
+    source["plan"]["requirements"][0]["question"] = "请核实适用条件。"
+    other = compose_analysis_report(service, object(), request)
+    assert "制度管理部门" not in other["public_answer"]
+
+
+def test_question_ratio_is_not_accepted_as_a_table_result_or_historical_fact():
+    source, service, request = empty_observation()
+    source["plan"]["requirements"][0]["question"] = "核对假设比例80%需要什么？"
+    request.summary = "请核对报表。\n| 项目 | 结果 |\n|---|---|\n| 实际比例 | 80% |"
+    answer = compose_analysis_report(service, object(), request)["public_answer"]
+    assert "请核对报表" in answer and "实际比例" not in answer and "80%" not in answer
+    request.history_available = True
+    request.summary = "上月实际比例为80%。"
+    with pytest.raises(ApplicationError) as caught:
+        compose_analysis_report(service, object(), request)
+    assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
+
+
 def test_empty_explanation_cannot_sign_unverified_amounts_or_reuse_a_failed_draft():
     _, service, request = empty_observation()
     request.summary = "缺少基数，暂不能估算。\n可直接投放**999**亿元。\n|余额|\n|---|\n|123|"

@@ -2495,7 +2495,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
     label: "查看指标数据日期",
     parameters: availabilityParameters,
     description:
-      "用正式指标引用发现实际日期。首次探查期间未定可在target_change声明新主题与机构，省略time和selection；已接纳目标由宿主绑定。默认查全部已有日期范围、最早/最新日期及分页，局部区间成对填start/end。仅查覆盖不算取数，不得用其他日期替换用户条件。记录不代表数值有效或连续，局部查空不能推断整体缺数。",
+      "查询记录覆盖日期，多机构返回并集或交集。记录不代表数值有效或连续。各家最新有效值和日期用一次metric_query（observe，最新策略，target_change.organization_alignment=independent）。指定日查值完成后，缺数直接说明，不逐家探查其他日期。首次期间未定可用target_change声明主题与机构，省略time和selection。默认分页查全部日期，局部区间成对填start/end，局部查空不能推断整体缺数。",
     execute: async (_id, input, _update, request, _invocation, context) => {
       context.abortSignal?.throwIfAborted();
       const result = await executeWithInquiryTarget(
