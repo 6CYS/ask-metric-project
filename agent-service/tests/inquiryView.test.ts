@@ -328,6 +328,12 @@ describe("调查模型紧凑证据视图", () => {
     expect(display).not.toBe(missing);
     expect(source).toEqual(before);
   });
+  it("部分有数时只有已执行完的查询才可直接说明缺口，执行失败不能冒充正常缺数", () => {
+    const partial = (status: string) => view({...evidence(), row_count: 1, data_availability: {status: "partial"},
+      query_execution: {status}, result_completeness: "partial"});
+    expect(partial("completed").recovery).toEqual(expect.arrayContaining([expect.stringMatching(/已查范围.*缺口/)]));
+    expect(partial("failed").recovery ?? []).toEqual(expect.not.arrayContaining([expect.stringMatching(/已查范围.*缺口/)]));
+  });
   it("空查询说明已查范围的缺口，不能当成服务失败或自动更换期间", () => {
     const result = view({...evidence(), row_count: 0, evidence_items: [],
       query_execution: {status: "completed"}, data_availability: {status: "no_records"}, result_completeness: "empty",

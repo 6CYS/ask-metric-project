@@ -27,7 +27,7 @@ export function isConversationRouteCorrection(tool: string | undefined, callId: 
 const fixedReplies = {
   greeting: "你好！你想查询哪个银行指标？",
   thanks: "不客气，有需要可以继续提问。",
-  capabilities: "我是智能问数助手，可以查询你有权限访问的银行指标，并解释已收录的指标口径。",
+  capabilities: "我是智能问数助手，可以查询你有权限查看的银行指标、分析变化趋势，也可以解释已收录的指标口径。\n\n可以直接问“我行最近一个月的存款余额有什么变化？”\n\n想查其他数据，换成你关心的机构、时间和指标就行。",
   out_of_scope: "我可以帮你查询银行指标和解释指标口径。你想了解哪项指标？",
 } as const;
 function isFixedReplyType(value: unknown): value is keyof typeof fixedReplies {
@@ -88,8 +88,8 @@ const replyParameters = Type.Object({
     Type.Literal("organization_scope"), Type.Literal("metric_overview"),
     Type.Literal("clarification"), Type.Literal("catalog_gap"), Type.Literal("business_explanation"),
     Type.Literal("export_previous_pdf"), Type.Literal("runtime_recovery"),
-  ], {description: "前四类只用于普通对话。询问当前账号的数据权限或可查机构用organization_scope，了解已启用的指标种类、总数或示例用metric_overview。两者由系统读取正式目录，不传answer。需要用户补充条件用clarification；已检索无适用资料用catalog_gap；已读正式资料的解释用business_explanation。仅要求原样导出上一条回答为PDF时用export_previous_pdf，不传正文或标识。runtime_recovery由服务端使用。"}),
-  summary_only: Type.Optional(Type.Boolean({description: "目录问答仅要数量、不列机构或指标示例时填 true。"})),
+  ], {description: "前四类只用于普通对话。询问助手能力、使用方法或提问示例用capabilities。询问当前账号的数据权限或可查机构用organization_scope，了解已启用的指标种类、总数或示例用metric_overview。两者由系统读取正式目录，不传answer。需要用户补充条件用clarification；已检索无适用资料用catalog_gap；已读正式资料的解释用business_explanation。仅要求原样导出上一条回答为PDF时用export_previous_pdf，不传正文或标识。runtime_recovery由服务端使用。"}),
+  summary_only: Type.Optional(Type.Boolean({description: "目录问答只要数量、只说范围或不列名单时填 true；要具体机构名称或指标示例时省略。"})),
   missing: Type.Optional(Type.Array(Type.Union([
     Type.Literal("metric"), Type.Literal("organization"), Type.Literal("period"), Type.Literal("definition"),
   ]), {minItems: 1, maxItems: 4, description: "仅用于clarification。分步提供时按约定顺序列出尚缺条件，后续只问未给出的部分。"})),

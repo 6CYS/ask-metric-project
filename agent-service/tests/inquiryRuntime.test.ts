@@ -1308,6 +1308,18 @@ describe("连续无进展的原生工具批次", () => {
     },
   );
 
+  it("能力介绍提供可直接提问的例子，普通回复不透传模型附带的内容", async () => {
+    const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
+    const reply = (reply_type: string): Promise<unknown> => runTool(createConversationReplyTool(),
+      {reply_type, answer: "未经核实的余额123元"}, request);
+    const help = await reply("capabilities");
+    expect(help).toHaveProperty("details.answer", expect.stringMatching(/我行.*余额.*[？?]/));
+    for (const response of [help, await reply("out_of_scope")]) {
+      expect(response).toMatchObject({terminate: true, details: {status: "answered"}});
+      expect(JSON.stringify(response)).not.toContain("123元");
+    }
+  });
+
   it("按条件提交顺序发起澄清，已给出机构时只需补期间", async () => {
     const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
     const clarify = (missing: string[]) => runTool(createConversationReplyTool(), {reply_type: "clarification", missing}, request);

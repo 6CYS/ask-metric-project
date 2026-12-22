@@ -303,6 +303,8 @@ export function inquiryEvidenceView(
     }
   }
   const availability = record(evidence.data_availability) ? evidence.data_availability : undefined;
+  if (queryExecution.status === "completed" && availability?.status === "partial" && !evidence.common_date_status)
+    recovery.push("已查范围内部分有数。用现有结果回答并说明缺口，不为正常缺数改期或重复探查；用户另问日期覆盖或还有未查目标时才补查。");
   const missingScopes = rows(availability?.queries).flatMap(query=>rows(query.missing));
   // 原始缺数范围仍在回执；模型仅接收有界摘要，避免缺数名单挤占上下文。
   return {...scope, ...(availability ? {data_availability:{status:availability.status,

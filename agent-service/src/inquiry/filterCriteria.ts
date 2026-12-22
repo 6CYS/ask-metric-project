@@ -84,6 +84,7 @@ function decimalToken(token: string): string | undefined {
 
 type Operator = AnalysisCriterion["operator"];
 type MetricNames = ReadonlyMap<string, readonly string[]>;
+type RankingScope = {metricRef: string; topN: number; baseName: string; unit: string};
 interface Threshold {
   key: string;
   family: string;
@@ -111,7 +112,7 @@ function catalogMetric(text: string, names: MetricNames): string | undefined {
   return matches.size === 1 ? [...matches][0] : undefined;
 }
 
-function statedThresholds(question: string, criteria: AnalysisCriterion[], names: MetricNames) {
+function statedThresholds(question: string, criteria: AnalysisCriterion[], names: MetricNames, ranking?: RankingScope) {
   const text = question.normalize("NFKC");
   const units = new Set([
     "亿元",
@@ -148,13 +149,27 @@ function statedThresholds(question: string, criteria: AnalysisCriterion[], names
       number +
       ")\\s*(?<unit>" +
       suffix +
-      "))",
+      "))" +
+      (ranking ? "|" + start + "(?<size>" + number + ")(?![\\d." + digits + "十百千万亿点年月日])" : ""),
     "gu",
   );
 
   const values: Threshold[] = [];
 
-  const matches = [...text.matchAll(expression)];
+  // 只让正式排名指标对应的唯一名额分隔条件。日期、计数门槛和区间不能因同值而被抵扣。
+  const tokens = [...text.matchAll(expression)];
+  const sizes = ranking && dimension(ranking.unit) !== "家" ? tokens.filter((match, i) => {
+    const g = match.groups;
+    const count = g?.size ?? (g?.unit === "家" ? g.value : undefined);
+    if (!count || g?.from || decimalToken(count) !== String(ranking.topN)) return false;
+    const prior = tokens[i - 1];
+    const before = text.slice(prior ? prior.index + prior[0].length : 0, match.index);
+    if (/[<>≥≤=]\s*$/u.test(before)) return false;
+    const metric = catalogMetric(before, names);
+    return metric === ranking.metricRef || (metric && names.get(metric)?.includes(ranking.baseName));
+  }) : [];
+  const size = sizes.length === 1 ? sizes[0] : undefined;
+  const matches = tokens.filter(match => !match.groups?.size || match === size);
   const parts = matches.map((match, i) => {
     const prior = matches[i - 1];
     return text.slice(prior ? prior.index + prior[0].length : 0, match.index);
@@ -164,10 +179,10 @@ function statedThresholds(question: string, criteria: AnalysisCriterion[], names
   parts.push(text.slice(last.index + last[0].length));
   // 只比对数量两侧的目录原名或别名，不按连接词推断指标或分组。
   const labels = parts.map(part => catalogMetric(part, names));
-  const offset = !labels[0] && labels.at(-1) ? 1 : 0;
+  const offset = !size && !labels[0] && labels.at(-1) ? 1 : 0;
   for (const [i, match] of matches.entries()) {
     const g = match.groups;
-    if (!g) continue;
+    if (!g || match === size) continue;
     const symbol = /(?:[<>]=?|[≥≤])\s*$/u.exec(parts[i] ?? "");
     const operator = symbols.get(symbol?.[0].trim() ?? "");
     const metric = labels[i + offset];
@@ -215,6 +230,7 @@ export function planFilterCriteria(
   names: MetricNames,
   groups?: readonly number[][],
   comparisonMetrics: ReadonlySet<string> = new Set(),
+  ranking?: RankingScope,
 ): AnalysisCriterion[][] | undefined {
   const previous = previousGroups.flat();
   criteria = criteria.map(c => {
@@ -231,7 +247,7 @@ export function planFilterCriteria(
   if (preserveConditions && previous.some(old =>
     distinctCount(criteria, old.metric_ref) < distinctCount(previous, old.metric_ref))) return undefined;
 
-  const stated = statedThresholds(question, criteria, names);
+  const stated = statedThresholds(question, criteria, names, ranking);
   function matches(t: Threshold, c: SourcedCriterion) {
     if (t.key !== valueKey(c) || t.metric && t.metric !== c.metric_ref) return false;
     // 区间只核对两端方向，是否包含端点由模型按问意选择。
@@ -262,7 +278,7 @@ export function planFilterCriteria(
             c.operator !== (kind === "positive_change" ? "gt" : "lt")) return undefined;
         continue;
       }
-      const quoted = statedThresholds(excerpt, criteria, names).filter(t => matches(t, c));
+      const quoted = statedThresholds(excerpt, criteria, names, ranking).filter(t => matches(t, c));
       if (!quoted.length) return undefined;
       const family = dimension(canonicalFilterUnit(c.unit));
       const soleMetric = criteria.every(other => other.metric_ref === c.metric_ref ||

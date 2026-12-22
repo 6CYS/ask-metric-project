@@ -158,7 +158,7 @@ const queryParameters = Type.Object(
       {minItems: 1, maxItems: 12, description: "一次回答多个筛选子问时，每组列出属于该子问的criteria序号（从1开始）。每个条件恰好列一次；每组独立计算一份名单和家数。单一交集可省略，沿用父目标时默认保持已执行分组。"},
     )),
     rank_by: Type.Optional(Type.String({minLength: 1, description:
-      "仅用于先排名再筛选。引用metric_refs中的排名指标，配合top_n和position限定候选名单；criteria只填写名单内需要核验的条件。筛选保留原排名，不补位。"})),
+      "仅用于先排名再筛选。引用metric_refs中要排序的指标本身，例如按余额排名选余额，明确按已有名次筛选才选名次字段。用top_n和position限定榜单，criteria只填榜内门槛，不补位。"})),
     comparisons: Type.Optional(
       Type.Array(Type.Union([Type.Literal("mom"), Type.Literal("yoy"), Type.Literal("ytd")]), {
         minItems: 1,
@@ -1274,7 +1274,7 @@ async function executeWithInquiryTarget(
     // 跨轮的“最新”是取数策略，不包含上次观测日。由本轮语义选择固定日或重新取最新。
     if (crossTurnLatest && !discovery && change.time === undefined && !change.date && !change.selection && !change.organization_alignment) {
       throw new InquiryTargetError("INQUIRY_TARGET_INVALID",
-        "上轮按最新策略查询，本轮请用target_change.mode=update声明期间：指上次那一期时，time.expression填历史来源中与所问对象对应的实际统计日；有多个候选且指向不明时先澄清。沿用取最新的规则则选择latest或latest_common。",
+        "上轮按最新策略查询。请用target_change.mode=update，机构变更一并写入target_change.organizations。同一期用time.expression填写所问对象的实际统计日，指向不明先澄清；重新取最新用time=latest，要求全部有数的最近共同日用time=latest_common。",
         "target_followup_time");
     }
     const common = change.selection === "latest_common" ||
@@ -2167,7 +2167,11 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               .map(metric => bindings[metric.binding_ref]).filter((ref): ref is string => !!ref));
             const source = target?.sourceQuestion.trim();
             const question = source && request.originalMessage.includes(source) ? source : request.originalMessage;
-            const filterGroups = planFilterCriteria(input.criteria, question, previous, preserve, names, input.filter_groups, comparisonMetrics);
+            const rankBy = input.rank_by;
+            const ranked = catalogMetrics.find(metric => bindings[metric.binding_ref] === rankBy);
+            const filterGroups = planFilterCriteria(input.criteria, question, previous, preserve, names, input.filter_groups,
+              comparisonMetrics, rankBy && input.top_n && ranked?.unit
+                ? {metricRef: rankBy, topN: input.top_n, baseName: ranked.base_name || ranked.name, unit: ranked.unit} : undefined);
             if (!filterGroups)
               return error("ANALYSIS_FILTER_SOURCE_REQUIRED", "请在同一次筛选中覆盖该目标的全部条件，逐项核对正式指标、阈值、单位及比较方向。缺少正式指标时先检索，沿用条件请核对上次已查询的范围。", undefined, ["criteria"]);
             // 分组序号按原参数顺序解释。执行请求与复用键只保存核验后的正式条件。

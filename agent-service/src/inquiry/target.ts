@@ -180,7 +180,7 @@ export const modelTargetChange = Type.Object({
   ])),
 }, {
   additionalProperties: false,
-  description: "新主题用new，声明topic、organizations和time。跨轮修改用update和base_ref，只填变化项；沿用用continue和base_ref。机构变更写入target_change.organizations。具名比较用{mode:'replace',scope:'named',names:完整比较名单}，一次查齐时省略外层scope和org_names。add只追加到base_ref，不包含上轮另行回读的机构。同目标补查省略target_change。",
+  description: "新主题用new，声明topic、organizations和time。追问带base_ref。换机构用update，把organizations放在target_change内；上轮按最新取数时还须用time明确原统计日或最新策略。具名比较用{mode:'replace',scope:'named',names:完整比较名单}，一次查齐时省略外层scope和org_names。add只追加到base_ref，不包含上轮另行回读的机构。全部条件不变才用continue。同目标补查省略target_change。",
 });
 
 /** 目标来自显式变更声明；查询、补查和报告的来源集合不具有目标更新权。 */

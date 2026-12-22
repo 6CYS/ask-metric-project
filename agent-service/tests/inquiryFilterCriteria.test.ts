@@ -172,6 +172,45 @@ describe("筛选条件对应各自的原文与已核实条件", () => {
     expect(check("筛出存款跨过5亿元门槛的机构", [deposit])).toBe(true);
     expect(check("筛出存款跨过5亿元门槛的机构", [{ ...deposit, value: "7" }])).toBe(false);
   });
+  it("未写家数单位时，排名字段不跨过榜单数量误绑后面的金额", () => {
+    const labels = new Map([["D", ["各项存款余额", "存款余额"]], ["L", ["各项贷款余额"]]]);
+    const ranking = {metricRef: "D", topN: 10, baseName: "各项存款余额", unit: "元"};
+    const item = {...loan, source: {kind: "quantity" as const, excerpt: "贷款余额高于3亿元"}};
+    const plan = (question: string) => planFilterCriteria([item], question, [], false, labels, undefined, undefined, ranking);
+    expect(plan("存款余额排名前10的机构中，贷款余额高于3亿元")).toEqual([[loan]]);
+    expect(plan("贷款余额高于3亿元，并且在存款余额前10家中，按存款余额排序")).toEqual([[loan]]);
+    const full = "存款余额排名前10的机构中，贷款余额高于3亿元";
+    expect(planFilterCriteria([{...item, source: {...item.source, excerpt: full}}], full,
+      [], false, labels, undefined, undefined, ranking)).toEqual([[loan]]);
+    expect(plan("存款余额排名前10的机构中，存款余额超过5亿元且贷款余额高于3亿元")).toBeUndefined();
+  });
+  it.each(["10", "10家"])("榜单名额%s与月份相同也不能遗漏当月的另一项门槛", size => {
+    const labels = new Map([...names, ["L", ["贷款余额", "贷款"]]]);
+    const ranking = {metricRef: "D", topN: 10, baseName: "各项存款余额", unit: "元"};
+    const onlyRate = {...rate, source: {kind: "quantity" as const, excerpt: "不良率低于2%"}};
+    for (const month of [10, 11]) {
+      const q = `存款排名前${size}的机构，贷款余额${month}月末高于3亿元且不良率低于2%`;
+      expect(planFilterCriteria([onlyRate], q, [], false, labels, undefined, undefined, ranking)).toBeUndefined();
+      const all = planFilterCriteria([loan, onlyRate], q, [], false, labels, undefined, undefined, ranking);
+      expect(all).toEqual([[loan, rate]]);
+    }
+    const reverse = "存款余额十一月末高于5亿元且不良率低于2%，取存款余额前" + size;
+    expect(planFilterCriteria([onlyRate], reverse, [], false, labels, undefined, undefined, ranking)).toBeUndefined();
+    expect(planFilterCriteria([deposit, onlyRate], reverse, [], false, labels, undefined, undefined, ranking))
+      .toEqual([[deposit, rate]]);
+  });
+  it("已确认的榜单名额仅覆盖对应机构数，不抵扣同值的其他计数、比较或区间", () => {
+    const labels = new Map([...names, ["C", ["网点数"]], ["R", ["存款名次"]]]);
+    const ranking = {metricRef: "R", topN: 10, baseName: "各项存款余额", unit: "名"};
+    const plan = (subject: string, scope = ranking) => planFilterCriteria([
+      {...loan, source: {kind: "quantity", excerpt: "贷款超过3亿元"}},
+    ], subject + "，贷款超过3亿元", [], false, labels, undefined, undefined, scope);
+    expect(plan("存款前十家")).toEqual([[loan]]);
+    expect(plan("存款前十家，网点数超过10家")).toBeUndefined();
+    expect(plan("网点数超过10家", {...ranking, metricRef: "C", baseName: "网点数", unit: "家"})).toBeUndefined();
+    expect(plan("存款>=10家")).toBeUndefined();
+    expect(plan("存款5至10家")).toBeUndefined();
+  });
   it("带数量级的户数按原量纲核对", () => {
     const refs = new Map([...names, ["C", ["客户数"]] as const]);
     const q = "存款超5亿且客户数至少3.2万户";

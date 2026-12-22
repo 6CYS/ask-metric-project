@@ -78,7 +78,9 @@ export function normalizeInquiryArguments(tool: string, args: Record<string, unk
   if (["exact", "latest", "latest_common", "latest_in_range", "all_in_range", "available_in_range"].includes(String(time.selection)) &&
       (change.selection === undefined || change.selection === time.selection)) {
     const {selection, ...rest} = time;
-    normalized.target_change = {...change, time: rest, selection};
+    // 只有策略时与直接传 latest / latest_common 等价，不能留下无法校验的空期间。
+    const strategyOnly = (selection === "latest" || selection === "latest_common") && !Object.keys(rest).length;
+    normalized.target_change = {...change, time: strategyOnly ? null : rest, selection};
     fields.push("target_change.time.selection");
   }
   const current = currentInquiryTarget(messages, request.operationId);
@@ -93,7 +95,7 @@ export function normalizeInquiryArguments(tool: string, args: Record<string, unk
       delete update.topic;
       fields.push("target_change.topic");
     }
-    // 同一具名目标仍按原编码重新鉴权。不同机构、局部筛选或多处声明保留原校验。
+    // 同一具名目标仍按原编码重新鉴权。不同机构不能按原目标自动补日期。
     const orgs = update.organizations ?? args.organizations;
     if (orgs && (args.organizations === undefined || update.organizations === undefined) &&
         !base.organizations.scope && !base.organizations.unresolved_names?.length &&
@@ -102,6 +104,13 @@ export function normalizeInquiryArguments(tool: string, args: Record<string, unk
       fields.push(update.organizations ? "target_change.organizations" : "organizations");
       delete update.organizations;
       delete normalized.organizations;
+    } else if (!current && args.organizations !== undefined && update.organizations === undefined &&
+        args.scope === undefined && args.org_names === undefined &&
+        !update.attribution_request && !update.attribution_refs) {
+      // 只归位跨轮唯一的机构声明，沿用与换机构的冲突由目标校验一次反馈。
+      update.organizations = args.organizations;
+      delete normalized.organizations;
+      fields.push("organizations");
     }
     normalized.target_change = update;
   }
@@ -113,7 +122,8 @@ export function normalizeInquiryArguments(tool: string, args: Record<string, unk
   }
   if (!current && baseline && currentContract && tool === "metric_query" && !request.timeOverride &&
       update.base_ref === baseline.ref && !(Array.isArray(update.attribution_refs) && update.attribution_refs.length) &&
-      ((update.mode === "continue" && !update.organizations && !update.topic && !update.organization_alignment) ||
+      ((update.mode === "continue" && !update.organizations && normalized.organizations === undefined &&
+        !update.topic && !update.organization_alignment) ||
        (update.mode === "update" && baseline.time.trend_months && args.method === "trend")) &&
       update.time === undefined && update.date === undefined && update.selection === undefined &&
       ["latest_snapshot", "latest_common"].includes(baseline.time.date_selection)) {
@@ -473,7 +483,7 @@ export function inquiryPayload(
       const followup = empty && target?.parentRef && hasPreviousAnswerSources(request);
       const properties = empty && !followup ? {body: {
         ...inputRecord(original.body),
-        description: "只查数时用一句话说明本次未取得结果，不附建议。需要判断时解释缺什么、为什么算不了。要求补数或测算时分行说明岗位、资料和用途。系统列出查空范围，正文不重复，不写数值、表格、引用或编码。",
+        description: "只查数时用一句话说明本次未取得结果，不附建议。需要判断时解释缺什么、为什么算不了。要求补数或测算时分行说明岗位、资料和用途。用文字指代用户的假设，不复述数值。系统列出查空范围，正文不重复，不写表格、引用或编码。",
       }} : original;
       const updated = {...definition,
         ...(empty ? {description: followup
@@ -990,10 +1000,10 @@ export function inquirySystemPrompt(
     ? "已有正式查询结果时，直接调用analysis_answer，普通取值和比较用body，归因分析也写入body，图表按需提供charts。不先输出assistant正文。"
     : "已有正式查询结果时，普通取值和比较直接写正常assistant正文，要求解释原因或贡献时调用analysis_answer。";
   const latest = typeof targetContext === "object" && targetContext.time_contract === 3
-    ? "target_change.time=latest。月度走势用trend，time的months填回看月数、今年至今current_year或最新有数期所在年latest_year"
-    : "target_change.time=null和target_change.selection=latest";
+    ? "target_change.time=latest，明确要求全员全指标均有值的最近共同日用target_change.time=latest_common。月度走势用trend，time的months填回看月数、今年至今current_year或最新有数期所在年latest_year"
+    : "target_change.time=null和target_change.selection=latest，明确要求全员全指标均有值的最近共同日用selection=latest_common";
   const targetProtocol = targetContext
-    ? "普通问数参考资料中的current_target是本轮目标。本轮明确只报合计、不列名时，首个查询设target_change.summary_only=true，直接回读时设analysis_read的summary_only=true。首次取数用target_change声明。追问以previous_target.ref作base_ref，continue沿用已确认机构和统计期，update只填变化项。previous_target只代表上轮主目标，answer_organizations是上轮正文引用的具名机构和来源。延续比较时从正文引用中选出用户要保留的成员，与新增成员一并声明完整名单（专题用org_names）。只换机构时不带入其他对象。上轮取最新时，跨轮用update明确选择原统计日或重新取最新。同目标补查省略target_change，局部条件用scope/org_names/date；更新本轮目标用current_target.ref。target_coverage.missing_queries是尚未覆盖的机构和期间，回读后仍列为缺项的要补查，正常查空不重查。已接纳可信选择用target_ref。首次未指定机构且无需等待补充时用账号机构。最近有数或最近可比期用" + latest + "。排名、筛选和家数按同日有值的机构统计并说明缺报，仅明确要求全员全指标均有值时用latest_common。分别查看用organization_alignment=independent。明确要求解释变化或下钻时设attribution_request=true，同时在target_change.chart_preference选择none（仅文字或表格）或auto（允许配图），不沿用旧偏好。解释上轮变化用attribution_refs选择comparison_conclusions，默认只取所选期间，inherit可包括其他同向期间。"
+    ? "普通问数参考资料中的current_target是本轮目标。本轮明确只报合计、不列名时，首个查询设target_change.summary_only=true，直接回读时设analysis_read的summary_only=true。首次取数用target_change声明。追问用previous_target.ref作base_ref。机构、期间等条件都不变才用continue。previous_target只代表上轮主目标，answer_organizations是上轮正文引用的具名机构和来源。延续比较时从正文引用中选出用户要保留的成员，与新增成员一并声明完整名单（专题用org_names）。换机构用update，在target_change.organizations里声明替换或追加。上轮按最新取数时，须同时选择原统计日或重新取最新。同目标补查省略target_change，局部条件用scope/org_names/date；更新本轮目标用current_target.ref。target_coverage.missing_queries是尚未覆盖的机构和期间，回读后仍列为缺项的要补查，正常查空不重查。已接纳可信选择用target_ref。首次未指定机构且无需等待补充时用账号机构。最近有数或最近可比期用" + latest + "。排名、筛选和家数按同日有值的机构统计并说明缺报。先排名再筛选用filter和rank_by。分别查看用organization_alignment=independent。明确要求解释变化或下钻时设attribution_request=true，同时在target_change.chart_preference选择none（仅文字或表格）或auto（允许配图），不沿用旧偏好。解释上轮变化用attribution_refs选择comparison_conclusions，默认只取所选期间，inherit可包括其他同向期间。"
     : "按旧协议使用scope/org_names/date；连续追问继承未改变条件，已接纳可信选择使用target_ref。";
   const topicProtocol = topicsEnabled
     ? "适用已开启批量方案时可用topic_query；按问题自主选择，明确指标或口径用metric_query。方案执行完成只代表该批取数，完整报告仍需覆盖所问主题。"
@@ -1012,5 +1022,5 @@ ${targetProtocol}
 按用户指定的篇幅、格式、精度和披露范围作答。简单问题直接给结论、日期和所问值，不重复明细。复杂分析先回答核心判断，各段分别引用依据，说明影响判断的缺口与可执行建议。区分余额变化与实际流量、测算与实绩，不能单凭规模推断效率、风险或因果。局部修改用analysis_read核验未改段落的来源，原文与引用一起保留。对已改部分只保留新范围内有依据的内容，删除依赖被排除事实的判断，明确限期时不加异期参考。专题报告通过analysis_answer提交body并传document_kind="report"，首行写 Markdown 一级标题。为已有回答配图先用analysis_read复核已有值和缺项，不重查相同事实，不带回已排除的期间。用户明确要求绘图时，普通图先用analysis_chart核实能否成图。成功后省略charts沿用选图。单位不同分图，每组不足两个可比点时改为分列展示并说明未成图和缺项，不补零。正文不写内部工具、标签或校验过程。
 正文所有业务数值用{{e1.v1}}等受控占位符，核对机构、指标和期间。reference_usage=magnitude时按实际正负写“同比增加{{e1.v1|magnitude}}”或“同比减少{{e1.v1|magnitude}}”，零值写持平。表格或直接展示带符号数值用{{e1.v1|signed}}。只问升降或回执为direction_only时用{{e1.v1|direction}}。value_only只能引用数值，无正式比较依据时不声称变化。单位由服务端按正式定义换算，不手写换算的数字或单位。单位未维护或比例编码未确认时说明缺口。measurement_period=unconfirmed时不可把报表日累计值当成期间发生额。
 
-${answerChannel} 调用analysis_answer只提交一份body。筛选名单和家数由程序根据查询结果生成，正文按需解释筛选结果、说明局限并给出建议，不重复罗列。最终自然正文由服务端核验。按实际校验反馈纠正引用、条件或内容，必要时定向补查，不重新调查已取得的事实。用户仅要求将刚才的回答导出或下载为 PDF 时，直接调用respond_without_business_action，reply_type=export_previous_pdf。若同时要求调整范围、补充分析、改写或生成报告，先按本轮业务要求交付新回答，供用户下载。只问本账号的可查范围、数据权限或有权机构时，用respond_without_business_action的organization_scope。泛问可以查询哪些指标时用metric_overview。两者由服务端按目录回答，不传answer；指定指标的口径或实际有数情况仍按需检索、取证。只有整轮仅寒暄等普通对话时才用respond_without_business_action的greeting等类型；需补充查询条件时用respond_without_business_action的clarification，已读取正式资料的解释用business_explanation和answer，已检索无适用资料用catalog_gap；业务数值须有正式查询证据。`;
+${answerChannel} 调用analysis_answer只提交一份body。筛选名单和家数由程序根据查询结果生成，正文按需解释筛选结果、说明局限并给出建议，不重复罗列。最终自然正文由服务端核验。按实际校验反馈纠正引用、条件或内容，必要时定向补查，不重新调查已取得的事实。用户仅要求将刚才的回答导出或下载为 PDF 时，直接调用respond_without_business_action，reply_type=export_previous_pdf。若同时要求调整范围、补充分析、改写或生成报告，先按本轮业务要求交付新回答，供用户下载。只问本账号的可查范围、数据权限或有权机构时，用respond_without_business_action的organization_scope。泛问可以查询哪些指标时用metric_overview。两者由服务端按目录回答，不传answer；只问数量或要求不列名单、示例时传summary_only=true；指定指标的口径或实际有数情况仍按需检索、取证。只有整轮仅寒暄等普通对话时才用respond_without_business_action的greeting等类型，使用指导用capabilities；需补充查询条件时用respond_without_business_action的clarification，已读取正式资料的解释用business_explanation和answer，已检索无适用资料用catalog_gap；业务数值须有正式查询证据。`;
 }
