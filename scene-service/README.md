@@ -3,11 +3,13 @@
 驾驶舱按 00133 的路径和字段调用 Scene。Scene 处理协议转换，Agent 处理问答、会话和多轮上下文，backend-next 核验身份、机构权限和取数结果。计财和现有问数页面仍走原入口。日报、推荐问题、反馈、场景管理、模型网关新版报文和正式单点登录留待后续联调。
 
 ```text
-驾驶舱业务后端 → 行内网关 → scene-service /cockpit
-                              ↓ 内部服务凭据 + 用户令牌
-                          agent-service /internal/scenes/cockpit
-                              ↓ 原问数调用链
-                          backend-next
+驾驶舱业务后端 → 行内 AI 网关 → 问数 Gateway F5 → Java Gateway
+    ↓ Java Gateway 通过 Nacos 选取 Scene 实例，去掉 /api/scene
+scene-service /cockpit
+    ↓ 内部服务凭据 + 用户令牌
+agent-service /internal/scenes/cockpit
+    ↓ 原问数调用链
+backend-next
 ```
 
 ## 接入条件
@@ -21,7 +23,7 @@
 
 ## 接口范围
 
-以 `/cockpit` 为驾驶舱 BASE_URL 前缀。业务接口需同时提供两种鉴权头。健康入口不含用户数据。
+下表列出业务相对路径。驾驶舱业务后端将它们追加到 AI 中心下发的代理地址，Scene 内部接收的路径以 `/cockpit` 开头。当前内部联调的业务接口需同时提供两种鉴权头。健康入口不含用户数据。
 
 | 方法 | 相对 BASE_URL 的路径 | 行为 |
 | --- | --- | --- |
@@ -73,11 +75,19 @@ python -m venv .venv
 
 Linux 前台启动可用 `bash scripts/start_api.sh`。若采用 systemd，先按实际用户、目录和环境配置修改 [服务单元示例](config/ask-metric-scene.service.example)，为运行用户提供独立可写的 `logs/`，在受控环境安装后才可使用 `bash scripts/restart_api.sh`。服务日志异步写入每日文件，启动时清理三天前的本服务日期日志，不记录凭据和问答正文。本服务还未编入既有行内发布包。
 
-## Nacos 和网关建议配置
+## Nacos 和网关接入架构
 
 默认不注册。启用 `SCENE_NACOS_ENABLED` 时需配置地址、命名空间、分组、监听地址、可达的实例 IP 和所需鉴权。启动前检查 Agent 场景入口，注册临时实例 `ask-metric-scene`，正常退出时注销。当前仅实现服务注册，配置从 [默认文件](config/default.yaml) 和环境变量加载。现场还需部署进程、放行链路并配置转发。
 
-以下是参照二期 Gateway 预填稿拟定的路由片段，未在行内环境生效。放在通用 `/api/**` 前，保留原问数和 Agent 转发。外部入口应限制访问内部 `/internal/scenes/**` 路径，禁止用户自行注入内部服务凭据。
+按[驾驶舱接入定案](../docs/驾驶舱智能体对接方案与联调清单.md#请求路径)，驾驶舱独立登记，由 Higress 将资源绑定到场景前缀。下表中的地址各有用途。
+
+| 配置位置 | 值及用途 |
+| --- | --- |
+| 驾驶舱业务后端 `BASE_URL` | 使用 AI 中心下发的代理地址，例如 `<AI 网关>/api/agent/{UUID}`。问答追加 `/api/chat`，历史追加 `/api/sessions` |
+| AI 中心「主接口地址」 | `http://<问数 Gateway F5 VIP>:9000/api/scene/cockpit`。不带末尾斜杠和具体业务后缀 |
+| 内部检查脚本 `SCENE_GATEWAY_URL` | `http://<问数 Gateway F5 VIP>:9000/api/scene`。脚本已自行追加 `health/ready` 或 `cockpit/api/chat` |
+
+以下 Java Gateway 路由为目标配置，尚未完成行内验证。放在通用 `/api/**` 前，保留原问数和 Agent 转发。场景业务只接受已授权入口。外部不得直达内部 `/internal/scenes/**` 路径或自行注入内部服务凭据。
 
 ```yaml
 - id: ask-metric-scene
@@ -89,7 +99,9 @@ Linux 前台启动可用 `bash scripts/start_api.sh`。若采用 systemd，先�
     - StripPrefix=2
 ```
 
-按此配置，驾驶舱 BASE_URL 为 `<Gateway 地址>/api/scene/cockpit`，Scene 收到 `/cockpit/api/chat`。行内 AI 服务网关如有额外前缀或重写，需按现场实际核对。回退时先恢复驾驶舱原地址并停止新入口流量，再摘除实例。旧版 Agent 不认识场景前缀，已有场景会话时需保留隔离能力，避免回退后混入个人列表。
+问答目标路径为 `POST /api/agent/{UUID}/api/chat` → `/api/scene/cockpit/api/chat` → `/cockpit/api/chat`。主接口地址可以带路径，子路径拼接、GET/POST/DELETE、查询参数、可信身份和 SSE 透传仍需通过 AI 网关验证。当前没有 `POST /cockpit` 路由。下方脚本用于检查内部服务，不能替代驾驶舱全链路验收。
+
+回退时先恢复驾驶舱原地址并停止新入口流量。若同一套 Scene 还承载其他场景，保留共享实例。旧版 Agent 不认识场景前缀，已有场景会话时需保留隔离能力，避免回退后混入个人列表。
 
 ## 联调检查
 
