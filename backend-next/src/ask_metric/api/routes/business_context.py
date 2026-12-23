@@ -16,11 +16,14 @@ from pydantic import (
 from ask_metric.api.dependencies import require_actor
 from ask_metric.api.routes.catalogs import get_overview_permissions, get_overview_settings, get_uow
 from ask_metric.application.field_resolution import (
+    OrganizationMember,
+    OrganizationSource,
+    organization_result,
     resolve_catalog_field,
     resolve_date_field,
+    resolve_organization_members,
     source_calendar_constraints,
     source_organization_codes,
-    typo_organization_matches,
 )
 from ask_metric.application.goal_facts import inspect_goal
 from ask_metric.application.metric_candidates import metric_candidate_index
@@ -29,7 +32,6 @@ from ask_metric.application.ports import PermissionDeniedError, ScopedOrganizati
 from ask_metric.application.requests import ActorContext
 from ask_metric.core.config import Settings
 from ask_metric.domain.basic_query import BasicQuerySpec
-from ask_metric.domain.metric_matching import normalize_semantic_text
 from ask_metric.domain.organization_scope import (
     AuthorizedCohortScope,
     ChildrenOfScope,
@@ -259,6 +261,137 @@ def org_catalog(
     ]}
 
 
+def _project_organization_members(
+    members: list[OrganizationMember],
+    candidates: list[dict],
+    raw_values: list[str],
+    allowed: set[str],
+    source: OrganizationSource,
+) -> list[dict]:
+    """完整命中仍整批鉴权。混合结果仅保留当前账号可见的身份、候选及其依据。"""
+    visible = [hit for hit in candidates if hit["code"] in allowed]
+    visible_indices = {hit["metadata"]["rawValueIndex"] for hit in visible}
+    complete = all(m["status"] == "resolved" for m in members)
+    for index, member in enumerate(members):
+        if member["status"] == "resolved":
+            if member["code"] in allowed:
+                continue
+            if complete:
+                raise OrganizationScopeError("PERMISSION_DENIED", "当前账号无权查询所选机构")
+            # 不向下游传播模型补出的隐藏编码或正式名，只保留用户确实输入的原称。
+            raw = raw_values[index] if raw_values else ""
+            if source.question and not source.contains(raw):
+                raw = ""
+        elif index in visible_indices:
+            continue
+        else:
+            raw = member["rawValue"]
+        members[index] = OrganizationMember(rawValueIndex=index, rawValue=raw, status="not_found")
+    return visible
+
+
+def _ground_suggestions(
+    members: list[OrganizationMember],
+    candidates: list[dict],
+    suggested: list[dict],
+    source: OrganizationSource,
+    all_items: list,
+    items: list,
+) -> bool:
+    """纯建议输入按自己的原文摘录核对。不能借用同一批其他建议的机构依据。"""
+    visible = {item.code: item for item in items}
+    needs_confirmation = False
+    for member, hint in zip(members, suggested, strict=True):
+        if member["status"] != "resolved":
+            continue
+        excerpt = hint.get("excerpt") or ""
+        grounded = []
+        if source.contains(excerpt):
+            grounded = source_organization_codes(excerpt, all_items, allow_typo=True)
+        if grounded == [member["code"]]:
+            member["source_excerpt"] = excerpt
+            continue
+        if len(suggested) == 1 and len(grounded) == 1 and grounded[0] in visible:
+            # 保留单条建议与原话冲突时按唯一原文身份纠正的行为。
+            item = visible[grounded[0]]
+            member["code"] = item.code
+            member["name"] = item.name
+            member.pop("from_suggestion", None)
+            member["match_kind"] = "corrected"
+            member["source_excerpt"] = excerpt
+            continue
+        index = member["rawValueIndex"]
+        for code in dict.fromkeys([*grounded, member["code"]]):
+            if code in visible:
+                candidates.append({
+                    "code": code, "value": visible[code].name, "preferred": code in grounded,
+                    "metadata": {"rawValueIndex": index},
+                })
+        members[index] = OrganizationMember(
+            rawValueIndex=index, rawValue=member["rawValue"], status="needs_confirmation",
+        )
+        needs_confirmation = True
+    return needs_confirmation
+
+
+def _bind_organization_sources(
+    members: list[OrganizationMember],
+    raw_values: list[str],
+    source: OrganizationSource,
+    all_items: list,
+    allowed: set[str],
+    metadata: dict,
+) -> None:
+    # 保留原问整体覆盖，但它只用于检查遗漏，不能证明各槽位的来源。
+    codes = sorted(source.codes & allowed)
+    for raw in raw_values:
+        if source.contains(raw):
+            codes.extend(source_organization_codes(raw, all_items, allow_typo=True))
+    source_codes = list(dict.fromkeys(code for code in codes if code in allowed))
+    metadata["source_codes"] = source_codes
+    if not raw_values:
+        return
+    for member in members:
+        raw = member["rawValue"]
+        if member.get("match_kind") == "exact":
+            terms = source.excerpts.get(member["code"], set())
+            if raw in terms:
+                member["source_excerpt"] = raw
+            elif terms:
+                # 这些摘录已各自唯一指向同一编码，多个登记别名不会造成身份歧义。
+                member["source_excerpt"] = min(
+                    terms, key=lambda s: (source.question.index(s), -len(s)),
+                )
+        elif source.contains(raw):
+            member["source_excerpt"] = raw
+
+    pending = {m["source_excerpt"] for m in members
+               if m["status"] != "resolved" and m.get("source_excerpt")}
+    nested = source.only_in_pending(pending) & allowed
+    if nested:
+        metadata["pending_source_codes"] = sorted(nested)
+
+    # 模型预先纠错、原值均非原话时，仅回查缺少依据的成员，不覆盖已匹配的简称。
+    if (any(m["status"] != "resolved" for m in members)
+            or any(raw in source.question for raw in raw_values)):
+        return
+    missing = {m["code"] for m in members} - set(source_codes)
+    if not missing:
+        return
+    by_code = source.typo_excerpts(all_items, missing)
+    if by_code.keys() != missing or any(len(values) != 1 for values in by_code.values()):
+        return
+    for member in members:
+        if member["code"] in by_code:
+            member["match_kind"] = "corrected"
+            member["source_excerpt"] = next(iter(by_code[member["code"]]))
+            metadata.setdefault("rawExcerpt", member["source_excerpt"])
+    metadata.update(
+        extractedRawValues=[m.get("source_excerpt", m["rawValue"]) for m in members],
+        hint_source_bound=True, source_codes=[*source_codes, *sorted(missing)],
+    )
+
+
 def _resolve_organization_field(
     raw_values: list[str],
     *,
@@ -266,147 +399,67 @@ def _resolve_organization_field(
     source_question: str | None,
     all_items: list,
     items: list,
+    unavailable_references: frozenset[str] = frozenset(),
+    source_items: list | None = None,
 ) -> dict:
     """resolve-field 的机构解析、来源摘录和权限投影。"""
     submitted_raw_values = list(raw_values)
     raw_values = list(raw_values)
+    source = OrganizationSource(source_question or "", source_items or all_items,
+                                unavailable_references)
+    allowed = {item.code for item in items}
     hint_source_bound = False
-    if suggested and source_question:
+    if raw_values and suggested and source_question:
         for hint in suggested:
             excerpt = hint.get("excerpt")
-            if not isinstance(excerpt, str) or not excerpt or excerpt not in source_question:
+            if not isinstance(excerpt, str) or not source.is_whole_excerpt(excerpt):
                 continue
             identity = resolve_catalog_field("organization", [], all_items, suggested=[hint])
             if identity["status"] != "resolved":
                 continue
             hinted = set(identity["value"]["codes"])
-            # excerpt 是模型绑定的机构槽位连续原文（已核对 ∈ source_question），
-            # 槽位片段允许错字依据；整句不做此扫描。
-            excerpt_identities = set(source_organization_codes(excerpt, all_items, allow_typo=True))
-            if hinted <= excerpt_identities:
+            if hinted <= source.codes or not hinted <= allowed:
                 continue
+            # 正式名没有独立依据时还原该项原话，错字与无法绑定的自称也走同一解析流程。
             for index, raw in enumerate(raw_values):
-                if raw in source_question:
+                if raw in source_question or raw in unavailable_references:
                     continue
                 literal = resolve_catalog_field("organization", [raw], all_items)
-                if raw == excerpt and literal["status"] != "resolved":
-                    hint_source_bound = True
-                if literal["status"] == "resolved" and set(literal["value"]["codes"]) == hinted and not hinted <= excerpt_identities:
+                if (literal["status"] == "resolved"
+                        and set(literal["value"]["codes"]) == hinted):
                     # 仅回到该建议绑定的用户原片段；全句其他目标不能替这个槽位选机构。
                     raw_values[index] = excerpt
                     hint_source_bound = True
-    # 先在完整目录识别身份，再裁定权限；失权精确实体不能在可见子目录中纠错成另一家。
-    result = resolve_catalog_field("organization", raw_values, all_items, suggested=suggested)
+    members, candidates = resolve_organization_members(
+        raw_values, all_items, suggested=suggested, unavailable_references=unavailable_references,
+    )
+    candidates = _project_organization_members(
+        members, candidates, submitted_raw_values, allowed, source,
+    )
+    metadata: dict = {}
+    if unavailable_references and (
+        not raw_values or any(raw in unavailable_references for raw in raw_values)
+    ):
+        metadata["reason"] = "account_organization_unavailable"
     if hint_source_bound:
-        result.setdefault("metadata", {}).update({"hint_source_bound": True, "extractedRawValues": raw_values})
-    allowed = {item.code for item in items}
-    value = result.get("value") or result.get("metadata", {}).get("partialMembers") or {}
-    pairs = list(zip(value.get("codes", []), value.get("names", []), strict=True))
-    if result["status"] == "resolved" and any(code not in allowed for code, _ in pairs):
-        raise OrganizationScopeError("PERMISSION_DENIED", "当前账号无权查询所选机构")
-    visible = [(code, name) for code, name in pairs if code in allowed]
-    metadata = result.setdefault("metadata", {})
-    if "corrections" in metadata:
-        metadata["corrections"] = [entry for entry in metadata["corrections"] if entry["corrected_code"] in allowed]
-    pending = metadata.get("pendingRawValues")
-    if isinstance(pending, list):
-        hidden = {item.code for item in all_items} - allowed
-        for index, entry in enumerate(pending):
-            codes = entry if isinstance(entry, list) else [entry]
-            if not any(code in hidden for code in codes):
-                continue
-            # 目录识别出的失权编码不能外投影；保留用户该槽原文，等待明确处理权限/条件。
-            raw = submitted_raw_values[index] if index < len(submitted_raw_values) else ""
-            pending[index] = raw
-            issues = metadata.setdefault("issues", [])
-            if not any(issue.get("rawValueIndex") == index for issue in issues):
-                issues.append({"rawValue": raw, "rawValueIndex": index, "reason": "not_found"})
-            result["status"] = "not_found"
-    if "candidates" in result:
-        result["candidates"] = [entry for entry in result["candidates"] if entry.get("code") in allowed]
-        metadata["candidate_count"] = max(
-            len(result["candidates"]), int(metadata.get("candidate_count", 0))
+        metadata.update(
+            hint_source_bound=True, extractedRawValues=[m["rawValue"] for m in members],
         )
-    if len(visible) != len(pairs):
-        if visible:
-            metadata["partialMembers"] = {"codes": [code for code, _ in visible], "names": [name for _, name in visible]}
-        else:
-            metadata.pop("partialMembers", None)
     if source_question:
-        # 完整原问只做精确机构覆盖，不对整句错字滑窗；错字纠错限定在机构槽位
-        # 提交的连续原文（raw_values 阶梯与下方 suggestion.excerpt 对账）内。
-        # 槽位原值确为本轮连续原文时补记错字依据（“启动→启东”不因关闭整句
-        # 模糊扫描而失去来源）。
-        source_codes = [code for code in source_organization_codes(source_question, all_items)
-                        if code in allowed]
-        slot_codes = [code for raw in submitted_raw_values
-                      if isinstance(raw, str) and raw and raw in source_question
-                      for code in source_organization_codes(raw, all_items, allow_typo=True)
-                      if code in allowed]
-        source_codes = list(dict.fromkeys([*source_codes, *slot_codes]))
-        # 模型把原文错字预纠成规范写法（提交“启东”而原文是“启动”）时，槽位原值不在
-        # 本轮原文内；此时只用整句错字扫描核对“已提交的这个槽位”：扫描出的目录身份必须
-        # 与槽位解析集合完全一致才回记原文片段，供宿主按原文重新解析并明示纠正。
-        # 该扫描不产生额外机构义务，片段义务仍只做精确覆盖。
-        if (result.get("status") == "resolved" and isinstance(result.get("value"), dict)
-                and set(result["value"].get("codes", [])) - set(source_codes)
-                and not any(isinstance(raw, str) and raw and raw in source_question
-                            for raw in submitted_raw_values)):
-            resolved_codes = set(result["value"].get("codes", []))
-            matches = [(span, code)
-                       for span, code in typo_organization_matches(source_question, all_items)
-                       if code in resolved_codes]
-            if matches and {code for _, code in matches} == resolved_codes:
-                text = normalize_semantic_text(source_question)
-                spans = [text[start:end] for (start, end), _ in matches]
-                source_codes = list(dict.fromkeys([*source_codes, *sorted(resolved_codes)]))
-                by_code = {item.code: item for item in all_items}
-                metadata = result.setdefault("metadata", {})
-                metadata["extractedRawValues"] = list(dict.fromkeys(spans))
-                metadata["rawExcerpt"] = spans[0]
-                metadata["hint_source_bound"] = True
-                metadata["resolution_source"] = "corrected"
-                corrections = metadata.setdefault("corrections", [])
-                for span, (_, code) in zip(spans, matches, strict=True):
-                    if any(entry.get("corrected_code") == code for entry in corrections):
-                        continue
-                    corrections.append({"raw": span, "corrected_name": by_code[code].name,
-                                        "corrected_code": code})
-        result["metadata"] = {**result.get("metadata", {}), "source_codes": source_codes}
-        # 有权目录成员资格不能证明用户指代；未由原话目录事实绑定的模型建议保持待确认。
-        if suggested and not submitted_raw_values and result["status"] == "resolved":
-            by_code = {item.code: item for item in items}
-            excerpts = [entry["excerpt"] for entry in suggested
-                        if isinstance(entry.get("excerpt"), str) and entry.get("excerpt")
-                        and entry["excerpt"] in source_question]
-            grounded = list(dict.fromkeys(code for excerpt in excerpts
-                                          for code in source_organization_codes(excerpt, all_items, allow_typo=True)
-                                          if code in allowed))
-            if set(result["value"]["codes"]) <= set(grounded):
-                return result
-            excerpt = excerpts[0] if len(excerpts) == 1 else None
-            if len(suggested) == 1 and len(grounded) == 1:
-                # 原文目录事实唯一且与模型建议冲突时以原文为准（模型可能换错机构）：
-                # 直接按错字纠正落地并明示，不走候选确认，也不采用模型的换名。
-                item = by_code[grounded[0]]
-                result = {"status": "resolved",
-                          "value": {"codes": [item.code], "names": [item.name]},
-                          "metadata": {"resolution_source": "corrected",
-                                       "corrections": [{"raw": excerpt or source_question,
-                                                        "corrected_name": item.name,
-                                                        "corrected_code": item.code}],
-                                       "source_codes": source_codes}}
-            else:
-                # 原文依据为多机构或无依据：候选确认，原文依据的机构优先于模型建议。
-                seen: set[str] = set()
-                candidates = []
-                for code in [*grounded, *result["value"]["codes"]]:
-                    if code in by_code and code not in seen:
-                        seen.add(code)
-                        candidates.append({"code": code, "value": by_code[code].name,
-                                           "preferred": code in set(grounded)})
-                result = {"status": "needs_confirmation", "candidates": candidates,
-                          "metadata": {**result["metadata"], "reason": "model_suggestion_requires_confirmation"}}
+        _bind_organization_sources(
+            members, raw_values, source, all_items, allowed, metadata,
+        )
+        if hint_source_bound:
+            # 命中依据仍是用户摘录，输入值和位置保留调用方提交的名称。
+            for member, submitted in zip(members, submitted_raw_values, strict=True):
+                if member["rawValue"] and member["rawValue"] != submitted:
+                    member["rawValue"] = submitted
+        if suggested and not submitted_raw_values and _ground_suggestions(
+            members, candidates, suggested, source, all_items, items,
+        ):
+            metadata["reason"] = "model_suggestion_requires_confirmation"
+    result = organization_result(members, candidates)
+    result["metadata"].update(metadata)
     return result
 
 
@@ -447,21 +500,34 @@ def resolve_field(
         all_items = uow.organization_catalog.list_enabled()
         items = _authorized_organization_items(all_items, actor=actor, permissions=permissions)
     # “我行”是认证账号的机构指代，不进入字符/拼音模糊推荐；别名仅在本次请求生效。
-    self_references = {"我行", "本行", "我们行", "我们银行"}
-    if any(raw in self_references for raw in payload.raw_values):
+    self_references = frozenset({"我行", "本行", "我们行", "我们银行"})
+    unavailable: frozenset[str] = frozenset()
+    references = set(payload.raw_values)
+    for hint in payload.suggested or []:
+        if hint.name:
+            references.add(hint.name)
+        if hint.excerpt and hint.excerpt in (payload.source_question or ""):
+            references.add(hint.excerpt)
+    source_items = None
+    if references & self_references or payload.source_question:
         member = next((item for item in items if item.code == actor.org_id), None)
         if member is None:
-            return {"status": "not_found", "candidates": [], "metadata": {
-                "reason": "account_organization_unavailable",
-                "pendingRawValues": list(payload.raw_values), "candidate_count": 0,
-            }}
-        all_items = [item.model_copy(update={"aliases": [*item.aliases, *sorted(self_references)]})
-                     if item.code == member.code else item for item in all_items]
+            unavailable = self_references
+        else:
+            # 模型可能直接提交账号编码或正式名。原问始终识别认证自称，
+            # 但未提交自称时，不把这些临时别名加入纠错、近似候选。
+            source_items = [
+                item.model_copy(update={"aliases": [*item.aliases, *sorted(self_references)]})
+                if item.code == member.code else item for item in all_items
+            ]
+            if references & self_references:
+                all_items = source_items
     suggested = (
         [entry.model_dump(exclude_none=True) for entry in payload.suggested]
         if payload.suggested else None
     )
     return _resolve_organization_field(
         list(payload.raw_values), suggested=suggested, source_question=payload.source_question,
-        all_items=all_items, items=items,
+        all_items=all_items, items=items, unavailable_references=unavailable,
+        source_items=source_items,
     )

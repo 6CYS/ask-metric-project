@@ -470,6 +470,36 @@ Token、模型名、请求标识、Trace-ID、耗时及请求字节数。失败�
 本次无需变更表结构。回退程序前先核实异常管理员已停用或完成角色调整，避免旧版按角色
 扩大权限。回退不自动恢复已停用账号，不回退会话版本。
 
+### 机构字段的逐项解析
+
+`POST /api/v1/business-context/resolve-field` 在 `entity=organization` 时返回
+`metadata.members`。数组按 `raw_values` 的顺序保留重复项。只有建议时按 `suggested`
+的顺序返回。有原值时，建议只辅助核对原文或标记候选，不增加输入项。
+
+| 字段 | 含义 |
+| --- | --- |
+| `rawValueIndex`、`rawValue` | 从零开始的输入位置及输入称呼。受限项在没有原文依据时可隐去称呼 |
+| `status` | 该项的 `resolved`、`ambiguous`、`needs_confirmation` 或 `not_found` |
+| `code`、`name`、`match_kind` | 仅已解析且可见的项返回。来源分为精确匹配 `exact`、唯一包含 `contains`、纠错 `corrected` 和模型建议 `model_inferred` |
+| `source_excerpt` | 提供 `source_question` 且可关联时返回的原文片段。待确认项的摘录仅用于澄清 |
+| `from_suggestion` | 采用纯建议时为真。建议名称经纠错时，`match_kind` 仍保留 `corrected` |
+
+批次仍通过 `value` 或 `metadata.partialMembers` 返回按编码去重的集合。
+`issues`、候选和 `pendingRawValues` 通过输入位置关联。混合结果也保留可见纠错记录。
+`candidate_count` 只统计授权可见的候选，列表最多返回 1000 项。
+全部解析成功但包含越权对象时仍拒绝整批请求。混合结果中无法核实的项不披露隐藏身份。
+未匹配不能推断机构不存在或账号无权。
+
+同一授权身份有多个唯一别名时优先取提交的原称，否则取原问中的一个确定摘录。
+模型提交账号编码或正式名时，原问的自称仍按认证账号绑定。
+可选的 `metadata.pending_source_codes` 仅列出全部出现位置都在待确认原称内的授权编码。
+它用于区分嵌套名称与独立提及，不能据此选中机构或认定可查。
+
+调用方应区分目录命中、原问意图与实际可查数据。缺少摘录的 `exact` 只说明该输入匹配目录，
+仍须另行核对用户原文或已授权的历史引用。不能用整句 `source_codes` 代替逐项来源，
+也不能将纠错、建议或不完整集合直接视为用户已确认的完整目标。取数仍须独立鉴权。
+旧调用方可继续读取原字段，旧后端缺少逐项结果时不得据此推断精确命中。无需数据库迁移。
+
 ## 目录概览
 
 `GET /api/v1/catalog/overview?catalog=metrics&limit=8` 返回启用指标总数及有限示例；

@@ -4,6 +4,7 @@
 import re
 from collections.abc import Sequence
 from datetime import date
+from typing import NotRequired, TypedDict, cast
 
 from rapidfuzz.distance import Levenshtein
 
@@ -157,6 +158,140 @@ def _fuzzy_org_suggestions(
     ]
 
 
+class OrganizationMember(TypedDict):
+    """一个输入位置的目录结果。解析成功本身不代表用户已确认或有业务数据。"""
+
+    rawValueIndex: int
+    rawValue: str
+    status: str
+    match_kind: NotRequired[str]
+    from_suggestion: NotRequired[bool]
+    code: NotRequired[str]
+    name: NotRequired[str]
+    source_excerpt: NotRequired[str]
+
+
+def resolve_organization_members(
+    raw_values: list[str],
+    items: Sequence[OrganizationCatalogItem],
+    *,
+    suggested: list[dict] | None = None,
+    unavailable_references: frozenset[str] = frozenset(),
+) -> tuple[list[OrganizationMember], list[dict]]:
+    """在完整目录逐项识别。保留重复输入的位置，候选待权限过滤后再计数和截断。"""
+    entries: list[tuple[str, str | None]] = [(raw, None) for raw in raw_values]
+    if not raw_values:
+        entries = [
+            (hint.get("name") or hint["code"], hint.get("code")) for hint in suggested or []
+        ]
+    members: list[OrganizationMember] = []
+    candidates: dict[tuple[int, str], dict] = {}
+    for index, (raw, suggested_code) in enumerate(entries):
+        member = OrganizationMember(rawValueIndex=index, rawValue=raw, status="not_found")
+        members.append(member)
+        if raw in unavailable_references or (
+            not raw_values and suggested
+            and suggested[index].get("excerpt") in unavailable_references
+        ):
+            continue
+        normalized = normalize_semantic_text(raw)
+        if suggested_code:
+            # 编码建议仅按编码核实，绝不采用建议中声称的目录名称。
+            code = normalize_semantic_text(suggested_code)
+            matched = [item for item in items if normalize_semantic_text(item.code) == code]
+        else:
+            matched = _exact_matches(items, normalized, include_code=True)
+            if not matched and normalized.endswith("本级"):
+                matched = _exact_matches(items, normalized[:-2], include_code=False)
+        kind = "exact" if len(matched) == 1 else "ambiguous"
+        if not matched and normalized and not suggested_code:
+            kind, matched = _organization_ladder(normalized, items)
+        if matched and kind != "ambiguous":
+            member["status"] = "resolved"
+            member["code"] = matched[0].code
+            member["name"] = matched[0].name
+            if not raw_values:
+                member["from_suggestion"] = True
+            member["match_kind"] = kind if raw_values or kind == "corrected" else "model_inferred"
+            continue
+        if matched:
+            member["status"] = "ambiguous"
+            hits: list[dict] = [{"value": item.name, "code": item.code} for item in matched]
+        else:
+            ranked = rank_organizations(raw, items, limit=20)
+            hits = [{"value": h.name, "code": h.code, "score": h.score} for h in ranked.items]
+            if not hits and not suggested_code:
+                hits = _fuzzy_org_suggestions(normalized, items)
+            if hits and not suggested_code:
+                member["status"] = "needs_confirmation"
+        for hit in hits:
+            candidates[index, hit["code"]] = {
+                **hit, "metadata": {**hit.get("metadata", {}), "rawValueIndex": index},
+            }
+
+    # 有原值时建议只能标记该未决项的候选，不能修改已命中身份或新增成员。
+    if raw_values and suggested:
+        pending = [m for m in members if m["status"] != "resolved"
+                   and m["rawValue"] not in unavailable_references]
+        for hint in suggested:
+            excerpt = normalize_semantic_text(str(hint.get("excerpt") or ""))
+            slots = [
+                m for m in pending if (not excerpt and len(raw_values) == 1)
+                or normalize_semantic_text(m["rawValue"]) == excerpt
+            ]
+            if len(slots) != 1:
+                continue
+            identity = str(hint.get("code") or hint.get("name") or "").strip()
+            matches = _exact_matches(items, normalize_semantic_text(identity), include_code=True)
+            if len(matches) != 1:
+                continue
+            slot = slots[0]
+            index, item = slot["rawValueIndex"], matches[0]
+            hit = candidates.setdefault((index, item.code), {
+                "code": item.code, "value": item.name, "metadata": {"rawValueIndex": index},
+            })
+            hit["preferred"] = True
+            if slot["status"] == "not_found":
+                slot["status"] = "needs_confirmation"
+    return members, list(candidates.values())
+
+
+def organization_result(members: list[OrganizationMember], candidates: list[dict]) -> dict:
+    """原有集合、纠错和问题项均从同一份逐项结果生成，只有集合按编码去重。"""
+    selected = {m["code"]: m["name"] for m in members if m["status"] == "resolved"}
+    value = {"codes": list(selected), "names": list(selected.values())}
+    metadata: dict = {"members": members}
+    corrections = [
+        {"raw": m.get("source_excerpt", m["rawValue"]),
+         "corrected_name": m["name"], "corrected_code": m["code"]}
+        for m in members if m.get("match_kind") == "corrected"
+    ]
+    if corrections:
+        metadata["corrections"] = corrections
+    issues = [
+        {"rawValue": m["rawValue"], "rawValueIndex": m["rawValueIndex"], "reason": m["status"]}
+        for m in members if m["status"] != "resolved"
+    ]
+    if not issues:
+        sources = {
+            "model_inferred" if m.get("from_suggestion") else m["match_kind"] for m in members
+        }
+        metadata["resolution_source"] = next(
+            (s for s in ("model_inferred", "corrected", "contains") if s in sources), "exact"
+        )
+        return {"status": "resolved", "value": value, "metadata": metadata}
+    metadata.update(
+        issues=issues,
+        candidate_count=len(candidates),
+        pendingRawValues=[m.get("code", m["rawValue"]) for m in members],
+    )
+    if selected:
+        metadata["partialMembers"] = value
+    reasons = {issue["reason"] for issue in issues}
+    status = next(s for s in ("ambiguous", "not_found", "needs_confirmation") if s in reasons)
+    return {"status": status, "candidates": candidates[:1000], "metadata": metadata}
+
+
 def resolve_catalog_field(
     entity: str,
     raw_values: list[str],
@@ -164,147 +299,53 @@ def resolve_catalog_field(
     *,
     suggested: list[dict] | None = None,
 ) -> dict:
-    # 完整原值决定成员集合；建议只辅助未决槽位，不能追加、替换已确定成员。
-    if entity == "organization" and raw_values and suggested:
-        result = resolve_catalog_field(entity, raw_values, items)
-        if result["status"] == "resolved":
-            return result
-        candidates = result.get("candidates", [])
-        pending = result.get("metadata", {}).get("issues", [])
-        for hint in suggested:
-            excerpt = normalize_semantic_text(str(hint.get("excerpt") or ""))
-            matched = [entry for entry in pending
-                       if excerpt and normalize_semantic_text(entry["rawValue"]) == excerpt]
-            # 有来源片段时必须匹配该未决槽位；已定成员的建议不能首推到另一槽位。
-            slots = matched or (pending if not excerpt and len(raw_values) == 1 and len(pending) == 1 else [])
-            if len(slots) != 1:
-                continue
-            index = slots[0]["rawValueIndex"]
-            identity = str(hint.get("code") or hint.get("name") or "").strip()
-            member = _exact_matches(items, normalize_semantic_text(identity), include_code=True)
-            if len(member) != 1:
-                continue
-            existing = next((candidate for candidate in candidates
-                             if candidate.get("code") == member[0].code
-                             and candidate.get("metadata", {}).get("rawValueIndex") == index), None)
-            if existing is not None:
-                existing["preferred"] = True
-            else:
-                candidates.append({"code": member[0].code, "value": member[0].name,
-                                   "preferred": True, "metadata": {"rawValueIndex": index}})
-        if candidates and result["status"] == "not_found":
-            result["status"] = "needs_confirmation"
-        result["metadata"]["candidate_count"] = len(candidates)
-        return result
+    if entity == "organization":
+        return organization_result(*resolve_organization_members(
+            raw_values, cast(Sequence[OrganizationCatalogItem], items), suggested=suggested,
+        ))
+
+    metrics = cast(Sequence[MetricCatalogItem], items)
     selected = {}
     candidates = {}
     issues = []
-    # 机构解析来源：exact / contains / corrected 为目录字面与纠错命中，
-    # model_inferred 为模型建议经服务端复核后的采纳；多来源取最弱（model_inferred 最弱），
-    # 纠错逐条留痕，便于调用方向用户明示“按沭阳处理”。
-    resolution_sources: list[str] = []
-    corrections: list[dict] = []
-    # (提交原值, 模型建议编码, 来源覆盖)；模型建议与 raw_values 逐条合并解析。
-    entries: list[tuple[str, str | None, str | None]] = [(raw, None, None) for raw in raw_values]
-    if entity == "organization" and suggested:
-        seen_raw = {normalize_semantic_text(raw) for raw in raw_values}
-        for entry in suggested:
-            code = str(entry.get("code") or "").strip()
-            name = str(entry.get("name") or "").strip()
-            if code:
-                entries.append((name or code, code, "model_inferred"))
-            elif name and normalize_semantic_text(name) not in seen_raw:
-                # 与 raw_values 字面重复的建议不重复解析，保留原值自己的字面来源。
-                entries.append((name, None, "model_inferred"))
-    pending_values: list[str | list[str]] = [raw for raw, _, _ in entries]
-    for raw_index, (raw, suggested_code, source_override) in enumerate(entries):
-        if suggested_code is not None:
-            # 模型建议编码只做目录成员资格核验：命中以目录数据为准（不信任提交名称），
-            # 非成员（不存在或无权限）按 not_found 交候选澄清，不判定越权。
-            normalized_code = normalize_semantic_text(suggested_code)
-            member = [item for item in items
-                      if normalize_semantic_text(item.code) == normalized_code]
-            if member:
-                selected[member[0].code] = member[0]
-                pending_values[raw_index] = member[0].code
-                resolution_sources.append("model_inferred")
-                continue
-            result = rank_organizations(raw, items, limit=20)
-            hits = [{"value": hit.name, "code": hit.code, "score": hit.score}
-                    for hit in result.items]
-            reason = "not_found"
-            issues.append({"rawValue": raw, "rawValueIndex": raw_index, "reason": reason})
-            for hit in hits:
-                candidates[(raw_index, hit["code"])] = {
-                    **hit, "metadata": {**hit.get("metadata", {}), "rawValueIndex": raw_index},
-                }
-            continue
+    pending_values: list[str | set[str]] = list(raw_values)
+    for raw_index, raw in enumerate(raw_values):
         normalized = normalize_semantic_text(raw)
-        exact = _exact_matches(items, normalized, include_code=True)
-        # 先尊重完整正式名称/别名；“本级”仅限定实体自身，不展开下属或放宽模糊匹配。
-        if not exact and entity == "organization" and normalized.endswith("本级"):
-            exact = _exact_matches(items, normalized[:-2], include_code=False)
+        exact = _exact_matches(metrics, normalized, include_code=True)
         if len(exact) == 1:
             selected[exact[0].code] = exact[0]
             pending_values[raw_index] = exact[0].code
-            resolution_sources.append(source_override or "exact")
             continue
         if exact:
             hits = [{"value": item.name, "code": item.code} for item in exact]
             reason = "ambiguous"
         else:
-            if entity == "metric":
-                # 与原句识别同一规则：完整名称或基础指标加口径可确定；其余只给候选。
-                index = metric_candidate_index(items)
-                mentions = index.mentions(raw)
-                if mentions and _covers_raw(raw, mentions) and all(
-                    mention["resolution"]["status"] == "resolved" for mention in mentions
-                ):
-                    codes = resolved_metric_codes(mentions)
-                    for code in codes:
-                        selected[code] = index.items[code]
-                    pending_values[raw_index] = codes
-                    continue
-                # 原值还有未识别的文字时，已识别的指标也只能作为候选，不能丢掉多余文字直接采用。
-                hits = [
-                    candidate for mention in mentions
-                    for candidate in (
-                        mention["resolution"].get("candidates", [])
-                        if mention["resolution"]["status"] != "resolved" else [
-                            {"value": name, "code": code} for code, name in zip(
-                                mention["resolution"]["value"]["codes"],
-                                mention["resolution"]["value"]["names"], strict=True,
-                            )
-                        ]
-                    )
-                    if candidate.get("code")
-                ]
-                reason = "needs_confirmation" if hits else "not_found"
-            else:
-                if normalized:
-                    outcome, matched = _organization_ladder(normalized, items)
-                else:
-                    outcome, matched = "none", []
-                if outcome in ("contains", "corrected"):
-                    selected[matched[0].code] = matched[0]
-                    pending_values[raw_index] = matched[0].code
-                    resolution_sources.append(source_override or outcome)
-                    if outcome == "corrected":
-                        corrections.append({"raw": raw, "corrected_name": matched[0].name,
-                                            "corrected_code": matched[0].code})
-                    continue
-                if outcome == "ambiguous":
-                    hits = [{"value": item.name, "code": item.code} for item in matched]
-                    reason = "ambiguous"
-                else:
-                    # 阶梯零命中：先维持目录检索候选；仍为空时给出按纠错打分排序的
-                    # 建议候选（只澄清、不自动解析），避免“无可选项”的死胡同澄清。
-                    result = rank_organizations(raw, items, limit=20)
-                    hits = [{"value": hit.name, "code": hit.code, "score": hit.score}
-                            for hit in result.items]
-                    if not hits:
-                        hits = _fuzzy_org_suggestions(normalized, items)
-                    reason = "needs_confirmation" if hits else "not_found"
+            # 与原句识别同一规则：完整名称或基础指标加口径可确定；其余只给候选。
+            index = metric_candidate_index(metrics)
+            mentions = index.mentions(raw)
+            if mentions and _covers_raw(raw, mentions) and all(
+                mention["resolution"]["status"] == "resolved" for mention in mentions
+            ):
+                codes = resolved_metric_codes(mentions)
+                for code in codes:
+                    selected[code] = index.items[code]
+                pending_values[raw_index] = codes
+                continue
+            # 原值还有未识别的文字时，已识别的指标也只能作为候选，不能丢掉多余文字直接采用。
+            hits = [
+                candidate for mention in mentions
+                for candidate in (
+                    mention["resolution"].get("candidates", [])
+                    if mention["resolution"]["status"] != "resolved" else [
+                        {"value": name, "code": code} for code, name in zip(
+                            mention["resolution"]["value"]["codes"],
+                            mention["resolution"]["value"]["names"], strict=True,
+                        )
+                    ]
+                )
+                if candidate.get("code")
+            ]
+            reason = "needs_confirmation" if hits else "not_found"
         issues.append({"rawValue": raw, "rawValueIndex": raw_index, "reason": reason})
         for hit in hits:
             candidates[(raw_index, hit["code"])] = {
@@ -314,30 +355,24 @@ def resolve_catalog_field(
         reasons = {issue["reason"] for issue in issues}
         status = next(reason for reason in ("ambiguous", "not_found", "needs_confirmation")
                       if reason in reasons)
-        return {"status": status, "candidates": list(candidates.values())[:1000 if entity == "organization" else 50],
+        return {"status": status, "candidates": list(candidates.values())[:50],
                 "metadata": {"issues": issues, "candidate_count": len(candidates),
                              "pendingRawValues": pending_values,
-                             **({"partialMembers": {"codes": list(selected),
-                                                    "names": [item.name for item in selected.values()]}}
+                             **({"partialMembers": {
+                                 "codes": list(selected),
+                                 "names": [item.name for item in selected.values()],
+                             }}
                                 if selected else {})}}
-    result = {"status": "resolved", "value": {
+    result: dict = {"status": "resolved", "value": {
         "codes": list(selected), "names": [item.name for item in selected.values()],
     }}
-    if entity == "organization":
-        source = next((source for source in ("model_inferred", "corrected", "contains", "exact")
-                       if source in resolution_sources), "exact")
-        metadata = {"resolution_source": source}
-        if corrections:
-            metadata["corrections"] = corrections
-        result["metadata"] = metadata
-    elif entity == "metric":
-        # 目录基础名与价值口径随解析结果返回：宿主据此核验“仅换口径”的明确表达，
-        # 不与日期混用，也不从名称字符串拼造指标。
-        result["metadata"] = {"metrics": [
-            {"code": item.code, "name": item.name, "base_name": item.base_name,
-             "value_basis": item.value_basis}
-            for item in selected.values()
-        ]}
+    # 目录基础名与价值口径随解析结果返回：宿主据此核验“仅换口径”的明确表达，
+    # 不与日期混用，也不从名称字符串拼造指标。
+    result["metadata"] = {"metrics": [
+        {"code": item.code, "name": item.name, "base_name": item.base_name,
+         "value_basis": item.value_basis}
+        for item in selected.values()
+    ]}
     return result
 
 
@@ -476,19 +511,10 @@ def resolve_date_field(
         }}
 
 
-def source_organization_codes(question: str, items: Sequence[OrganizationCatalogItem],
-                              *, allow_typo: bool = False) -> list[str]:
-    """独立扫描目录实体依据；最长片段优先，不能由模型提交集合反推完整目标。
-
-    allow_typo=True 时追加错字片段依据（片段与目录词条一字之差或拼音全同，
-    且全目录竞争唯一胜出——与解析阶梯同一把尺子）。仅允许对“作为机构槽位提交、
-    且确为本轮连续原文”的字段片段（rawExcerpt / suggestion.excerpt）开启：
-    这些路径的权限与目录有效性另有独立强制校验，且结论经明示或候选确认对用户
-    可见。完整原问只做精确覆盖——准入对账与身份隐藏类扫描（inspect_goal 片段）
-    必须保持严格精确，防止“大聪明”这类非机构文字虚增机构义务，或把被撤权
-    机构的精确名称当成在权机构的错字而静默替身。
-    """
-    text = normalize_semantic_text(question)
+def _organization_spans(
+    text: str, items: Sequence[OrganizationCatalogItem],
+) -> dict[tuple[int, int], set[str]]:
+    """完整目录优先匹配最长名称，同一片段的多种身份全部保留。"""
     hits: dict[tuple[int, int], set[str]] = {}
     for item in items:
         # 目录别名已在加载时合并派生短称，扫描名称与别名即覆盖常用写法。
@@ -500,15 +526,110 @@ def source_organization_codes(question: str, items: Sequence[OrganizationCatalog
             while start >= 0:
                 hits.setdefault((start, start + len(term)), set()).add(item.code)
                 start = text.find(term, start + 1)
-    chosen: list[tuple[int, int]] = []
-    codes: set[str] = set()
-    for span, members in sorted(hits.items(), key=lambda item: (-(item[0][1] - item[0][0]), item[0][0])):
-        if any(span[0] < other[1] and other[0] < span[1] for other in chosen):
-            continue
-        chosen.append(span)
-        codes.update(members)
+    chosen: dict[tuple[int, int], set[str]] = {}
+    for span in sorted(hits, key=lambda pair: (pair[0] - pair[1], pair[0])):
+        if not any(span[0] < end and start < span[1] for start, end in chosen):
+            chosen[span] = hits[span]
+    return chosen
+
+
+class OrganizationSource:
+    """同一请求只扫描一次原问。模型摘录不能截断全目录中已命中的较长机构名。"""
+
+    def __init__(
+        self, question: str, items: Sequence[OrganizationCatalogItem],
+        unavailable: frozenset[str] = frozenset(),
+    ) -> None:
+        self.question = question
+        self.unavailable = unavailable
+        self.text, self.positions = _normalize_with_index(question)
+        self.matches = _organization_spans(self.text, items) if self.text else {}
+        self.codes: set[str] = set()
+        self.excerpts: dict[str, set[str]] = {}
+        self.boundaries: list[tuple[int, int]] = []
+        for (start, end), codes in self.matches.items():
+            left, right = self.positions[start], self.positions[end - 1] + 1
+            self.boundaries.append((left, right))
+            raw = question[left:right]
+            if raw in unavailable:
+                continue
+            self.codes.update(codes)
+            if len(codes) == 1:
+                self.excerpts.setdefault(next(iter(codes)), set()).add(raw)
+
+    def contains(self, raw: str) -> bool:
+        return raw not in self.unavailable and self.is_whole_excerpt(raw)
+
+    def only_in_pending(self, excerpts: set[str]) -> set[str]:
+        """仅出现在待确认原称里的目录命中，不是另一个独立提及。"""
+        if not excerpts or not self.matches:
+            return set()
+        spans = {
+            (self.positions[start], self.positions[end - 1] + 1): codes
+            for (start, end), codes in self.matches.items()
+        }
+        covered = set()
+        for excerpt in excerpts:
+            offset = self.question.find(excerpt)
+            while offset >= 0:
+                inside = [span for span in spans
+                          if offset <= span[0] and span[1] <= offset + len(excerpt)]
+                # 不能用包含多处命中的整段原问掩盖漏交的机构。
+                if len(inside) == 1:
+                    covered.add(inside[0])
+                offset = self.question.find(excerpt, offset + 1)
+        independent = {
+            code for span, codes in spans.items() if span not in covered for code in codes
+        }
+        return self.codes - independent
+
+    def is_whole_excerpt(self, raw: str) -> bool:
+        if not raw:
+            return False
+        start = self.question.find(raw)
+        while start >= 0:
+            end = start + len(raw)
+            if not any(
+                left < start < right or left < end < right for left, right in self.boundaries
+            ):
+                return True
+            start = self.question.find(raw, start + 1)
+        return False
+
+    def typo_excerpts(
+        self, items: Sequence[OrganizationCatalogItem], missing: set[str],
+    ) -> dict[str, set[str]]:
+        """只回查已提交但尚无原文依据的编码，已有精确命中不参与纠错。"""
+        found: dict[str, set[str]] = {}
+        for (start, end), code in _typo_org_matches(self.text, items, list(self.matches)):
+            if code in missing:
+                raw = self.question[self.positions[start]:self.positions[end - 1] + 1]
+                if self.contains(raw):
+                    found.setdefault(code, set()).add(raw)
+        return found
+
+
+def source_organization_codes(
+    question: str,
+    items: Sequence[OrganizationCatalogItem],
+    *,
+    allow_typo: bool = False,
+) -> list[str]:
+    """独立扫描目录实体依据；最长片段优先，不能由模型提交集合反推完整目标。
+
+    allow_typo=True 时追加错字片段依据（片段与目录词条一字之差或拼音全同，
+    且全目录竞争唯一胜出——与解析阶梯同一把尺子）。仅允许对“作为机构槽位提交、
+    且确为本轮连续原文”的字段片段（rawExcerpt / suggestion.excerpt）开启：
+    这些路径的权限与目录有效性另有独立强制校验，且结论经明示或候选确认对用户
+    可见。完整原问只做精确覆盖——准入对账与身份隐藏类扫描（inspect_goal 片段）
+    必须保持严格精确，防止“大聪明”这类非机构文字虚增机构义务，或把被撤权
+    机构的精确名称当成在权机构的错字而静默替身。
+    """
+    text = normalize_semantic_text(question)
+    chosen = _organization_spans(text, items)
+    codes = {code for members in chosen.values() for code in members}
     if allow_typo:
-        codes.update(_typo_org_spans(text, items, chosen))
+        codes.update(_typo_org_spans(text, items, list(chosen)))
     return sorted(codes)
 
 
@@ -557,17 +678,6 @@ def _typo_org_matches(text: str, items: Sequence[OrganizationCatalogItem],
                 continue
             matches.append((span, winner.term.identity))
     return matches
-
-
-def typo_organization_matches(
-    question: str, items: Sequence[OrganizationCatalogItem],
-) -> list[tuple[tuple[int, int], str]]:
-    """整句错字扫描的受限入口：只供“已提交机构槽位”核对同一份原文依据。
-
-    返回（规范化文本中的 span，目录身份）。调用方必须同时确认该槽位的原值不是
-    本轮连续原文，且扫描出的身份与槽位解析集合完全一致；不用于片段义务扫描。
-    """
-    return _typo_org_matches(normalize_semantic_text(question), items, [])
 
 
 _SOURCE_MONTH = r"[0-9一二两三四五六七八九十]{1,3}月份?(?:末|底)?"
