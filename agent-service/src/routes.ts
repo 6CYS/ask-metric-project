@@ -1,3 +1,4 @@
+import {verifiedOrganizationCodes} from "./business-context/organizationResolution.js";
 /**
  * HTTP 路由（协议 V3）：会话管理与提问的 SSE 事件流。
  * 鉴权采用与前端一致的 Bearer，每次请求经后端 /api/v1/auth/me 校验，不缓存身份。
@@ -1001,12 +1002,13 @@ export async function authorizeHistory(messages: ProjectedMessage[], backend: Hi
     const uniqueScopes = new Map(organizationScopes.map(codes => [scopeKey(codes), codes]));
     const pendingScopes = [...uniqueScopes.values()].filter(codes => !cache?.scopes.has(scopeKey(codes)));
     await Promise.all(pendingScopes.map(async codes => {
-      const resolved = await backend.resolveBusinessField("organization", codes);
-      if (resolved.status === "temporary_error") throw new HistoryAuthorizationError("HISTORY_AUTHORIZATION_UNAVAILABLE", 503);
-      const current = object(resolved.value)?.codes;
-      if (resolved.status !== "resolved" || !Array.isArray(current)
-        || new Set(current).size !== new Set(codes).size || codes.some(code => !current.includes(code))) {
-        throw new HistoryAuthorizationError("HISTORY_PERMISSION_DENIED", 403);
+      if (!codes.length) throw new HistoryAuthorizationError("HISTORY_SCOPE_UNAVAILABLE", 409);
+      for (let offset = 0; offset < codes.length; offset += 100) {
+        const batch = codes.slice(offset, offset + 100);
+        const resolved = await backend.resolveBusinessField("organization", batch);
+        if (resolved.status === "temporary_error") throw new HistoryAuthorizationError("HISTORY_AUTHORIZATION_UNAVAILABLE", 503);
+        if (!verifiedOrganizationCodes(resolved, batch))
+          throw new HistoryAuthorizationError("HISTORY_PERMISSION_DENIED", 403);
       }
     }));
     for (const ref of checked) if (ref) verified.set(...ref);

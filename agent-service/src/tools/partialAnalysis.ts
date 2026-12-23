@@ -1,3 +1,4 @@
+import {verifiedOrganizationCodes} from "../business-context/organizationResolution.js";
 import {selectReportSources} from "../analysis/reportSources.js";
 import type {AnalysisEvidence} from "../analysis/tools.js";
 import type {InquiryEvidence} from "../inquiry/queryTools.js";
@@ -261,7 +262,7 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
           if (item.evidence.kind === "business_overview") {
             const source = item.evidence as OverviewEvidence;
             const scope = await request.backend.resolveBusinessField("organization", source.org_codes, {signal: context.abortSignal});
-            if (scope.status !== "resolved" || JSON.stringify((scope.value as {codes?: string[]})?.codes) !== JSON.stringify(source.org_codes))
+            if (!verifiedOrganizationCodes(scope, source.org_codes) || JSON.stringify((scope.value as {codes?: string[]})?.codes) !== JSON.stringify(source.org_codes))
               throw new Error("报告机构权限已变化。");
             for (const task of source.tasks) await request.backend.getTask(task.task_id, {signal: context.abortSignal});
             reports.push(composePartialBusinessReport([source], {evidence_refs: [item.ref], summary: "",

@@ -1,3 +1,4 @@
+import {verifiedOrganizationCodes} from "../business-context/organizationResolution.js";
 import {Type} from "@earendil-works/pi-ai";
 import type {AgentHarnessTool} from "@earendil-works/pi-agent-core";
 import type {AskMetricRequestContext} from "../requestContext.js";
@@ -391,7 +392,7 @@ export function createBusinessReportTool(): AgentHarnessTool<AskMetricRequestCon
         const sources = selected.map(item => item!.evidence as OverviewEvidence);
         for (const source of sources) {
           const scope = await request.backend.resolveBusinessField("organization", source.org_codes, {signal: context.abortSignal});
-          if (scope.status !== "resolved" || JSON.stringify((scope.value as {codes?: string[]})?.codes) !== JSON.stringify(source.org_codes)) throw new Error("报告机构权限已变化。");
+          if (!verifiedOrganizationCodes(scope, source.org_codes) || JSON.stringify((scope.value as {codes?: string[]})?.codes) !== JSON.stringify(source.org_codes)) throw new Error("报告机构权限已变化。");
           for (const task of source.tasks) await request.backend.getTask(task.task_id, {signal: context.abortSignal});
         }
         let details;

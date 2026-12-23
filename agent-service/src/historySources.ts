@@ -112,15 +112,38 @@ export function historySources(values: unknown[], unavailable: () => never, sele
     if (Array.isArray(value)) {for (const item of value) collect(item, context); return;}
     const node = object(value); if (!node) return;
     if (node.answer_selected === false || node.inquiry_scope_role === "reference") selected = undefined;
-    // 排除的机构不在结果行内，公开答复及目标快照仍可能展示其身份。
+    // 成功回执会在后面提前返回，先核对未出现在本批结果中的目标、父级、排除项和范围缺口。
     const omitted = new Set<string>();
+    const targets = new Set<string>();
+    const rows = new Set(node.status === "succeeded" && Array.isArray(node.org_codes) &&
+      ["analysis_evidence","business_overview","business_report"].includes(String(node.kind)) ? node.org_codes : []);
     for (const members of [node.inquiry_scope, ...targetKeys.map(key => object(node[key])?.organizations)]) {
+      const codes = object(members)?.codes;
+      if (codes !== undefined) {
+        if (!Array.isArray(codes)) unavailable();
+        for (const code of codes as unknown[]) if (!rows.has(code)) targets.add(text(code));
+      }
       const scope = object(object(members)?.scope);
+      if (scope?.kind === "children_of") omitted.add(text(scope.parent_code));
+      const gaps = object(members)?.scope_gap_org_codes;
+      if (gaps !== undefined) {
+        if (!Array.isArray(gaps)) unavailable();
+        for (const code of gaps as unknown[]) omitted.add(text(code));
+      }
       if (scope?.exclude_codes === undefined) continue;
       if (scope.kind !== "authorized_cohort" || !Array.isArray(scope.exclude_codes)) unavailable();
       for (const code of scope.exclude_codes as unknown[]) omitted.add(text(code));
     }
+    if (node.discovery_sources !== undefined) {
+      const sources = object(node.discovery_sources);
+      if (!sources || !Array.isArray(sources.organizationScopes)) unavailable();
+      for (const scope of [...sources.organizationScopes as unknown[], sources.excluded ?? []]) {
+        if (!Array.isArray(scope)) unavailable();
+        for (const code of scope) omitted.add(text(code));
+      }
+    }
     if (omitted.size) organizationScopes.push([...omitted]);
+    if (targets.size) organizationScopes.push([...targets]);
     // 浏览器副本携带原语义回执；两份表示必须逐一检查，不能只检查外层的最后一个结果。
     if (node.semantic_task !== undefined) collect(node.semantic_task);
     if (node.protocol_version === 2) {
@@ -153,7 +176,9 @@ export function historySources(values: unknown[], unavailable: () => never, sele
       }
       return;
     }
-    if (kind === "session_history_read" && node.status === "ok" || kind === "conversation_reply" && node.status === "answered"
+    if ((kind === "organization_scope_read" || kind === "metric_discovery_read") && node.status === "succeeded" ||
+        kind === "organization_check" && node.history_sources !== undefined ||
+        kind === "session_history_read" && node.status === "ok" || kind === "conversation_reply" && node.status === "answered"
       || kind === "runtime_delivery" && node.status === "delivered") {
       // 原生回读正文也可能含旧数值，必须携带被读取回合的来源；旧无来源回执不能成为权限旁路。
       const sources = object(node.history_sources);
@@ -163,7 +188,14 @@ export function historySources(values: unknown[], unavailable: () => never, sele
         // 无结果 ID 的历史引用仅标出读过的任务。若同轮明确核实为空失败，只能交付状态。
         add(ref.task_id, ref.result_id, absent(ref.result_id) ? "history_reference" : undefined);
       }
-      for (const scope of sources.organizationScopes as unknown[]) {
+      const scopes = [...sources.organizationScopes as unknown[]];
+      if (node.organization_selection !== undefined) {
+        const selected = object(node.organization_selection)?.codes;
+        const authorized = new Set(scopes.flat());
+        if (!Array.isArray(selected) || selected.some(code => !authorized.has(text(code)))) unavailable();
+      }
+      if (sources.excluded !== undefined) scopes.push(sources.excluded);
+      for (const scope of scopes) {
         if (!Array.isArray(scope) || !scope.length || !scope.every(code => typeof code === "string" && code)) unavailable();
         organizationScopes.push(scope as string[]); referencesSeen += 1;
       }
@@ -248,7 +280,6 @@ export function historySources(values: unknown[], unavailable: () => never, sele
           // 已绑定指标的 comparisons 是比较期声明。仅跳过按目标协议核验的声明，其他字段仍逐层复核。
           const target = readInquiryTargetSnapshot(child);
           if (!target) unavailable();
-          organizationScopes.push(target.organizations.codes);
           for (const [field, member] of Object.entries(target)) if (field !== "required_metrics") collect(member);
         } else if (kind === "inquiry_query_reuse" && success && key === "source") collect(child, {reusedSource: true}, selected);
         else collect(child);

@@ -163,6 +163,9 @@ export interface ResolvedOrganizations {
   names: string[];
   scope?: OrganizationScope;
   scope_fingerprint?: string;
+  scope_gap?: string;
+  scope_gap_org_codes?: string[];
+  require_complete?: boolean;
   unresolved_names?: string[];
 }
 export type ExecutionSettlement = Pick<BusinessFrame, "status" | "resultRef" | "resultSummary" | "errorCode">;

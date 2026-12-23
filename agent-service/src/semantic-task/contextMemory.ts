@@ -1,3 +1,4 @@
+import {verifiedOrganizationCodes} from "../business-context/organizationResolution.js";
 import type {AgentMessage} from "@earendil-works/pi-agent-core";
 import type {AskMetricRequestContext} from "../requestContext.js";
 import {BackendApiError} from "../backendClient.js";
@@ -39,10 +40,13 @@ export async function scopeAvailable(request: AskMetricRequestContext, codes: st
   const cache = request.semanticScopeChecks ??= new Map();
   if (!cache.has(key)) cache.set(key, (async () => {
     try {
-      const result = await request.backend.resolveBusinessField("organization", unique);
-      if (result.status === "temporary_error") throw new BackendApiError(503, "机构权限复核服务暂不可用", "HISTORY_AUTHORIZATION_UNAVAILABLE");
-      const actual = (result.value as {codes?: string[]} | undefined)?.codes;
-      return result.status === "resolved" && !!actual && unique.length === new Set(actual).size && unique.every(code => actual.includes(code));
+      for (let offset = 0; offset < unique.length; offset += 100) {
+        const batch = unique.slice(offset, offset + 100);
+        const result = await request.backend.resolveBusinessField("organization", batch);
+        if (result.status === "temporary_error") throw new BackendApiError(503, "机构权限复核服务暂不可用", "HISTORY_AUTHORIZATION_UNAVAILABLE");
+        if (!verifiedOrganizationCodes(result, batch)) return false;
+      }
+      return true;
     } catch (error) {
       if (error instanceof BackendApiError && [403,404].includes(error.status)) return false;
       throw error;
