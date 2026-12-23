@@ -97,7 +97,7 @@ export function inquiryEvidenceView(
 ): object {
   const scope = pick(evidence, ["kind", "status", "run_ref", "scope_id", "frame_id", "execution_turn_id", "actual_dates", "analysis_date",
     "date_selection", "organization_alignment", "common_date_status", "requested_start", "requested_end", "checked_on", "row_count", "gaps", "limitations",
-    "source_notice", "snapshot_notice", "defaults_applied", "plan"]);
+    "source_notice", "snapshot_notice", "defaults_applied", "plan", "unresolved_org_notice"]);
   if (record(scope.plan) && Array.isArray(scope.plan.steps)) {
     const plan = scope.plan;
     scope.plan = {...plan, steps: rows(plan.steps).map(step => {
@@ -329,7 +329,9 @@ export function inquiryEvidenceView(
   // 原始缺数范围仍在回执；模型仅接收有界摘要，避免缺数名单挤占上下文。
   return {...scope, ...(availability ? {data_availability:{status:availability.status,
       missing_scope:missingScopes.slice(0,12),missing_scope_truncated:missingScopes.length>12 || rows(availability.queries).some(q=>q.missing_scope_truncated===true)}} : {}),
-    result_completeness:evidence.result_completeness ?? (evidence.complete === true ? "complete" : evidence.complete === false ? "partial" : "unknown"),
+    // 后端完成的是实际提交的机构子集，历史回执也要按用户要求的范围标记缺口。
+    result_completeness:evidence.unresolved_org_notice ? "partial" :
+      evidence.result_completeness ?? (evidence.complete === true ? "complete" : evidence.complete === false ? "partial" : "unknown"),
     query_execution: queryExecution, ...(boundary ? {finding_boundary: boundary} : {}),
     ...(recovery.length ? {recovery} : {}),
     evidence_ref: evidenceRef, ...projection,

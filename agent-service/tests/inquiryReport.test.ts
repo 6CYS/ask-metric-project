@@ -310,6 +310,7 @@ describe("报告收尾复用主目标实际执行覆盖", () => {
     const evidence = {
       ...source(`run-${codes.join("-")}-${day}`, operation),
       org_codes: codes,
+      evidence_items: source(`run-${codes.join("-")}-${day}`, operation).evidence_items.filter(item => codes.includes(item.org_code)),
       inquiry_scope: { codes, names: codes },
       inquiry_date: { date_selection: "exact", start: day, end: day },
       date_selection: "exact",

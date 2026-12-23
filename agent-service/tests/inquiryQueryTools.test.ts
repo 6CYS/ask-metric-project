@@ -68,6 +68,20 @@ function evidence(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
 }
+function executedCodes(payload: Record<string, unknown>, cohort = ["3200", "3201"]) {
+  const codes = payload.org_codes as string[];
+  const excluded = (payload.organization_scope as { exclude_codes?: string[] } | undefined)
+    ?.exclude_codes;
+  return codes.length ? codes : cohort.filter((code) => !excluded?.includes(code));
+}
+function memberFacts(codes: string[]) {
+  return codes.map((org_code, i) => ({
+    ...evidence().evidence_items[0]!,
+    ref: "fact-" + (i + 1),
+    org_code,
+  }));
+}
+
 function fixture(initial: AgentMessage[] = []) {
   const resolveDate = vi.fn((): Promise<FieldResolution> =>
     Promise.resolve({ status: "resolved", value: { start: "2026-07-31", end: "2026-07-31" } }),
@@ -98,7 +112,10 @@ function fixture(initial: AgentMessage[] = []) {
           options?: unknown,
         ) => Promise<ReturnType<typeof evidence>>
       >()
-      .mockResolvedValue(evidence()),
+      .mockImplementation(payload => {
+        const members = executedCodes(payload);
+        return Promise.resolve(evidence({org_codes:members,evidence_items:memberFacts(members)}));
+      }),
     analysisEvidence: vi
       .fn<
         (
@@ -356,6 +373,41 @@ describe("失败回执按实际纠正条件保留调查", () => {
       organization_scope: { kind: "authorized_cohort", cohort: "rural_commercial_banks" },
       scope_fingerprint: "scope-token", org_codes: [],
     } : { org_codes: ["3200", "3201"] });
+  });
+
+  it.each(["metric_query", "metric_availability"])("%s 只使用逐项核实的身份，纠错不能混进精确结果", async toolName => {
+    const f = fixture();
+    f.request.originalMessage = "甲行和乙杭、远方行有余额吗？";
+    f.backend.analysisExecute.mockResolvedValue(evidence({result_completeness: "complete"}));
+    const names = ["测试甲银行", "乙杭", "远方行"];
+    f.resolveOrganizations.mockResolvedValue({
+      status: "needs_confirmation", metadata: {
+        source_codes: ["3200", "3201"],
+        partialMembers: {codes: ["3200", "3201"], names: ["测试甲银行", "乙行"]},
+        issues: [{rawValue: names[2], rawValueIndex: 2, reason: "needs_confirmation"}],
+        members: [
+          {rawValueIndex: 0, rawValue: names[0], status: "resolved", code: "3200", name: names[0], match_kind: "exact", source_excerpt: "甲行"},
+          {rawValueIndex: 1, rawValue: names[1], status: "resolved", code: "3201", name: "乙行", match_kind: "corrected", source_excerpt: "乙杭"},
+          {rawValueIndex: 2, rawValue: names[2], status: "needs_confirmation", source_excerpt: "远方行"},
+        ],
+      },
+    });
+    await f.call("metric_search", {keywords: ["余额"]});
+    const args = toolName === "metric_query" ? {...query, org_names: names}
+      : {scope: "named", org_names: names, metric_refs: ["k1"]};
+    const result = await f.call(toolName, args);
+    if (toolName === "metric_query") {
+      expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({org_codes: ["3200"]});
+      expect(result.details.complete).toBe(false);
+      expect(result.details.unresolved_org_notice).toContain("乙杭");
+      expect(result.details.unresolved_org_notice).toContain("远方行");
+      expect(result.details.result_completeness).toBe("partial");
+      expect(JSON.parse(result.content[0].text)).toMatchObject({result_completeness: "partial",
+        unresolved_org_notice: result.details.unresolved_org_notice});
+    } else {
+      expect(result.details).toMatchObject({code: "ANALYSIS_SCOPE_UNRESOLVED"});
+      expect(f.backend.dataAvailability).not.toHaveBeenCalled();
+    }
   });
 
   it("机构待确认状态透传给运行层，保留真实澄清出口", async () => {
@@ -1190,12 +1242,13 @@ describe("同轮完整 observe 来源的指标子集复用", () => {
           plan,
           run_ref: `analysis:${key}`,
           complete: options.complete ?? true,
+          org_codes: executedCodes(payload),
           metric_descriptors: metrics,
           evidence_items: metrics.map((item) => ({
             ref: `fact:${item.code}`,
             type: "fact",
             metric_code: item.code,
-            org_code: "3200",
+            org_code: executedCodes(payload)[0],
             date: "2026-07-31",
             unit: item.unit,
             value: "100",
@@ -1362,9 +1415,10 @@ describe("同轮已知元数据阻塞跨方法复用", () => {
       const plan = payload.plan as {steps: Array<{metric_refs: string[]}>};
       const selected = metrics.filter(metric => plan.steps.some(step => step.metric_refs.includes(metric.binding_ref)));
       return Promise.resolve(evidence({plan, run_ref: `analysis:${key}`, complete: true,
+        org_codes: executedCodes(payload),
         metric_descriptors: selected,
         evidence_items: selected.map(metric => ({ref: `fact:${metric.code}`, type: "fact", metric_code: metric.code,
-          org_code: "3200", date: "2026-07-31", unit: metric.unit, value, display: "口径待确认"}))}));
+          org_code: executedCodes(payload)[0], date: "2026-07-31", unit: metric.unit, value, display: "口径待确认"}))}));
     });
     await f.call("metric_search", {keywords: ["余额"]});
     const input = {...query, date: "2026-07-31"};
@@ -1925,6 +1979,7 @@ describe("普通追问的执行目标绑定", () => {
 
   it("按授权集合扣除已解析机构后排名，显式全体、下一轮和重试不能恢复被排除成员", async () => {
     const f = fixture();
+    f.request.originalMessage = "除测试分行外，其他银行的余额排名";
     f.request.inquiryTargetContext = { version: 1 };
     await f.call("metric_search", { keywords: ["余额"] });
     const scope = { kind: "authorized_cohort", cohort: "rural_commercial_banks", exclude_codes: ["3201"] };
@@ -1955,6 +2010,27 @@ describe("普通追问的执行目标绑定", () => {
     await next.call("metric_availability", { metric_refs: ["k1"], scope: "all_banks" });
     expect(next.backend.resolveOrganizationScope.mock.calls.length).toBeGreaterThan(scopeCalls);
     expect(next.backend.dataAvailability.mock.calls.at(-1)?.[0]).toMatchObject({org_codes: ["3200"]});
+  });
+  it.each([true, false])("账号可以用作我行主体，不能代替未核实的排除项，排除=%s", async exclusion => {
+    const f = fixture();
+    f.request.inquiryTargetContext = {version: 1};
+    f.request.originalMessage = exclusion ? "除了东京银行，其他银行的余额排名" : "我行余额";
+    await f.call("metric_search", {keywords: ["余额"]});
+    f.resolveOrganizations.mockResolvedValue({status: "resolved", value: {codes: ["3200"], names: ["测试机构"]},
+      metadata: {source_codes: [], members: [{rawValueIndex: 0, rawValue: "3200", code: "3200",
+        name: "测试机构", status: "resolved", match_kind: "exact"}]}});
+    const result = await f.call("metric_query", exclusion ? {...goalQuery, method: "ranking",
+      target_change: {mode: "new", topic: "余额排名", date: "2026-07-31",
+        organizations: {mode: "replace", scope: "all_banks", exclude_names: ["3200"]}}} :
+      {...goalQuery, target_change: {mode: "new", topic: "余额", date: "2026-07-31",
+        organizations: {mode: "replace", scope: "named", names: ["3200"]}}});
+    if (exclusion) {
+      expect(result.details).toMatchObject({code: "INQUIRY_TARGET_SCOPE_CHANGED"});
+      expect(f.backend.resolveOrganizationScope).not.toHaveBeenCalled();
+      expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+    } else {
+      expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({org_codes: ["3200"]});
+    }
   });
   it("排除项仅部分识别时不签发全范围排名", async () => {
     const f = fixture();
@@ -2923,6 +2999,7 @@ describe("普通追问的执行目标绑定", () => {
 
   it.each(["latest", "latest_common"])("仅声明嵌套的 %s 时沿用同一个最新策略，保留明确的期间冲突", async selection => {
     const f = fixture();
+    f.request.originalMessage = "再加测试分行，仍看最新余额";
     f.request.inquiryTargetContext = {version: 1, time_contract: 3, baseline: {
       version: 1, ref: "previous", operationId: "previous-turn", topic: "测试余额", sourceQuestion: "最新余额",
       organizations: {codes: ["3200"], names: ["测试机构"]},
@@ -3225,9 +3302,9 @@ describe("普通追问的执行目标绑定", () => {
               : { start: value, end: value },
         };
       });
-      f.backend.analysisExecute.mockResolvedValue(
-        evidence({ metric_descriptors: items, evidence_items: [] }),
-      );
+      f.backend.analysisExecute.mockImplementation(payload => Promise.resolve(
+        evidence({ org_codes:executedCodes(payload,["甲行","乙行"]), metric_descriptors: items, evidence_items: [] }),
+      ));
       if (!legacy) f.request.inquiryTargetContext = {version: 1, time_contract: 3};
       f.request.originalMessage = `${orgs.join("和") || "各家银行"}${date === "latest" ? "近期" : date}贷款质量`;
       if (scope === "all_banks") {
@@ -3699,7 +3776,8 @@ describe("普通追问的执行目标绑定", () => {
     f.request.inquiryTargetContext = { version: 1 };
     f.backend.analysisExecute
       .mockResolvedValueOnce(evidence({ run_ref: "analysis:first" }))
-      .mockResolvedValueOnce(evidence({ run_ref: "analysis:second", org_codes: ["3201"] }));
+      .mockResolvedValueOnce(evidence({ run_ref: "analysis:second", org_codes: ["3201"],
+        evidence_items:evidence().evidence_items.map(item=>({...item,org_code:"3201"})) }));
     await f.call("metric_search", { keywords: ["余额"] });
     await f.call("metric_query", {
       ...query,
@@ -3726,6 +3804,7 @@ describe("普通追问的执行目标绑定", () => {
     f.backend.analysisExecute.mockResolvedValueOnce(
       evidence({
         run_ref: "analysis:empty",
+        org_codes: ["3200","3201"],
         analysis_date: null,
         actual_dates: [],
         evidence_items: [],
@@ -3876,6 +3955,7 @@ describe("机构范围与正式目录的部分失败", () => {
     organizations: { mode: "replace", scope: "named", names: ["甲行", "乙行"] } };
   function withMissingBank() {
     const f = fixture();
+    f.request.originalMessage = "甲行和乙行的余额分别是多少？";
     f.request.inquiryTargetContext = {version: 1};
     f.resolveOrganizations.mockImplementation(names => Promise.resolve(names.includes("乙行")
       ? {status: "ambiguous", metadata: {partialMembers: {codes: ["A"], names: ["甲行"]},
@@ -3884,6 +3964,21 @@ describe("机构范围与正式目录的部分失败", () => {
     return f;
   }
 
+  it("只求整体且身份有缺口时不按局部集合计算，逐家观察仍可执行", async()=>{
+    for(const require_complete of [true,false]){
+      const f=withMissingBank();
+      await discoverBoth(f);
+      const result=await f.call("metric_query",{...query,date,org_names:["甲行"],
+        target_change:{...firstChange,organizations:{...firstChange.organizations,require_complete}}});
+      if(require_complete){
+        expect(result.details).toMatchObject({code:"ANALYSIS_SCOPE_UNRESOLVED"});
+        expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+      } else {
+        expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({org_codes:["A"]});
+        expect(result.details).toMatchObject({complete:false,unresolved_org_notice:expect.stringContaining("乙行") as unknown});
+      }
+    }
+  });
   it("单独取出已确认机构不能让整个比较排名完成", async () => {
     const f = withMissingBank();
     f.request.originalMessage = "甲行和乙行谁排名第一？";
@@ -3923,6 +4018,28 @@ describe("机构范围与正式目录的部分失败", () => {
     expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({plan: {steps: [{method: "ranking"}]}});
   });
 
+  it("修正待确认对象时不能丢掉本轮点名对象，不能拿上轮主体充当补项",async()=>{
+    const f=withMissingBank();
+    await discoverBoth(f);
+    const first=await f.call("metric_query",{...query,date,org_names:firstChange.organizations.names,target_change:firstChange});
+    const baseline=readInquiryTargetSnapshot(first.details.inquiry_target_snapshot)!;
+    const next=fixture();
+    next.request.inquiryTargetContext={version:1,baseline};
+    next.request.originalMessage="乙行";
+    next.resolveOrganizations.mockImplementation(names=>Promise.resolve({status:"resolved",
+      value:{codes:names,names:names.map(code=>code==="A"?"甲行":"乙行")},
+      metadata:{source_codes:["B"],members:names.map((code,rawValueIndex)=>({
+        rawValueIndex,rawValue:code,name:code==="A"?"甲行":"乙行",code,match_kind:"exact",status:"resolved",
+        ...(code==="B"?{source_excerpt:"乙行"}:{}),
+      }))}}));
+    await discoverBoth(next);
+    const update=(name:string)=>next.call("metric_query",{purpose:"查询余额",metric_refs:["k1"],method:"observe",
+      target_change:{mode:"update",base_ref:baseline.ref,organizations:{mode:"resolve_pending",scope:"named",names:[name]}}});
+    expect((await update("A")).isError).toBe(true);
+    expect(next.backend.analysisExecute).not.toHaveBeenCalled();
+    expect((await update("B")).isError).not.toBe(true);
+    expect(next.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({org_codes:["A","B"]});
+  });
   it("再次追加已核实的别称后，移除已解决的机构缺口", async () => {
     const f = withMissingBank();
     await discoverBoth(f);
@@ -3930,6 +4047,7 @@ describe("机构范围与正式目录的部分失败", () => {
       target_change: firstChange});
     const baseline = readInquiryTargetSnapshot(first.details.inquiry_target_snapshot)!;
     const next = fixture();
+    next.request.originalMessage = "再加乙行";
     next.request.inquiryTargetContext = {version: 1, baseline};
     next.resolveOrganizations.mockImplementation(names => Promise.resolve({status: "resolved",
       value: {codes: names.map(name => name === "乙行" ? "B" : "A"),
@@ -4404,6 +4522,7 @@ describe("机构阈值筛选", () => {
     }));
     f.backend.analysisExecute.mockResolvedValueOnce(evidence({
       run_ref: "recovered", metric_descriptors: [descriptor, secondDescriptor], complete: true,
+      org_codes:["3212"],evidence_items:evidence().evidence_items.map(item=>({...item,org_code:"3212"})),
     }));
     await f.call("metric_query", {...query, metric_refs: ["M1", "M2"]});
     const sources = currentTurnEvidence(f.messages);
@@ -4425,7 +4544,7 @@ describe("机构阈值筛选", () => {
 
   it.each([false, true])("有未解析机构时，筛选不能将已确认子集的命中数当成全范围（显式选子集=%s）", async (subset) => {
     const f = fixture();
-    f.request.originalMessage = "这两家机构中，余额超过300亿的有几家？";
+    f.request.originalMessage = "3200 和待确认机构中，余额超过300亿的有几家？";
     f.request.inquiryTargetContext = {version: 1};
     const names = ["3200", "待确认机构"];
     f.resolveOrganizations.mockImplementation(values => Promise.resolve(values.includes("待确认机构")
@@ -4506,8 +4625,25 @@ describe("机构阈值筛选", () => {
     expect(fresh.backend.analysisExecute).not.toHaveBeenCalled();
   });
 
+  it("旧回执只返回部分编码，原问和历史都不能证明所选对象时不取数", async () => {
+    const f = fixture();
+    f.request.originalMessage = "这两家机构中，余额超过300亿的有几家？";
+    f.request.inquiryTargetContext = {version: 1};
+    const names = ["3200", "待确认机构"];
+    f.resolveOrganizations.mockResolvedValue({status: "ambiguous", metadata: {
+      partialMembers: {codes: ["3200"], names: ["3200"]}, issues: [{rawValue: "待确认机构"}],
+    }});
+    await discoverBoth(f);
+    const result = await f.call("metric_query", {...query, org_names: names, date: "2026-07-31",
+      target_change: {mode: "new", topic: "门槛筛选", organizations: {mode: "replace", scope: "named", names},
+        time: {expression: "2026-07-31"}}});
+    expect(result.details).toMatchObject({code: "ANALYSIS_SCOPE_UNRESOLVED"});
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])("主目标仍有未解析机构时，显式选择已确认子集只能交付观测（已有局部观测=%s）", async seen => {
     const f = fixture();
+    f.request.originalMessage = "3200、3201 和待确认机构的余额排名";
     f.request.inquiryTargetContext = {version: 1};
     const names = ["3200", "3201", "待确认机构"];
     f.resolveOrganizations.mockImplementation(values => Promise.resolve(values.includes("待确认机构")
@@ -4746,6 +4882,8 @@ describe("inquiry direct query tools", () => {
         evidence({
           run_ref: `analysis:${key}`,
           plan,
+          org_codes:executedCodes(payload),
+          evidence_items:evidence().evidence_items.map(item=>({...item,org_code:executedCodes(payload)[0]})),
           metric_descriptors: plan.steps.flatMap((step) =>
             step.metric_refs.map((ref) => ({
               ...descriptor,
@@ -6032,10 +6170,16 @@ describe("inquiry direct query tools", () => {
     expect(report).toHaveBeenCalledTimes(2);
   });
 
+  it.each(["3200","3201"])("拒绝异机构事实及错误机构回执，不能抵扣目标 %s",async code=>{
+    const f=fixture();
+    await f.call("metric_search",{keywords:["余额"]});
+    f.backend.analysisExecute.mockResolvedValueOnce(evidence({org_codes:[code], evidence_items:memberFacts(["3201"])}));
+    await expect(f.call("metric_query",{...query,date:"2026-08-27"})).rejects.toMatchObject({code:"ANALYSIS_EVIDENCE_INVALID"});
+    expect(currentTurnEvidence(f.messages).some(item=>item.evidence.kind==="analysis_evidence")).toBe(false);
+  });
   const fact = evidence().evidence_items[0];
   it.each([
     ["异日事实", { evidence_items: [{ ...fact, date: "2026-07-31" }] }],
-    ["异机构事实", { evidence_items: [{ ...fact, org_code: "3201" }] }],
     ["异指标事实", { evidence_items: [{ ...fact, metric_code: "M2" }] }],
     ["口径签名已变", { metric_descriptors: [{ ...descriptor, binding_ref: "signed:changed" }] }],
     ["仅有日期摘要", { evidence_items: [], actual_dates: ["2026-08-27"] }],
@@ -6604,6 +6748,8 @@ describe("inquiry direct query tools", () => {
 
   it.each([3, 60, 120])("未指定排名数量时覆盖本次授权%d家机构，沿用100上限", async (count) => {
     const f = fixture();
+    const codes = Array.from({ length: count }, (_, index) => `O${index}`);
+    f.backend.analysisExecute.mockResolvedValue(evidence({org_codes:codes,evidence_items:memberFacts(codes)}));
     f.backend.resolveOrganizationScope.mockResolvedValue({
       status: "resolved",
       value: {

@@ -136,9 +136,9 @@ function targetBarrier(message: AgentMessage): boolean {
 }
 
 function targetScopeAvailable(request: AskMetricRequestContext, target: InquiryTargetSnapshot) {
-  const {codes, scope} = target.organizations;
-  return scopeAvailable(request, scope?.kind === "authorized_cohort" && scope.exclude_codes
-    ? [...codes, ...scope.exclude_codes] : codes);
+  const {codes, scope, scope_gap_org_codes} = target.organizations;
+  const related = scope?.kind === "children_of" ? [scope.parent_code] : scope?.exclude_codes ?? [];
+  return codes.length > 0 && scopeAvailable(request, [...codes, ...related, ...(scope_gap_org_codes ?? [])]);
 }
 
 /** 按完整用户轮检查屏障；原生分支回执是目标来源，查询及报告的对象集合不参与继承。 */
@@ -150,6 +150,7 @@ export async function freezeInquiryTargetContext(
   let candidate: InquiryTargetSnapshot | undefined;
   const observedDays = new Set<string | undefined>();
   let permissionFailure = false;
+  let interrupted = false;
   for (;;) {
     const entries = await lane.findEntries(
       {
@@ -172,15 +173,25 @@ export async function freezeInquiryTargetContext(
             ? { version: 1, time_contract: 3, baseline: candidate, ...(day ? {baseline_day: day} : {}) }
             : { version: 1, time_contract: 3 };
         }
-        // 权限终态可能没有声明回执；不得穿透失败轮恢复更早机构。
-        if (permissionFailure) return { version: 1, time_contract: 3 };
+        // 已声明的目标可用于重试，但未建立目标的失败轮、独立范围咨询不能借用更早查询。
+        if (permissionFailure || interrupted) return { version: 1, time_contract: 3 };
+      } else if (message.role === "assistant") {
+        interrupted ||= ["error","aborted","length"].includes(message.stopReason);
       } else if (message.role === "toolResult") {
         permissionFailure ||=
           authenticationFailure(message.details) || inquiryPermissionDenied(message.details);
+        const receipt = message.details as {kind?: string; outcome?: string; reply_type?: string; missing?: unknown} | undefined;
+        interrupted ||= message.isError || receipt?.outcome === "incomplete" ||
+          (receipt?.reply_type === "clarification" && Array.isArray(receipt.missing) && receipt.missing.includes("organization")) ||
+          ["organization_check", "organization_scope_read", "metric_discovery_read"].includes(receipt?.kind ?? "") ||
+          ["organization_scope", "metric_overview"].includes(receipt?.reply_type ?? "");
         if (!["metric_query", "metric_availability", "topic_query"].includes(message.toolName))
           continue;
         const details = message.details as { inquiry_target_snapshot?: unknown } | undefined;
-        candidate ??= readInquiryTargetSnapshot(details?.inquiry_target_snapshot);
+        if (!candidate && details?.inquiry_target_snapshot !== undefined) {
+          candidate = readInquiryTargetSnapshot(details.inquiry_target_snapshot);
+          if (!candidate) return {version:1,time_contract:3};
+        }
         // 仅继承主目标完整观测的唯一实际日。参考取数、趋势和日期覆盖不能提供该日期。
         if (!candidate || !isLatestSelection(candidate.time.date_selection) || candidate.time.trend_months ||
             candidate.organizations.unresolved_names?.length || message.isError || message.toolName !== "metric_query") continue;

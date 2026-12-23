@@ -26,6 +26,7 @@ import type {
   TimeAlternative,
 } from "../business-context/types.js";
 import { businessDate } from "../business-context/resolvers.js";
+import { queryMembers, resolveNamedOrganizations, verifiedOrganizationCodes } from "../business-context/organizationResolution.js";
 import { businessKey } from "../business-context/service.js";
 import { inquiryCatalogView, inquiryEvidenceView, inquiryMetadataBlockers, type InquiryMetadataBlocker } from "./view.js";
 import { formalDifferencePeriod, getPriorComparisonConclusions, previousFilterSelection, previousOrganizationGroups, type ComparisonConclusion } from "./comparisonConclusions.js";
@@ -33,8 +34,8 @@ import { attributionMetricCodes, selectAttributionConclusions } from "./attribut
 import { MAX_QUERY_METRICS, PLAN_METRIC_LIMIT } from "./limits.js";
 import { isCalendarDate } from "../tools/shared.js";
 import { hasInputEvidence } from "../business-context/inputEvidence.js";
-import { currentTurnMessages, prepareDiscovery } from "../tools/turnContract.js";
-import { coverageKind } from "./discovery.js";
+import { currentTurnMessages, partialOrganizations, prepareDiscovery } from "../tools/turnContract.js";
+import { coverageKind, preparedDiscovery } from "./discovery.js";
 import {queryResultStatus} from "../queryResultStatus.js";
 import type { InquiryAcceptedTarget } from "./admission.js";
 import { queryIdentity, rankingLimit } from "./queryIdentity.js";
@@ -49,6 +50,7 @@ import {
   hasExactDayFacts,
   currentInquiryAttributionRequest,
   inquiryTargetCoverage,
+  evidenceMatchesOrganizations,
   inquirySourceContext,
   inquiryTargetHasAncestor,
   readInquiryTargetSnapshot,
@@ -872,12 +874,52 @@ function inheritedDates(
   return { groups: [...groups.values()], missing };
 }
 
+function sameOrganizationCodes(left: string[] = [], right: string[] = []) {
+  return JSON.stringify([...left].sort()) === JSON.stringify([...right].sort());
+}
+
+function sameDynamicScope(accepted: ResolvedOrganizations, value: ResolvedOrganizations) {
+  const scope = accepted.scope;
+  if (
+    !value.scope_fingerprint ||
+    value.codes.length !== value.names?.length ||
+    new Set(value.codes).size !== value.codes.length ||
+    !scope ||
+    !value.scope
+  )
+    return false;
+  // 未固化的动态定义取当前成员；已固化的快照允许刷新签名，不允许静默增减成员。
+  if (
+    accepted.scope_fingerprint &&
+    (!sameOrganizationCodes(value.codes, accepted.codes) ||
+      !sameOrganizationCodes(value.scope_gap_org_codes, accepted.scope_gap_org_codes))
+  )
+    return false;
+  if (scope.kind === "children_of")
+    return value.scope.kind === scope.kind && scope.parent_code === value.scope.parent_code;
+  return (
+    value.scope.kind === scope.kind &&
+    value.scope.cohort === scope.cohort &&
+    sameOrganizationCodes(scope.exclude_codes, value.scope.exclude_codes) &&
+    !scope.exclude_codes?.some((code) => value.codes.includes(code))
+  );
+}
+
 async function queryOrganizations(
-  input: Pick<QueryInput, "scope" | "org_names"> & { excludeCodes?: string[] },
+  input: Pick<QueryInput, "org_names"> & {scope?: QueryInput["scope"] | "exclude"; excludeCodes?: string[]},
   request: AskMetricRequestContext,
   signal?: AbortSignal,
   accepted?: ResolvedOrganizations,
+  prior?: ResolvedOrganizations,
+  messages?: AgentMessage[],
+  change?: "add" | "remove" | "resolve_pending",
 ): Promise<ResolvedOrganizations | ReturnType<typeof error>> {
+  const history = messages ?? await request.turnMessages?.() ?? [];
+  const facts = preparedDiscovery(history,request.operationId);
+  const verified = facts?.scope ? facts : partialOrganizations(history, request.operationId);
+  const partial = verified?.pending.length ? verified : undefined;
+  if (verified && (accepted || input.scope !== "named"))
+    return error("ANALYSIS_SCOPE_UNRESOLVED", "点名机构尚未全部确认，不能切换到其他范围。");
   if (accepted) {
     const scope = accepted.scope;
     const resolved = scope
@@ -899,10 +941,7 @@ async function queryOrganizations(
         "已确认的机构暂时无法核验，请按返回结果补齐条件，不能改用账号机构。",
         resolved,
       );
-    if (
-      !scope &&
-      JSON.stringify([...value.codes].sort()) !== JSON.stringify([...accepted.codes].sort())
-    )
+    if (scope ? !sameDynamicScope(accepted, value) : !verifiedOrganizationCodes(resolved, accepted.codes))
       return error(
         "INQUIRY_TARGET_SCOPE_CHANGED",
         "机构解析结果与已确认目标不同，请重新确认机构，不能静默替换。",
@@ -910,39 +949,53 @@ async function queryOrganizations(
     return value;
   }
   // 模型负责结合问题和可信上下文选对象；执行层只解析显式选择，不从查询顺序猜业务焦点。
+  const named = input.scope === "named" || input.scope === "exclude";
   if (
-    (input.scope !== "named" && input.scope !== "all_banks") ||
-    (input.scope === "named" && !input.org_names?.length) ||
+    (!named && input.scope !== "all_banks") ||
+    (named && !input.org_names?.length) ||
     (input.scope === "all_banks" && input.org_names?.length)
   )
     return error(
       "ANALYSIS_SCOPE_INVALID",
       "请用named和org_names明确提交本次机构名称或编码，或用all_banks查询有权农商行集合。账号和历史机构已在参考资料中提供，请结合本轮问题选择，无需用户重复说明已有条件。",
     );
-  const resolved =
-    input.scope === "named"
-      ? await request.backend.resolveBusinessField("organization", input.org_names!, { signal })
-      : await request.backend.resolveOrganizationScope(
-          {
-            kind: "authorized_cohort",
-            cohort: "rural_commercial_banks",
-            ...(input.excludeCodes?.length ? {exclude_codes: input.excludeCodes} : {}),
-            sourceText: request.originalMessage,
-          },
-          { signal },
-        );
-  const value = resolved.value as ResolvedOrganizations | undefined;
-  if (input.scope === "named" && resolved.status !== "resolved") {
-    const partial = record(resolved.metadata?.partialMembers);
-    const codes = strings(partial.codes);
-    const names = strings(partial.names);
-    const unresolved = records(resolved.metadata?.issues)
-      .map(issue => issue.rawValue)
-      .filter((name): name is string => typeof name === "string" && input.org_names!.includes(name));
-    if (codes.length && codes.length === names.length && unresolved.length)
-      return { codes, names, unresolved_names: [...new Set(unresolved)] };
+  if (named && input.org_names) {
+    // 排除项必须有本轮依据，不能借用主体的我行默认值或历史目标。
+    // 补项只认本轮依据。剔除可以指向原成员，但不能忽略本轮明确点名的另一个对象。
+    const explicit = input.scope === "exclude" || change === "resolve_pending" || change === "add";
+    const result = await resolveNamedOrganizations(request, input.org_names, signal, explicit ? {requireSource: true} : {
+      trustedCodes: prior?.codes, priorPending: prior?.unresolved_names, accountCode: request.actor.org_code,
+    });
+    if (result.kind === "invalid")
+      return error("ORG_SCOPE_UNAVAILABLE", "机构范围核验暂不可用，不能改用其他机构。");
+    if (result.kind === "mismatch" || (change && result.unaccounted.length))
+      return error("INQUIRY_TARGET_SCOPE_CHANGED", "请按原问提供机构称呼，不能替换为未核实的对象。");
+    const members = queryMembers(result);
+    if (members && verified && members.codes.some(code => !verified.history_sources.organizationScopes.flat().includes(code)))
+      return error("INQUIRY_TARGET_SCOPE_CHANGED","机构超出本轮已核实的点名范围，请核对取数对象。");
+    if (members && partial) {
+      const confirmed = partial.history_sources.organizationScopes.flat();
+      const pending = partial.pending.flatMap(item => item.excerpt ? [item.excerpt] : []);
+      if (pending.length !== partial.pending.length ||
+          (!prior && confirmed.some(code => !members.codes.includes(code))))
+        return error("INQUIRY_TARGET_SCOPE_CHANGED", "本轮只能按已核实的点名范围取数，不能更改原目标。");
+      return {...members, unresolved_names: [...new Set([...pending, ...(members.unresolved_names ?? [])])]};
+    }
+    if (members) return members;
+    return error("ANALYSIS_SCOPE_UNRESOLVED", "机构范围尚未唯一确定，请向用户确认未核实的称呼。",
+      result.legacyFailure ?? {status: result.status, pending: result.pending});
   }
-  return resolved.status === "resolved" && value?.codes?.length
+  const resolved = await request.backend.resolveOrganizationScope({
+    kind: "authorized_cohort",
+    cohort: "rural_commercial_banks",
+    ...(input.excludeCodes?.length ? {exclude_codes: input.excludeCodes} : {}),
+    sourceText: request.originalMessage,
+  }, {signal});
+  const value = resolved.value as ResolvedOrganizations | undefined;
+  return resolved.status === "resolved" && value?.codes?.length && sameDynamicScope({
+    codes: [], names: [], scope:{kind:"authorized_cohort", cohort:"rural_commercial_banks",
+      ...(input.excludeCodes?.length ? {exclude_codes:input.excludeCodes}:{})},
+  }, value)
     ? value
     : error(
         "ANALYSIS_SCOPE_UNRESOLVED",
@@ -1083,6 +1136,7 @@ function reused(source: EvidenceReference, {primary, requestedMetricCodes, metad
   focus?: Static<typeof readParameters>["focus"];
 } = {}) {
   const topicCompleted = record(record(source.evidence).topic_execution).completed === true;
+  const pendingScope = (source.evidence as InquiryEvidence).unresolved_org_notice;
   const sourceMetricCodes = (source.evidence as AnalysisEvidence).metric_descriptors.map(
     (metric) => metric.code,
   );
@@ -1096,6 +1150,7 @@ function reused(source: EvidenceReference, {primary, requestedMetricCodes, metad
     ...(topicCompleted ? { topic_execution: record(record(source.evidence).topic_execution) } : {}),
     requested_metric_codes: requestedMetricCodes ?? sourceMetricCodes,
     source_metric_codes: sourceMetricCodes,
+    ...(pendingScope ? {complete: false, result_completeness: "partial", unresolved_org_notice: pendingScope} : {}),
     ...(metadataBlockers?.length ? {metadata_blockers: metadataBlockers} : {}),
   };
   return {
@@ -1321,11 +1376,15 @@ async function executeWithInquiryTarget(
       operationId: request.operationId,
       sourceQuestion: request.originalMessage || current?.sourceQuestion || "",
       ...(request.inquiryTargetContext.time_contract ? { timeContract: request.inquiryTargetContext.time_contract } : {}),
-      resolveOrganizations: async (scope, names, excludeCodes) => {
+      resolveOrganizations: async (scope, names, excludeCodes, delta) => {
         const resolved = await queryOrganizations(
           { scope, ...(names ? { org_names: names } : {}), ...(excludeCodes ? {excludeCodes} : {}) },
           request,
           signal,
+          undefined,
+          change.mode === "new" ? undefined : base?.organizations,
+          messages,
+          delta,
         );
         if ("isError" in resolved)
           throw new InquiryTargetError(
@@ -1350,7 +1409,8 @@ async function executeWithInquiryTarget(
       })!;
     if (declared) {
       const scope = (value: InquiryTargetSnapshot) =>
-        JSON.stringify([[...value.organizations.codes].sort(), value.organizations.scope]);
+        JSON.stringify([[...value.organizations.codes].sort(), value.organizations.scope,
+          value.organizations.unresolved_names, value.organizations.require_complete, value.organizations.scope_gap_org_codes]);
       if (scope(declared) !== scope(target))
         throw new InquiryTargetError("INQUIRY_TARGET_CHANGED", "本轮机构范围已确定，其他机构请独立补查。");
       const previous = declared.time;
@@ -1397,9 +1457,9 @@ async function executeWithInquiryTarget(
         ? await queryOrganizations({
             ...input,
             ...(input.scope === undefined && input.org_names?.length ? {scope: "named"} : {}),
-          }, request, signal)
+          }, request, signal, undefined, target.organizations, messages)
         : defaultRankingCohort
-          ? await queryOrganizations({scope: "all_banks"}, request, signal)
+          ? await queryOrganizations({scope: "all_banks"}, request, signal, undefined, undefined, messages)
         : target.organizations;
     if ("isError" in organizations) {
       result = organizations;
@@ -2006,6 +2066,8 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               request,
               context.abortSignal,
               target?.comparisonOrganizations ?? target?.organizations,
+              undefined,
+              messages,
             ));
           if ("isError" in orgs) return orgs;
           const targetScope = queryConditions?.targetOrganizations ?? target?.comparisonOrganizations ?? target?.organizations;
@@ -2013,19 +2075,22 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
           const excluded = targetScope?.codes.flatMap((code, index) =>
             orgs.codes.includes(code) ? [] : [targetScope.names[index] ?? code]) ?? [];
           // 排名和筛选都依赖比较全集。已核实机构漏传可以直接补齐；身份未定才须澄清。
-          if ((input.method === "filter" || input.method === "ranking") && excluded.length)
+          const needsAll = targetScope?.require_complete || input.method === "filter" || input.method === "structure" ||
+            (input.rank_by !== undefined && refs.length > 1);
+          const cohortGap = orgs.scope_gap ?? targetScope?.scope_gap;
+          if ((needsAll || input.method === "ranking") && excluded.length)
             return error(
               "INQUIRY_TARGET_SCOPE_CHANGED", "本次取数少于原问题的机构范围，请补齐已确认机构后比较。",
               {missing_org_names: excluded}, ["scope", "org_names"],
             );
-          if (unresolved.length && (input.method === "filter" || (input.rank_by && refs.length > 1)))
+          if (needsAll && (unresolved.length || cohortGap))
             return error(
-              "ANALYSIS_SCOPE_UNRESOLVED", "部分机构的身份或权限尚未确认，暂无法确定所问范围的入选机构和家数。",
+              "ANALYSIS_SCOPE_UNRESOLVED", cohortGap ?? "部分机构尚未确认，暂无法确定所问范围的整体结果。",
               {status: "needs_confirmation", unresolved_names: unresolved}, ["scope", "org_names"],
             );
           const identityGap = unresolved.length
             ? `${unresolved.join("、")}的机构身份或权限尚无法确认，本轮仅查询已确认机构。`
-            : undefined;
+            : cohortGap;
           const incompleteRanking = Boolean(identityGap) && input.method === "ranking";
           const scopeGap = incompleteRanking ? `${identityGap}比较范围不完整，暂无法确认所请求的排名。` : identityGap;
           if (incompleteRanking) {
@@ -2179,7 +2244,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               date = {...date, organization_alignment: alignment ?? "per_metric"};
           }
           if (commonDate) {
-            if (excluded.length || unresolved.length || missingTargetCodes.length)
+            if (excluded.length || identityGap || missingTargetCodes.length)
               return error("INQUIRY_TARGET_UNRESOLVED", "尚未确认全部机构或指标，无法确定共同统计日。");
             if (refs.length > PLAN_METRIC_LIMIT)
               return error("ANALYSIS_METHOD_BATCH_UNSUPPORTED", `最近共同日须一次核对全部指标，单批最多${PLAN_METRIC_LIMIT}项。`);
@@ -2352,7 +2417,8 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                 executionKey,
                 { signal: context.abortSignal },
               );
-              if (!successful(result) || !Array.isArray(result.evidence_items))
+              if (!successful(result) || !Array.isArray(result.evidence_items) ||
+                  !evidenceMatchesOrganizations(result, orgs.codes))
                 throw new BackendApiError(
                   502,
                   "查询未返回完整证据回执。",
@@ -2370,7 +2436,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                 ...(scopeGap || missingTargetCodes.length ? {
                   unavailable_target_metrics: missingTargetLabels,
                   ...(missingTargetLabels.length ? {unavailable_target_metric_codes: missingTargetCodes.filter(code => !catalogServiceCodes.includes(code))} : {}),
-                  ...(scopeGap ? { unresolved_org_notice: scopeGap } : {}),
+                  ...(scopeGap ? { unresolved_org_notice: scopeGap, result_completeness: "partial" } : {}),
                   ...(catalogServiceNotice ? {catalog_service_notice: catalogServiceNotice, catalog_service_metric_codes: catalogServiceCodes} : {}),
                   gaps: [
                     ...strings(result.gaps),
@@ -2614,6 +2680,10 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               target?.comparisonOrganizations ?? target?.organizations,
             ));
           if ("isError" in orgs) return orgs;
+          const pending = orgs.unresolved_names ?? queryConditions?.targetOrganizations?.unresolved_names;
+          if (pending?.length || orgs.scope_gap || queryConditions?.targetOrganizations?.scope_gap)
+            return error("ANALYSIS_SCOPE_UNRESOLVED", "尚未核实全部机构，无法说明所问范围的日期覆盖。",
+              {status: "needs_confirmation", unresolved_names: pending}, ["scope", "org_names"]);
           const { start, end } = input;
           if (
             (start !== undefined || end !== undefined) &&

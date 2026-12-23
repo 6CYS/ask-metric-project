@@ -30,6 +30,7 @@ export function topicEvidenceView(
 ): Row {
   const view = record(inquiryEvidenceView(source, evidenceRef)),
     tables = records(view.tables);
+  const scopeGap = string(source.unresolved_org_notice);
   const atoms = records(source.evidence_items);
   const aliases = analysisEvidenceAliases(
     evidenceRef,
@@ -72,7 +73,7 @@ export function topicEvidenceView(
       negative_orgs: rows.filter((row) => compareDecimal(values.get(row[0]!)!, "0") < 0).length,
       coverage: "仅本表同日有效值；不是评价阈值或总体经营评分",
     });
-    if (!large || !rankCodes.has(code)) continue;
+    if (scopeGap || !large || !rankCodes.has(code)) continue;
     const ordered = [...rows].sort(
       (a, b) =>
         compareDecimal(values.get(a[0]!)!, values.get(b[0]!)!) || a[1]!.localeCompare(b[1]!),
@@ -128,7 +129,7 @@ export function topicEvidenceView(
         condition: `同日${string(left.metric_name)}为负且${string(right.metric_name)}为正`,
         date: left.date, period, left_metric_code: leftCode, right_metric_code: rightCode,
         covered_orgs: covered.length, matching_orgs: matching.length,
-        complete_scope: covered.length === queriedOrgs.length,
+        complete_scope: !scopeGap && covered.length === queriedOrgs.length,
         boundary: "仅统计两项均有同日变动值的机构；并行变化不能证明因果。精确数值引用正式事实。",
       });
     }
@@ -287,7 +288,7 @@ export function topicEvidenceView(
       displayed_orgs: focus.size,
       omitted_orgs: queriedOrgs.length - focus.size,
       full_source_available: true,
-      notice:
+      notice: scopeGap ? "仅统计已核实的机构，不能据此判断全部所问机构的分布或排名。" :
         "先统计完整范围，大范围查询按方案指定的重点指标展示同日数值靠后的机构；未展示不表示无异常。仅省略明细可用analysis_read的focus指定机构编码和指标编码分页回读；已展示profiles直接引用，无focus读取不会得到新表体。",
     },
     rankings,
@@ -310,6 +311,8 @@ export function topicEvidenceView(
     topic_execution: execution, organizations: body.organizations, metric_dictionary: body.metric_dictionary,
     notice: "主题查询已完成，模型展示超过预算；用analysis_read的focus按机构编码和至多4个指标编码分页读取该run_ref，不得重新查询。",
   };
+  if (scopeGap) return {...bounded, result_completeness: "partial", unresolved_org_notice: scopeGap,
+    projection: body.projection, notice: "仅已核实机构有查询回执。展示超过预算，用analysis_read的focus分页读取已查明细。"};
   if (!large) return bounded;
   const firstRanks = records(view.findings)
     .filter(f => f.judgment_kind === "ranking" && f.rank === 1 && metricCodes.has(string(f.metric_code)))

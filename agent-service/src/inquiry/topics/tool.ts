@@ -10,6 +10,7 @@ import type {
   ResolvedOrganizations,
 } from "../../business-context/types.js";
 import { businessDate } from "../../business-context/resolvers.js";
+import { resolveNamedOrganizations } from "../../business-context/organizationResolution.js";
 import { hasInputEvidence } from "../../business-context/inputEvidence.js";
 import { currentTurnMessages } from "../../tools/turnContract.js";
 import {
@@ -246,12 +247,19 @@ export function createTopicQueryTool(
           );
         }
       }
-      let namedScope: FieldResolution | undefined;
+      // 共同日和单机构规则依赖完整名单，不得把部分匹配当成单家。
+      const readNamedScope = () => resolveNamedOrganizations(request, orgNames, context.abortSignal, {
+        trustedCodes: inherited?.codes ?? baseline?.organizations.codes,
+        priorPending: inherited?.unresolved_names,
+        accountCode: request.actor.org_code,
+      });
+      let namedScope: Awaited<ReturnType<typeof readNamedScope>> | undefined;
       let singleOrg = !allBanks && !inherited?.scope && orgNames.length === 1;
       if (topic.single_org_date_policy && !input.selection && !inherited && input.scope === "named" && orgNames.length > 1) {
-        namedScope = await request.backend.resolveBusinessField("organization", orgNames, {signal: context.abortSignal});
-        const codes = record(namedScope.value).codes;
-        singleOrg = namedScope.status === "resolved" && Array.isArray(codes) && new Set(codes).size === 1;
+        namedScope = await readNamedScope();
+        if (namedScope.kind === "invalid")
+          return declined("ORG_SCOPE_UNAVAILABLE", "机构范围暂时无法核实。");
+        singleOrg = namedScope.kind === "checked" && !namedScope.pending.length && namedScope.confirmed.codes.length === 1;
       }
       const defaultDatePolicy = (singleOrg && topic.single_org_date_policy) || topic.date_policy;
       const datePolicy = input.selection ?? defaultDatePolicy;
@@ -350,10 +358,18 @@ export function createTopicQueryTool(
           : topic.core_metric_codes;
         if (commonCodes.some(code => !selected.has(code)))
           return declined("TOPIC_BINDING_UNAVAILABLE", "共同统计日所需的核心指标未全部绑定，请核对正式目录。", missing);
-        const resolved =
-          verifiedCohort ?? namedScope ??
-          (allBanks
-            ? await request.backend.resolveOrganizationScope(
+        if (!allBanks) {
+          namedScope ??= await readNamedScope();
+          if (namedScope.kind === "invalid")
+            return declined("ORG_SCOPE_UNAVAILABLE", "机构范围暂时无法核实。");
+          const confirmed = namedScope.kind === "checked" ? namedScope.confirmed.codes : [];
+          if (namedScope.kind !== "checked" || namedScope.pending.length ||
+              inherited?.codes.some(code => !confirmed.includes(code)))
+            return declined("TOPIC_SCOPE_UNRESOLVED", "机构范围尚未完整确认，不能缩小名单查询共同统计日。");
+        }
+        const resolved = verifiedCohort ?? (namedScope?.kind === "checked"
+          ? {status: "resolved", value: namedScope.confirmed}
+          : await request.backend.resolveOrganizationScope(
                 {
                   kind: "authorized_cohort",
                   cohort: "rural_commercial_banks",
@@ -367,11 +383,10 @@ export function createTopicQueryTool(
                     request.originalMessage,
                 },
                 { signal: context.abortSignal },
-              )
-            : await request.backend.resolveBusinessField("organization", orgNames, {
-                signal: context.abortSignal,
-              }));
+              ));
         const organizations = record(resolved.status === "resolved" ? resolved.value : undefined);
+        if (organizations.scope_gap || inherited?.scope_gap)
+          return declined("ANALYSIS_SCOPE_UNRESOLVED", "成员范围不完整，无法确认该主题的共同统计日。");
         if (
           !Array.isArray(organizations.codes) ||
           !organizations.codes.length ||
@@ -476,10 +491,10 @@ export function createTopicQueryTool(
             topic_id: topic.id,
             topic_name: topic.title,
             version,
-            completed: true,
+            completed: !details.unresolved_org_notice,
             analysis_guidance: topic.text,
           },
-          notice: "主题所需证据已在本轮取得；复用原引用，不重复注入结果或重新取数。",
+          notice: details.unresolved_org_notice ?? "主题所需证据已在本轮取得；复用原引用，不重复注入结果或重新取数。",
         };
         return {
           ...result,
@@ -501,7 +516,7 @@ export function createTopicQueryTool(
         source: "business_knowledge",
         date_policy: datePolicy,
         version,
-        completed: true,
+        completed: !details.unresolved_org_notice,
         requested_date: input.date,
         selected_date: selectedDate ?? null,
         completed_metric_codes: matched.map((item) => item.code),

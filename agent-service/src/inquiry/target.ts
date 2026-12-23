@@ -101,7 +101,11 @@ export const inquiryTargetChangeSchema = Type.Object(
     organizations: Type.Optional(
       Type.Object(
         {
-          mode: Type.Union([Type.Literal("replace"), Type.Literal("add")]),
+          mode: Type.Union([Type.Literal("replace"), Type.Literal("add"), Type.Literal("remove"), Type.Literal("resolve_pending")],
+            {description: "整体替换或仅看指定机构用replace，追加用add，剔除已确认成员用remove，补充唯一待确认机构用resolve_pending。"}),
+          require_complete: Type.Optional(Type.Boolean({
+            description: "合计、均值、份额、整组比较等必须覆盖完整集合的结论填true。仅逐家独立取值可填false。",
+          })),
           scope: Type.Union([Type.Literal("named"), Type.Literal("all_banks")]),
           group_ref: Type.Optional(Type.String({minLength: 1, maxLength: 100,
             description: "延续上轮筛选或变动分组时用answer_groups的group_ref，mode=replace、scope=named，省略names。"})),
@@ -241,8 +245,9 @@ const snapshotSchema = Type.Object(
     topic: Type.String({ minLength: 1 }),
     parentRef: Type.Optional(Type.String({ minLength: 1 })),
     organizations: Type.Object({
-      codes: names,
-      names,
+      // 动态目录成员不是模型输入。允许同名不同码及超过单次点名上限的正式集合。
+      codes: Type.Array(names.items, {minItems:1, uniqueItems:true}),
+      names: Type.Array(names.items, {minItems:1}),
       scope: Type.Optional(
         Type.Union([
           Type.Object({
@@ -257,6 +262,9 @@ const snapshotSchema = Type.Object(
         ]),
       ),
       scope_fingerprint: Type.Optional(Type.String()),
+      scope_gap: Type.Optional(Type.String({minLength: 1})),
+      scope_gap_org_codes: Type.Optional(Type.Array(names.items,{uniqueItems:true})),
+      require_complete: Type.Optional(Type.Boolean()),
       unresolved_names: Type.Optional(names),
     }),
     time_request: Type.Optional(timeRequestSchema),
@@ -430,6 +438,16 @@ export function coversTargetPeriod(requested: QueryDate, executed: Partial<Query
     JSON.stringify([...(executed.dates ?? [])].sort()) === JSON.stringify([...(requested.dates ?? [])].sort());
 }
 
+/** 参与取数的所有机构须与执行器回执一致，不能用目标快照覆盖实际对象。 */
+export function evidenceMatchesOrganizations(receipt: AnalysisEvidence, expected: string[]) {
+  const actual = receipt.org_codes;
+  if (!Array.isArray(actual) || !actual.length || actual.length !== expected.length ||
+      new Set(actual).size !== actual.length || expected.some(code => !actual.includes(code))) return false;
+  // 正常缺数允许成员没有事实，反向则不允许出现请求之外的机构。
+  return (receipt.evidence_items ?? []).every(item =>
+    item.org_code === undefined || item.org_code === null || actual.includes(item.org_code));
+}
+
 /** 查询准入与报告收尾共用实际执行覆盖，局部查询的目标快照不代表整个目标已查完。 */
 export function inquiryTargetCoverage(
   messages: readonly AgentMessage[],
@@ -519,6 +537,7 @@ export function inquiryTargetCoverage(
         ...(receipt.checked_on ? { anchor_date: receipt.checked_on } : {}),
       };
       const codes = receipt.inquiry_scope?.codes ?? receipt.org_codes;
+      if (!evidenceMatchesOrganizations(receipt, codes)) continue;
       if (common) {
         if (receipt.inquiry_scope_role === "reference") continue;
         const metrics = (receipt.metric_descriptors ?? []).map(metric => metric.code);
@@ -648,7 +667,7 @@ export function inquiryTargetCoverage(
           : target.time,
       };
     }),
-    complete: missingIndexes.length === 0 && unresolved.length === 0,
+    complete: missingIndexes.length === 0 && unresolved.length === 0 && !target.organizations.scope_gap,
   };
 }
 
@@ -659,9 +678,10 @@ interface TargetResolution {
   sourceQuestion: string;
   timeContract?: 2 | 3;
   resolveOrganizations(
-    scope: "named" | "all_banks",
+    scope: "named" | "all_banks" | "exclude",
     names?: string[],
     excludeCodes?: string[],
+    change?: "add" | "remove" | "resolve_pending",
   ): Promise<ResolvedOrganizations>;
   resolveTime(value: string, calendar?: DateModelValue): Promise<QueryDate>;
 }
@@ -754,62 +774,76 @@ export async function resolveInquiryTarget(
       `target_organizations:${selection.scope}`,
     );
   if (
-    selection?.mode === "add" &&
+    selection && selection.mode !== "replace" &&
     (!base || selection.scope !== "named" || base.organizations.scope)
   )
     return invalid(
-      "追加比较用于明确机构集合；改变动态机构范围时请完整替换范围。",
+      "增减和补充仅用于点名机构；改变动态机构范围时请完整替换范围。",
       "target_organizations_add",
     );
   const prior = base?.organizations;
   let excludeCodes = !selection && prior?.scope?.kind === "authorized_cohort" ? prior.scope.exclude_codes : undefined;
   if (selection?.exclude_names?.length) {
-    const exclusions = await context.resolveOrganizations("named", selection.exclude_names);
+    const exclusions = await context.resolveOrganizations("exclude", selection.exclude_names);
     if (!exclusions.codes.length || exclusions.unresolved_names?.length)
       throw new InquiryTargetError("ANALYSIS_SCOPE_UNRESOLVED", "待排除机构未能完整确认，请核对机构名称。",
         undefined, {status: "needs_confirmation", unresolved_names: exclusions.unresolved_names});
     excludeCodes = exclusions.codes;
   }
   const priorPending = prior?.unresolved_names ?? [];
+  if (selection?.mode === "resolve_pending" && (priorPending.length !== 1 || selection.names?.length !== 1))
+    throw new InquiryTargetError("ANALYSIS_SCOPE_UNRESOLVED", "无法唯一对应待确认机构，请明确要替换的对象或完整列出本次范围。");
   // 同轮目标固定；下一轮沿用时同时重验未决名称，允许目录恢复后补全原对象。
   const recheckPending = !selection && base?.operationId !== context.operationId && priorPending.length > 0;
   const allBanks = selection ? selection.scope === "all_banks" : prior?.scope?.kind === "authorized_cohort";
   const names = group ?? selection?.names ?? (prior && recheckPending ? [...new Set([...prior.codes, ...priorPending])] : prior?.codes);
   const selected = excludeCodes?.length
     ? await context.resolveOrganizations("all_banks", undefined, excludeCodes)
-    : await context.resolveOrganizations(allBanks ? "all_banks" : "named", allBanks ? undefined : names);
+    : selection && selection.mode !== "replace"
+      ? await context.resolveOrganizations("named", names, undefined, selection.mode)
+      : await context.resolveOrganizations(allBanks ? "all_banks" : "named", allBanks ? undefined : names);
   if (!selected?.codes.length)
     return invalid("机构尚未解析，不能创建查询目标。", "target_organizations_empty");
   const sameMembers = (left: string[], right: string[]) =>
     JSON.stringify([...left].sort()) === JSON.stringify([...right].sort());
   // 原已核实的机构须全部保留；先前未定的名称可由本轮授权目录补全。
   if ((group && (!sameMembers(selected.codes, group) || selected.unresolved_names?.length)) ||
-    (!selection && prior && !prior.scope && (
-    prior.codes.some(code => !selected.codes.includes(code)) ||
-    (!recheckPending && !sameMembers(selected.codes, prior.codes))
-  )))
+    (!selection && prior && (
+      prior.codes.some(code => !selected.codes.includes(code)) ||
+      !sameMembers(selected.scope_gap_org_codes ?? [], prior.scope_gap_org_codes ?? []) ||
+      (!recheckPending && !sameMembers(selected.codes, prior.codes))
+    )))
     throw new InquiryTargetError(
       "INQUIRY_TARGET_SCOPE_CHANGED",
       "原目标机构未能完整重新核验，不能缩小或替换后继续。",
     );
   let pending: string[] = [];
   if (selection?.mode === "add") pending = priorPending.filter(name => !selection.names?.includes(name));
+  else if (selection?.mode === "remove") pending = priorPending;
   else if (!selection && !recheckPending) pending = priorPending;
   const unresolved = [...new Set([...pending, ...(selected.unresolved_names ?? [])])];
   let organizations = selected;
-  if (selection?.mode === "add" && prior) {
+  if (selection && selection.mode !== "replace" && prior) {
+    if (selection.mode !== "add" && (selected.unresolved_names?.length ||
+        (selection.mode === "resolve_pending" && selected.codes.length !== 1)))
+      throw new InquiryTargetError("ANALYSIS_SCOPE_UNRESOLVED", "补充或剔除的机构尚未完整核实，请确认名称或编码。");
     // 追加前重验原对象，旧快照不提供当前访问许可。
     const checked = await context.resolveOrganizations("named", prior.codes);
-    if (!sameMembers(checked.codes, prior.codes))
+    if (checked.unresolved_names?.length || !sameMembers(checked.codes, prior.codes))
       throw new InquiryTargetError(
         "INQUIRY_TARGET_SCOPE_CHANGED",
         "原比较对象未能完整重新核验，不能仅保留新机构继续。",
       );
     const members = new Map(checked.codes.map((code, index) => [code, checked.names[index]!]));
-    selected.codes.forEach((code, index) => members.set(code, selected.names[index]!));
+    if (selection.mode === "remove") {
+      if (!selected.codes.every(code => members.delete(code)) || !members.size)
+        throw new InquiryTargetError("INQUIRY_TARGET_SCOPE_CHANGED", "只能剔除原集合的成员，且须保留至少一家可查询机构。");
+    } else selected.codes.forEach((code, index) => members.set(code, selected.names[index]!));
     organizations = { codes: [...members.keys()], names: [...members.values()] };
   }
   if (unresolved.length) organizations = { ...organizations, unresolved_names: unresolved };
+  if (selection?.require_complete ?? prior?.require_complete)
+    organizations = {...organizations, require_complete: true};
   const period = change.time && "expression" in change.time ? change.time : undefined;
   let time = hasTime
     ? await context.resolveTime(period?.expression ?? "latest", period?.calendar)

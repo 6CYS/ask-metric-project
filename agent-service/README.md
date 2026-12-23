@@ -51,8 +51,12 @@ Agent 通过后端 `POST /api/v1/analysis/catalog/bind` 的可选参数 `resolve
 
 查记录可通过 `metric_availability` 的 `dimension=metrics` 或 `metric_request` 指定。并集用 `union`，逐家用 `each`，区间内每家都有记录用 `common`。起止日期成对填写。交集按编码核对全部分页，最多读取 12 页，证据不足时明确限制。有记录不保证同日有有效值。查询数值和计算仍须经过 `metric_query` 与正式分析交付。
 
+权限追问按上轮核实结果选择 `add_previous`、`confirmed_previous` 或 `complete_previous`。普通取数在 `target_change.organizations` 用 `replace`、`add`、`remove` 或 `resolve_pending`，仅有唯一待确认对象时可补入一个编码。依赖整个集合的结论设 `require_complete=true`。机构缺口保留在独立观测和报告中。恢复历史时重新核验身份和权限，历史授权来源不自动成为查询目标。
 点名或排除对象未能确认、没有可沿用的上轮范围时，权限咨询与普通问数共用 `organization_check`。收到该回执后用 `clarification` 和 `missing=["organization"]`，模型在 `clarification_request` 中撰写补充请求，可另用 `answer` 写前置说明。兼容原有单段问句。草稿残缺或含未核实的数值、目录候选时在原预算内修正一次。名称未确认不能推断权限，实际拒权和服务故障仍分别处理。
 
+具名机构统一读取后端 `resolve-field` 的 `metadata.members`。按输入位置核对用户原称、授权身份及匹配来源，按编码去重。仅目录精确命中不足以证明当前目标，需有原问摘录、明确编码或已绑定的上下文。自动纠错、近似命中和模型建议仍需确认。旧后端缺少逐项字段时，混合结果只保留有直接依据且能逐一对应的对象，字段矛盾时不执行。
+
+部分核实的 `organization_check` 可同时携带 `confirmed_organizations` 和 `pending`。已确认部分只作为本轮澄清依据和历史鉴权来源，不能用作完整权限范围。仅问数量或排除条件未齐时不提前公布子集或剩余数。逐家观察可保留已确认成员及缺口，筛选、日期覆盖和共同统计日不能用缩小后的集合代替原目标。排名范围不全时只交付独立观测，主题执行和复用保留未完成状态。
 模型兼容配置显式指定 `tool_choice=auto` 时保留该配置，仍由提示词引导选择上述入口。
 已有来源后仍保留报告数值、来源和权限校验，不根据正文措辞自动改走普通回复。
 

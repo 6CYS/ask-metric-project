@@ -496,6 +496,52 @@ describe("主题报告方案执行快照", () => {
 });
 
 describe("运行中的查询方案", () => {
+  it.each(["corrected", "contains"])("共同日不能用 %s 的机构补齐范围，不能改成单机构策略", async kind => {
+    const f = fixture({layout: false});
+    f.request.originalMessage = "甲行和乙杭共同有数据的最近一期";
+    const policy = {date_policy: "common_core_snapshot", single_org_date_policy: "per_metric_latest",
+      core_metric_codes: ["P"], rank_metric_codes: [], compare_pairs: []};
+    f.backend.knowledgeAnalysisPlan.mockResolvedValue({...f.plan, entry: {...f.plan.entry, query_policy: policy}});
+    const resolve = vi.fn().mockResolvedValue({status: "resolved", value: {codes: ["A","B"], names: ["甲行","乙行"]},
+      metadata: {source_codes: ["A","B"], members: [
+        {rawValueIndex:0,rawValue:"甲行",name:"甲行",code:"A",match_kind:"exact",status:"resolved",source_excerpt:"甲行"},
+        {rawValueIndex:1,rawValue:"乙杭",name:"乙行",code:"B",match_kind:kind,status:"resolved",source_excerpt:"乙杭"},
+      ]}});
+    const availability = vi.fn().mockResolvedValue({groups: [{dates: ["2026-07-31"]}], has_more: false});
+    Object.assign(f.backend,{resolveBusinessField:resolve,dataAvailability:availability});
+    const result = await run(f, {...args, org_names:["甲行","乙杭"], date:"latest"});
+    expect(result.details.code).toBe("TOPIC_SCOPE_UNRESOLVED");
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledWith("organization", ["甲行","乙杭"], expect.anything(), undefined,
+      expect.objectContaining({source_question:f.request.originalMessage}));
+    expect(availability).not.toHaveBeenCalled();
+    expect(f.execute).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("有机构缺口的主题执行和复用保持部分状态，复用=%s", async reuse => {
+    const f = fixture({reuse});
+    f.execute.mockResolvedValue({content: [], details:{
+      ...(reuse ? {kind:"inquiry_query_reuse", status:"succeeded"} : f.source),
+      complete:false, result_completeness: reuse ? "partial" : "complete", unresolved_org_notice: "仍有机构待确认",
+    }});
+    const result = await run(f);
+    expect(result.details.topic_execution).toMatchObject({completed:false});
+    expect(JSON.parse(result.content[0].text)).toMatchObject({topic_execution: {completed:false},
+      result_completeness: "partial", unresolved_org_notice: "仍有机构待确认"});
+  });
+
+  it("超出模型展示预算时保留未核实机构，不能把已查子集当作完整排名范围", async () => {
+    const f = fixture();
+    f.execute.mockResolvedValue({content: [], details: {...f.source, complete: false, result_completeness: "complete",
+      org_codes: Array.from({length: 24}, (_, i) => String(i)), limitations: ["x".repeat(65_000)],
+      unresolved_org_notice: "远方行待确认"}});
+    const result = await run(f);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({topic_execution: {completed:false},
+      result_completeness: "partial", unresolved_org_notice: "远方行待确认", projection: {queried_orgs: 24}});
+    expect(result.content[0].text.length).toBeLessThan(64_000);
+    expect(result.content[0].text).not.toMatch(/主题查询已完成|先统计完整范围|first_ranks/);
+  });
+
   it("同名方案按各自保存的核心指标取共同日，核心未绑定时不能缩小范围", async () => {
     const f = fixture({layout: false});
     const { id, title, text } = f.plan.entry;

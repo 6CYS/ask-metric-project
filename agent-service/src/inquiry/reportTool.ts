@@ -580,12 +580,18 @@ async function prepareInquiryReport(
   }
   const sourceGaps = inquirySourceGaps(usable);
   const unresolved = target?.organizations.unresolved_names;
-  const hasScopeNotice = usable.some(({evidence}) => Boolean((evidence as {unresolved_org_notice?: string}).unresolved_org_notice));
+  const scopeNotices = new Set(usable.flatMap(({evidence}) => {
+    const notice = (evidence as {unresolved_org_notice?: string}).unresolved_org_notice;
+    return notice ? [notice] : [];
+  }));
+  if (!scopeNotices.size && unresolved?.length)
+    scopeNotices.add(`${unresolved.join("、")}的机构身份或权限尚无法确认，本轮仅查询已确认机构。`);
+  if (target?.organizations.scope_gap) scopeNotices.add(target.organizations.scope_gap);
   const planningGaps = [
     ...batchGaps, ...sourceGaps,
     ...(fallback && target?.time.date_selection === "latest_common" && !commonRefs
       ? ["尚未在同一次查询中核实全部指标和机构的共同统计日，单项结果只能按各自的实际日期参考。"] : []),
-    ...(!hasScopeNotice && unresolved?.length ? [`${unresolved.join("、")}的机构身份或权限尚无法确认，本轮仅查询已确认机构。`] : []),
+    ...[...scopeNotices].filter(item => !sourceGaps.includes(item)),
     ...(request.businessSkillUnavailable ? [
       "业务 Skill 暂不可用，已按正式指标和查询证据作答，依赖该方法的结论待核对。",
     ] : []),
@@ -631,6 +637,7 @@ async function prepareInquiryReport(
   };
   return {
     payload,
+    scopeNotices,
     discovery: preparedDiscovery(messages, request.operationId),
     refs: refs.filter((ref) => known.has(ref)),
     usable,
@@ -823,6 +830,7 @@ export async function executeInquiryReport(
   try {
     const {
       payload,
+      scopeNotices,
       discovery,
       refs,
       usable,
@@ -937,6 +945,14 @@ export async function executeInquiryReport(
       typeof report.summary === "string" ? report.summary : details.public_answer;
     let publicAnswer = details.public_answer;
     if (notice) publicAnswer += `\n\n${notice}`;
+    // 后端可能重写正文或仅返回独立观测。未核实的目标在交付和报告重放时都不能消失。
+    let summary = notice ? `${reportSummary}\n\n${notice}` : reportSummary;
+    const visibleNotices = payload.summary_only && scopeNotices.size
+      ? ["部分机构尚未核实，当前结果仅覆盖已确认范围。"] : scopeNotices;
+    for (const item of visibleNotices) {
+      if (!publicAnswer.includes(item)) publicAnswer += `\n\n${item}`;
+      if (!summary.includes(item)) summary += `\n\n${item}`;
+    }
     const timeAlternatives = currentTimeAlternatives(usable, request);
     delete details.time_variants;
     details = {
@@ -945,12 +961,12 @@ export async function executeInquiryReport(
       ...(payload.summary_only ? { inquiry_summary_only: true } : {}),
       ...(targetCoverage ? { target_coverage: targetCoverage } : {}),
       ...(timeAlternatives.length ? { time_variants: timeAlternatives } : {}),
-      ...(notice ? { partial_analysis: true } : {}),
-      gaps: [...new Set([...gaps, ...chartNotices])],
+      ...(notice || scopeNotices.size ? { partial_analysis: true } : {}),
+      gaps: [...new Set([...gaps, ...chartNotices, ...scopeNotices])],
       report: {
         ...report,
         charts,
-        ...(notice ? { summary: `${reportSummary}\n\n${notice}` } : {}),
+        ...(notice || scopeNotices.size ? {summary} : {}),
       },
     };
     if (fallback && preserveValidConclusions) {

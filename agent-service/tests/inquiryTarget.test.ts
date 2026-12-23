@@ -102,6 +102,42 @@ describe("旧会话的趋势窗口", () => {
 });
 
 describe("普通问数目标变更", () => {
+  it("动态快照支持超出单批上限且同名不同码的机构，局部取数不省略其余目标的历史鉴权",()=>{
+    const codes=Array.from({length:101},(_,index)=>"B"+index);
+    const organizations={codes,names:codes.map(()=>"同名机构"),
+      scope:{kind:"authorized_cohort",cohort:"rural_commercial_banks"},scope_fingerprint:"token"};
+    const target={...baseline,organizations};
+    expect(readInquiryTargetSnapshot(target)?.organizations.codes).toEqual(codes);
+    const sources=historySources([{kind:"analysis_evidence",status:"succeeded",org_codes:[codes[0]],tasks:[],
+      inquiry_target_snapshot:target}],()=>{throw new Error("bad scope")});
+    expect(new Set(sources.organizationScopes.flat())).toEqual(new Set(codes));
+  });
+  it("补全唯一未决项后保留原机构、主题和期间，下一次剔除不恢复旧项", async () => {
+    const prior = {...baseline, organizations: {...baseline.organizations, unresolved_names:["未定称呼"],require_complete:true}};
+    const {context,resolveTime} = fixture(prior);
+    const next = await resolveInquiryTarget({mode:"update",base_ref:prior.ref,
+      organizations:{mode:"resolve_pending",scope:"named",names:["B"]}}, context);
+    expect(next).toMatchObject({topic:prior.topic,time:prior.time,organizations:{codes:["A","B"],require_complete:true}});
+    expect(next.organizations.unresolved_names).toBeUndefined();
+    expect(resolveTime).not.toHaveBeenCalled();
+    const updated = await resolveInquiryTarget({mode:"update",base_ref:next.ref,
+      organizations:{mode:"remove",scope:"named",names:["A"]}}, {...context,baseline:next,operationId:"third"});
+    expect(updated.organizations.codes).toEqual(["B"]);
+    expect(updated.organizations.unresolved_names).toBeUndefined();
+  });
+  it.each(["remove","resolve_pending"] as const)("多个未知项不可任意替换，非成员不可剔除 %s",async mode=>{
+    const {context}=fixture({...baseline,organizations:{...baseline.organizations,unresolved_names:["甲","乙"]}});
+    await expect(resolveInquiryTarget({mode:"update",base_ref:baseline.ref,
+      organizations:{mode,scope:"named",names:["C"]}},context)).rejects.toMatchObject({
+        code:mode==="remove"?"INQUIRY_TARGET_SCOPE_CHANGED":"ANALYSIS_SCOPE_UNRESOLVED",
+      });
+  });
+  it("沿用固化的动态目标时不能静默替换或漏掉旧成员",async()=>{
+    const {context}=fixture({...baseline,organizations:{codes:["A","C"],names:["甲","丙"],
+      scope:{kind:"authorized_cohort",cohort:"rural_commercial_banks"},scope_fingerprint:"original"}});
+    await expect(resolveInquiryTarget({mode:"continue",base_ref:baseline.ref},context))
+      .rejects.toMatchObject({code:"INQUIRY_TARGET_SCOPE_CHANGED"});
+  });
   it("改口后只给待核实的原词，保留独立的精确命中，不绑定待确认候选", async () => {
     const question = "换成交易金额和费用，看成本变化。";
     const unresolved = {text: "交易金额", resolution: {status: "needs_confirmation",
@@ -701,6 +737,7 @@ describe("明确日期集合按机构累计查询覆盖", () => {
         run_ref: `run:${codes.join("-")}:${time.start}`,
         execution_turn_id: snapshot.operationId,
         inquiry_target_snapshot: snapshot,
+        org_codes: codes,
         inquiry_scope: { codes, names: codes },
         inquiry_date: time,
         row_count: 0,

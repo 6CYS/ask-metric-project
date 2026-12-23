@@ -714,6 +714,25 @@ describe("普通问数目标的原生分支与恢复", () => {
     expect(result.request.inquiryTargetContext?.baseline?.ref).toBe("declared");
   });
 
+  it.each([{kind:"runtime_delivery",outcome:"incomplete"},{kind:"organization_check"},
+    {kind:"metric_discovery_read"},{kind:"conversation_reply",reply_type:"organization_scope"},
+    {kind:"conversation_reply",reply_type:"clarification",missing:["organization"]}])(
+    "未声明查询目标的失败轮或范围咨询不能穿透到更早的查询 $kind",async details=>{
+      await appendTurn(target("older",["O1"]));
+      await session.lane.appendMessage({role:"user",content:"新的范围",timestamp:2},BACKGROUND_CONTEXT);
+      await session.lane.appendMessage({role:"toolResult",toolCallId:"new",toolName:"respond_without_business_action",
+        timestamp:3,isError:false,content:[],details},BACKGROUND_CONTEXT);
+      expect((await admit()).request.inquiryTargetContext?.baseline).toBeUndefined();
+      expect(resolveScope.mock.calls.some(([,codes])=>codes.includes("O1"))).toBe(false);
+    });
+  it.each(["error","aborted","length"] as const)("没有工具回执的中断 %s 不能穿透到旧目标",async stopReason=>{
+    await appendTurn(target("older"));
+    await session.lane.appendMessage({role:"user",content:"换另一家",timestamp:1},BACKGROUND_CONTEXT);
+    await session.lane.appendMessage({role:"assistant",stopReason,timestamp:2,content:[],api:"openai-completions",
+      provider:"isolated",model:"isolated",usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,
+        cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}},BACKGROUND_CONTEXT);
+    expect((await admit()).request.inquiryTargetContext?.baseline).toBeUndefined();
+  });
   it("最新目标失权后不回退至更早有权目标", async () => {
     await appendTurn(target("older", ["O1"]));
     await appendTurn(target("revoked", ["O2"]));
