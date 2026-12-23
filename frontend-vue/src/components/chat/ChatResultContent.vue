@@ -369,8 +369,9 @@ async function copyAnswer() {
       <BaseTooltip v-if="answerMarkdown && !copyInDataToolbar" :content="isAnswerCopied ? '已复制' : '复制回答'"><button type="button" class="absolute -top-1 right-0 flex size-7 items-center justify-center rounded-md text-muted-foreground opacity-40 transition-all hover:bg-muted hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30" :aria-label="isAnswerCopied ? '回答已复制' : '复制回答'" @click="copyAnswer"><Check v-if="isAnswerCopied" class="size-3.5 text-emerald-600" /><Copy v-else class="size-3.5" /></button></BaseTooltip>
     </div>
     <p v-if="answerCopyError" class="text-xs text-[#78663E]">{{ answerCopyError }}</p>
-    <div v-if="!pending && !hasDataToolbar && ($slots.actions || canDownloadAnswer)" class="order-last flex flex-wrap items-center gap-3 text-xs">
-      <slot v-if="!summaryOnly" name="actions" />
+    <!-- 没有明细时，只有可见的 SQL 操作才需要这一行，导出不单独占行。 -->
+    <div v-if="!pending && !summaryOnly && !hasDataToolbar && $slots.actions" class="order-last flex flex-wrap items-center gap-3 text-xs">
+      <slot name="actions" />
       <ReportDownloadButton v-if="canDownloadAnswer" :verify-export="verifyExport" :title="analysisReport?.document_title || question" :scope="analysisReport?.scope" />
     </div>
 

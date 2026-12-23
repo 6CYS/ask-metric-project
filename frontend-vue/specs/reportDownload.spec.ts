@@ -40,7 +40,7 @@ describe("报告下载入口", () => {
         { role: "user", text: "核对报数家数", timestamp: 1 },
         { role: "assistant", text: "", tools: ["metric_query"], timestamp: 2 },
         { role: "tool", tool: "metric_query", is_error: false, timestamp: 3, details: {
-          kind: "analysis_evidence", status: "succeeded", inquiry_summary_only: summaryOnly,
+          kind: "analysis_evidence", status: "succeeded", inquiry_summary_only: summaryOnly, tasks: [{ task_id: "summary-query" }],
         } },
         { role: "assistant", text: "", tools: ["analysis_answer"], timestamp: 4 },
         { role: "tool", tool: "analysis_answer", is_error: false, timestamp: 5, details: {
@@ -66,7 +66,8 @@ describe("报告下载入口", () => {
     expect(html).toContain(text)
     expect(html.includes("甲机构")).toBe(!summaryOnly)
     expect(html.includes("条数据明细")).toBe(!summaryOnly)
-    expect(html).toContain("导出查询结果")
+    expect(html.includes("查看执行 SQL")).toBe(!summaryOnly)
+    expect(html.match(/导出查询结果/g) ?? []).toHaveLength(summaryOnly ? 0 : 1)
   })
   it("导出读取这条回答的所有行，保留同名机构编码、列对齐和空值", async () => {
     const rows = Array.from({ length: 24 }, (_, i) => ({
@@ -90,7 +91,7 @@ describe("报告下载入口", () => {
     } })
     await renderToString(app)
   })
-  it.each([false, true])("历史回放走完整聊天面板，工具成功后最终回答失败=%s", async (failed) => {
+  it.each([false, true])("只有执行 SQL 没有明细时随 SQL 展示导出，最终回答失败=%s", async (failed) => {
     const summary = "# 存款专题\n\n存款结构说明。"
     const details: MetricAskDetails = {
       kind: "business_report", status: "succeeded", public_answer: summary,
@@ -102,7 +103,7 @@ describe("报告下载入口", () => {
       session_id: "download", created_at: 1, running: false, messages: [
         { role: "user", text: "生成存款专题", timestamp: 1 },
         { role: "assistant", text: "", tools: ["analysis_answer"], timestamp: 2 },
-        { role: "tool", tool: "analysis_answer", details, is_error: false, timestamp: 3 },
+        { role: "tool", tool: "analysis_answer", details: { ...details, tasks: [{ task_id: "query" }] }, is_error: false, timestamp: 3 },
         { role: "assistant", text: failed ? "" : summary, error: failed ? "运行中断" : undefined, timestamp: 4 },
       ],
     }
@@ -123,21 +124,27 @@ describe("报告下载入口", () => {
     })
     const html = await renderToString(app)
     expect(html).toContain("存款结构说明。")
+    expect(html).not.toContain("数据明细")
+    expect(html).toContain("查看执行 SQL")
     expect(html.match(/导出查询结果/g) ?? []).toHaveLength(failed ? 0 : 1)
   })
-  it.each(["answer", "report", "operating_report", undefined] as const)("已完成的回答可以下载，%s", async kind => {
+  it.each(["answer", "report", "operating_report", undefined] as const)("没有 SQL 时导出入口跟随可见明细，%s", async kind => {
     const summary = "## 存款结构\n\n本期重心为活期存款。"
-    for (const options of [{}, { withRows: true }, { partial: true }]) {
-      expect((await show(summary, kind, options)).match(/导出查询结果/g)).toHaveLength(1)
+    for (const partial of [false, true]) {
+      expect(await show(summary, kind, { partial })).not.toContain("导出查询结果")
+      const html = await show(summary, kind, { partial, withRows: true })
+      expect(html).toContain("查看 1 条数据明细")
+      expect(html.match(/导出查询结果/g)).toHaveLength(1)
     }
-    expect(await show(summary, kind, { pending: true })).not.toContain("导出查询结果")
-    expect(await show(summary, kind, { ready: false })).not.toContain("导出查询结果")
+    expect(await show(summary, kind, { withRows: true, pending: true })).not.toContain("导出查询结果")
+    expect(await show(summary, kind, { withRows: true, ready: false })).not.toContain("导出查询结果")
   })
-  it("普通文字回答与历史报告均可下载", async () => {
+  it("机构范围等纯文字回答和无查询操作的历史报告不单列导出", async () => {
     const text = await renderToString(createSSRApp(ChatResultContent as Component, {
-      fallbackText: "这是一条普通文字回答。", reportExportEnabled: true,
+      fallbackText: "当前账号可查询 **2** 家机构的数据。", reportExportEnabled: true,
     }))
-    expect(text.match(/导出查询结果/g)).toHaveLength(1)
-    expect((await show(legacy)).match(/导出查询结果/g)).toHaveLength(1)
+    expect(text).toContain("当前账号可查询")
+    expect(text).not.toContain("导出查询结果")
+    expect(await show(legacy)).not.toContain("导出查询结果")
   })
 })

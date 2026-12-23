@@ -65,14 +65,15 @@ describe("追问下载上一条回答", () => {
     const { html, sourceId } = await replay("read")
     expect(html).toContain('aria-controls="chat-answer-' + sourceId + '"')
     expect(html).toContain('id="chat-answer-' + sourceId + '"')
-    expect(html).toContain("下载 PDF")
+    expect(html.match(/下载 PDF/g)).toHaveLength(1)
+    expect(html).not.toContain("导出查询结果")
     expect(html).toContain(reply)
   })
 
   it("服务端确认没有可导出的上一条回答时，提示本身也不提供导出", async () => {
     const { html } = await replay(null)
     expect(html).not.toContain("下载 PDF")
-    expect(html.match(/导出查询结果/g)).toHaveLength(2)
+    expect(html).not.toContain("导出查询结果")
   })
 
   it.each([["missing", false], ["export", false], ["later", false], ["read", true]] as const)(
