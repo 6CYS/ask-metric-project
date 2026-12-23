@@ -54,10 +54,11 @@ const loanTopic = readKnowledgePlan({
 describe("调查模型紧凑证据视图", () => {
   it("回读变动分组时只保留当前可见的完整事实集合，名单与计数均来自同一回执", () => {
     const group = {date: "2026-07-31", period: "ytd", input_refs: ["r.f1", "r.f3"],
+      covered_org_codes: ["A", "B"], missing_org_codes: ["C"],
       counts: {M1: {增加: 2}}, groups: [{directions: {M1: "增加"}, org_codes: ["A", "B"], count: 2}]};
     const source = {...evidence(), verified_findings: {direction_groups: [group]}};
     expect(view(source)).toMatchObject({direction_groups: [{
-      date: group.date, period: group.period,
+      date: group.date, period: group.period, covered_count: 2, missing_count: 1,
       metrics: [{code: "M1", name: "测试金额", counts: {增加: 2}}],
       groups: [{directions: [["M1", "测试金额", "增加"]], organizations: [["A", "机构A"], ["B", "机构B"]], count: 2}],
     }]});

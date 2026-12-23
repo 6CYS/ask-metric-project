@@ -316,6 +316,9 @@ export function inquiryEvidenceView(
     if (!refs.length || !refs.every(ref => ref && visible.has(ref)) || !record(summary.counts)) return [];
     // 模型直接看到同组机构与正式指标名，数值仍按原表引用，保留后端签发的家数。
     return [{date: summary.date, period: summary.period,
+      ...(Array.isArray(summary.covered_org_codes) ? {
+        covered_count: summary.covered_org_codes.length, missing_count: strings(summary.missing_org_codes).length,
+      } : {}),
       metrics: Object.entries(summary.counts).map(([code, counts]) => ({code, name: metricName(code), counts})),
       groups: rows(summary.groups).map(group => ({
         directions: Object.entries(record(group.directions) ? group.directions : {}).map(([code, value]) => [code, metricName(code), value]),

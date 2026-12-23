@@ -28,7 +28,7 @@ import type {
 import { businessDate } from "../business-context/resolvers.js";
 import { businessKey } from "../business-context/service.js";
 import { inquiryCatalogView, inquiryEvidenceView, inquiryMetadataBlockers, type InquiryMetadataBlocker } from "./view.js";
-import { formalDifferencePeriod, getPriorComparisonConclusions, type ComparisonConclusion } from "./comparisonConclusions.js";
+import { formalDifferencePeriod, getPriorComparisonConclusions, previousFilterSelection, previousOrganizationGroups, type ComparisonConclusion } from "./comparisonConclusions.js";
 import { attributionMetricCodes, selectAttributionConclusions } from "./attributionQuery.js";
 import { MAX_QUERY_METRICS, PLAN_METRIC_LIMIT } from "./limits.js";
 import { isCalendarDate } from "../tools/shared.js";
@@ -137,7 +137,7 @@ const queryParameters = Type.Object(
       ],
       {
         description:
-          "observe直接读取正式指标（含正式差额、增幅）；compare从同一指标的不同期间值计算变化，不能把变化额当作原指标的上期值；trend查询多个统计期的变化，structure按正式指标关系计算结构；ranking用于排名和榜内列值；有阈值一律用filter按同日逐机构核验，先排名再筛选时同时传rank_by和top_n。",
+          "observe读取正式指标及变动分布；compare从同一指标的不同期间值计算变化；trend查询多个统计期的变化，structure按正式指标关系计算结构；ranking用于排名和榜内列值；按条件找机构、统计命中家数用filter，正式增减方向也是筛选条件（以0为界），多个条件用criteria取交集。先排名再筛选同时传rank_by和top_n。",
       },
     ),
     criteria: Type.Optional(Type.Array(Type.Object({
@@ -1155,6 +1155,17 @@ function verifiedRangeEnd(
   });
 }
 
+export function filterScopeHint(request: Pick<AskMetricRequestContext, "operationId">, base: InquiryTargetSnapshot) {
+  const selection = previousFilterSelection(request, base.ref);
+  if (!selection) return;
+  const scope = `上轮原查询范围${base.organizations.codes.length}家，命中${selection.count}家。用户未指定范围且仅替换筛选条件（包括同一指标改查相反方向）时在原范围重筛，用 update 和新 topic，省略 organizations。`;
+  const group = selection.groupRef
+    ? `用户明确指向上轮命中机构时，换指标、替换或追加条件都只查这${selection.count}家，用 update 和新 topic，organizations 填 {mode:'replace',scope:'named',group_ref:'${selection.groupRef}'}。`
+    : "追问空组时用 analysis_read 回读并说明没有可分析的对象。";
+  return scope + group + "指向不明请澄清。" +
+    (isLatestSelection(base.time.date_selection) ? "更新时用 time 指定原统计日或最新策略。" : "");
+}
+
 /** 声明与结果同回执提交；失败和缺数不撤回用户本轮已经改变的查询条件。 */
 async function executeWithInquiryTarget(
   input: Pick<
@@ -1278,6 +1289,14 @@ async function executeWithInquiryTarget(
         "INQUIRY_TARGET_REQUIRED",
         "本轮首次查询请通过target_change声明新目标、仅改变的字段或沿用目标；不要把历史来源清单当作当前目标。",
       );
+    // 跨轮沿用可能已自动补上日期。期间明确仍不能消除命中名单与原范围的歧义。
+    // 重新筛选按本轮条件执行，仅缺少沿用条件时再提示选组。
+    if (!current && base && change.base_ref === base.ref && change.mode !== "new" &&
+        input.method && input.method !== "filter" && !change.organizations && !change.topic &&
+        input.scope === undefined && !input.org_names?.length) {
+      const hint = filterScopeHint(request, base);
+      if (hint) return error("INQUIRY_TARGET_INVALID", hint, undefined, ["target_change"]);
+    }
     // 同轮补查不能通过 continue 修改期间。仅补上引用仍会失败，直接指出局部参数。
     if (established && !request.timeOverride && change.mode === "continue" && !change.organizations && !change.topic &&
         (change.base_ref === undefined || change.base_ref === current?.ref) &&
@@ -1295,6 +1314,7 @@ async function executeWithInquiryTarget(
       ? {...change, time: null, selection: common ? "latest_common" : "latest"}
       : change, {
       ...(base ? { baseline: base } : {}),
+      previousGroups: previousOrganizationGroups(request),
       operationId: request.operationId,
       sourceQuestion: request.originalMessage || current?.sourceQuestion || "",
       ...(request.inquiryTargetContext.time_contract ? { timeContract: request.inquiryTargetContext.time_contract } : {}),
@@ -2187,13 +2207,21 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
             const source = target?.sourceQuestion.trim();
             const question = source && request.originalMessage.includes(source) ? source : request.originalMessage;
             const ranked = catalogMetrics.find(metric => bindings[metric.binding_ref] === rankBy);
+            let correction: string | undefined;
             const filterGroups = planFilterCriteria(input.criteria, question, previous, preserve, names, input.filter_groups,
               comparisonMetrics, rankBy && input.top_n && ranked?.unit
                 ? {metricRef: rankBy, topN: input.top_n, baseName: ranked.base_name || ranked.name, unit: ranked.unit}
                 : rankBy ? undefined : {organizationCount: orgs.codes.length, units: new Map(candidates.map(metric =>
-                    [bindings[metric.binding_ref] ?? metric.binding_ref, metric.unit]))});
+                    [bindings[metric.binding_ref] ?? metric.binding_ref, metric.unit]))},
+              (reason, missingPrevious) => {
+                const scope = missingPrevious && baseline && !input.target_change?.organizations
+                  ? filterScopeHint(request, baseline) : undefined;
+                correction = scope ? "沿用筛选时缺少上轮条件。" + scope : reason;
+              });
             if (!filterGroups)
-              return error("ANALYSIS_FILTER_SOURCE_REQUIRED", "请在同一次筛选中覆盖该目标的全部条件，逐项核对正式指标、阈值、单位及比较方向。缺少正式指标时先检索，沿用条件请核对上次已查询的范围。", undefined, ["criteria"]);
+              return error("ANALYSIS_FILTER_SOURCE_REQUIRED", correction ??
+                "按原问题核对完整条件。明确数值用quantity；仅表述增减时用positive_change或negative_change、边界0，source.excerpt逐字引用本轮原文。沿用条件核对上次已查询的范围。",
+                undefined, preserve && previous.length ? ["target_change", "criteria", "filter_groups"] : ["criteria", "filter_groups"]);
             // 分组序号按原参数顺序解释。执行请求与复用键只保存核验后的正式条件。
             input = {...input, criteria: filterGroups.flat().sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))};
             if (filterGroups.length > 1 || input.rank_by) {

@@ -12,6 +12,18 @@ const rate: AnalysisCriterion = { metric_ref: "N", operator: "lt", value: "2", u
 const check = (text: string, criteria: AnalysisCriterion[], previous: AnalysisCriterion[] = []) =>
   planFilterCriteria(criteria, text, [previous], true, names) !== undefined;
 describe("筛选条件对应各自的原文与已核实条件", () => {
+  it("原文不匹配和分组冲突分别反馈出错字段，修正后仍须按正式差额筛选", () => {
+    const message: string[] = [];
+    const sign = {...deposit, value: "0", source: {kind: "positive_change" as const, excerpt: "存款增长"}};
+    const plan = (question: string, groups?: number[][]) => planFilterCriteria(
+      [sign], question, [], false, names, groups, new Set(["D"]), undefined, reason => message.push(reason),
+    );
+    expect(plan("存款增加的行")).toBeUndefined();
+    expect(plan("存款增长的行", [[1], [1]])).toBeUndefined();
+    expect(message[0]).toContain("source.excerpt");
+    expect(message[1]).toContain("filter_groups");
+    expect(plan("存款增长的行")).toEqual([[{metric_ref:"D", operator:"gt", value:"0", unit:"原值", basis:"sign"}]]);
+  });
   it.each(["不能低于", "不应低于", "不是低于", "不低于"])("自然语言方向由模型提交：%s", wording => {
     const question = `存款${wording}5亿元的机构`;
     const criterion = { ...deposit, operator: "gte" as const };
@@ -269,6 +281,24 @@ describe("筛选条件对应各自的原文与已核实条件", () => {
     expect(
       planFilterCriteria([deposit, rate], "改查存款超5亿元且不良率低于2%的", prior, true, names, [[1,2]]),
     ).toEqual([[deposit, rate]]);
+  });
+
+  it("从同一指标的两组方向切换到新交集时，提示更新目标，不能静默丢掉原条件", () => {
+    const up = {...deposit, value: "0", unit: "原值", basis: "sign" as const};
+    const down = {...up, operator: "lt" as const};
+    const question = "同期贷款减少但存款增加的有几家";
+    const criteria = [
+      {...down, metric_ref: "L", source: {kind: "negative_change" as const, excerpt: "贷款减少"}},
+      {...up, source: {kind: "positive_change" as const, excerpt: "存款增加"}},
+    ];
+    const messages: string[] = [];
+    const plan = (preserve: boolean) => planFilterCriteria(
+      criteria, question, [[up], [down]], preserve, names, undefined, new Set(["D", "L"]), undefined,
+      reason => messages.push(reason),
+    );
+    expect(plan(true)).toBeUndefined();
+    expect(messages[0]).toContain("target_change");
+    expect(plan(false)).toEqual([[{...down, metric_ref: "L"}, up]]);
   });
 
   it("已核实门槛可随新日期重申，不能拿其他指标或反向条件的摘录替代", () => {

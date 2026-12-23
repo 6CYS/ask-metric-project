@@ -1527,7 +1527,10 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
 
         # 首次仍要求模型明确展示形式。最后恢复时原样保留正式差额的符号，不猜测文案方向。
         if request.explicit_comparison_values and not selective_recovery:
-            for match in re.finditer(r"\{\{([^{}|]+)\}\}", value_text):
+            missing_formats = []
+            for reference_index, match in enumerate(REFERENCE_TOKEN.finditer(value_text), 1):
+                if match[2]:
+                    continue
                 atom = atoms[match[1]]
                 if (atom.get("value") is not None
                         and is_temporal_comparison(atom)
@@ -1535,11 +1538,16 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                         and not any(
                             left <= match.start() < right for left, right in signed_table_cells
                         )):
-                    raise ApplicationError(
-                        "ANALYSIS_REPORT_NUMBER",
-                        "负比较值用{{ref|signed}}展示带符号的数值，已说明方向时用{{ref|magnitude}}展示幅度。",
-                        status_code=422,
-                    )
+                    metric = metrics.get(atom.get("metric_code"), {})
+                    name = atom.get("metric_name") or metric.get("name") or "计算结果"
+                    missing_formats.append(f"第{reference_index}处引用（{name}）")
+            if missing_formats:
+                raise ApplicationError(
+                    "ANALYSIS_REPORT_NUMBER",
+                    "、".join(missing_formats) + "为负比较值。请逐处用{{ref|signed}}保留符号，"
+                    "已说明方向时用{{ref|magnitude}}展示幅度。",
+                    status_code=422,
+                )
 
         fragments = []
         cursor = 0

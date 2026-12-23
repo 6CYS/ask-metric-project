@@ -2097,6 +2097,117 @@ describe("普通追问的执行目标绑定", () => {
     expect(f.backend.analysisExecute.mock.calls[0]?.[0]).not.toHaveProperty("start");
   });
 
+  it.each([
+    {selection: "exact", count: 0}, {selection: "latest_snapshot", count: 0}, {selection: "exact", count: 1},
+    {selection: "exact", count: 1, refilter: true},
+  ])("区分上轮命中名单与原范围重新筛选 $selection $count $refilter", async ({selection, count, refilter}) => {
+    const f = fixture();
+    const day = "2026-07-31";
+    const time = selection === "exact" ? {date_selection: selection, start: day, end: day}
+      : {date_selection: selection, anchor_date: day};
+    const baseline = {version: 1 as const, ref: "prior", operationId: "old", topic: "筛选机构",
+      sourceQuestion: "哪些机构超出限额", organizations: {codes: ["3200", "3201"], names: ["测试机构", "测试分行"]}, time};
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3, baseline, baseline_day: day};
+    await f.call("metric_search", {keywords: ["余额"]});
+    const receipt = (details: unknown): AgentMessage => ({
+      role: "toolResult", toolCallId: "old", toolName: "metric_query", timestamp: 1, isError: false, content: [], details,
+    });
+    const source = evidence({inquiry_target_snapshot: baseline, scope_id: baseline.operationId,
+      org_codes: baseline.organizations.codes, org_names: baseline.organizations.names,
+      observations: [{type: "filter", ref: "s", date: day, count, matched_org_codes: count ? ["3200"] : [],
+        count_text: `符合条件的机构有${count}家。`}]});
+    const answer = `有${count}家符合条件的机构。`;
+    comparisonHistory.preparePreviousAnswerReferences(f.request, [
+      receipt(source), receipt({kind: "business_report", status: "succeeded", public_answer: answer,
+        run_refs: [source.run_ref], report: {body_evidence: [{paragraph: 1, evidence_refs: ["s"]}]}}),
+    ], answer, [source]);
+    const [group_ref] = comparisonHistory.previousOrganizationGroups(f.request).keys();
+    const tools = [{name: "metric_query", parameters: {properties: {target_change: {}}}}];
+    const payload = inquiryPayload({tools}, f.messages, false, "native", f.request);
+    expect(payload.tools).toMatchObject([{parameters: {properties: {target_change: {
+      description: expect.stringContaining(count ? String(group_ref) : "analysis_read"),
+    }}}}]);
+    expect(tools[0]?.parameters.properties.target_change).toEqual({});
+    const query = {...goalQuery, target_change: {mode: "continue", base_ref: baseline.ref}};
+    if (refilter) {
+      f.request.originalMessage = "测试余额低于1元的机构有哪些";
+      const result = await f.call("metric_query", {...query, method: "filter",
+        criteria: [{metric_ref: "k1", operator: "lt", value: "1", unit: "元",
+          source: {kind: "quantity", excerpt: "测试余额低于1元"}}]});
+      expect(result.isError).not.toBe(true);
+      expect(f.backend.analysisExecute.mock.calls[0]?.[0].org_codes).toEqual(["3200", "3201"]);
+      return;
+    }
+    const normalized = normalizeInquiryArguments("metric_query", query, f.request, f.messages);
+    const result = await f.call("metric_query", normalized.args);
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain(count ? "group_ref" : "analysis_read");
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+    const explicit = await f.call("metric_query", {...goalQuery, target_change: {
+      mode: "update", base_ref: baseline.ref, topic: count ? "命中机构余额" : "原范围内全部机构余额", time: {expression: day},
+      ...(count ? {organizations: {mode: "replace", scope: "named", group_ref}} : {}),
+    }});
+    expect(explicit.isError).not.toBe(true);
+    expect(f.backend.analysisExecute).toHaveBeenCalledOnce();
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0].org_codes).toEqual(count ? ["3200"] : ["3200", "3201"]);
+  });
+
+  it("跨轮按月追问时沿用机构，把明确的外层月份窗口交给趋势查询", async () => {
+    const f = fixture();
+    const baseline = {version: 1 as const, ref: "previous", operationId: "previous-turn", topic: "规模",
+      sourceQuestion: "经营情况", organizations: {codes: ["3200"], names: ["测试机构"]},
+      time: {date_selection: "latest_snapshot", anchor_date: "2025-01-31"}};
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3, baseline};
+    await f.call("metric_search", {keywords: ["余额"]});
+    f.resolveDate.mockResolvedValue({status: "resolved", value: {preset: "latest"}});
+    const change = {mode: "continue", base_ref: baseline.ref, topic: "余额走势"};
+    const input = {...goalQuery, method: "trend", time: {months: 6}, target_change: change};
+    const normalize = (args: Record<string, unknown>) =>
+      normalizeInquiryArguments("metric_query", args, f.request, f.messages).args;
+    for (const conflict of [{independent: true}, {date: "2026-07-31"}, {time: {months: 37}},
+      {target_change: {...change, time: {months: 4}}}, {target_change: {...change, base_ref: "other"}},
+      {target_change: {...change, organizations: {mode: "replace", scope: "named", names: ["测试分行"]}}}]) {
+      expect(normalize({...input, ...conflict})).toEqual({...input, ...conflict});
+    }
+    const tool = createInquiryQueryTools().find(item => item.name === "metric_query");
+    if (!tool) throw new Error("缺少查询工具");
+    const args: unknown = validateToolArguments(tool, {type: "toolCall", id: "trend", name: tool.name, arguments: normalize(input)});
+    const result = await f.call("metric_query", args);
+    expect(result.details.inquiry_target_snapshot).toMatchObject({
+      topic: change.topic, parentRef: baseline.ref, time_request: {months: 6},
+    });
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({
+      org_codes: ["3200"], date_selection: "latest_snapshot", trend_months: 6, anchor_date: businessDate(),
+    });
+  });
+
+  it("跨轮新主题查询原机构子集，唯一同日的外层日期归位且仍需重新鉴权", async () => {
+    const f = fixture();
+    const date = "2026-07-31", time = {date_selection: "exact", start: date, end: date};
+    const baseline = {version: 1 as const, ref: "previous", operationId: "previous-turn", topic: "规模",
+      sourceQuestion: "机构规模", organizations: {codes: ["3200", "3201"], names: ["测试机构", "测试分行"]}, time};
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3, baseline};
+    await f.call("metric_search", {keywords: ["余额"]});
+    const organizations = {mode: "replace", scope: "named", names: ["测试分行"]};
+    const change = {mode: "new", topic: "变化原因", organizations, attribution_request: true};
+    const input = {...goalQuery, date, target_change: change};
+    const normalize = (args: Record<string, unknown>) =>
+      normalizeInquiryArguments("metric_query", args, f.request, f.messages).args;
+    for (const conflict of [{independent: true}, {date: "2026-06-30"}, {date_calendar: {start: date, end: date}},
+      {target_change: {...change, time: {expression: "上月末"}}},
+      {target_change: {...change, organizations: {...organizations, names: ["其他机构"]}}}]) {
+      expect(normalize({...input, ...conflict})).toEqual({...input, ...conflict});
+    }
+    f.request.inquiryTargetContext.baseline = {...baseline, time: {...time, start: "2026-06-30", dates: ["2026-06-30", date]}};
+    expect(normalize(input)).toEqual(input);
+    f.request.inquiryTargetContext.baseline = baseline;
+    const result = await f.call("metric_query", normalize(input));
+    expect(result.details.inquiry_target_snapshot).toMatchObject({time, time_request: {expression: date}});
+    expect(f.resolveOrganizations).toHaveBeenCalledWith(["测试分行"]);
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({...time, org_codes: ["3201"]});
+    expect(f.resolveDate).toHaveBeenCalledOnce();
+  });
+
   it.each(["continue", "update"])("跨轮 %s 沿用月度趋势时刷新锚点并保留月数", async mode => {
     const f = fixture();
     const baseline = {version: 1 as const, ref: "previous", operationId: "previous-turn", topic: "存款",

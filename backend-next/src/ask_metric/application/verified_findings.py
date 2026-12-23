@@ -6,6 +6,11 @@ from collections import Counter, defaultdict
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from itertools import combinations
 
+from ask_metric.domain.metric_value_semantics import (
+    comparison_encoding_confirmed,
+    is_ordinal_metric,
+)
+
 VERSION = "verified-findings-v1"
 PERIODS = {"mom": "较上月", "yoy": "较同期", "ytd": "较年初"}
 BOUNDARY = "判断仅覆盖所引机构、观测日与比较基期；不证明连续趋势、业务因果、监管达标或经营好坏。"
@@ -205,12 +210,38 @@ def comparison_label(metric):
     return re.sub(r"(?:较上月|较同期|较年初)(?:增幅)?$", "", metric.get("name", ""))
 
 
-def _direction_groups(evidence, measures):
+def _confirmed_missing(evidence):
+    """只认完整查询逐项声明的缺数。最新值策略无记录时没有可填的统计日。"""
+    missing = defaultdict(set)
+    for task in evidence.get("tasks", []):
+        data = task.get("data_availability") or {}
+        if (data.get("missing_scope_truncated") is not False
+                or data.get("status") not in {"partial", "no_values", "null_values"}):
+            continue
+        request = task.get("request") or {}
+        latest = request.get("selection") in {"latest", "latest_in_range"}
+        organizations = set(request.get("org_codes", []))
+        for item in data.get("missing", []):
+            code, org, day = item.get("metric_code"), item.get("org_code"), item.get("date")
+            if ((day or latest) and item.get("reason") in {"no_value", "null_value"}
+                    and code in request.get("metric_codes", []) and org in organizations):
+                missing[code, day].add(org)
+    return missing
+
+
+def _direction_groups(evidence, measures, descriptors):
     """按正式差额的实际方向合并同组机构，不枚举指标组合，也不从摘要推断全体。"""
     codes = list(dict.fromkeys(evidence.get("org_codes", [])))
     if (evidence.get("execution_mode") != "inquiry" or len(codes) < 2
             or evidence.get("inquiry_issues") or evidence.get("has_fact_conflicts")):
         return []
+    execution = evidence.get("query_execution")
+    if execution and (execution.get("status") != "completed" or execution.get("truncated")):
+        return []
+    if any(t.get("status") != "succeeded" or t.get("truncated") is not False
+           for t in evidence.get("tasks", [])):
+        return []
+    missing = _confirmed_missing(evidence) if execution else {}
     steps = {s["id"] for s in evidence.get("plan", {}).get("steps", [])
              if s["method"] == "observe" and not s.get("ranking_scope_step")}
     organizations = set(codes)
@@ -224,28 +255,46 @@ def _direction_groups(evidence, measures):
 
     result = []
     for (day, period), series in by_period.items():
-        # 缺数、重复或日期不同的列不参与家数判断，原始事实和缺口仍照常展示。
         changes = {}
-        refs: list[str] = []
+        scopes = defaultdict(list)
         for code, items in series.items():
-            if len(items) != len(organizations) or {i["org_code"] for i in items} != organizations:
+            metric = descriptors.get(code, {})
+            if (not comparison_encoding_confirmed(metric) or is_ordinal_metric(metric)
+                    or any(i.get("unit", metric.get("unit")) != metric.get("unit")
+                           or i.get("value_policy", metric.get("value_policy"))
+                           != metric.get("value_policy") for i in items)):
+                continue
+            covered = frozenset(i["org_code"] for i in items)
+            absent = missing.get((code, day), set()) | missing.get((code, None), set())
+            if (len(items) != len(covered) or not covered <= organizations
+                    or organizations - covered != absent):
                 continue
             values = {i["org_code"]: Decimal(i["value"]) for i in items}
             if all(value.is_finite() for value in values.values()):
                 changes[code] = {org: comparison_direction(v) for org, v in values.items()}
-                refs.extend(i["ref"] for i in items)
+                scopes[covered].append(code)
         if not changes:
             continue
-        groups = defaultdict(list)
-        for org in codes:
-            groups[tuple(column[org] for column in changes.values())].append(org)
-        result.append({
-            "date": day, "period": period, "input_refs": refs,
-            "counts": {code: dict(Counter(column.values())) for code, column in changes.items()},
-            "groups": [{"directions": dict(zip(changes, pattern, strict=True)),
-                        "org_codes": members, "count": len(members)}
-                       for pattern, members in groups.items()],
-        })
+        # 联合方向只在交集判断，列的原覆盖更广时保留其独立统计。
+        if common := frozenset.intersection(*scopes):
+            scopes[common] = list(changes)
+        for cohort, metrics in scopes.items():
+            members = [org for org in codes if org in cohort]
+            groups = defaultdict(list)
+            for org in members:
+                groups[tuple(changes[code][org] for code in metrics)].append(org)
+            result.append({
+                "date": day, "period": period,
+                "covered_org_codes": members,
+                "missing_org_codes": [org for org in codes if org not in cohort],
+                "input_refs": [i["ref"] for code in metrics for i in series[code]
+                               if i["org_code"] in cohort],
+                "counts": {code: dict(Counter(changes[code][o] for o in members))
+                           for code in metrics},
+                "groups": [{"directions": dict(zip(metrics, pattern, strict=True)),
+                            "org_codes": orgs, "count": len(orgs)}
+                           for pattern, orgs in groups.items()],
+            })
     return result
 
 
@@ -275,6 +324,6 @@ def attach_analysis_findings(evidence):
             }
         )
     result = _compile(evidence, measures)
-    if groups := _direction_groups(evidence, measures):
+    if groups := _direction_groups(evidence, measures, descriptors):
         result["verified_findings"]["direction_groups"] = groups
     return result

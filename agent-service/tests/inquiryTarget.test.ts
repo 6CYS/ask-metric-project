@@ -55,6 +55,39 @@ function fixture(prior = baseline) {
   return { context, resolveOrganizations, resolveTime };
 }
 
+describe("追问引用上轮已核实的机构分组", () => {
+  const change = {
+    mode: "update", base_ref: baseline.ref,
+    organizations: {mode: "replace", scope: "named", group_ref: "g1"},
+  } as const;
+
+  it("按编码重新授权原组，继续查询沿用同一名单", async () => {
+    const {context, resolveOrganizations} = fixture();
+    const next = await resolveInquiryTarget(change, {
+      ...context, previousGroups: new Map([["g1", ["B", "C"]]]),
+    });
+    expect(resolveOrganizations).toHaveBeenCalledWith("named", ["B", "C"]);
+    expect(next.organizations.codes).toEqual(["B", "C"]);
+    const follow = await resolveInquiryTarget({mode: "continue", base_ref: next.ref},
+      {...context, baseline: next, operationId: "next"});
+    expect(follow.organizations.codes).toEqual(["B", "C"]);
+  });
+
+  it("失效、空组或同时手写名单时不查询；权限缩小不能只查一部分", async () => {
+    const {context, resolveOrganizations} = fixture();
+    const previousGroups = new Map([["g1", ["B", "C"]]]);
+    for (const groups of [new Map<string, string[]>(), new Map([["g1", []]])])
+      await expect(resolveInquiryTarget(change, {...context, previousGroups: groups})).rejects.toThrow();
+    await expect(resolveInquiryTarget({...change, organizations: {...change.organizations, names: ["A"]}},
+      {...context, previousGroups})).rejects.toThrow();
+    expect(resolveOrganizations).not.toHaveBeenCalled();
+    resolveOrganizations.mockResolvedValueOnce({codes: ["B"], names: ["乙行"]});
+    await expect(resolveInquiryTarget(change, {...context, previousGroups})).rejects.toMatchObject({
+      code: "INQUIRY_TARGET_SCOPE_CHANGED",
+    });
+  });
+});
+
 describe("旧会话的趋势窗口", () => {
   it.each([[6, 6], ["year_to_date", "latest_year"]] as const)("回读 %s 后按最新有数期继续趋势", (old, current) => {
     const time = { date_selection: "latest_snapshot", anchor_date: "2026-01-02" };

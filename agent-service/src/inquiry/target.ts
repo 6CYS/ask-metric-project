@@ -103,13 +103,15 @@ export const inquiryTargetChangeSchema = Type.Object(
         {
           mode: Type.Union([Type.Literal("replace"), Type.Literal("add")]),
           scope: Type.Union([Type.Literal("named"), Type.Literal("all_banks")]),
+          group_ref: Type.Optional(Type.String({minLength: 1, maxLength: 100,
+            description: "延续上轮筛选或变动分组时用answer_groups的group_ref，mode=replace、scope=named，省略names。"})),
           exclude_names: Type.Optional({
             ...names,
             description: "授权农商行集合需要扣除的机构名称或编码。仅限all_banks替换，由正式目录及当前权限核验后排除。",
           }),
           names: Type.Optional({
             ...names, minItems: 0,
-            description: "named须填写具体机构；all_banks省略名单或传空数组，由服务端展开有权机构集合。",
+            description: "named提供完整名单或group_ref之一；all_banks省略名单，由服务端展开有权机构集合。",
           }),
         },
         { additionalProperties: false },
@@ -180,7 +182,7 @@ export const modelTargetChange = Type.Object({
   ])),
 }, {
   additionalProperties: false,
-  description: "新主题用new，声明topic、organizations和time。追问带base_ref。换机构用update，把organizations放在target_change内；上轮按最新取数时还须用time明确原统计日或最新策略。具名比较用{mode:'replace',scope:'named',names:完整比较名单}，一次查齐时省略外层scope和org_names。add只追加到base_ref，不包含上轮另行回读的机构。全部条件不变才用continue。同目标补查省略target_change。",
+  description: "新主题用new，声明topic、organizations和time。追问带base_ref。换机构用update，把organizations放在target_change内；上轮按最新取数时还须用time明确原统计日或最新策略。延续上轮筛选结果用{mode:'replace',scope:'named',group_ref:上轮分组引用}，具名比较改传names完整名单，省略外层scope和org_names。add只追加到base_ref，不包含上轮另行回读的机构。全部条件不变才用continue。同目标补查省略target_change。",
 });
 
 /** 目标来自显式变更声明；查询、补查和报告的来源集合不具有目标更新权。 */
@@ -651,6 +653,7 @@ export function inquiryTargetCoverage(
 }
 
 interface TargetResolution {
+  previousGroups?: ReadonlyMap<string, string[]>;
   baseline?: InquiryTargetSnapshot | undefined;
   operationId: string;
   sourceQuestion: string;
@@ -736,10 +739,14 @@ export async function resolveInquiryTarget(
   )
     return invalid("update须说明改变的字段；全部沿用时使用continue。", "target_update");
   const selection = change.organizations;
+  const group = selection?.group_ref ? context.previousGroups?.get(selection.group_ref) : undefined;
+  if (selection?.group_ref && (selection.mode !== "replace" || selection.scope !== "named" ||
+      selection.names || selection.exclude_names || !group?.length))
+    return invalid("分组引用须来自上轮非空结果，使用named替换且不混填名单。无命中不扩大范围，指向不明确时请澄清。", "target_group");
   if (
     selection &&
     ((selection.exclude_names?.length && (selection.scope !== "all_banks" || selection.mode !== "replace")) ||
-      (selection.scope === "named" && !selection.names?.length) ||
+      (selection.scope === "named" && !selection.names?.length && !group) ||
       (selection.scope === "all_banks" && selection.names?.length))
   )
     return invalid(
@@ -767,7 +774,7 @@ export async function resolveInquiryTarget(
   // 同轮目标固定；下一轮沿用时同时重验未决名称，允许目录恢复后补全原对象。
   const recheckPending = !selection && base?.operationId !== context.operationId && priorPending.length > 0;
   const allBanks = selection ? selection.scope === "all_banks" : prior?.scope?.kind === "authorized_cohort";
-  const names = selection?.names ?? (prior && recheckPending ? [...new Set([...prior.codes, ...priorPending])] : prior?.codes);
+  const names = group ?? selection?.names ?? (prior && recheckPending ? [...new Set([...prior.codes, ...priorPending])] : prior?.codes);
   const selected = excludeCodes?.length
     ? await context.resolveOrganizations("all_banks", undefined, excludeCodes)
     : await context.resolveOrganizations(allBanks ? "all_banks" : "named", allBanks ? undefined : names);
@@ -776,10 +783,11 @@ export async function resolveInquiryTarget(
   const sameMembers = (left: string[], right: string[]) =>
     JSON.stringify([...left].sort()) === JSON.stringify([...right].sort());
   // 原已核实的机构须全部保留；先前未定的名称可由本轮授权目录补全。
-  if (!selection && prior && !prior.scope && (
+  if ((group && (!sameMembers(selected.codes, group) || selected.unresolved_names?.length)) ||
+    (!selection && prior && !prior.scope && (
     prior.codes.some(code => !selected.codes.includes(code)) ||
     (!recheckPending && !sameMembers(selected.codes, prior.codes))
-  ))
+  )))
     throw new InquiryTargetError(
       "INQUIRY_TARGET_SCOPE_CHANGED",
       "原目标机构未能完整重新核验，不能缩小或替换后继续。",

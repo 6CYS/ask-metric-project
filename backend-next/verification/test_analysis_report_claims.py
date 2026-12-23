@@ -56,6 +56,103 @@ def test_direction_groups_cover_the_whole_same_day_cohort_beyond_finding_preview
     assert not summaries({**source, "inquiry_issues": [{"status": "unfinished"}]})
 
 
+def _partial_observation(selection="exact"):
+    day = "2026-07-31"
+    availability = {
+        "status": "partial", "missing_scope_truncated": False,
+        "missing": [
+            {"org_code": "D", "metric_code": metric, "reason": "no_value",
+             "date": day if selection == "exact" else None}
+            for metric in ("M", "N")
+        ],
+    }
+    return {
+        "execution_mode": "inquiry", "org_codes": list("ABCD"),
+        "query_execution": {"status": "completed", "truncated": False},
+        "tasks": [{
+            "status": "succeeded", "truncated": False, "data_availability": availability,
+            "request": {"selection": selection, "org_codes": list("ABCD"),
+                        "metric_codes": ["M", "N"]},
+        }],
+        "plan": {"steps": [{"method": "observe", "id": "s1"}]},
+        "metric_descriptors": [
+            {"code": code, "name": code, "value_basis": "较同期", "unit": "元"}
+            for code in ("M", "N")
+        ],
+        "evidence_items": [
+            {"ref": code + org, "type": "fact", "org_code": org, "metric_code": code,
+             "date": day, "unit": "元", "step_ids": ["s1"], "value": value}
+            for code, values in (("M", ("1", "-1", "-2")), ("N", ("1", "2", "-1")))
+            for org, value in zip("ABC", values, strict=True)
+        ],
+    }
+
+
+@pytest.mark.parametrize("selection", ["exact", "latest"])
+def test_direction_groups_distinguish_confirmed_absence_from_unfinished_query(selection):
+    source = _partial_observation(selection)
+    summary, = attach_analysis_findings(source)["verified_findings"]["direction_groups"]
+    assert source["org_codes"] == list("ABCD")
+    assert summary["covered_org_codes"] == list("ABC") and summary["missing_org_codes"] == ["D"]
+    assert summary["counts"]["M"] == {"增加": 1, "减少": 2}
+    assert summary["counts"]["N"] == {"增加": 2, "减少": 1}
+    assert {"directions": {"M": "减少", "N": "增加"},
+            "org_codes": ["B"], "count": 1} in summary["groups"]
+
+
+def test_direction_groups_keep_full_column_and_bound_joint_counts_to_intersection():
+    source = _partial_observation()
+    source["tasks"][0]["data_availability"]["missing"].pop(0)
+    source["evidence_items"].append(
+        {**source["evidence_items"][0], "ref": "MD", "org_code": "D", "value": "0"}
+    )
+    summaries = attach_analysis_findings(source)["verified_findings"]["direction_groups"]
+    by_coverage = {tuple(s["covered_org_codes"]): s for s in summaries}
+    whole, joint = by_coverage[tuple("ABCD")], by_coverage[tuple("ABC")]
+    assert whole["counts"] == {"M": {"增加": 1, "减少": 2, "持平": 1}}
+    assert joint["counts"]["M"] == {"增加": 1, "减少": 2}
+    assert "MD" not in joint["input_refs"] and len(joint["input_refs"]) == 6
+
+
+def test_direction_groups_keep_distinct_partial_scopes_separate_from_joint_counts():
+    source = _partial_observation()
+    source["tasks"][0]["data_availability"]["missing"][1]["org_code"] = "A"
+    source["evidence_items"][3].update(ref="ND", org_code="D")
+    summaries = attach_analysis_findings(source)["verified_findings"]["direction_groups"]
+    by_coverage = {"".join(s["covered_org_codes"]): s for s in summaries}
+    assert set(by_coverage) == {"ABC", "BCD", "BC"}
+    assert by_coverage["BC"]["missing_org_codes"] == ["A", "D"]
+    assert by_coverage["BC"]["counts"] == {"M": {"减少": 2}, "N": {"增加": 1, "减少": 1}}
+    assert set(by_coverage["BC"]["input_refs"]) == {"MB", "MC", "NB", "NC"}
+
+
+def test_direction_groups_reject_unverified_gaps_cross_day_and_conflicts():
+    for bad in (
+        {"query_execution": {"status": "failed"}},
+        {"query_execution": {"status": "completed", "truncated": True}},
+        {"has_fact_conflicts": True}, {"tasks": []},
+    ):
+        source = {**_partial_observation(), **bad}
+        assert "direction_groups" not in attach_analysis_findings(source)["verified_findings"]
+    for bad in ({"truncated": True}, {"status": "failed"}):
+        source = _partial_observation()
+        source["tasks"][0].update(bad)
+        assert "direction_groups" not in attach_analysis_findings(source)["verified_findings"]
+    for bad in ({"missing_scope_truncated": True}, {"status": "unknown"}, {"missing": []}):
+        source = _partial_observation()
+        source["tasks"][0]["data_availability"].update(bad)
+        assert "direction_groups" not in attach_analysis_findings(source)["verified_findings"]
+    source = _partial_observation()
+    for missing in source["tasks"][0]["data_availability"]["missing"]:
+        missing["date"] = None
+    assert "direction_groups" not in attach_analysis_findings(source)["verified_findings"]
+    for bad in ({"unit": "万元"}, {"date": "2026-06-30"}, {"org_code": "A"}, {"value": None}):
+        source = _partial_observation()
+        source["evidence_items"][-1].update(bad)
+        summary, = attach_analysis_findings(source)["verified_findings"]["direction_groups"]
+        assert list(summary["counts"]) == ["M"]
+
+
 def evidence(comparison="3", personal_comparison=None):
     metrics = [
         ("total", "各项存款余额当日数", "100", None),
@@ -676,6 +773,34 @@ def test_signed_comparison_table_remains_valid_without_prose_modifiers():
     body = "| 指标 | 环比差额 |\n|---|---|\n| 余额 | {{total_mom}} |"
     result = report(body, source=evidence("-3"), explicit_comparison_values=True)
     assert "| 余额 | -3元 |" in result["report"]["summary"]
+
+
+def test_negative_comparison_feedback_locates_each_missing_format_and_keeps_corrected_advice():
+    options = dict(source=evidence("-3", "-1"), explicit_comparison_values=True)
+    table = "| 指标 | 环比差额 |\n|---|---|\n| 余额 | {{total_mom}} |"
+    questions = "建议追问个人存款下降的原因是什么？\n\n下月有哪些稳存措施？"
+    body = (
+        "各项存款{{total}}，较上月减少{{total_mom}}。个人存款{{personal}}，较上月减少{{personal_mom}}。"
+        "\n\n两项差额分别为{{total_mom|signed}}和{{personal_mom}}。"
+    )
+    with pytest.raises(ApplicationError) as caught:
+        report("\n\n".join([table, body, questions]), **options)
+    error = caught.value
+    assert error.code == "ANALYSIS_REPORT_NUMBER"
+    assert "正文第1段" not in error.message and "_mom" not in error.message
+    assert "正文第2段" in error.message and "正文第3段" in error.message
+    second, third = error.message.split("正文第3段")
+    assert "第2处引用（各项存款余额较上月）" in second
+    assert "第4处引用（个人存款余额较上月）" in second
+    assert "第2处引用（个人存款余额较上月）" in third and "第1处引用" not in third
+    assert "|magnitude" in error.message and "|signed" in error.message
+
+    corrected = body.replace("{{total_mom}}", "{{total_mom|magnitude}}")
+    corrected = corrected.replace("{{personal_mom}}", "{{personal_mom|magnitude}}", 1)
+    corrected = corrected.replace("{{personal_mom}}", "{{personal_mom|signed}}")
+    summary = report("\n\n".join([table, corrected, questions]), **options)["report"]["summary"]
+    assert "| 余额 | -3元 |" in summary and "减少3元" in summary and "减少1元" in summary
+    assert "分别为-3元和-1元" in summary and questions in summary
 
 
 @pytest.mark.parametrize(("value", "display", "direction"), [

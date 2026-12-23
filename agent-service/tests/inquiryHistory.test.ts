@@ -3,7 +3,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { BackendApiError, BackendClient } from "../src/backendClient.js";
 import { selectAttributionConclusions } from "../src/inquiry/attributionQuery.js";
-import { getPriorComparisonConclusions } from "../src/inquiry/comparisonConclusions.js";
+import { getPriorComparisonConclusions, previousOrganizationGroups } from "../src/inquiry/comparisonConclusions.js";
 import { inquiryPermissionDenied, withInquiryAuthorization } from "../src/inquiry/authorization.js";
 import { prepareInquiryHistory } from "../src/inquiry/history.js";
 import { inquiryResponse } from "../src/inquiry/runtime.js";
@@ -332,6 +332,50 @@ describe("inquiry 历史问答投影", () => {
     const history = await prepareInquiryHistory(request(), messages);
     expect(history.referenceContext[0]?.sources).toHaveLength(2);
     expect(history.referenceContext[0]?.answer_source_refs).toEqual(["analysis:previous"]);
+  });
+
+  it.each(["filter", "observe"])("只向本轮提供已授权且被上轮引用的%s分组，保留单独的查询全集", async method => {
+    const day = "2026-07-31";
+    const facts = ["A", "B"].map((org_code, i) => ({
+      ...source.evidence_items[0], ref: "v" + i, org_code, org_name: org_code + "行", type: "fact",
+    }));
+    const receipt = {
+      ...source, org_codes: ["A", "B"], org_names: ["A行", "B行"], actual_dates: [day],
+      plan: {steps: [{method}]},
+      evidence_items: [...facts, {ref: "s", type: "observation", judgment_kind: "filter", date: day}],
+      ...(method === "filter" ? {observations: [{
+        type: "filter", ref: "s", date: day, count: 1, matched_org_codes: ["A"], text: "满足条件的机构为A行。",
+      }]} : {verified_findings: {direction_groups: [{
+        date: day, period: "yoy", input_refs: ["v0", "v1"], groups: [
+          {directions: {CORP: "减少"}, org_codes: ["A"], count: 1},
+          {directions: {CORP: "增加"}, org_codes: ["B"], count: 1},
+        ],
+      }]}}),
+    };
+    const req = request();
+    vi.spyOn(req.backend, "resolveBusinessField").mockImplementation((_field, codes) =>
+      Promise.resolve({status: "resolved", value: {codes}}));
+    const refs = [method === "filter" ? "s" : "v0"];
+    const history = async (context = req) => (await prepareInquiryHistory(context, [
+      user("哪些机构下降了"), assistant([]), tool("metric_query", receipt),
+      tool("analysis_answer", {kind: "business_report", status: "succeeded", public_answer: "有一家。",
+        org_codes: receipt.org_codes, tasks: [], run_refs: [receipt.run_ref],
+        report: {body_evidence: [{paragraph: 1, evidence_refs: refs}]}}), user("这些机构的存款呢"),
+    ])).referenceContext[0];
+    const choices = (await history())?.answer_groups;
+    expect(choices).toMatchObject([{date: day, count: 1}]);
+    expect(choices).toHaveProperty("0.group_ref", [...previousOrganizationGroups(req).keys()][0]);
+    expect([...previousOrganizationGroups(req).values()]).toEqual([["A"]]);
+    expect((await history(request(false)))?.answer_groups).toBeUndefined();
+    if ("observations" in receipt) {
+      for (const item of receipt.observations)
+        Object.assign(item, {matched_org_codes: [], count: 0, count_text: "零家符合。"});
+      expect((await history())?.answer_groups).toEqual([{date: day, count: 0, condition: "零家符合。"}]);
+      expect(previousOrganizationGroups(req).size).toBe(0);
+    }
+    refs.length = 0;
+    expect((await history())?.answer_groups).toBeUndefined();
+    expect(previousOrganizationGroups(req).size).toBe(0);
   });
 
   function comparedOrganizations() {

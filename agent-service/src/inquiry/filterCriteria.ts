@@ -249,6 +249,7 @@ export function planFilterCriteria(
   groups?: readonly number[][],
   comparisonMetrics: ReadonlySet<string> = new Set(),
   scope?: FilterScope,
+  onInvalid?: (reason: string, missingPrevious?: boolean) => void,
 ): AnalysisCriterion[][] | undefined {
   const previous = previousGroups.flat();
   criteria = criteria.map(c => {
@@ -263,7 +264,10 @@ export function planFilterCriteria(
   const distinctCount = (items: AnalysisCriterion[], ref: string) =>
     new Set(items.filter(item => item.metric_ref === ref).map(criterionKey)).size;
   if (preserveConditions && previous.some(old =>
-    distinctCount(criteria, old.metric_ref) < distinctCount(previous, old.metric_ref))) return undefined;
+    distinctCount(criteria, old.metric_ref) < distinctCount(previous, old.metric_ref))) {
+    onInvalid?.("沿用筛选时缺少上轮条件。要重新筛选，请将 target_change.mode 改为 update，保留 base_ref 并用 topic 声明新条件。", true);
+    return undefined;
+  }
 
   const stated = statedThresholds(question, criteria, names, scope);
   if (!stated) return undefined;
@@ -287,7 +291,10 @@ export function planFilterCriteria(
     if (c.source) {
       const {kind, excerpt} = c.source;
       const verbatim = question.includes(excerpt);
-      if (!excerpt.trim() || (!verbatim && kind !== "quantity")) return undefined;
+      if (!excerpt.trim() || (!verbatim && kind !== "quantity")) {
+        onInvalid?.("source.excerpt 必须逐字摘录本轮问题的连续原文，可取整句，不补写目录名称或期间。仅观察变化分布可用 observe 查询正式差额。");
+        return undefined;
+      }
       if (kind === "inherit") {
         if (!inherited) return undefined;
         continue;
@@ -326,7 +333,10 @@ export function planFilterCriteria(
     const indices = groups.flat();
     if (!groups.length || groups.some(group => !group.length) || indices.length !== criteria.length ||
         new Set(indices).size !== criteria.length ||
-        indices.some(index => !Number.isInteger(index) || index < 1 || index > criteria.length)) return undefined;
+        indices.some(index => !Number.isInteger(index) || index < 1 || index > criteria.length)) {
+      onInvalid?.("filter_groups 中每个条件序号从 1 开始且只能出现一次。求交集省略 filter_groups；仅比较各指标增减分布用 observe。");
+      return undefined;
+    }
     result = groups.map(group => group.map(index => criteria[index - 1]!));
   } else if (preserveConditions && previousGroups.length > 1) {
     result = previousGroups.map(() => []);
