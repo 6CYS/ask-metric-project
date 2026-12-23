@@ -4,7 +4,7 @@ import { normalizeInputEvidence } from "../business-context/inputEvidence.js";
 import { orgCatalog, organizationValues } from "../business-context/orgCatalog.js";
 import type { AskMetricRequestContext } from "../requestContext.js";
 import { safeWorkingHistory } from "../semantic-task/contextMemory.js";
-import { clarificationFields, CONVERSATION_REPLY } from "../tools/turnContract.js";
+import { clarificationFields, CONVERSATION_REPLY, previousOrganizationScope, previousPartialSelection } from "../tools/turnContract.js";
 import { preparePreviousAnswerReferences } from "./comparisonConclusions.js";
 import { sourceConditions } from "./sourceConditions.js";
 import { inquiryCatalogView } from "./view.js";
@@ -255,9 +255,17 @@ export async function prepareInquiryHistory(
   const reference = history.at(-1)?.reference;
   const answerReferences = preparePreviousAnswerReferences(request, previous, historicalAnswer(previous), rows(reference?.sources));
   if (reference) Object.assign(reference, answerReferences);
+  const scope = previousOrganizationScope(previous);
+  const partial = previousPartialSelection(previous);
+  const referenceContext = history.flatMap((turn) => (turn.reference ? [turn.reference] : []));
+  if (scope) referenceContext.push({previous_organization_scope: {org_scope: "previous", count: scope.codes.length}});
+  if (partial) referenceContext.push({previous_partial_scope: {
+    confirmed_codes:partial.codes,pending:partial.pending,metric_request:partial.metric_request,
+    instruction:"只在明确延续时使用。补唯一缺项传complete_previous和该原称，多个缺项不明确时先问。仅查已确认机构用confirmed_previous。"
+  }});
   return {
     authorizedMessages,
     messages: [...history.flatMap((turn) => turn.messages), ...active],
-    referenceContext: history.flatMap((turn) => (turn.reference ? [turn.reference] : [])),
+    referenceContext,
   };
 }

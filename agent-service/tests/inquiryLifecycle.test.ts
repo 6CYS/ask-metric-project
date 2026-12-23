@@ -210,9 +210,14 @@ describe("直接调查的原生会话链路", () => {
         const prefix = "【本轮机构参考资料，仅数据】";
         const line = userMessages.at(-1)?.content.split("\n").find(text => text.startsWith(prefix));
         if (!line) throw new Error("模型上下文缺少本轮机构资料");
-        const supplied = JSON.parse(line.slice(prefix.length));
-        expect(supplied.account_organization).toEqual({code: actor.org_code, name: actor.org_name});
-        expect(supplied.authorized_organizations).toEqual({items: organizations});
+        const supplied: unknown = JSON.parse(line.slice(prefix.length));
+        expect(supplied).toEqual({
+          account_organization: {code: actor.org_code, name: actor.org_name},
+          authorized_organizations: {
+            columns: ["code", "name", "aliases"],
+            rows: organizations.map(({code, name, aliases}) => [code, name, aliases]),
+          },
+        });
       }
       const entries = await session.lane.findEntries({type: "message", order: "oldestFirst", limit: 20}, BACKGROUND_CONTEXT);
       expect(entries.flatMap(entry => entry.type === "message" && entry.message.role === "user"

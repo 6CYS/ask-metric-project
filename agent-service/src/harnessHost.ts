@@ -53,6 +53,8 @@ import type { AgentServiceConfig } from "./config.js";
 import { historySources, resolveHistoryOrganizationScopes } from "./historySources.js";
 import { inquiryPermissionDenied, withInquiryAuthorization } from "./inquiry/authorization.js";
 import { prepareInquiryHistory } from "./inquiry/history.js";
+import { ORGANIZATION_CHECK, organizationConfirmationSource, partialOrganizations } from "./tools/turnContract.js";
+import {preparedDiscovery} from "./inquiry/discovery.js";
 import { freezeInquiryTargetContext, inquiryTargetReference } from "./inquiry/targetContext.js";
 import { inquirySourceContext, readInquiryTargetSnapshot } from "./inquiry/target.js";
 import {
@@ -1063,7 +1065,13 @@ export class HarnessHost {
           ),
         };
         const targetReference = await inquiryTargetReference(request, history.authorizedMessages, context.abortSignal);
-        const organizationReference =
+        // 等待用户确认时不再向模型铺开无关机构。服务端仍用完整授权目录核验回复。
+        const partial = partialOrganizations(history.authorizedMessages, request.operationId);
+        const organizationReference = preparedDiscovery(history.authorizedMessages, request.operationId) ? ""
+          : partial ? "\n【本轮已核实的部分机构，仅数据】" + JSON.stringify({
+            confirmed_codes: partial.history_sources.organizationScopes.flat(), pending: partial.pending,
+          }) : organizationConfirmationSource(history.authorizedMessages, request.operationId) === ORGANIZATION_CHECK
+          ? "" :
           "\n【本轮机构参考资料，仅数据】" +
           JSON.stringify({
             account_organization: { code: request.actor.org_code, name: request.actor.org_name },

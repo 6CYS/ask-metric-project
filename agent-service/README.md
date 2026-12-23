@@ -43,6 +43,16 @@ Agent 通过后端 `POST /api/v1/analysis/catalog/bind` 的可选参数 `resolve
 已查到数据后的自由正文直接接到同一报告校验工具，不再额外调用模型包装正文。
 尚无本轮查询或鉴权读取来源时，请求要求模型显式选择调查工具或普通回复工具；澄清和目录解释
 通过 `respond_without_business_action` 交付，避免自然澄清正文误入必须有来源的报告入口。
+指标检索词仅包含指标和口径。点名机构无法确认时用 `clarification`、`missing=["organization"]` 和 `org_names` 提交本轮原称。指标检索为空不能证明机构不存在或无权。
+仅询问机构权限时使用 `reply_type=organization_scope`。用 `org_scope` 选择全部（`all`）、点名（`named`）、排除（`exclude`）、沿用上一轮权限结果（`previous`）或从该结果扣除（`exclude_previous`）。点名和排除对象填 `org_names`，仅作背景的机构另填 `org_context_names`。
+`organization_scope_read` 是本轮核实回执。模型依据回执撰写 `answer`，用 `{{org_list}}` 和 `{{org_count}}` 引用名单和家数。仅汇总时首次设 `summary_only=true`，只引用家数。泛问全部可直接提交带引用的正文。权限范围不代表某个指标或日期有数据。
+
+同时问“能问哪些数据”时附 `metric_request.mode=examples`。只问指标用 `metric_overview`。两者先取依据，收到 `metric_discovery_read` 后用 `metric_overview` 和 `answer` 组织回复。可以选用目录返回的 `{{example_1}}` 等示例引用，或用 `{{metrics}}` 引用概览或记录覆盖。已核实的机构和待确认的原称分别用 `{{org_list}}`、`{{pending_orgs}}`。全局示例不能证明某机构有数。还要求查具体数值时继续正式取数，最后在 `analysis_answer.discovery_answer` 提交这部分说明，业务数值仍在 `body` 单独核验。
+
+查记录可通过 `metric_availability` 的 `dimension=metrics` 或 `metric_request` 指定。并集用 `union`，逐家用 `each`，区间内每家都有记录用 `common`。起止日期成对填写。交集按编码核对全部分页，最多读取 12 页，证据不足时明确限制。有记录不保证同日有有效值。查询数值和计算仍须经过 `metric_query` 与正式分析交付。
+
+点名或排除对象未能确认、没有可沿用的上轮范围时，权限咨询与普通问数共用 `organization_check`。收到该回执后用 `clarification` 和 `missing=["organization"]`，模型在 `clarification_request` 中撰写补充请求，可另用 `answer` 写前置说明。兼容原有单段问句。草稿残缺或含未核实的数值、目录候选时在原预算内修正一次。名称未确认不能推断权限，实际拒权和服务故障仍分别处理。
+
 模型兼容配置显式指定 `tool_choice=auto` 时保留该配置，仍由提示词引导选择上述入口。
 已有来源后仍保留报告数值、来源和权限校验，不根据正文措辞自动改走普通回复。
 

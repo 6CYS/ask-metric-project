@@ -33,7 +33,8 @@ import { attributionMetricCodes, selectAttributionConclusions } from "./attribut
 import { MAX_QUERY_METRICS, PLAN_METRIC_LIMIT } from "./limits.js";
 import { isCalendarDate } from "../tools/shared.js";
 import { hasInputEvidence } from "../business-context/inputEvidence.js";
-import { currentTurnMessages } from "../tools/turnContract.js";
+import { currentTurnMessages, prepareDiscovery } from "../tools/turnContract.js";
+import { coverageKind } from "./discovery.js";
 import {queryResultStatus} from "../queryResultStatus.js";
 import type { InquiryAcceptedTarget } from "./admission.js";
 import { queryIdentity, rankingLimit } from "./queryIdentity.js";
@@ -66,7 +67,7 @@ import {
 
 const SEARCH_CONCURRENCY = 4;
 const searchKeywordGuide =
-  "每项独立匹配一个指标，名称与所需口径写在一起。多个指标或替代名称放在 keywords 数组的不同项，不拼接分析目的。";
+  "每项独立匹配一个指标，名称与所需口径写在一起。多个指标或替代名称放在 keywords 数组的不同项，不拼接查询机构、日期或分析目的。保留指标正式名称中的限定词。";
 const searchParameters = Type.Object(
   {
     keywords: Type.Array(Type.String({ minLength: 1, maxLength: 200 }), {
@@ -257,7 +258,9 @@ const availabilityParameters = Type.Object(
     target_change: queryParameters.properties.target_change,
     target_ref: queryParameters.properties.target_ref,
     independent: queryParameters.properties.independent,
-    metric_refs: {...queryParameters.properties.metric_refs, minItems: 1},
+    dimension: Type.Optional(Type.Union([Type.Literal("dates"),Type.Literal("metrics")])),
+    coverage: Type.Optional(coverageKind),
+    metric_refs: Type.Optional({...queryParameters.properties.metric_refs, minItems: 1}),
     scope: queryParameters.properties.scope,
     org_names: queryParameters.properties.org_names,
     start: Type.Optional(
@@ -540,7 +543,7 @@ function earlierCandidatePagesSeen(page: CatalogSearchPage, previousPages: Catal
 
 type CatalogReceipt = Extract<AgentMessage, {role: "toolResult"}>;
 
-function completedEmptyPages(receipt: CatalogReceipt | undefined, operationId: string): CatalogSearchPage[] {
+export function completedEmptyPages(receipt: CatalogReceipt | undefined, operationId: string): CatalogSearchPage[] {
   if (!receipt || receipt.toolName !== "metric_search" || receipt.isError) return [];
   const details = record(receipt.details);
   if (details.kind !== "analysis_catalog" || details.status !== "succeeded" || details.execution_turn_id !== operationId)
@@ -1482,7 +1485,7 @@ export function inquiryRepeatedInvestigation(
   if (!request.inquiryTargetContext || request.inquiryAdmission || request.timeOverride) return false;
   const input = tool === "metric_query" && Check(queryParameters, args)
     ? args : tool === "metric_availability" && Check(availabilityParameters, args) ? args : undefined;
-  if (!input || input.target_ref) return false;
+  if (!input || input.target_ref || !input.metric_refs || ("dimension" in input && input.dimension==="metrics")) return false;
   const current = currentTurnMessages(messages);
   const target = currentInquiryTarget(current, request.operationId);
   if (!target) return false;
@@ -1678,7 +1681,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
         if (semantic.status === "disabled") result.semantic_retrieval = { ...semantic,
           notice: "名称和别名检索已完成；语义推荐未启用，不是需要重试的故障。按已有候选和目录线索决定取数或交付，不能据此断言整个目录不存在相关指标。" };
         if (result.total === 0 && result.has_more === false && catalogPaginationReusable(result)) result.search_notice =
-          `该关键词未找到正式匹配。${searchKeywordGuide}没有新候选或目录线索时，简短说明本次未找到可回答的指标，不穷举换词。`;
+          `该关键词未找到正式匹配，不能据此判断机构是否存在。${searchKeywordGuide}原问的机构称呼无法确认时，用clarification、missing=["organization"]和org_names提交原称核实。确无适用指标或线索时用catalog_gap，不重复检索。`;
       }
       const reused = boundResults.every(result => result.reused === true);
       const repeatedCandidatePage = repeatedFirstPages > 0 && repeatedFirstPages === boundResults.length;
@@ -2540,12 +2543,24 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
   };
   const availability: AgentHarnessTool<AskMetricRequestContext, typeof availabilityParameters> = {
     name: "metric_availability",
-    label: "查看指标数据日期",
+    label: "查看指标或日期覆盖",
     parameters: availabilityParameters,
     description:
-      "查询记录覆盖日期，多机构返回并集或交集。记录不代表数值有效或连续。各家最新有效值和日期用一次metric_query（observe，最新策略，target_change.organization_alignment=independent）。指定日查值完成后，缺数直接说明，不逐家探查其他日期。首次期间未定可用target_change声明主题与机构，省略time和selection。默认分页查全部日期，局部区间成对填start/end，局部查空不能推断整体缺数。",
-    execute: async (_id, input, _update, request, _invocation, context) => {
+      "默认dates查询指标记录日期，需metric_refs，首次声明target_change。各家最新有效值和日期用metric_query的independent对齐。指定日查值后缺数不另探日期。实际有过哪些指标用dimension=metrics、scope=named、org_names，不传metric_refs和target_change。coverage指定union至少一家、each逐家、common区间内每家有过，不保证同日。起止日start/end成对，省略查全部期间。记录不保证有效值。",
+    execute: async (_id, raw, _update, request, _invocation, context) => {
       context.abortSignal?.throwIfAborted();
+      if(raw.dimension==="metrics"){
+        if(request.inquiryAdmission||raw.target_change||raw.target_ref||raw.independent||raw.metric_refs||
+          raw.scope==="all_banks"||raw.scope==="named"&&!raw.org_names?.length)
+          return error("ANALYSIS_SCOPE_INVALID","按本轮已核实范围或用named和org_names点名查询指标覆盖，不混用其他目标参数。");
+        return prepareDiscovery(request,raw.org_names?{org_names:raw.org_names,org_scope:"named"}:{},
+          {mode:raw.coverage??"union",...(raw.start!==undefined?{start:raw.start}:{}),
+            ...(raw.end!==undefined?{end:raw.end}:{}),...(raw.page?{page:raw.page}:{}),
+            ...(raw.page_size?{page_size:raw.page_size}:{})},context.abortSignal);
+      }
+      if(!raw.metric_refs?.length||raw.coverage)
+        return error("ANALYSIS_BINDING_INVALID","查看日期须提交正式指标引用，逐家、并集和共同指标仅用于metrics。");
+      let input={...raw,metric_refs:raw.metric_refs};
       const result = await executeWithInquiryTarget(
         input,
         request,

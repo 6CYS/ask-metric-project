@@ -126,6 +126,21 @@ const failedAnswer: AgentMessage = {
 };
 
 describe("已执行查询方案的结构报告", () => {
+  it("启用目录说明与正式回答分别绑定，目录不能替代数值校验",async()=>{
+    const test=harness();
+    const proof={kind:"metric_discovery_read",operation_id:test.request.operationId,status:"succeeded",
+      request:{mode:"examples"},scope:"",summary_only:false,pending:[],history_sources:{organizationScopes:[],tasks:[]},
+      facts:{total:1,groups:[{label:"元",total:1,has_more:false,items:[{metric_name:"存款余额"}]}]}};
+    const message:AgentMessage={role:"toolResult",toolName:"respond_without_business_action",toolCallId:"read",timestamp:0,
+      content:[],isError:false,details:proof};
+    test.request.turnMessages=()=>Promise.resolve([message]);
+    const result=await runTool(createInquiryAnswerTool(),{body:"本期利润{{e1.v1}}。",discovery_answer:"也能查询其他指标。{{metrics}}"},
+      test.request) as {details:unknown};
+    expect(test.analysisReport).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(test.analysisReport.mock.calls)).not.toContain("{{metrics}}");
+    expect(result.details).toHaveProperty("public_answer",expect.stringContaining(answer));
+    expect(result.details).toHaveProperty("report.summary",expect.stringContaining("也能查询其他指标。当前启用目录共1个指标"));
+  });
   it.each(["body", "diagnosis"] as const)("无预设方案的专题报告 %s 以同一回执核验正文及标题", async (field) => {
     const test = harness();
     const body = field === "body" ? "# 盈利专题\n本期利润{{e1.v1}}。"

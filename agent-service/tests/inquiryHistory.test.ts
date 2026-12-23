@@ -5,9 +5,10 @@ import { BackendApiError, BackendClient } from "../src/backendClient.js";
 import { selectAttributionConclusions } from "../src/inquiry/attributionQuery.js";
 import { getPriorComparisonConclusions, previousOrganizationGroups } from "../src/inquiry/comparisonConclusions.js";
 import { inquiryPermissionDenied, withInquiryAuthorization } from "../src/inquiry/authorization.js";
+import { historySources } from "../src/historySources.js";
 import { prepareInquiryHistory } from "../src/inquiry/history.js";
-import { inquiryResponse } from "../src/inquiry/runtime.js";
-import { CONVERSATION_REPLY, createConversationReplyTool } from "../src/tools/turnContract.js";
+import { inquiryAnswerAttempts, inquiryDelivered, inquiryPayload, inquiryResponse, inquiryToolAdmission } from "../src/inquiry/runtime.js";
+import { CONVERSATION_REPLY, createConversationReplyTool, previousOrganizationScope } from "../src/tools/turnContract.js";
 import { catalogBindingState, restoreAnalysisDiscovery } from "../src/analysis/bindings.js";
 import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
 
@@ -117,6 +118,7 @@ describe("账号范围与指标概览", () => {
       {code: "B", name: "乙行", aliases: []},
       {code: "A", name: "甲行", aliases: []},
     ]});
+    const inspect = vi.spyOn(backend, "inspectBusinessGoal").mockResolvedValue({question: "", reference_year: null, fragments: []});
     const metrics = vi.spyOn(backend, "metricCatalogOverview").mockResolvedValue({total: 7, groups: [
       {unit: "元", count: 5, examples: [{code: "M1", name: "存款余额"}]},
       {unit: "%", count: 2, examples: [{code: "M2", name: "不良贷款比率"}]},
@@ -126,17 +128,20 @@ describe("账号范围与指标概览", () => {
     });
     const ask = async (reply_type: string, extra = {}) =>
       await runTool(createConversationReplyTool(), {reply_type, ...extra}, req) as {details: unknown};
-    return {backend, orgs, metrics, req, ask};
+    return {backend, orgs, metrics, req, ask, inspect};
   }
 
-  it("仅按本轮授权机构去重列名，忽略模型自填名单，历史失权后不能复述", async () => {
+  it("泛问明确选择全部，保留模型措辞，授权名单按编码去重，历史失权后不能复述", async () => {
     const {ask, req, orgs, metrics, backend} = setup();
     req.orgCatalog = backend.orgCatalog();
-    const {details} = await ask("organization_scope", {answer: "丙行有权限。"});
+    const first = {org_scope: "all", answer: "你可以查{{org_list}}，共{{org_count}}家。"};
+    const {details} = await ask("organization_scope", first);
     expect(details).toMatchObject({kind: "conversation_reply", status: "answered", reply_type: "organization_scope",
-      history_sources: {organizationScopes: [["A", "B"]]}});
-    expect(details).toHaveProperty("answer", expect.stringMatching(/2[\s\S]*甲行[\s\S]*乙行/));
-    expect(JSON.stringify(details)).not.toMatch(/丙行|甲行别名/);
+      answer: "你可以查甲行、乙行，共2家。", history_sources: {organizationScopes: [["A", "B"]]}});
+    expect((await ask("organization_scope", {...first, answer: "可查范围为{{org_list}}。"})).details)
+      .toHaveProperty("answer", "可查范围为甲行、乙行。");
+    expect((await ask("organization_scope", {...first, answer: "丙行有权限。"})).details)
+      .toMatchObject({status: "ARGUMENT_ERROR"});
     expect(orgs).toHaveBeenCalledTimes(1);
     expect(metrics).not.toHaveBeenCalled();
     vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({status: "resolved", value: {codes: ["A"]}});
@@ -144,33 +149,250 @@ describe("账号范围与指标概览", () => {
       user(req.originalMessage), assistant([]), tool(CONVERSATION_REPLY, details), user("再列一遍"),
     ]);
     expect(JSON.stringify(history.messages)).not.toContain("乙行");
+    expect(history.referenceContext).toEqual([]);
     expect(await ask("business_explanation", {answer: "未核验的业务说明"})).toMatchObject({isError: true});
   });
 
-  it("按别名询问一家时只确认该机构，历史权限也只绑定该机构", async () => {
+  it("先核实别名，再由模型组织答复，读取不占回答预算，不接受自填名单", async () => {
     const {ask, req, backend} = setup();
     req.originalMessage = "我能问甲行别名的数据吗？";
-    vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({
-      status: "resolved", value: {codes: ["A"], names: ["甲行"]},
+    const resolve = vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({
+      status: "resolved", value: {codes: ["A"], names: ["甲行"]}, metadata: {source_codes: ["A"]},
     });
-    const {details} = await ask("organization_scope", {org_names: ["甲行别名"], answer: "乙行也可查。"});
-    expect(details).toMatchObject({reply_type: "organization_scope", history_sources: {organizationScopes: [["A"]]}});
-    expect(details).toHaveProperty("answer", expect.stringMatching(/可以.*甲行/));
-    expect(JSON.stringify(details)).not.toMatch(/乙行|甲行别名/);
+    const read = await ask("organization_scope", {org_names: ["甲行别名"], answer: "乙行也可查。"});
+    expect(resolve).toHaveBeenCalledWith("organization", ["甲行别名"], expect.anything(), undefined,
+      expect.objectContaining({source_question: req.originalMessage}));
+    expect(read).not.toHaveProperty("terminate", true);
+    expect(read.details).toMatchObject({kind: "organization_scope_read", status: "succeeded"});
+    expect(JSON.stringify(read)).not.toMatch(/乙行|甲行别名/);
+    const messages = [user(req.originalMessage), tool(CONVERSATION_REPLY, read.details)];
+    req.turnMessages = () => Promise.resolve(messages);
+    const tools = [{name: CONVERSATION_REPLY, parameters: createConversationReplyTool().parameters}, {name: "metric_query"}];
+    const payload = inquiryPayload({tools}, messages);
+    expect(payload).toMatchObject({tool_choice: "required", tools: [
+      {parameters: {properties: {reply_type: {enum: ["organization_scope", "clarification", "metric_overview"]}}}}, {name: "metric_query"},
+    ]});
+    expect(payload.tools).not.toHaveProperty("0.parameters.properties.org_scope");
+    expect(payload.tools).toHaveProperty("0.parameters.properties.summary_only");
+    expect((await ask("organization_scope", {summary_only: true, answer: "可查{{org_count}}家。"})).details)
+      .toHaveProperty("answer", "可查1家。");
+    expect(inquiryPayload({tools}, messages, false, "auto").tool_choice).toBe("auto");
+    expect(inquiryAnswerAttempts(messages)).toBe(0);
+    expect(inquiryDelivered(read.details)).toBe(false);
+    for (const draft of [{answer: "乙行也可查。"}, {answer: "{{org_list}}，乙行也可查。"},
+      {answer: "{{org_list}}，共999个机构。"}, {summary_only: true, answer: "可以查{{org_list}}。"}]) {
+      expect((await ask("organization_scope", draft)).details).toMatchObject({status: "ARGUMENT_ERROR"});
+    }
+    const mixed = [user(req.originalMessage), tool("business_skill_read", {status: "succeeded"}), tool(CONVERSATION_REPLY, read.details)];
+    for (const reply_type of ["business_explanation", "export_previous_pdf"]) {
+      expect(inquiryToolAdmission(mixed, CONVERSATION_REPLY, {reply_type})).toMatchObject({block: {terminate: false}});
+    }
+    expect(inquiryToolAdmission(mixed, "metric_query")).toBeUndefined();
+    expect(inquiryToolAdmission(mixed, CONVERSATION_REPLY, {reply_type: "organization_scope"})).toBeUndefined();
+    expect((await ask("organization_scope", {answer: "甲行可以查，范围为{{org_list}}，可进一步提问。"})).details)
+      .toHaveProperty("answer", "甲行可以查，范围为甲行，可进一步提问。");
+    const {details} = await ask("organization_scope", {org_scope: "named", answer: "可以查{{org_list}}。你想了解哪项指标？"});
+    expect(details).toMatchObject({reply_type: "organization_scope", history_sources: {organizationScopes: [["A"]]},
+      answer: "可以查甲行。你想了解哪项指标？"});
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(inquiryDelivered(details)).toBe(true);
+    const history = await prepareInquiryHistory(req, [...messages, assistant([]), tool(CONVERSATION_REPLY, details), user("这家呢？")]);
+    expect(history.referenceContext).toEqual([{previous_organization_scope: {org_scope: "previous", count: 1}}]);
+    req.turnMessages = () => Promise.resolve(history.authorizedMessages);
+    const followup = await ask("organization_scope", {org_scope: "previous"});
+    expect(followup.details).toMatchObject({kind: "organization_scope_read", history_sources: {organizationScopes: [["A"]]}});
+  });
+
+  it("缺失、错选或漏选对象时不能扩大范围或确认另一家", async () => {
+    const {ask, backend, req} = setup();
+    req.originalMessage = "我能问甲行的数据吗？";
+    const resolve = vi.spyOn(backend, "resolveBusinessField");
+    expect((await ask("organization_scope")).details).toMatchObject({status: "ARGUMENT_ERROR"});
+    expect(resolve).not.toHaveBeenCalled();
+    resolve.mockResolvedValueOnce({status: "resolved", value: {codes: ["B"]}, metadata: {source_codes: ["A"]}});
+    expect((await ask("organization_scope", {org_names: ["乙行"]})).details).toMatchObject({status: "ARGUMENT_ERROR"});
+    req.originalMessage = "甲行、乙行都能查吗？";
+    resolve.mockResolvedValueOnce({status: "resolved", value: {codes: ["A"]}, metadata: {source_codes: ["A","B"]}});
+    expect((await ask("organization_scope", {org_names: ["甲行"]})).details).toMatchObject({status: "ARGUMENT_ERROR"});
+  });
+
+  it("区分原问中的背景与目标，允许用正式名称核实用户给出的别名", async () => {
+    const {ask, req, backend} = setup();
+    req.originalMessage = "我知道乙行可以查询，甲行别名呢？";
+    vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({
+      status: "resolved", value: {codes: ["A"]}, metadata: {source_codes: ["B", "A"]},
+    });
+    const read = await ask("organization_scope", {org_names: ["甲行"], org_context_names: ["乙行"]});
+    expect(read.details).toMatchObject({kind: "organization_scope_read", history_sources: {organizationScopes: [["A"]]}});
+    expect(JSON.stringify(read)).not.toContain("乙行");
+  });
+
+  it("从上轮集合中排除时，不添加本轮新增的授权机构", async () => {
+    const {ask, req, backend} = setup();
+    const first = await ask("organization_scope", {org_scope: "all", answer: "可查{{org_list}}。"});
+    const history = [user(req.originalMessage), tool(CONVERSATION_REPLY, first.details)];
+    req.originalMessage = "从上面两家中去掉甲行还剩哪家？";
+    req.turnMessages = () => Promise.resolve([...history, user(req.originalMessage)]);
+    req.orgCatalog = Promise.resolve({items: ["甲行", "乙行", "丙行"].map((name, index) =>
+      ({code: "ABC".charAt(index), name, aliases: []}))});
+    vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({
+      status: "resolved", value: {codes: ["A"]}, metadata: {source_codes: ["A"]},
+    });
+    const read = await ask("organization_scope", {org_scope: "exclude_previous", org_names: ["甲行"]});
+    expect(read.details).toMatchObject({kind: "organization_scope_read", history_sources: {organizationScopes: [["B"]]}});
+  });
+
+  it("按明确排除范围组织回答，不允许改回全量或复用旧轮次", async () => {
+    const {ask, req, backend, inspect} = setup();
+    req.originalMessage = "除了甲行，还能查哪些？";
+    vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({
+      status: "resolved", value: {codes: ["A"]}, metadata: {source_codes: ["A"]},
+    });
+    inspect.mockResolvedValue({question: req.originalMessage, reference_year: null,
+      fragments: [{question: req.originalMessage, organizations: ["A"], calendar: {ranges: [], unresolved: []}, mentions: []}]});
+    const wrong = await ask("organization_scope", {org_scope: "all", answer: "可查{{org_list}}。"});
+    expect(wrong.details).toMatchObject({status: "ARGUMENT_ERROR"});
+    const read = await ask("organization_scope", {org_scope: "exclude", org_names: ["甲行"]});
+    const receipt = tool(CONVERSATION_REPLY, read.details);
+    const corrected = [user(req.originalMessage), tool(CONVERSATION_REPLY, wrong.details), receipt];
+    expect(inquiryAnswerAttempts(corrected)).toBe(0);
+    req.turnMessages = () => Promise.resolve(corrected);
+    const answer = "除甲行别名外，还能查{{org_list}}。";
+    expect((await ask("organization_scope", {answer, org_scope: "all"})).details).toMatchObject({status: "ARGUMENT_ERROR"});
+    const final = await ask("organization_scope", {answer});
+    expect(final.details).toMatchObject({
+      answer: "除甲行别名外，还能查乙行。", history_sources: {organizationScopes: [["B"]], excluded: ["A"]},
+    });
+    expect(historySources([final.details], () => { throw new Error("缺少权限来源"); }).organizationScopes)
+      .toEqual([["B"], ["A"]]);
+    req.originalMessage = "刚才剩下的机构能查几家？只说数量。";
+    req.turnMessages = () => Promise.resolve([user("除了甲行"), receipt, tool(CONVERSATION_REPLY, final.details), user(req.originalMessage)]);
+    const resolve = vi.spyOn(backend, "resolveBusinessField");
+    resolve.mockResolvedValueOnce({status: "resolved", value: {codes: ["A"]}, metadata: {source_codes: []}})
+      .mockResolvedValueOnce({status: "resolved", value: {codes: ["B"]}, metadata: {source_codes: []}});
+    const repeated = await ask("organization_scope", {org_scope: "exclude_previous", org_names: ["甲行"], summary_only: true});
+    expect(repeated.details).toMatchObject({kind: "organization_scope_read", history_sources: {organizationScopes: [["B"]]}});
+    expect((await ask("organization_scope", {org_scope: "exclude_previous", org_names: ["乙行"]})).details)
+      .toMatchObject({status: "ARGUMENT_ERROR"});
+    req.turnMessages = () => Promise.resolve([receipt, user("换一家")]);
+    expect((await ask("organization_scope", {answer})).details).toMatchObject({status: "ARGUMENT_ERROR"});
+  });
+
+  it.each(["organization_scope", "clarification"])("混合机构 %s 保留已核实身份和待补充的原称", async reply_type => {
+    const {ask, backend, req} = setup();
+    req.originalMessage = "远方银行和甲行别名、乙行可以问哪些数据？";
+    const resolve = vi.spyOn(backend, "resolveBusinessField").mockImplementation((_entity, raw) => Promise.resolve({
+      status: "needs_confirmation", candidates: [{code: "C", value: "候选机构"}],
+      metadata: {source_codes: ["A", "B"], partialMembers: {codes: ["A", "B"], names: ["甲行", "乙行"]},
+        issues: [{rawValue: "远方银行", rawValueIndex: 0, reason: "needs_confirmation"}],
+        members: [
+          {rawValueIndex: 0, rawValue: "远方银行", status: "needs_confirmation", source_excerpt: "远方银行"},
+          {rawValueIndex: 1, rawValue: raw[1], status: "resolved", code: "A", name: "甲行", match_kind: "exact", source_excerpt: "甲行别名"},
+          {rawValueIndex: 2, rawValue: "乙行", status: "resolved", code: "B", name: "乙行", match_kind: "exact", source_excerpt: "乙行"},
+        ]},
+    }));
+    for (const name of ["甲行", "甲行别名"]) {
+      const read = await ask(reply_type, {org_names: ["远方银行", name, "乙行"], missing: ["organization"]});
+      expect(read.details).toMatchObject({kind: "organization_check", resolution_status: "needs_confirmation",
+        history_sources: {organizationScopes: [["A", "B"]]}});
+      expect(read).not.toHaveProperty("isError", true);
+      expect(inquiryDelivered(read.details)).toBe(false);
+      expect(JSON.stringify(read)).not.toContain("候选机构");
+      expect(historySources([read.details], () => { throw new Error("缺少权限来源"); }).organizationScopes)
+        .toEqual([["A", "B"]]);
+      const messages = [user(req.originalMessage), tool(CONVERSATION_REPLY, read.details)];
+      req.turnMessages = () => Promise.resolve(messages);
+      expect(inquiryAnswerAttempts(messages)).toBe(0);
+      const answer = "甲行和乙行已经核实。";
+      const clarification_request = "能补充一下“远方银行”的全称吗？";
+      const final = await ask("clarification", {missing: ["organization"], answer, clarification_request});
+      expect(final.details).toMatchObject({answer: answer + clarification_request, reply_type: "clarification",
+        history_sources: {organizationScopes: [["A", "B"]]}});
+      expect(previousOrganizationScope([...messages, tool(CONVERSATION_REPLY, final.details)])).toBeUndefined();
+      req.turnMessages = () => Promise.resolve([]);
+    }
+    expect(resolve).toHaveBeenCalledTimes(2);
+  });
+
+  it("部分命中时也要交代其余点名机构，允许模型标明背景，纠错仍待确认", async () => {
+    const {ask, req, backend} = setup();
+    const a = {rawValueIndex: 0, rawValue: "甲行", status: "resolved", code: "A", name: "甲行",
+      match_kind: "exact", source_excerpt: "甲行"};
+    const pending = {rawValueIndex: 1, rawValue: "远方银行", status: "not_found", source_excerpt: "远方银行"};
+    const resolve = vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({
+      status: "not_found", metadata: {source_codes: ["A", "B"], partialMembers: {codes: ["A"], names: ["甲行"]},
+        members: [a, pending]},
+    });
+    const org_names = ["甲行", "远方银行"];
+    req.originalMessage = "甲行、乙行和远方银行可查吗？";
+    expect((await ask("organization_scope", {org_names})).details).toMatchObject({status: "ARGUMENT_ERROR"});
+    req.originalMessage = "我在乙行，甲行和远方银行可查吗？";
+    const read = await ask("organization_scope", {org_names, org_context_names: ["乙行"]});
+    expect(read.details).toMatchObject({kind: "organization_check", history_sources: {organizationScopes: [["A"]]}});
+    req.originalMessage = "甲行、乙杭和远方银行可查吗？";
+    resolve.mockResolvedValueOnce({status: "not_found", metadata: {source_codes: ["A", "B"],
+      partialMembers: {codes: ["A", "B"], names: ["甲行", "乙行"]},
+      members: [a, pending, {rawValueIndex: 2, rawValue: "乙杭", status: "resolved", code: "B", name: "乙行",
+        match_kind: "corrected", source_excerpt: "乙杭"}]}});
+    const corrected = await ask("organization_scope", {org_names: [...org_names, "乙杭"]});
+    expect(corrected.details).toMatchObject({kind: "organization_check", history_sources: {organizationScopes: [["A"]]},
+      pending: [{excerpt: "远方银行"}, {excerpt: "乙杭"}]});
+    expect(JSON.stringify(corrected)).not.toContain("乙行");
+  });
+
+  it("待确认分行中的总行名称不算漏报，也不能把总行当作已核实机构", async () => {
+    const {ask, req, backend} = setup();
+    req.originalMessage = "甲行上海分行和乙行能查吗？";
+    vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({status: "not_found", metadata: {
+      source_codes: ["A", "B"], pending_source_codes: ["A"], partialMembers: {codes: ["B"], names: ["乙行"]},
+      members: [
+        {rawValueIndex: 0, rawValue: "甲行上海分行", status: "not_found", source_excerpt: "甲行上海分行"},
+        {rawValueIndex: 1, rawValue: "乙行", status: "resolved", code: "B", name: "乙行",
+          match_kind: "exact", source_excerpt: "乙行"},
+      ],
+    }});
+    const read = await ask("organization_scope", {org_names: ["甲行上海分行", "乙行"]});
+    expect(read.details).toMatchObject({kind: "organization_check", history_sources: {organizationScopes: [["B"]]},
+      pending: [{excerpt: "甲行上海分行"}]});
+  });
+
+  it.each(["exclude", "named"])("部分匹配的排除或只问数量不能先给名单、家数或全量结果，范围 %s", async org_scope => {
+    const {ask, req, backend} = setup();
+    req.originalMessage = "甲行、远方行能查多少家？";
+    vi.spyOn(backend,"resolveBusinessField").mockResolvedValue({status:"not_found",metadata:{
+      source_codes:["A"],partialMembers:{codes:["A"],names:["甲行"]},members:[
+        {rawValueIndex:0,rawValue:"甲行",name:"甲行",code:"A",match_kind:"exact",status:"resolved",source_excerpt:"甲行"},
+        {rawValueIndex:1,rawValue:"远方行",status:"not_found",source_excerpt:"远方行"},
+      ]}});
+    const read = await ask("organization_scope",{org_scope, org_names:["甲行","远方行"],summary_only:org_scope === "named"});
+    expect(read.details).toMatchObject({kind:"organization_check",pending:[{excerpt:"远方行"}]});
+    expect(JSON.stringify(read)).not.toMatch(/甲行|乙行|org_count|org_list/);
+    expect(previousOrganizationScope([tool(CONVERSATION_REPLY, read.details)])).toBeUndefined();
+    expect(historySources([read.details], () => { throw new Error("缺少权限来源"); }).organizationScopes)
+      .toEqual([["A"]]);
   });
 
   it("仅统计点名的机构，自动纠错的名称先确认", async () => {
-    const {ask, backend} = setup();
+    const {ask, backend, req} = setup();
+    req.originalMessage = "甲行、甲行别名一共能查几家？";
     vi.spyOn(backend, "resolveBusinessField")
       .mockResolvedValueOnce({status: "resolved", value: {codes: ["A"], names: ["甲行"]}})
       .mockResolvedValueOnce({status: "resolved", value: {codes: ["A"], names: ["甲行"]},
         metadata: {resolution_source: "corrected"}});
-    const count = await ask("organization_scope", {org_names: ["甲行", "甲行别名"], summary_only: true});
-    expect(count.details).toMatchObject({history_sources: {organizationScopes: [["A"]]}});
-    expect(count.details).toHaveProperty("answer", expect.stringContaining("1"));
+    const read = await ask("organization_scope", {org_names: ["甲行", "甲行别名"], summary_only: true});
+    req.turnMessages = () => Promise.resolve([tool(CONVERSATION_REPLY, read.details)]);
+    for (const answer of ["能查{{org_list}}。", "能查9家，共{{org_count}}家。", "共{{org_count}}家，例如甲行。",
+      "共{{org_count}}{{org_count}}家。", "共-{{org_count}}家。", "共{{org_count}}家，九十九家。"]) {
+      expect((await ask("organization_scope", {answer})).details).toMatchObject({status: "ARGUMENT_ERROR"});
+    }
+    const count = await ask("organization_scope", {answer: "可查{{org_count}}家。"});
+    expect(count.details).toMatchObject({history_sources: {organizationScopes: [["A"]]}, answer: "可查1家。"});
     expect(JSON.stringify(count.details)).not.toMatch(/甲行|乙行/);
+    req.turnMessages = () => Promise.resolve([]);
+    req.originalMessage = "假行可以查吗？";
     const corrected = await ask("organization_scope", {org_names: ["假行"]});
-    expect(corrected.details).toMatchObject({reply_type: "clarification", missing: ["organization"]});
+    expect(corrected.details).toMatchObject({kind: "organization_check", resolution_status: "needs_confirmation"});
+    expect(JSON.stringify(corrected)).not.toContain("甲行");
   });
 
   it("指定机构被拒时保留权限终态，阻止后续追问恢复更早的机构", async () => {
@@ -186,12 +408,78 @@ describe("账号范围与指标概览", () => {
     }
   });
 
-  it.each(["ambiguous", "not_found", "needs_confirmation"] as const)("机构 %s 时请用户确认，不报无权或展示全部", async status => {
-    const {ask, backend} = setup();
-    vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({status});
-    const {details} = await ask("organization_scope", {org_names: ["某行"]});
-    expect(details).toMatchObject({reply_type: "clarification", missing: ["organization"]});
-    expect(JSON.stringify(details)).not.toMatch(/无权|甲行|乙行/);
+  it.each([
+    ["ambiguous", "那我可以问东京银行的数据吗？", "named"],
+    ["ambiguous", "我可以问东京银行的数据吗？", "named"],
+    ["not_found", "除东京银行外还能查哪些？", "exclude"],
+    ["needs_confirmation", "东京银行能查吗？", "named"],
+  ] as const)("权限咨询 %s，核实后再由模型回答 %s", async (status, question, scope) => {
+    const {ask, backend, req} = setup();
+    const resolve = vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({status, candidates: [{value: "甲行"}]});
+    req.originalMessage = question;
+    const messages = question.startsWith("那") ? [
+      user("汇丰银行近期经营情况如何？"),
+      tool(CONVERSATION_REPLY, {kind: "conversation_reply", status: "answered", reply_type: "clarification", missing: ["organization"]}),
+    ] : [];
+    messages.push(user(question));
+    req.turnMessages = () => Promise.resolve(messages);
+    const read = await ask("organization_scope", {org_scope: scope, org_names: ["东京银行"], answer: "无权查询。"});
+    expect(read.details).toMatchObject({kind: "organization_check", operation_id: req.operationId, resolution_status: status});
+    expect(inquiryDelivered(read.details)).toBe(false);
+    expect(JSON.stringify(read)).not.toMatch(/无权查询。|甲行|乙行|汇丰银行/);
+    messages.push(tool(CONVERSATION_REPLY, read.details));
+    expect(inquiryAnswerAttempts(messages)).toBe(0);
+    expect(inquiryToolAdmission(messages, "metric_query")).toHaveProperty("block");
+    const tools = [{name: CONVERSATION_REPLY, parameters: createConversationReplyTool().parameters}, {name: "metric_query"}];
+    expect(inquiryPayload({tools}, messages, false, "native", req)).toMatchObject({
+      tool_choice: "required", tools: [{parameters: {properties: {reply_type: {enum: ["clarification"]}}}}],
+    });
+    const answer = "暂时无法确认“东京银行”指的是哪家机构。";
+    const clarification_request = "请说明具体是哪家分支机构，我再核实。";
+    const final = await ask("clarification", {missing: ["organization"], answer, clarification_request});
+    expect(final.details).toMatchObject({kind: "conversation_reply", status: "answered", reply_type: "clarification",
+      answer: answer + clarification_request});
+    expect(final.details).toHaveProperty("history_sources.organizationScopes", []);
+    expect(resolve).toHaveBeenCalledTimes(1);
+  });
+
+  it("自称只作背景时按后端认证身份核验，不把账号机构加入结果", async () => {
+    const {ask, req, backend} = setup();
+    req.originalMessage = "我行可以问乙行的数据吗？";
+    const resolve = vi.spyOn(backend, "resolveBusinessField").mockImplementation((_entity, raw) => {
+      const [code, name] = raw[0] === "我行" ? ["A", "甲行"] as const : ["B", "乙行"] as const;
+      return Promise.resolve({status: "resolved", value: {codes: [code], names: [name]},
+        metadata: {source_codes: ["A", "B"], members: [{rawValueIndex: 0, rawValue: raw[0],
+          status: "resolved", code, name, match_kind: "exact", source_excerpt: raw[0]}]}});
+    });
+    const read = await ask("organization_scope", {org_context_names: ["我行"], org_names: ["乙行"]});
+    expect(read.details).toMatchObject({kind: "organization_scope_read", history_sources: {organizationScopes: [["B"]]}});
+    expect(resolve.mock.calls.map(call => call[1])).toEqual([["我行"], ["乙行"]]);
+    expect(JSON.stringify(read)).not.toContain("甲行");
+    expect((await ask("organization_scope", {org_context_names: ["我行"], org_names: ["我行"]})).details)
+      .toMatchObject({status: "ARGUMENT_ERROR"});
+  });
+
+  it("缺少上轮权限集合或背景指代不清也交给模型澄清，不假设为全部机构", async () => {
+    const {ask, req, backend} = setup();
+    const resolve = vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({status: "ambiguous"});
+    req.originalMessage = "那我还能查哪几家？";
+    const previous = await ask("organization_scope", {org_scope: "previous"});
+    expect(previous.details).toMatchObject({kind: "organization_check", resolution_status: "missing"});
+    expect(resolve).not.toHaveBeenCalled();
+    req.originalMessage = "我知道某行可以查，甲行呢？";
+    const context = await ask("organization_scope", {org_context_names: ["某行"], org_names: ["甲行"]});
+    expect(context.details).toMatchObject({kind: "organization_check", resolution_status: "needs_confirmation"});
+    expect(resolve.mock.calls.map(call => call[1])).toEqual([["某行"]]);
+  });
+
+  it("点名机构核实故障不冒充待确认，模型代换未核实的原称时先纠正", async () => {
+    const {ask, req, backend} = setup();
+    req.originalMessage = "东京银行能查吗？";
+    vi.spyOn(backend, "resolveBusinessField").mockResolvedValueOnce({status: "temporary_error"})
+      .mockResolvedValueOnce({status: "ambiguous"});
+    expect((await ask("organization_scope", {org_names: ["东京银行"]})).details).toMatchObject({outcome: "incomplete"});
+    expect((await ask("organization_scope", {org_names: ["别家银行"]})).details).toMatchObject({status: "ARGUMENT_ERROR"});
   });
 
   it("解析服务不可用和目录权限变化时均不能确认有权，登录失效继续上抛", async () => {
@@ -211,7 +499,7 @@ describe("账号范围与指标概览", () => {
   it("只问数量时隐藏名单，目录超过单次历史鉴权限额时保留完整权限来源", async () => {
     const {ask, orgs} = setup();
     orgs.mockResolvedValue({items: Array.from({length: 101}, (_, i) => ({code: String(i), name: "机构名称" + i, aliases: []}))});
-    const {details} = await ask("organization_scope", {summary_only: true});
+    const {details} = await ask("organization_scope", {org_scope: "all", summary_only: true, answer: "共{{org_count}}家。"});
     expect(details).toHaveProperty("answer", expect.stringContaining("101"));
     expect(details).toHaveProperty("history_sources.organizationScopes", [
       Array.from({length: 100}, (_, i) => String(i)), ["100"],
@@ -222,7 +510,7 @@ describe("账号范围与指标概览", () => {
   it("无授权机构、目录临时不可用和鉴权拒绝分别处理", async () => {
     const {ask, req, orgs} = setup();
     req.orgCatalog = Promise.resolve({items: []});
-    const {details} = await ask("organization_scope");
+    const {details} = await ask("organization_scope", {org_scope: "all", answer: "当前可查{{org_count}}家，暂无可查询机构。"});
     expect(details).toMatchObject({status: "answered"});
     expect(details).toHaveProperty("answer", expect.stringContaining("暂无"));
     req.orgCatalog = Promise.resolve({items: [], status: "temporary_error"});
@@ -232,20 +520,233 @@ describe("账号范围与指标概览", () => {
     await expect(ask("organization_scope")).rejects.toMatchObject({status: 403});
   });
 
+  it.each(["needs_confirmation", "not_found", "ambiguous"] as const)("指标问数先核实机构，%s 时由模型组织澄清", async status => {
+    const {ask, req, backend} = setup();
+    req.originalMessage = "大不列颠最近的贷款质量如何？";
+    const resolve = vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({status, candidates: [{value: "甲行"}]});
+    const search = vi.spyOn(backend, "analysisCatalog");
+    const missing = ["organization"];
+    const check = await ask("clarification", {missing, org_names: ["大不列颠"], answer: "代查甲行。"});
+    expect(resolve).toHaveBeenCalledWith("organization", ["大不列颠"], expect.anything(), undefined,
+      expect.objectContaining({source_question: req.originalMessage}));
+    expect(check.details).toMatchObject({kind: "organization_check", resolution_status: status});
+    expect(JSON.stringify(check)).not.toContain("甲行");
+    expect(inquiryDelivered(check.details)).toBe(false);
+    const messages = [user(req.originalMessage), tool(CONVERSATION_REPLY, check.details)];
+    req.turnMessages = () => Promise.resolve(messages);
+    expect(inquiryAnswerAttempts(messages)).toBe(0);
+    const tools = [{name: CONVERSATION_REPLY, parameters: createConversationReplyTool().parameters}];
+    expect(inquiryPayload({tools}, messages, false, "native", req)).toMatchObject({
+      tool_choice: "required", tools: [{parameters: {properties: {reply_type: {enum: ["clarification"]}}}}],
+    });
+    expect(inquiryToolAdmission(messages, CONVERSATION_REPLY, {reply_type: "business_explanation"},
+      {operationId: req.operationId, toolCallId: "draft"})).toHaveProperty("block");
+    const answer = "为核实近期贷款质量，能否提供所问机构的全称或编码？";
+    expect((await ask("clarification", {missing, answer})).details)
+      .toMatchObject({status: "answered", reply_type: "clarification", missing, answer});
+    const followup = "请问您要查询的是哪家机构的贷款质量？请提供机构全称或编码。";
+    expect((await ask("clarification", {missing, answer: followup})).details).toHaveProperty("answer", followup);
+    for (const draft of ["您提到的", "您所问的机构可查五十六家，请确认？", "不良率达到3%吗？", "<think>分析</think>请确认？", "不良率百分之三，想查哪家？",
+      "贷款余额一亿元，您想确认哪家？", "您想问的是甲行吗？", "您没有权限。"]) {
+      req.turnMessages = () => Promise.resolve(messages);
+      const retry = await ask("clarification", {missing, answer: draft});
+      expect(retry.details).toMatchObject({status: "ARGUMENT_ERROR", retryable: true});
+      expect(inquiryDelivered(retry.details)).toBe(false);
+      const rejected = {...tool(CONVERSATION_REPLY, retry.details), isError: true};
+      req.turnMessages = () => Promise.resolve([...messages, rejected]);
+      expect((await ask("clarification", {missing, answer})).details).toHaveProperty("answer", answer);
+      const fallback = await ask("clarification", {missing, answer: draft});
+      expect(fallback.details).toHaveProperty("answer", expect.stringContaining("机构全称"));
+      expect(JSON.stringify(fallback)).not.toContain(draft);
+    }
+    const free = {...assistant([{type: "text", text: "未核实的正文"}]), stopReason: "stop" as const};
+    expect(inquiryResponse(free, req, messages).content).toMatchObject([{arguments: {reply_type: "clarification", missing}}]);
+    req.turnMessages = () => Promise.resolve([...messages, user("换个问题")]);
+    expect((await ask("clarification", {missing, answer})).details).not.toHaveProperty("answer", answer);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(search).not.toHaveBeenCalled();
+  });
+
+  it("同名歧义可以引用本轮原称，不能带出候选名称。自由正文也要经过同一校验", async () => {
+    const {ask, req, backend} = setup();
+    req.originalMessage = "那我可以问东京银行的数据吗？";
+    req.orgCatalog = Promise.resolve({items: ["甲行", "乙行"].map(name => ({name, code: name, aliases: ["东京银行"]}))});
+    vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({status: "ambiguous"});
+    const check = await ask("organization_scope", {org_names: ["东京银行"]});
+    const messages = [user(req.originalMessage), tool(CONVERSATION_REPLY, check.details)];
+    req.turnMessages = () => Promise.resolve(messages);
+    const missing = ["organization"];
+    const answer = "你说的“东京银行”可能有歧义。能否提供更详细的名称？";
+    const free = {...assistant([{type: "text", text: answer}]), stopReason: "stop" as const};
+    const [call] = inquiryResponse(free, req, messages).content;
+    if (call?.type !== "toolCall") throw new Error("应保留机构澄清");
+    expect(call.arguments).toMatchObject({missing, answer});
+    expect((await ask("clarification", call.arguments)).details).toHaveProperty("answer", answer);
+    const clarification_request = "目前还不能唯一定位您提到的银行。请提供完整名称或代码。";
+    expect((await ask("clarification", {missing, clarification_request})).details).toHaveProperty("answer", clarification_request);
+    for (const draft of ["您指的是“甲行”吗？", "东京银行不在当前可查机构范围内。"]) {
+      expect((await ask("clarification", {missing, answer: draft})).details).toMatchObject({retryable: true});
+    }
+  });
+
+  it("没提交机构原称的草稿不能当作权限结论，澄清失败只在本轮修正一次", async () => {
+    const {ask, req} = setup();
+    req.originalMessage = "汇丰银行近期经营情况如何？";
+    const missing = ["organization"];
+    const read = await ask("clarification", {missing, answer: "您没有权限。"});
+    expect(read.details).toMatchObject({kind: "organization_check", resolution_status: "missing"});
+    const messages = [user(req.originalMessage), tool(CONVERSATION_REPLY, read.details)];
+    req.turnMessages = () => Promise.resolve(messages);
+    const retry = await ask("clarification", {missing, answer: "您提到的"});
+    const failed = {...tool(CONVERSATION_REPLY, retry.details), isError: true};
+    req.turnMessages = () => Promise.resolve([...messages, failed]);
+    const answer = "你说的“汇丰银行”具体是指哪家机构？可以补充全称或代码，我再帮你查经营情况。";
+    expect((await ask("clarification", {missing, answer})).details).toHaveProperty("answer", answer);
+    req.turnMessages = () => Promise.resolve([failed, ...messages]);
+    expect((await ask("clarification", {missing, answer: "您提到的"})).details).toMatchObject({retryable: true});
+    req.turnMessages = () => Promise.resolve([...messages, {...failed, details: {error_code: "ORG_CLARIFICATION_DRAFT", operation_id: "old"}}]);
+    expect((await ask("clarification", {missing, answer: "您提到的"})).details).toMatchObject({retryable: true});
+  });
+
+  it("等待机构确认时不同批查另一家，无关空检索不能抹掉待确认状态", async () => {
+    const {req, backend, ask} = setup();
+    req.originalMessage = "大不列颠最近的贷款质量如何？";
+    vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({status: "needs_confirmation"});
+    const missing = ["organization"];
+    const args = {reply_type: "clarification", missing, org_names: ["大不列颠"]};
+    const batch = {...assistant([
+      {type: "toolCall", id: "query", name: "metric_query", arguments: {org_names: ["乙行"]}},
+      {type: "toolCall", id: "check", name: CONVERSATION_REPLY, arguments: args},
+    ]), stopReason: "toolUse" as const};
+    const initial = [user(req.originalMessage)];
+    expect(inquiryResponse(batch, req, initial).content).toMatchObject([{id: "check"}]);
+    const check = await ask("clarification", args);
+    const state = [...initial, tool(CONVERSATION_REPLY, check.details), tool("metric_search", {kind: "analysis_catalog"})];
+    const tools = [{name: "metric_query"}, {name: CONVERSATION_REPLY, parameters: createConversationReplyTool().parameters}];
+    expect(inquiryPayload({tools}, state, false, "native", req).tools).toMatchObject([{name: CONVERSATION_REPLY}]);
+    expect(inquiryToolAdmission(state, "metric_query")).toHaveProperty("block");
+    expect(inquiryToolAdmission(state, CONVERSATION_REPLY, {reply_type: "clarification", missing: ["metric"]})).toHaveProperty("block");
+    expect(inquiryToolAdmission(state, CONVERSATION_REPLY, {reply_type: "clarification", missing})).toBeUndefined();
+    const failure = {...tool("metric_query", {kind: "inquiry_query_error", code: "ANALYSIS_SCOPE_UNRESOLVED",
+      resolution_status: "ambiguous"}), isError: true};
+    expect(inquiryToolAdmission([...initial, failure], "metric_query")).toBeUndefined();
+    const messages = [...initial, failure];
+    req.turnMessages = () => Promise.resolve(messages);
+    const retry = await ask("clarification", {missing, answer: "您提到的"});
+    const rejected = {...tool(CONVERSATION_REPLY, retry.details), isError: true};
+    messages.push(rejected);
+    const clarification_request = "请补充您要查询的银行名称，以便继续核对。";
+    expect((await ask("clarification", {missing, clarification_request})).details).toHaveProperty("answer", clarification_request);
+  });
+
+  it("核实机构只接受本轮原称，正常匹配继续查询，服务异常、撤权和登录失效各自处理", async () => {
+    const {req, backend} = setup();
+    req.originalMessage = "甲行别名最近的贷款质量如何？";
+    const resolve = vi.spyOn(backend, "resolveBusinessField")
+      .mockResolvedValueOnce({status: "resolved", value: {codes: ["A"]}})
+      .mockResolvedValueOnce({status: "temporary_error"})
+      .mockRejectedValueOnce(new BackendApiError(403, "拒绝", "PERMISSION_DENIED"))
+      .mockRejectedValueOnce(new BackendApiError(401, "登录失效"));
+    const reply = withInquiryAuthorization(createConversationReplyTool());
+    const check = async (name: string) => (await runTool(reply,
+      {reply_type: "clarification", missing: ["organization"], org_names: [name]}, req) as {details: unknown}).details;
+    expect(await check("乙行")).toMatchObject({status: "ARGUMENT_ERROR"});
+    expect(resolve).not.toHaveBeenCalled();
+    const hit = await check("甲行别名");
+    expect(inquiryDelivered(hit)).toBe(false);
+    expect(inquiryToolAdmission([tool(CONVERSATION_REPLY, hit)], "metric_query")).toBeUndefined();
+    expect(await check("甲行别名")).toMatchObject({outcome: "incomplete", error_code: "ORG_SCOPE_UNAVAILABLE"});
+    expect(inquiryPermissionDenied(await check("甲行别名"))).toBe(true);
+    await expect(check("甲行别名")).rejects.toMatchObject({status: 401});
+  });
+
+  it("空检索后引导使用工具，重复空页不把机构判为不存在，查询故障仍标为未完成", () => {
+    const {req} = setup();
+    const result = {keyword: "贷款质量", page: 1, page_size: 12, total: 0, has_more: false, items: []};
+    const empty = (reused: boolean) => tool("metric_search",
+      {kind: "analysis_catalog", status: "succeeded", execution_turn_id: req.operationId, reused},
+      JSON.stringify({results: [result]}));
+    const messages = [user("大不列颠最近的贷款质量如何？"), empty(false)];
+    const tools = [{name: "metric_search"}, {name: CONVERSATION_REPLY}];
+    expect(inquiryPayload({tools}, messages, false, "native", req)).toMatchObject({tool_choice: "required", tools});
+    expect(inquiryPayload({tools}, messages, false, "auto", req)).toMatchObject({tool_choice: "auto"});
+    const free = {...assistant([{type: "text", text: "没有来源的自由正文"}]), stopReason: "stop" as const};
+    const first = inquiryResponse(free, req, messages);
+    const correction = {...tool(CONVERSATION_REPLY, {kind: "inquiry_route_correction"}),
+      toolCallId: req.conversationReplyRecovery!.toolCallId};
+    const repeated = [...messages, first, correction, empty(true)];
+    inquiryResponse(free, req, repeated);
+    expect(req.conversationReplyRecovery?.reason).toBe("catalog_gap");
+    const failed = {...tool("metric_query", {kind: "inquiry_query_error"}), isError: true};
+    inquiryResponse(free, req, [...repeated, failed]);
+    expect(req.conversationReplyRecovery?.reason).toBe("incomplete");
+  });
+
   it("指标概览引用启用目录的数量和样例，不能将目录当成有数据或全部授权", async () => {
-    const {ask, metrics, orgs, req} = setup();
+    const {ask, orgs, req} = setup();
     req.originalMessage = "我可以问哪些指标的数据？";
-    const {details} = await ask("metric_overview");
+    const read = await ask("metric_overview");
+    expect(read).not.toHaveProperty("terminate", true);
+    req.turnMessages = () => Promise.resolve([user(req.originalMessage), tool(CONVERSATION_REPLY, read.details)]);
+    const {details} = await ask("metric_overview", {answer: "可以按您关心的业务提问。{{metrics}}"});
     expect(details).toMatchObject({status: "answered", reply_type: "metric_overview"});
-    expect(details).toHaveProperty("answer", expect.stringMatching(/7[\s\S]*存款余额[\s\S]*不良贷款比率[\s\S]*权限/));
-    const summary = await ask("metric_overview", {summary_only: true});
-    expect(summary.details).toHaveProperty("answer", expect.stringContaining("7"));
-    expect(JSON.stringify(summary)).not.toContain("存款余额");
+    expect(details).toHaveProperty("answer", expect.stringMatching(/可以按您关心的业务提问[\s\S]*7[\s\S]*存款余额[\s\S]*不良贷款比率[\s\S]*另查/));
+    const summary = setup();
+    const count = await summary.ask("metric_overview", {summary_only: true});
+    summary.req.turnMessages = () => Promise.resolve([user("只要数量"), tool(CONVERSATION_REPLY, count.details)]);
+    const result = await summary.ask("metric_overview", {answer:"{{metrics}}"});
+    expect(result.details).toHaveProperty("answer", expect.stringContaining("7"));
+    expect(JSON.stringify(result)).not.toContain("存款余额");
     expect(orgs).not.toHaveBeenCalled();
-    metrics.mockResolvedValue({total: 3, groups: []});
-    expect((await ask("metric_overview")).details).toMatchObject({outcome: "incomplete"});
-    metrics.mockRejectedValue(new BackendApiError(401, "登录失效"));
-    await expect(ask("metric_overview")).rejects.toMatchObject({status: 401});
+    const failed = setup();
+    failed.metrics.mockResolvedValue({total: 3, groups: []});
+    expect((await failed.ask("metric_overview")).details).toMatchObject({outcome: "incomplete"});
+    failed.metrics.mockRejectedValue(new BackendApiError(401, "登录失效"));
+    await expect(failed.ask("metric_overview")).rejects.toMatchObject({status: 401});
+  });
+
+  it("同批明确请求范围取证和正式查询，先读依据，取得后继续正式查询，正文不得抢答", async()=>{
+    const {req,ask}=setup();
+    const input={reply_type:"organization_scope",org_scope:"all",metric_request:{mode:"examples"}};
+    const read={type:"toolCall" as const,id:"read",name:CONVERSATION_REPLY,arguments:input};
+    const query={type:"toolCall" as const,id:"query",name:"metric_query",arguments:{metric_refs:["M1"]}};
+    const search=tool("metric_search",{kind:"analysis_catalog",status:"succeeded",search_pages:[{exact_refs:["M1"]}]});
+    const initial=[user(req.originalMessage),search];
+    expect(inquiryToolAdmission(initial,CONVERSATION_REPLY,input)).toBeUndefined();
+    for(const pair of [[read,query],[query,read]])
+      expect(inquiryResponse({...assistant(pair),stopReason:"toolUse"},req,initial).content).toEqual([read]);
+    const proof=await ask("organization_scope",input);
+    const prepared=[...initial,tool(CONVERSATION_REPLY,proof.details)];
+    expect(inquiryToolAdmission(prepared,query.name,query.arguments)).toBeUndefined();
+    expect(inquiryResponse({...assistant([query,read]),stopReason:"toolUse"},req,prepared).content).toEqual([query]);
+    const queried=[...prepared,tool("metric_query",source)];
+    expect(inquiryToolAdmission(queried,CONVERSATION_REPLY,input)?.block).toBeDefined();
+    const failed={...tool("metric_query",{kind:"inquiry_query_error",code:"ANALYSIS_EVIDENCE_INVALID"}),isError:true};
+    expect(inquiryToolAdmission([...initial,failed],CONVERSATION_REPLY,input)?.block).toBeDefined();
+    req.turnMessages=()=>Promise.resolve([...prepared,failed]);
+    const result=await ask("metric_overview",{answer:"{{org_list}}可查。{{metrics}}"});
+    expect(result.details).toMatchObject({partial:true,answer:expect.stringContaining("取数未完成") as unknown});
+  });
+  it("发现后终态超时保留可核实事实，取消及登录拒绝按原策略终止",async()=>{
+    const {req,ask}=setup();
+    const read=await ask("metric_overview");
+    const prepared=[user(req.originalMessage),tool(CONVERSATION_REPLY,read.details)];
+    req.turnMessages=()=>Promise.resolve(prepared);
+    const error={...assistant([]),stopReason:"error" as const,errorMessage:"MODEL_FIRST_RESPONSE_TIMEOUT"};
+    expect(inquiryResponse({...error,stopReason:"aborted"},req,prepared,true).stopReason).toBe("aborted");
+    expect(inquiryResponse({...error,errorMessage:"403 forbidden"},req,prepared,true).stopReason).toBe("error");
+    expect(inquiryResponse(error,req,prepared,true).content).toMatchObject([{arguments:{reply_type:"runtime_recovery"}}]);
+    const recovered=await runTool(createConversationReplyTool(),{reply_type:"runtime_recovery"},req,undefined,
+      req.conversationReplyRecovery!.toolCallId) as {details:unknown};
+    expect(recovered.details).toMatchObject({partial:true,answer:expect.stringContaining("存款余额") as unknown});
+  });
+  it("同批的草稿不能在核实前交付", () => {
+    const {req} = setup();
+    const next = {...assistant([
+      {type: "toolCall", id: "check", name: CONVERSATION_REPLY, arguments: {reply_type: "organization_scope", org_names: ["甲行"]}},
+      {type: "toolCall", id: "draft", name: CONVERSATION_REPLY, arguments: {reply_type: "organization_scope", answer: "未核实"}},
+    ]), stopReason: "toolUse" as const};
+    expect(inquiryResponse(next, req, []).content).toMatchObject([{id: "check"}]);
   });
 
   it.each(["organization_scope", "metric_overview"])("同批 %s 不能抢在真实查询前结束问数", reply_type => {

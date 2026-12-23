@@ -29,7 +29,8 @@ import {
 } from "../analysis/reportCharts.js";
 import { layoutReportCharts } from "../analysis/reportChartLayout.js";
 import { buildInquiryChart, inquiryCharts } from "./chartTool.js";
-import { currentTurnMessages } from "../tools/turnContract.js";
+import { currentTurnMessages, discoveryAnswer } from "../tools/turnContract.js";
+import {preparedDiscovery} from "./discovery.js";
 import { isInquiryCalculation, type InquiryCalculation } from "./calculationTool.js";
 import type { TimeAlternative } from "../business-context/types.js";
 import { currentInquiryAnswerIntent, currentInquiryTarget, inquirySourceContext, inquiryTargetCoverage, readInquiryTargetSnapshot } from "./target.js";
@@ -46,6 +47,8 @@ const lineageChartSchema = Type.Object({
 
 const parameters = Type.Object(
   {
+    discovery_answer: Type.Optional(Type.String({minLength:1, maxLength:2000,
+      description:"仅同时问范围或指标目录时填写，按发现回执用{{metrics}}等引用。取数结论只写入body。"})),
     document_kind: Type.Optional(Type.Literal("report", {
       description: "用户要求专题报告时设置。body首行写# 加纯文本标题，空行后分段引用本轮依据。限字简报按用户要点分配篇幅，每点用一句话和最关键的数据，避免重复引用。",
     })),
@@ -628,6 +631,7 @@ async function prepareInquiryReport(
   };
   return {
     payload,
+    discovery: preparedDiscovery(messages, request.operationId),
     refs: refs.filter((ref) => known.has(ref)),
     usable,
     // 计算结果随身份提交后端核验，但没有绘图维度；自动选图仅忽略这些结果引用，保留父事实。
@@ -819,6 +823,7 @@ export async function executeInquiryReport(
   try {
     const {
       payload,
+      discovery,
       refs,
       usable,
       calculationAtomRefs,
@@ -953,6 +958,22 @@ export async function executeInquiryReport(
         details = {...details, fallback_reason: "corrections_exhausted"};
     } else if (fallback) {
       details = markPartialAnalysisReport(details, "corrections_exhausted");
+    }
+    // 复合问题的两份证据分别核验。目录回执不能成为数值引用，也不能绕过后端报告校验。
+    if (discovery) {
+      const supplement = await discoveryAnswer(request, payload.summary_only
+        ? {...discovery, summary_only:true, pending:discovery.pending.map(({index,status})=>({index,status}))}
+        : discovery, payload.summary_only ? undefined : input.discovery_answer, signal, true);
+      const valid = "answer" in supplement.details;
+      const text = "answer" in supplement.details ? supplement.details.answer : "本轮机构或指标范围暂时无法复核。";
+      const currentReport = details.report as Record<string, unknown>;
+      const incomplete = !valid || "partial" in supplement.details;
+      details = {...details,
+        public_answer: [details.public_answer,text].join("\n\n"),
+        report:{...currentReport,summary:[currentReport.summary ?? details.public_answer,text].join("\n\n")},
+        ...(valid ? {discovery_sources:discovery.history_sources} : {}),
+        ...(incomplete ? {partial_analysis:true}:{}),
+      };
     }
     const finalReport = details.report as Record<string, unknown>;
     const presentation = finalReport.presentation;
