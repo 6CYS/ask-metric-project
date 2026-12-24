@@ -422,6 +422,19 @@ function validationFailures(messages: readonly AgentMessage[], tools: ToolSchema
     if (change && record(change.time) && Object.hasOwn(change.time, "selection") &&
         error.includes("target_change.time: must not have additional properties")) paths.push("target_change.selection（与time同级）");
     const hint = paths.length ? ` 错放字段请核对路径：${paths.join("、")}。` : "";
+    // SDK 在取数前拒绝的期间结构没有业务回执。把出错路径和修正动作交还模型，
+    // 不能从不完整的参数推断期间、改写截止日或回显整份失败请求。
+    if (["metric_query", "metric_availability"].includes(call.name) && change &&
+        record(change.time) && error.includes("\n  - target_change.time:")) {
+      failures.set(message.toolCallId, JSON.stringify({
+        code: "INVALID_TOOL_ARGUMENTS", action: "revise_arguments", executed: false,
+        issues: [{field: "target_change.time", message: error}],
+        instruction: "保留本轮机构、指标和方法。指定期间请用time.expression只摘录完整时间短语，含原有截止日，不抄整句。"
+          + "请勿并列提交months和end。日历换算放在time.calendar内，不能填入晚于业务日的推算日期。"
+          + "已明确的自然期间可只交expression由服务端解析，不调整原范围。" + hint,
+      }));
+      continue;
+    }
     failures.set(message.toolCallId, `${error}\n该调用未执行，失败参数已从发送副本移除。请按原问题及工具定义修正参数。${hint}`);
   }
   return failures;

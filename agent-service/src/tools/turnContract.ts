@@ -57,7 +57,10 @@ export const clarificationFields = {
 } as const;
 
 export const calendarCorrection =
-  "已有期间原话，尚未完成换算。保留原目标重试同一查询，专题用time，普通取数用target_change.time，保留expression并补正calendar。自然周期用unit和count，指定截止日加end，排除截止日所属周期才加include_current:false；其他范围用start和end。不能改查最新或要求用户重复已给条件。";
+  "已有期间原话，尚未完成换算。保留原目标重试同一查询，专题用time，普通取数用target_change.time。"
+  + "expression只摘录用户的完整时间短语，保留原有截止日，不抄整句。检查calendar是否超出businessDate。"
+  + "若推算的期末尚未到来，去掉该换算，只提交原期间expression由服务端解析，不擅改起止日。"
+  + "其他自然周期用unit和count，指定截止日加end，排除截止日所属周期才加include_current:false，其他范围用start和end。不能改查最新或要求用户重复已给条件。";
 
 /** 未识别的时间表达可以重新换算，与非法日期和缺少边界分开处理。 */
 export function needsCalendarConversion(message?: AgentMessage) {

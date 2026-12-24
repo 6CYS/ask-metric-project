@@ -52,6 +52,33 @@ const loanTopic = readKnowledgePlan({
 }, "loan");
 
 describe("调查模型紧凑证据视图", () => {
+  it("日期参数未通过工具校验时，反馈字段位置和未执行状态，保留审计原件", () => {
+    const args = {target_change: {time: {months: 6, end: "2026-12-31"}}, purpose: "不回显的业务目标"};
+    const call = {type: "toolCall", id: "call-1", name: "metric_query", arguments: args};
+    const message = 'Validation failed for tool "metric_query":\n  - target_change.time: must not have additional properties'
+      + '\n  - target_change.time.expression: must have required properties expression'
+      + "\n\nReceived arguments:\n" + JSON.stringify(args, null, 2);
+    const messages = [
+      {role: "assistant", content: [call]},
+      {role: "toolResult", toolName: call.name, toolCallId: call.id, isError: true, timestamp: 0,
+        content: [{type: "text", text: message}]},
+    ] as AgentMessage[];
+    const original = structuredClone(messages);
+    const projected = projectInquiryMessages(messages);
+    expect(messages).toEqual(original);
+    const result = projected[1];
+    if (result?.role !== "toolResult" || result.content[0]?.type !== "text") throw Error("缺少参数反馈");
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      action: "revise_arguments", executed: false, issues: [{field: "target_change.time"}],
+      instruction: expect.stringContaining("time.expression") as unknown,
+    });
+    expect(JSON.stringify(projected)).not.toContain(args.purpose);
+    expect(JSON.stringify(projected)).not.toContain("2026-12-31");
+    const businessError = {...result, details:{code: "ANALYSIS_DATE_UNRESOLVED"},
+      content:[{type: "text" as const, text:message}]};
+    expect(projectInquiryMessages([messages[0]!, businessError])[1]).toBe(businessError);
+  });
+
   it("回读变动分组时只保留当前可见的完整事实集合，名单与计数均来自同一回执", () => {
     const group = {date: "2026-07-31", period: "ytd", input_refs: ["r.f1", "r.f3"],
       covered_org_codes: ["A", "B"], missing_org_codes: ["C"],
