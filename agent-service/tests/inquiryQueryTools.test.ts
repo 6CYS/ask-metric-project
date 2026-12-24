@@ -2108,6 +2108,11 @@ describe("普通追问的执行目标绑定", () => {
     expect(() => validate({time: {expression: "七月底"}, selection: "latest"})).toThrow();
     expect(() => validate({time: {expression: "上半年", selection: "latest_in_range"}})).not.toThrow();
     expect(() => validate({time: {expression: "年初至今", calendar: range}})).not.toThrow();
+    expect(() => validate({time: {expression: "前两个完整季度",
+      calendar: {unit: "quarter", count: 2, include_current: false}}})).not.toThrow();
+    const shift = {unit: "month", shift: -3};
+    expect(() => validate({time: {expression: "往前平移三个月", calendar: shift}})).not.toThrow();
+    expect(() => validate({time: {expression: "往前平移三个月", calendar: {...shift, base: range}}})).toThrow();
     expect(() => validate({time: {expression: "两期", calendar: {dates}}})).not.toThrow();
     expect(() => validate({time: {expression: "年初至今", calendar: {...range, dates}}})).toThrow();
     expect(() => validate({date: "latest"})).toThrow();
@@ -2299,6 +2304,94 @@ describe("普通追问的执行目标绑定", () => {
     expect(result.details.inquiry_target_snapshot).toMatchObject({
       time_request: {months: 4}, time: {...baseline.time, anchor_date: businessDate()},
     });
+  });
+
+  it.each(["available_in_range", "latest_in_range", "all_in_range"])(
+    "历史平移只使用上轮目标期间并保留取值方式 %s", async date_selection => {
+    const f = fixture();
+    const base = {start: "2024-09-01", end: "2025-02-28"};
+    const baseline = {...(await declared()).baseline, operationId: "previous", ref: "target:previous",
+      time: {...base, date_selection}};
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3, baseline};
+    await f.call("metric_search", {keywords: ["余额"]});
+    const converted = {start: "2024-06-01", end: "2024-11-30"};
+    f.resolveDate.mockResolvedValue({status: "resolved", value: converted, metadata: {resolution_source: "shift"}});
+    const time = {expression: "再往前平移三个月", calendar: {unit: "month", shift: -3}};
+    const result = await f.call("metric_query", {...goalQuery,
+      target_change: {mode: "update", base_ref: baseline.ref, time}});
+    expect(f.backend.resolveBusinessField.mock.calls.filter(([entity]) => entity === "date").at(-1)?.[5])
+      .toEqual({...time.calendar, base});
+    expect(result.details.inquiry_target_snapshot).toMatchObject({time: {...converted, date_selection}});
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({...converted, date_selection});
+  });
+
+  it("独立补查与主查询使用同一已授权历史基期", async () => {
+    const f = await declared();
+    const base = {start: "2024-01-01", end: "2024-06-30"};
+    const baseline = {...f.baseline, operationId: "previous", ref: "target:previous",
+      time: {...base, date_selection: "latest_in_range"}};
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3, baseline};
+    const value = {start: "2023-01-01", end: "2023-06-30"};
+    f.resolveDate.mockResolvedValue({status: "resolved", value, metadata: {resolution_source: "shift"}});
+    const date_calendar = {unit: "year", shift: -1};
+    const result = await f.call("metric_query", {...goalQuery, scope: "named", org_names: ["3209"],
+      independent: true, date: "上轮同期往前平移一年", date_calendar});
+    expect(result.isError).not.toBe(true);
+    expect(f.backend.resolveBusinessField.mock.calls.filter(([entity]) => entity === "date").at(-1)?.[5])
+      .toEqual({...date_calendar, base});
+    expect(f.backend.analysisExecute.mock.calls[1]?.[0]).toMatchObject({...value, date_selection: "latest_in_range"});
+  });
+
+  it.each(["top", "change", "withoutRef", "update"])("跨轮沿用机构和指标但平移期间，识别唯一基期 %s", async position => {
+    const f = fixture();
+    const base = {start: "2026-06-01", end: "2026-11-29"};
+    const baseline = {...(await declared()).baseline, operationId: "previous", ref: "target:previous",
+      time: {...base, date_selection: "available_in_range"}};
+    f.request.originalMessage = "沿用刚才的机构和指标，查询期间再往前平移三个月。";
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3, baseline};
+    await f.call("metric_search", {keywords: ["余额"]});
+    const time = {unit: "month", shift: -3};
+    const target_change = {mode: position === "update" ? "update" : "continue",
+      ...(["withoutRef", "update"].includes(position) ? {} : {base_ref: baseline.ref}),
+      ...(position !== "top" ? {time} : {})};
+    const args = {...goalQuery, target_change, ...(position === "top" ? {time} : {})};
+    const normalize = (input: Record<string, unknown>) =>
+      normalizeInquiryArguments("metric_query", input, f.request, f.messages).args;
+    const normalized = normalize(args);
+    expect(normalized).toEqual({...goalQuery, target_change: {mode: "update", base_ref: baseline.ref,
+      time: {expression: f.request.originalMessage, calendar: time}}});
+    const value = {start: "2026-03-01", end: "2026-08-29"};
+    f.resolveDate.mockResolvedValue({status: "resolved", value, metadata: {resolution_source: "shift"}});
+    const stale = normalize({...args, target_change: {...target_change, base_ref: "target:other"}});
+    expect(stale).toHaveProperty("target_change.base_ref", "target:other");
+    const result = await f.call("metric_query", normalized);
+    expect(result.details.inquiry_target_snapshot).toMatchObject({time: value, organizations: baseline.organizations});
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject(value);
+  });
+
+  it("缺少已确认的平移基期时不执行查询", async () => {
+    const f = fixture();
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3};
+    await f.call("metric_search", {keywords: ["余额"]});
+    const result = await f.call("metric_query", {...goalQuery, target_change: {
+      mode: "new", topic: "余额", organizations: {mode: "replace", scope: "named", names: ["3200"]},
+      time: {expression: "往前移一年", calendar: {unit: "year", shift: -1}},
+    }});
+    expect(result.details).toMatchObject({code: "ANALYSIS_DATE_UNRESOLVED", resolution: {metadata: {reason: "missing_anchor"}}});
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+  });
+
+  it("普通查询和专题兼容相同的简写，保留原话、取值策略与截止日", () => {
+    const f = fixture();
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3};
+    f.request.originalMessage = "截至2024年2月29日，紫金近半年最新贷款余额";
+    const calendar = {unit: "month", count: 6, end: "2024-02-29"};
+    for (const time of [calendar, {calendar}]) {
+      const original = {mode: "new", time: {...time, selection: "latest_in_range"}};
+      const result = normalizeInquiryArguments("metric_query", {target_change: original}, f.request, []);
+      expect(result.args).toEqual({target_change: {mode: "new", selection: "latest_in_range",
+        time: {expression: f.request.originalMessage, calendar}}});
+    }
   });
 
   it("月度回看按明确的截止日和月数交给原日历解析，不能覆盖指定期间", async () => {

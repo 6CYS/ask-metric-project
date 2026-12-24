@@ -508,8 +508,8 @@ describe("普通问数目标变更", () => {
     resolveTime.mockImplementation((value: string, converted?: DateModelValue) =>
       Promise.resolve({
         date_selection: "available_in_range",
-        start: converted?.start ?? value,
-        end: converted?.end ?? value,
+        start: converted && "start" in converted ? converted.start : value,
+        end: converted && "start" in converted ? converted.end : value,
       }),
     );
     const next = await resolveInquiryTarget(

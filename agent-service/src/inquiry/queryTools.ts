@@ -1224,6 +1224,25 @@ export function filterScopeHint(request: Pick<AskMetricRequestContext, "operatio
     (isLatestSelection(base.time.date_selection) ? "更新时用 time 指定原统计日或最新策略。" : "");
 }
 
+// 模型只能选择平移方向和数量。主目标、专题和独立补查都从已鉴权的历史取基期。
+function bindCalendar(calendar: DateModelValue | undefined, request: AskMetricRequestContext) {
+  if (!calendar || !("shift" in calendar)) return {calendar};
+  const prior = request.inquiryTargetContext?.baseline?.time;
+  if (!prior?.start || !prior.end || isLatestSelection(prior.date_selection)) return undefined;
+  const base = {start: prior.start, end: prior.end, ...(prior.dates ? {dates: prior.dates} : {})};
+  return {
+    calendar: {unit: calendar.unit, shift: calendar.shift, base},
+    selection: rangeSelection(prior.date_selection),
+  };
+}
+
+function shiftedDate(date: QueryDate | undefined, selection?: string) {
+  return date && selection && date.start !== date.end && !date.dates
+    ? {...date, date_selection: selection} : date;
+}
+
+const missingAnchor = {status: "invalid", metadata: {reason: "missing_anchor"}} as const;
+
 /** 声明与结果同回执提交；失败和缺数不撤回用户本轮已经改变的查询条件。 */
 async function executeWithInquiryTarget(
   input: Pick<
@@ -1278,6 +1297,11 @@ async function executeWithInquiryTarget(
     calendar?: DateModelValue,
     verifyNewTargetExpression = false,
   ): Promise<QueryDate> => {
+    if (request.timeOverride && calendar) return dateValue(request.timeOverride)!;
+    const bound = bindCalendar(calendar, request);
+    if (!bound)
+      throw new InquiryTargetError("ANALYSIS_DATE_UNRESOLVED", dateResolutionMessage(missingAnchor),
+        undefined, {...missingAnchor, expression: value});
     const resolution = await request.backend.resolveBusinessField(
       "date",
       [value],
@@ -1287,7 +1311,7 @@ async function executeWithInquiryTarget(
         business_date: businessDate(),
         source_question: request.originalMessage || value,
       },
-      ...(calendar ? [calendar] : []),
+      ...(bound.calendar ? [bound.calendar] : []),
     );
     const date = resolution.status === "resolved" ? dateValue(resolution.value) : undefined;
     // 探查有数日不能消除原问的月序冲突，正式取数前仍须确认期间。
@@ -1317,7 +1341,7 @@ async function executeWithInquiryTarget(
       );
     }
     timeAlternative = resolvedTimeAlternative(resolution, date);
-    return date;
+    return shiftedDate(date, bound.selection)!;
   };
   const periodConflict = () => new InquiryTargetError(
     "INQUIRY_TARGET_CHANGED",
@@ -2154,13 +2178,17 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               );
             date = dates.groups[0]?.date ?? dateValue(request.timeOverride);
           } else {
+            const bound = bindCalendar(input.date_calendar, request);
+            if (!bound)
+              return error("ANALYSIS_DATE_UNRESOLVED", dateResolutionMessage(missingAnchor),
+                {...missingAnchor, expression: input.date}, ["date", "date_calendar"], {validation_stage: "query_date"});
             const resolved = await request.backend.resolveBusinessField(
               "date",
               [input.date ?? "latest"],
               { signal: context.abortSignal },
               undefined,
               { business_date: businessDate(), source_question: request.originalMessage },
-              ...(input.date_calendar ? [input.date_calendar] : []),
+              ...(bound.calendar ? [bound.calendar] : []),
             );
             const calendar = record(resolved.metadata?.source_calendar);
             const ranges = Array.isArray(calendar.ranges)
@@ -2192,6 +2220,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
                 ["date", "date_calendar"],
                 { validation_stage: "query_date" },
               );
+            date = shiftedDate(date, bound.selection);
             timeAlternative = resolvedTimeAlternative(resolved, date);
           }
           if (!date) {

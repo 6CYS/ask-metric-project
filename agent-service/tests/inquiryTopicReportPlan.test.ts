@@ -6,6 +6,7 @@ import { BackendApiError, type BackendClient } from "../src/backendClient.js";
 import type { AskMetricRequestContext } from "../src/requestContext.js";
 import { readKnowledgePlan } from "../src/inquiry/topics/knowledge.js";
 import { createTopicQueryTool } from "../src/inquiry/topics/tool.js";
+import { inquiryPayload, normalizeInquiryArguments } from "../src/inquiry/runtime.js";
 import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
 
 const layout = () => ({
@@ -135,6 +136,46 @@ function fixture(
 }
 
 describe("主题报告方案执行快照", () => {
+  it("模型只给出周期数量时保留原问和机构，不能因层级不同重复拒绝", async () => {
+    const f = fixture();
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3};
+    f.request.originalMessage = "紫金近半年的贷款质量如何？";
+    const calendar = {unit: "month", count: 6};
+    const org_names = ["江苏紫金农村商业银行"];
+    const input = {topic_id: "loan_quality", scope: "named", org_names, time: calendar};
+    const normalized = normalizeInquiryArguments("topic_query", input, f.request, []);
+    expect(normalized.args).toEqual({topic_id: input.topic_id, scope: input.scope, org_names,
+      date: f.request.originalMessage, date_calendar: calendar});
+    await run(f, {...normalized.args, topic_id: args.topic_id});
+    expect(f.execute.mock.calls[0]?.[1]).toMatchObject({org_names,
+      target_change: {time: {expression: f.request.originalMessage, calendar}}});
+    for (const time of [{...calendar, count: 0}, {...calendar, base: {}}, {...calendar, calendar}]) {
+      const invalid = {...input, time};
+      expect(normalizeInquiryArguments("topic_query", invalid, f.request, []).args).toEqual(invalid);
+    }
+  });
+
+  it("专题和报告使用同一套期间参数并传到正式取数", async () => {
+    const f = fixture();
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3};
+    const tools = [{function: {name: f.tool.name, parameters: f.tool.parameters}}];
+    const visible = inquiryPayload({tools}, [], false, "native", f.request).tools as typeof tools;
+    expect(visible[0]?.function.parameters).toHaveProperty("properties.time");
+    expect(visible[0]?.function.parameters).not.toHaveProperty("properties.date");
+    const time = {expression: "近半年", calendar: {unit: "month", count: 6}};
+    const input = {topic_id: args.topic_id, scope: args.scope, org_names: args.org_names, time};
+    const normalized = normalizeInquiryArguments("topic_query", input, f.request, []);
+    await run(f, normalized.args);
+    expect(f.execute.mock.calls[0]?.[1]).toMatchObject({
+      target_change: {time}, date: time.expression, date_calendar: time.calendar,
+    });
+    const convert = (value: unknown) => normalizeInquiryArguments("topic_query", {time: value}, f.request, []).args;
+    expect(convert("latest_common")).toEqual({date: "latest", selection: "latest_common"});
+    expect(convert("inherit")).toEqual({date: "inherit"});
+    expect(convert({expression: "两期", calendar: {dates: ["2024-03-31", "2024-02-29"]}}))
+      .toMatchObject({date_calendar: {start: "2024-02-29", end: "2024-03-31"}});
+    expect(normalizeInquiryArguments("topic_query", {...args, time}, f.request, []).fields).toEqual([]);
+  });
 
   it("方案单位快照过时仍使用本次签发的指标绑定", async () => {
     const f = fixture();

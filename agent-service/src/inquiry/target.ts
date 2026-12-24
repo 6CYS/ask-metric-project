@@ -14,7 +14,7 @@ import type { AnalysisEvidence } from "../analysis/tools.js";
 import type { DateModelValue } from "../business-context/types.js";
 import { currentTurnMessages } from "../tools/turnContract.js";
 
-export const inquiryDateCalendarSchema = Type.Object(
+const calendarRange = Type.Object(
   {
     start: Type.String({ minLength: 1, maxLength: 64 }),
     end: Type.String({ minLength: 1, maxLength: 64 }),
@@ -27,10 +27,21 @@ export const inquiryDateCalendarSchema = Type.Object(
   },
   {
     additionalProperties: false,
-    description:
-      "随期间原表达提交的日历换算，使用YYYY-MM-DD；服务端确定性解析优先，仅不支持的表达采用经校验的换算。保留原期间，不因解析失败改成latest；不明确的边界须澄清。",
+    description: "指定起止日的连续期间或并列日期，使用YYYY-MM-DD。",
   },
 );
+
+const calendarUnit = Type.Union((["day", "week", "month", "quarter", "year"] as const).map(unit => Type.Literal(unit)));
+const calendarWindow = Type.Object({
+  unit: calendarUnit,
+  count: Type.Integer({minimum:1, maximum:3660}),
+  end: Type.Optional(Type.String({pattern:"^\\d{4}-\\d{2}-\\d{2}$", description:"仅用户指定截止日时填写，默认业务日。"})),
+  include_current: Type.Optional(Type.Boolean({description:"默认含截止日所在周期，排除此周期才填false，截止日为期末也遵循此规则。"})),
+}, {additionalProperties:false, description:"相对时间用自然周期数量，周从周一开始，半年为6个月。"});
+const calendarShift = Type.Object({
+  unit: calendarUnit, shift: Type.Integer({minimum:-3660, maximum:3660}),
+}, {additionalProperties:false, description:"平移上轮已确认期间，向前为负，向后为正，不能为0。"});
+export const inquiryDateCalendarSchema = Type.Union([calendarRange, calendarWindow, calendarShift]);
 
 const monthCount = Type.Integer({minimum: 1, maximum: 36, description: "含截止月在内的自然月数"});
 const yearWindow = Type.Union([
@@ -161,7 +172,20 @@ export type InquiryTargetChange = Static<typeof inquiryTargetChangeSchema>;
 
 // 只向新问数展示当前写法。旧请求、历史快照和内部工具仍使用上面的完整执行契约。
 const targetFields = Type.Omit(inquiryTargetChangeSchema, ["date", "date_calendar", "time", "selection"]);
-const {start, end, dates} = inquiryDateCalendarSchema.properties;
+const {start, end, dates} = calendarRange.properties;
+const periodFields = {
+  expression: Type.String({minLength: 1, maxLength: 200, description: "用户或已确认上下文中的完整期间原话，保留截至日。"}),
+  calendar: Type.Optional(Type.Union([
+    calendarWindow, calendarShift,
+    Type.Object({start, end}, {additionalProperties: false, description: "连续期间或指定单日（起止相同）。"}),
+    Type.Object({dates: Type.Array(dates.items, {minItems: 2, maxItems: 100})},
+      {additionalProperties: false, description: "明确指定多个日期或各月末时列出日期。"}),
+  ], {description: "按语义直接提交换算。相对期间优先用unit和count，日期用YYYY-MM-DD。"})),
+};
+export const modelTopicTime = Type.Union([
+  Type.Literal("latest"), Type.Literal("latest_common"), Type.Literal("inherit"),
+  Type.Object(periodFields, {additionalProperties:false}),
+], {description:"具体期间用expression和calendar。最近有数用latest，明确全部同日有数用latest_common，沿用上轮固定期间用inherit。"});
 export const monthWindow = Type.Object({
   months: monthCount,
   end: Type.Optional(Type.String({pattern: "^\\d{4}-\\d{2}-\\d{2}$", description: "仅指定固定截止日时填 YYYY-MM-DD"})),
@@ -174,12 +198,7 @@ export const modelTargetChange = Type.Object({
     monthWindow,
     Type.Object({months: yearWindow}, {additionalProperties: false}),
     Type.Object({
-      expression: Type.String({minLength: 1, maxLength: 200, description: "用户或已确认上下文中的期间原话。"}),
-      calendar: Type.Optional(Type.Union([
-        Type.Object({start, end}, {additionalProperties: false, description: "指定起止日的连续期间。"}),
-        Type.Object({dates: Type.Array(dates.items, {minItems: 2, maxItems: 100})},
-          {additionalProperties: false, description: "仅明确指定多个日期或各月末时列出日期。"}),
-      ], {description: "需要换算时填写，日期用YYYY-MM-DD。"})),
+      ...periodFields,
       selection: Type.Optional(Type.Union([Type.Literal("latest_in_range"), Type.Literal("all_in_range")],
         {description: "仅限明确要求区间内最新或全部记录。"})),
     }, {additionalProperties: false}),

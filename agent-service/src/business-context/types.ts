@@ -3,8 +3,12 @@ export type ResolutionStatus = "resolved" | "missing" | "ambiguous" | "not_found
 export interface FieldCandidate { value: unknown; code?: string; score?: number;
   /** 后端或模型建议通道标记的首选候选：澄清展示置顶并改为确认式话术。 */
   preferred?: boolean; metadata?: Record<string, unknown> }
-/** 模型随原文提交的日期换算结果（ISO YYYY-MM-DD）；严格日历与口径校验在服务端。 */
-export interface DateModelValue { start: string; end: string; dates?: string[] }
+export interface CalendarRange { start: string; end: string; dates?: string[] }
+type CalendarUnit = "day" | "week" | "month" | "quarter" | "year";
+/** base 只能由宿主绑定。模型可选自然周期、平移或直接提供日历边界。 */
+export type DateModelValue = CalendarRange
+  | { unit: CalendarUnit; count: number; end?: string; include_current?: boolean }
+  | { unit: CalendarUnit; shift: number; base?: CalendarRange };
 /** “近N年”默认滚动口径的完整年度备选；仅后端在默认解析时给出，随字段 metadata 透传前端切换。 */
 export interface TimeAlternative { label: string; start: string; end: string }
 export interface FieldResolution {
