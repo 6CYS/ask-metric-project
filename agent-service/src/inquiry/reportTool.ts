@@ -33,8 +33,7 @@ import { currentTurnMessages, discoveryAnswer } from "../tools/turnContract.js";
 import {preparedDiscovery} from "./discovery.js";
 import { isInquiryCalculation, type InquiryCalculation } from "./calculationTool.js";
 import type { TimeAlternative } from "../business-context/types.js";
-import { currentInquiryAnswerIntent, currentInquiryTarget, inquirySourceContext, inquiryTargetCoverage, readInquiryTargetSnapshot } from "./target.js";
-import { commonDateGapRefs } from "./view.js";
+import { currentInquiryAnswerIntent, currentInquiryTarget, inquiryTargetCoverage, readInquiryTargetSnapshot } from "./target.js";
 import { hasPreviousAnswerSources } from "./comparisonConclusions.js";
 
 const lineageChartSchema = Type.Object({
@@ -63,7 +62,7 @@ const parameters = Type.Object(
         minLength: 1,
         maxLength: 24000,
         description:
-          "自然回答原问题。数值用{{e1.v1}}，单位和换算由服务端根据正式指标定义确定。用户要求原值、原单位或需引用受限指标的原始记录时，使用{{e1.v1|format=raw}}。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。正式比较按回执方向写“同比增加{{e1.v1|magnitude}}”或“同比减少{{e1.v1|magnitude}}”，零值写持平。magnitude仅展示绝对值；表格或带符号的数值用{{e1.v1|signed}}。只问升降用{{e1.v1|direction}}。{{e1.v1|cite}}只关联出处，页面不显示数值。排名行{{e1.j1|higher_count}}为严格高于本行的家数，lower_count为低于本行，equal_count为同值含本行，三者合计才是有数家数。median为中位数，mean为含本行均值，mean_excluding_self为剔除本行均值。相应差额用difference_from_median、difference_from_mean、difference_from_mean_excluding_self（本行减参照，已说明高低可加|magnitude）；筛选可引用已核验结论{{e1.j1}}，名单和家数由程序生成，正文按需提供分析和建议。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
+          "自然回答原问题。数值用{{e1.v1}}，单位和换算由服务端根据正式指标定义确定。用户要求原值、原单位或需引用受限指标的原始记录时，使用{{e1.v1|format=raw}}。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。正式比较按回执方向写“同比增加{{e1.v1|magnitude}}”或“同比减少{{e1.v1|magnitude}}”，零值写持平。magnitude仅展示绝对值；表格或带符号的数值用{{e1.v1|signed}}。只问升降用{{e1.v1|direction}}。{{e1.v1|cite}}只关联出处，页面不显示数值。排名行{{e1.j1|higher_count}}为严格高于本行的家数，lower_count为低于本行，equal_count为同值含本行，三者合计才是有数家数。median为中位数，mean为含本行均值，mean_excluding_self为剔除本行均值。相应差额用difference_from_median、difference_from_mean、difference_from_mean_excluding_self（本行减参照，已说明高低可加|magnitude）；筛选请用{{e1.j1}}展示已签发的结论，按需组织分析和建议。未签发时说明限制，不报家数。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
       }),
     ),
     chart: Type.Optional(reportChartSchema),
@@ -83,16 +82,25 @@ type Source = EvidenceReference & {
 };
 
 /** 模型可见参数和实际提交共用这一条件，缺数范围仍由后端重新核实。 */
-export function onlyEmptyObservations(items: readonly EvidenceReference[], operationId: string): boolean {
+/** 正文是否有可引用的本轮数值由正式回执决定，和查询方法、主题无关。 */
+export function onlyVerifiedEmptyQueries(items: readonly EvidenceReference[], operationId: string): boolean {
   const runs = items.filter(({evidence}) => evidence.kind === "analysis_evidence");
   return runs.length > 0 && runs.every(({evidence}) => {
     const source = evidence as Partial<AnalysisEvidence> & {execution_mode?: string; has_fact_conflicts?: boolean};
-    const steps = source.plan?.steps;
     const result = queryResultStatus(evidence);
     return emptyCurrentRun(evidence, operationId) && !source.result_reused && !source.has_fact_conflicts &&
-      source.execution_mode === "inquiry" && !("topic_execution" in source) &&
-      Array.isArray(steps) && steps.length > 0 && steps.every(step => step.method === "observe") &&
-      result.status === "completed" && ["no_values", "no_records"].includes(result.data_status);
+      source.execution_mode === "inquiry" && result.status === "completed" &&
+      ["no_values", "no_records", "null_values"].includes(result.data_status);
+  });
+}
+
+// 旧调用只传建议、以及提前收敛相同查询的范围不随正文协议扩大。
+export function onlyEmptyObservations(items: readonly EvidenceReference[], operationId: string): boolean {
+  return onlyVerifiedEmptyQueries(items, operationId) && items.every(({evidence}) => {
+    if (evidence.kind !== "analysis_evidence") return true;
+    const steps = (evidence as Partial<AnalysisEvidence>).plan?.steps;
+    return !("topic_execution" in evidence) && Array.isArray(steps) && steps.length > 0 &&
+      steps.every(step => step.method === "observe") && queryResultStatus(evidence).data_status !== "null_values";
   });
 }
 
@@ -116,26 +124,6 @@ function attributionParentRefs(messages: readonly AgentMessage[], sources: Sourc
     }
   }
   return [...refs];
-}
-
-function commonGapForDraft(main: Source, sources: Source[], excludedRefs: string[], targetRef: string) {
-  const {evidence} = main;
-  const gapByRequirement = commonDateGapRefs({...evidence});
-  const gaps = new Set(gapByRequirement.values());
-  if (!gaps.size || gapByRequirement.size !== evidence.requirement_dispositions?.length ||
-      !evidence.plan?.requirements.length || !evidence.plan.requirements.every(item => gapByRequirement.has(item.id)) ||
-      !evidence.evidence_items?.every(atom => gaps.has(atom.ref))) return;
-  const localFacts = new Set<string>();
-  for (const source of sources) {
-    if (source === main) continue;
-    const receipt = inquirySourceContext(source.evidence);
-    if (receipt.inquiry_scope_role || receipt.inquiry_target_snapshot?.ref !== targetRef) return;
-    const atoms = source.evidence.evidence_items ?? [];
-    const facts = new Set(atoms.filter(atom => atom.type === "fact" && atom.value != null && atom.value !== "").map(atom => atom.ref));
-    for (const ref of facts) localFacts.add(ref);
-    for (const [alias, ref] of analysisEvidenceAliases(source.ref, atoms)) if (facts.has(ref)) localFacts.add(alias);
-  }
-  if (excludedRefs.every(ref => localFacts.has(ref))) return [...gaps];
 }
 
 function currentTimeAlternatives(
@@ -326,8 +314,8 @@ async function prepareInquiryReport(
   );
   const rawRef = (ref: string) => aliases.get(ref) ?? ref;
   const narrative = body === undefined ? {summary: "", sections: []} : normalizeReportNarrative({ body });
-  let refs = [...new Set(narrativeEvidenceRefs(narrative.summary).map(rawRef))];
-  let unknownDraftRefs = refs.filter((ref) => !known.has(ref));
+  const refs = [...new Set(narrativeEvidenceRefs(narrative.summary).map(rawRef))];
+  const unknownDraftRefs = refs.filter((ref) => !known.has(ref));
   const explicitSelections = summaryOnly || chartPreference === "none"
     ? [] : input.charts ?? (input.chart ? [input.chart] : undefined);
   const lineageRefs = new Set(explicitSelections?.filter(selection => selection.type === "lineage")
@@ -349,17 +337,6 @@ async function prepareInquiryReport(
   const emptyRun = available.length === 1 && !calculations.length
     ? emptyCurrentRun(available[0]!.evidence, request.operationId) : undefined;
   const batchGaps = inquiryBatchGaps(messages, request.operationId);
-  if (unknownDraftRefs.length && commonRun && commonRun === emptyRun && targetCoverage?.complete &&
-      !preview && !fallback && !topicalReport && !chartChoices.length &&
-      !batchGaps.length && !inquirySourceGaps(available).length) {
-    const gaps = commonGapForDraft(available[0]!, queried, unknownDraftRefs, targetCoverage.target_ref);
-    if (gaps) {
-      // 局部补查的数值不能跨日作答；只把完整主目标的正式缺口交给原报告验证。
-      narrative.summary = gaps.map(ref => `{{${ref}}}`).join("\n");
-      refs = gaps;
-      unknownDraftRefs = [];
-    }
-  }
   if (unknownDraftRefs.length) {
     const allUnknown = unknownDraftRefs.length === refs.length;
     if (!fallback || (allUnknown && (!emptyRun || emptyRun !== options.emptyDraftRun))) {
@@ -413,7 +390,7 @@ async function prepareInquiryReport(
   const historical = usable.filter((item) => contextRefs.includes(item.evidence.run_ref));
   const reuseOnly = historical.length === usable.length;
   // 已回读但正文未选用的历史不属于交付来源，也不能掩盖本次查空。
-  const empty = textOnly && onlyEmptyObservations(usable, request.operationId);
+  const empty = onlyVerifiedEmptyQueries(usable, request.operationId);
   const historyAvailable = empty && (
     (target?.parentRef && hasPreviousAnswerSources(request)) ||
     available.some(({ evidence }) => !isCurrentAnalysisEvidence(evidence, request.operationId))
@@ -426,7 +403,7 @@ async function prepareInquiryReport(
     throw new NarrativeReferenceError("专题报告首行使用“# 标题”，换行后填写报告正文。" + guidance);
   }
   // 缺数报告没有可引用的本期数值，交由后端核实原始快照并指出需要回读的段落。
-  if (!refs.length && ((topicalReport && !empty && !fallback) || (reuseOnly && !gapRefs.length) || preview)) {
+  if (!refs.length && ((topicalReport && !empty && !fallback) || (reuseOnly && !gapRefs.length) || (preview && !empty))) {
     const lengthHint = topicalReport && !preview
       ? `本稿去除空白和标记后约${[...narrative.summary.replace(/[\s*#_~|]/gu, "")].length}个字符。对照用户要求，若超限先压缩篇幅，再替换引用。未回读的旧数值须先回读或省略。`
       : "";
@@ -602,6 +579,7 @@ async function prepareInquiryReport(
   // 服务端重读不可变运行并校验权限、来源、范围、数字、单位和日期。
   const payload = {
     run_refs: runRefs,
+    ...(!fallback && input.missing_inputs === undefined ? {narrative_contract: "model_v1" as const} : {}),
     ...(summaryOnly ? { summary_only: true } : {}),
     context_run_refs: contextRefs,
     ...(historyAvailable ? { history_available: true } : {}),
@@ -818,6 +796,25 @@ export function createInquiryReportPreview() {
   };
 }
 
+/** 只把公开的校验位置和纠正方式送回原模型，不透传异常对象或内部快照。 */
+export function reportCorrection(error: BackendApiError) {
+  const code = error.code ?? "INQUIRY_REPORT_FAILED";
+  if (code === "INQUIRY_TARGET_INCOMPLETE")
+    return {code, action: "complete_target", message: error.message, target_coverage: error.details};
+  const detail = error.details as {issues?: unknown; reason?: unknown; truncated?: unknown} | undefined;
+  const issues = Array.isArray(detail?.issues) ? detail.issues.flatMap((item: unknown) =>
+    item && typeof item === "object" && "code" in item && "message" in item &&
+    typeof item.code === "string" && typeof item.message === "string"
+      ? [{code: item.code, message: item.message}] : []) : [];
+  return {
+    code, action: "revise_answer",
+    ...(typeof detail?.reason === "string" ? {reason: detail.reason} : {}),
+    issues: issues.length ? issues : [{code, message: error.message}],
+    ...(detail?.truncated === true ? {truncated: true} : {}),
+    instruction: "保留有效事实、分析、限定和建议，只修正指出的问题及依赖结论，重新提交完整回答。已有的正常缺数无需再查。",
+  };
+}
+
 /** 事实恢复复用同一来源转换；fallback 只由内部运行模块传入，不属于模型参数。 */
 export async function executeInquiryReport(
   input: Static<typeof parameters>,
@@ -948,17 +945,30 @@ export async function executeInquiryReport(
     }
     const notice = [...chartNotices].join("\n\n");
     gaps.push(...inquiryTargetGaps(targetCoverage));
-    const reportSummary =
-      typeof report.summary === "string" ? report.summary : details.public_answer;
-    let publicAnswer = details.public_answer;
-    if (notice) publicAnswer += `\n\n${notice}`;
-    // 后端可能重写正文或仅返回独立观测。未核实的目标在交付和报告重放时都不能消失。
-    let summary = notice ? `${reportSummary}\n\n${notice}` : reportSummary;
+    // 图表状态和未确认范围随范围栏展示，不改正文或其段落锚点。
     const visibleNotices = payload.summary_only && scopeNotices.size
       ? ["部分机构尚未核实，当前结果仅覆盖已确认范围。"] : scopeNotices;
-    for (const item of visibleNotices) {
-      if (!publicAnswer.includes(item)) publicAnswer += `\n\n${item}`;
-      if (!summary.includes(item)) summary += `\n\n${item}`;
+    const statusNotes = [...new Set([...visibleNotices, ...chartNotices])];
+    const view = report.presentation as Record<string, unknown> | undefined;
+    const scope = typeof view?.scope === "string" ? view.scope : "";
+    let publicAnswer = details.public_answer;
+    let statusView;
+    let legacySummary;
+    if (payload.narrative_contract && scope && publicAnswer.startsWith(scope)) {
+      const additions = statusNotes.filter(item => !publicAnswer.includes(item));
+      if (additions.length) {
+        const updated = [scope, ...additions].join(" · ");
+        statusView = {...view, scope: updated};
+        publicAnswer = updated + publicAnswer.slice(scope.length);
+      }
+    } else {
+      // 旧回执没有独立范围栏，保留其历史展示方式。
+      let summary = typeof report.summary === "string" ? report.summary : publicAnswer;
+      for (const item of statusNotes) {
+        if (!publicAnswer.includes(item)) publicAnswer += `\n\n${item}`;
+        if (!summary.includes(item)) summary += `\n\n${item}`;
+      }
+      if (statusNotes.length) legacySummary = summary;
     }
     const timeAlternatives = currentTimeAlternatives(usable, request);
     delete details.time_variants;
@@ -973,7 +983,8 @@ export async function executeInquiryReport(
       report: {
         ...report,
         charts,
-        ...(notice || scopeNotices.size ? {summary} : {}),
+        ...(statusView ? {presentation: statusView} : {}),
+        ...(legacySummary ? {summary: legacySummary} : {}),
       },
     };
     if (fallback && preserveValidConclusions) {
@@ -1027,6 +1038,7 @@ export async function executeInquiryReport(
     if (signal?.aborted || (error instanceof BackendApiError && [401, 403].includes(error.status)))
       throw error;
     const invalid = error instanceof BackendApiError && error.status === 422;
+    const feedback = invalid ? reportCorrection(error) : undefined;
     if (!(error instanceof BackendApiError)) {
       // 原始异常可能含 SQL 或凭据，只记录请求关联与调用帧；已知后端异常由后端审计。
       console.error(
@@ -1050,12 +1062,8 @@ export async function executeInquiryReport(
       content: [
         {
           type: "text" as const,
-          text:
-            error instanceof BackendApiError
-              ? error.code === "INQUIRY_TARGET_INCOMPLETE"
-                ? JSON.stringify({ message: error.message, target_coverage: error.details })
-                : error.message
-              : "回答校验未完成，请稍后重试。",
+          text: feedback ? JSON.stringify(feedback) :
+            error instanceof BackendApiError ? error.message : "回答校验未完成，请稍后重试。",
         },
       ],
       details: {

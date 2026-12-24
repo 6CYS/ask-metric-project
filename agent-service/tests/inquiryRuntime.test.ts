@@ -41,7 +41,8 @@ describe("正文交付通道提示", () => {
       expect(prompt).toContain("analysis_answer只提交一份body");
       expect(prompt).not.toContain("diagnosis");
       expect(prompt.includes("attribution_request=true")).toBe(targetContext);
-      expect(prompt).toContain("筛选名单和家数由程序");
+      expect(prompt).toContain("正文引用已签发的筛选结论");
+      expect(prompt).toContain("没有筛选结论不能推断零命中");
       expect(prompt).not.toContain("report_layout");
       expect(prompt).toContain("charts");
       expect(prompt).not.toContain("不把全文封装成工具参数");
@@ -130,7 +131,7 @@ describe("计算工具按已有事实提供", () => {
   });
   const visible = (messages: AgentMessage[]) => inquiryPayload({tools}, messages).tools;
 
-  it("只在本轮确认缺少整组共同日时提供独立补数建议，不放宽正文要求", () => {
+  it("没有共同日时仍由模型在正文说明限制及建议，不强制拆字段", () => {
     const answer = createInquiryAnswerTool();
     const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
     const missing = source([fact("f1")], {
@@ -140,9 +141,8 @@ describe("计算工具按已有事实提供", () => {
     const project = (overrides: Record<string, unknown>) => inquiryPayload({
       tools: [{name: answer.name, parameters: answer.parameters}],
     }, [receipt({...missing, ...overrides})], true, "native", request).tools;
-    expect(project({})).toMatchObject([{parameters: {required: ["missing_inputs", "body"], properties: {
-      missing_inputs: {type: "string", maxLength: 1000}, body: {minLength: 1},
-    }}}]);
+    expect(project({})).toHaveProperty("0.parameters.properties.body.description", expect.stringContaining("不作同日比较"));
+    expect(project({})).not.toHaveProperty("0.parameters.properties.missing_inputs");
     for (const other of [
       {common_date_status: "unverified"}, {common_date_status: undefined},
       {execution_turn_id: "previous"}, {query_execution: {status: "partial"}},
@@ -168,17 +168,20 @@ describe("计算工具按已有事实提供", () => {
     expect(plain).toMatchObject([{parameters: {required: ["body"]}}]);
     expect(plain).toHaveProperty("0.description", expect.not.stringContaining("charts"));
     expect(plain).toHaveProperty("0.parameters.properties.body.minLength", 1);
-    expect(plain).toHaveProperty("0.parameters.properties.body.description", expect.stringMatching(/判断.*岗位.*资料.*用途/));
-    expect(plain).toHaveProperty("0.parameters.properties.body.description", expect.stringMatching(/只查数.*不附建议/));
+    expect(plain).toHaveProperty("0.parameters.properties.body.description", expect.stringContaining("不能推算变化"));
+    expect(plain).toHaveProperty("0.parameters.properties.document_kind");
     expect(plain).not.toHaveProperty("0.parameters.properties.missing_inputs");
     expect(plain).not.toHaveProperty("0.parameters.properties.charts");
+    for (const extra of [{topic_execution: {completed: true}}, {data_availability:{status:"null_values"}},
+      {plan: {steps: [{method: "trend"}]}}, {plan: {steps: [{method: "compare"}]}}]) {
+      expect(projected({...empty, ...extra})).not.toHaveProperty("0.parameters.properties.charts");
+    }
     for (const other of [
       source([fact("f1")], {run_ref: "another"}), {...empty, query_execution: {status: "failed"}},
-      {...empty, topic_execution: {completed: true}}, {...empty, plan: {steps: [{method: "filter"}]}},
       {...empty, execution_turn_id: "previous"},
     ]) {
       expect(projected(empty, other)).toMatchObject([{parameters: {required: ["body"],
-        properties: {body: answer.parameters.properties.body, charts: answer.parameters.properties.charts}}}]);
+        properties: {body: {minLength: 1}, charts: answer.parameters.properties.charts}}}]);
     }
   });
 

@@ -648,7 +648,8 @@ describe("报告收尾复用主目标实际执行覆盖", () => {
     const { name, parameters } = createInquiryAnswerTool();
     const tools = [{ name: "analysis_read" }, { name, parameters }];
     const withoutHistory = inquiryPayload({ tools }, [query.message], true, "native", test.request);
-    expect(withoutHistory.tools).not.toHaveProperty("1.parameters.properties.document_kind");
+    expect(withoutHistory.tools).toHaveProperty("1.parameters.properties.document_kind");
+    expect(withoutHistory.tools).not.toHaveProperty("1.parameters.properties.charts");
     const previous = source("retained", "prior");
     const receipt = (details: unknown): AgentMessage => ({
       ...query.message,
@@ -735,6 +736,16 @@ describe("报告收尾复用主目标实际执行覆盖", () => {
     expect(test.analysisExecute).not.toHaveBeenCalled();
   });
 
+  it("查空说明预览沿用正式事实核验，无需引用不存在的数值", async () => {
+    const test = harness([{ref: "e1", evidence: empty}]);
+    const body = "本期没有记录，不能据此判断变化。";
+    test.analysisReport.mockResolvedValue({kind: "analysis_report_preview", status: "succeeded", preview_text: body});
+    expect(await createInquiryReportPreview()(body, test.request, undefined, false)).toBe(body);
+    expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({
+      preview: true, narrative_contract: "model_v1", run_refs: ["run-1"], summary: body,
+    });
+  });
+
   it("要求说明原因但本轮均查空时，正文可说明无法归因的理由，不要求引用不存在的事实", async () => {
     const query = queryReceipt(["A", "B"]);
     Object.assign(query.evidence, {execution_mode: "inquiry", evidence_items: [], row_count: 0,
@@ -794,6 +805,7 @@ describe("报告收尾复用主目标实际执行覆盖", () => {
     const advice = "建议向财务部门核实同期收入和费用，确认取值范围。";
     await runTool(createInquiryAnswerTool(), {body: "目标日期没有数据。", missing_inputs: advice}, test.request);
     expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({missing_inputs: advice});
+    expect(test.analysisReport.mock.calls[0]?.[0]).not.toHaveProperty("narrative_contract");
   });
 
   it("查空正文引用修正失败时，独立补数建议仍随原来源交由后端核验", async () => {
@@ -851,7 +863,7 @@ describe("报告收尾复用主目标实际执行覆盖", () => {
     });
   });
 
-  it("整组已核实没有共同日，草稿误引各自日期时只提交主组缺口", async () => {
+  it("没有共同日时退回误用的单项引用，纠正后保留模型说明及建议", async () => {
     const common = {...target, time: {date_selection: "latest_common", anchor_date: "2026-12-03"}};
     const base = {...source(), org_codes: target.organizations.codes, inquiry_target_snapshot: common};
     const gap = {ref: "joint.g1", type: "gap", display: "所查范围没有共同统计日。"};
@@ -869,12 +881,15 @@ describe("报告收尾复用主目标实际执行覆盖", () => {
       toolCallId: details.run_ref, details, content: [], isError: false, timestamp: 0}));
     const answerWith = (body: string) => executeInquiryReport({body}, test.request);
     const wrong = "各自最新：{{e2.v1|format=money}}，{{e2.v2|format=money}}。";
-    expect((await answerWith(wrong)).terminate).toBe(true);
-    expect(test.analysisReport.mock.calls.at(-1)?.[0]).toMatchObject({run_refs: ["joint"], summary: "{{joint.g1}}", focus_refs: []});
-    expect(test.analysisReport.mock.calls.at(-1)?.[0]).not.toHaveProperty("fallback");
+    expect((await answerWith(wrong)).details).toMatchObject({error_code:"ANALYSIS_REPORT_REFERENCE"});
+    expect(test.analysisReport).not.toHaveBeenCalled();
+    const corrected = "未取得共同日，建议核实各自报送时间。";
+    expect((await answerWith(corrected)).terminate).toBe(true);
+    expect(test.analysisReport.mock.calls.at(-1)?.[0]).toMatchObject({run_refs: ["joint"], summary: corrected, focus_refs: []});
+    test.analysisReport.mockClear();
     local.splice(0, 1, extra("first", "exact"), extra("second", "exact"));
-    expect((await answerWith("第一日{{e2.v1}}，第二日{{e3.v1}}。")).terminate).toBe(true);
-    expect(test.analysisReport.mock.calls.at(-1)?.[0].summary).toBe("{{joint.g1}}");
+    expect((await answerWith("第一日{{e2.v1}}，第二日{{e3.v1}}。")).details).toMatchObject({error_code:"ANALYSIS_REPORT_REFERENCE"});
+    expect(test.analysisReport).not.toHaveBeenCalled();
 
     const rejected = async (body = wrong) => {
       test.analysisReport.mockClear();
@@ -1169,6 +1184,7 @@ describe("问数正文预览复用报告来源转换", () => {
     expect(test.analysisReport).toHaveBeenCalledWith(
       {
         preview: true,
+        narrative_contract: "model_v1",
         explicit_comparison_values: true,
         run_refs: ["run-1"],
         context_run_refs: [],
@@ -1446,6 +1462,7 @@ describe("普通调查的事实回答出口", () => {
     });
     expect(test.analysisReport).toHaveBeenCalledWith(
       {
+        narrative_contract: "model_v1",
         explicit_comparison_values: true,
         run_refs: ["run-1"],
         context_run_refs: [],
@@ -1775,7 +1792,7 @@ describe("普通调查的事实回答出口", () => {
   });
 
   it.each(["ANALYSIS_REPORT_NUMBER", "ANALYSIS_REPORT_SCOPE"])(
-    "%s 原样返回，只校验一次，不触发事实列表回退或补查",
+    "%s 结构化退回模型，只校验一次，不触发事实列表回退或补查",
     async (code) => {
       const test = harness();
       const message = "正文第2段引用了口径未确认的比例，暂不用于分析。";
@@ -1786,7 +1803,7 @@ describe("普通调查的事实回答出口", () => {
         test.request,
       );
       expect(result).toMatchObject({
-        content: [{ text: message }],
+        content: [{ text: expect.stringContaining(message) }],
         details: {
           kind: "analysis_answer",
           status: "ARGUMENT_ERROR",
@@ -1795,6 +1812,8 @@ describe("普通调查的事实回答出口", () => {
         },
       });
       expect(result).not.toHaveProperty("terminate", true);
+      const feedback = JSON.parse((result as {content:{text:string}[]}).content[0]!.text);
+      expect(feedback).toMatchObject({code, action:"revise_answer", issues:[{code,message}]});
       expect(test.analysisReport).toHaveBeenCalledOnce();
       expect(test.analysisReport.mock.calls[0]![0]).not.toHaveProperty("fallback");
       expect(test.analysisExecute).not.toHaveBeenCalled();
@@ -2580,6 +2599,11 @@ describe("普通调查的事实回答出口", () => {
 
   it("拒绝图表的外部原子时保留已核验正文并说明缺口", async () => {
     const test = harness();
+    const scope = "甲行 · 实际统计日已核实";
+    test.analysisReport.mockResolvedValueOnce({
+      ...test.reportResponse, public_answer: scope + "\n\n" + answer,
+      report: {...test.reportResponse.report, presentation: {scope}},
+    });
     const result: unknown = await runTool(
       createInquiryReportTool(),
       { body: "甲行{{e1.v1}}。", chart: { type: "bar", evidence_refs: ["e1.v1", "foreign.f1"] } },
@@ -2589,6 +2613,8 @@ describe("普通调查的事实回答出口", () => {
     expect(result).toHaveProperty("details.report.charts", []);
     expect(result).toHaveProperty("details.partial_analysis", true);
     expect(result).toHaveProperty("details.public_answer", expect.stringContaining(answer));
+    expect(result).toHaveProperty("details.report.summary", answer);
+    expect(result).toHaveProperty("details.report.presentation.scope", expect.stringContaining("图表"));
     expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({ run_refs: ["run-1"] });
   });
 });

@@ -288,7 +288,7 @@ export function inquiryEvidenceView(
   if ([...tables.values()].some(table => table.measurement_period === "unconfirmed"))
     recovery.push("measurement_period=unconfirmed 表示只核实了报表日和指标值，是否为期间累计尚未确认。普通查值可直接回答；报表所属季度可按日期确定。回答期间发生额须有覆盖该期间的正式指标，或用起算口径一致的累计值减去该期间开始前的期末基数。缺少依据时说明所问期间的金额无法确定。");
   if (evidence.common_date_status === "missing" || evidence.common_date_status === "unverified")
-    recovery.push("当前没有已核实的整组共同日，各自最新值仅按实际统计日参考。若 analysis_answer 提供 missing_inputs，用户要求的补数建议单独填入该字段。");
+    recovery.push("当前没有已核实的整组共同日，各自最新值仅按实际统计日参考。根据 common_date_status 区分没有共同日和未核实，把影响和必要建议写入正文。");
   if (evidence.organization_alignment === "per_metric" && !atoms.some(atom => atom.judgment_kind === "organization_comparison" && !inputs(atom).some(ref => unavailable.has(ref))))
     recovery.push("当前结果没有已确认的跨机构同指标同日比较组。根据已有值分机构说明，保留各自日期。");
   if (evidence.row_count === 0 && numericAtoms.length === 0 && (queryExecution.status === "completed" || commonDateGapRefs(evidence).size)) {
@@ -304,7 +304,8 @@ export function inquiryEvidenceView(
     }
   }
   const availability = record(evidence.data_availability) ? evidence.data_availability : undefined;
-  if (queryExecution.status === "completed" && availability?.status === "partial" && !evidence.common_date_status)
+  if (queryExecution.status === "completed" && (availability?.status === "partial" ||
+    evidence.result_completeness === "partial" && numericAtoms.length > 0) && !evidence.common_date_status)
     recovery.push("已查范围内部分有数。用现有结果回答并说明缺口，不为正常缺数改期或重复探查；用户另问日期覆盖或还有未查目标时才补查。");
   const missingScopes = rows(availability?.queries).flatMap(query=>rows(query.missing));
   // 回读或聚焦可能只保留部分事实，不把原集合的家数和名单带入局部视图。
