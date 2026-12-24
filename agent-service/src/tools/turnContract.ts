@@ -110,7 +110,7 @@ const replyParameters = Type.Object({
   })),
   org_context_names: Type.Optional(Type.Array(Type.String({minLength: 1, maxLength: 200}), {
     minItems: 1, maxItems: 100, uniqueItems: true,
-    description: "仅organization_scope。原问中只作背景、不参与本次选择或排除的机构原称。",
+    description: "只填本轮用户原文中仅作背景的机构原称。上轮提过、本轮没有出现的机构不传。",
   })),
   summary_only: Type.Optional(Type.Boolean({description: "目录问答只要数量、只说范围或不列名单时填 true；要具体机构名称或指标示例时省略。"})),
   missing: Type.Optional(Type.Array(Type.Union([
@@ -603,13 +603,17 @@ async function organizationScope(request: AskMetricRequestContext, params: Stati
   };
 
   // 提及不等于选择。由模型标明背景对象，目录只核对身份，不能替用户决定纳入或排除。
-  const mismatch = () => replyNeedsEvidence("原问的机构与所选范围不一致。点名用named，本轮新增排除用exclude或exclude_previous，沿用上轮剩余对象直接用previous，不重复排除。仅作背景的原称放org_context_names，指代不明请澄清。", "prerequisite");
+  const mismatch = (reason: string) => replyNeedsEvidence(reason, "prerequisite");
   const context = new Set<string>();
   const unlistedContext: string[] = [];
   for (const term of params.org_context_names ?? []) {
+    // 背景不产生授权或选择。明确点名时忽略多带的旧背景，仍由下方按本轮原文独立核对目标和遗漏。
+    if (!hasInputEvidence(request.originalMessage, term)) {
+      if (needsNames) continue;
+      return mismatch("org_context_names 只接受本轮原文中的背景。请删去历史背景，按用户所指的范围重新选择集合。");
+    }
     const matches = catalog.items.filter(item => [item.name, ...item.aliases, item.code].includes(term));
     const ids = new Set(matches.map(item => item.code));
-    if (!hasInputEvidence(request.originalMessage, term)) return mismatch();
     if (ids.size > 1) return pendingOrganization(request, "needs_confirmation");
     if (!ids.size) unlistedContext.push(term);
     for (const code of ids) context.add(code);
@@ -630,11 +634,14 @@ async function organizationScope(request: AskMetricRequestContext, params: Stati
         requireSource: true, catalog: catalog.items, trustedCodes: scope === "exclude_previous" ? prior?.excluded : undefined,
       });
       if (resolved.kind === "invalid") return unavailable();
-      if (resolved.kind === "mismatch") return mismatch();
+      if (resolved.kind === "mismatch") return mismatch(
+        "org_names 未能对应本轮原文。点名请用本轮原称。沿用历史范围请用已有集合引用，账号清单用 select 和 authorized，不带旧机构名。指代不清时澄清。");
       const value = resolved.confirmed;
       const selected = new Set(value.codes);
-      if (value.codes.some(code => context.has(code)) || resolved.unaccounted.some(code => !context.has(code)))
-        return mismatch();
+      if (value.codes.some(code => context.has(code)))
+        return mismatch("同一机构不能同时出现在 org_names 和 org_context_names，请确认本轮选择和背景。");
+      if (resolved.unaccounted.some(code => !context.has(code)))
+        return mismatch("本轮提到的机构尚未全部对应。查询对象放在 org_names，仅作背景的本轮原称放在 org_context_names。");
       if (resolved.status !== "resolved") {
         if (scope === "complete_previous" || scope === "add_previous") {
           const all = [...new Set([...codes, ...value.codes])];
@@ -660,7 +667,8 @@ async function organizationScope(request: AskMetricRequestContext, params: Stati
     } else if(scope !== "confirmed_previous") {
       // 即使模型选了全部，仍要求它明确交代原问中点名机构的用途，不能默认铺开全量。
       const goal = await request.backend.inspectBusinessGoal(request.originalMessage, businessDate(), {signal});
-      if (goal.fragments.some(part => part.organizations.some(code => !context.has(code)))) return mismatch();
+      if (goal.fragments.some(part => part.organizations.some(code => !context.has(code))))
+        return mismatch("本轮明确提到了机构，请核对 org_names 或集合操作，不能直接改用整个范围。");
       if (operation && !applySet()) return pendingOrganization(request, "missing");
     }
   } catch (error) {
@@ -908,7 +916,7 @@ export async function discoveryAnswer(
 
 export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequestContext, typeof replyParameters> {
   return {name: CONVERSATION_REPLY, label: "普通对话回答",
-    description: "交付无需取数的普通回复或有依据的业务说明。整轮仅寒暄、致谢、询问助手能力或提出无关指令时，只传reply_type。夹带无关指令的业务问题仍使用业务工具处理，包括复述已授权的查询事实。需要用户补充条件时用clarification和missing。点名机构即使目录未匹配，也要先传org_names核实，不传answer。读到正式目录定义、业务知识或已授权任务状态后可用business_explanation和answer。已检索但无法确认适用资料时用catalog_gap。已有查询结果（含零行）通过正式证据交付。",
+    description: "交付无需取数的普通回复或有依据的业务说明。整轮仅寒暄、致谢或询问助手能力时选相应类型，可用answer自然回应，不提供业务值。夹带无关指令的业务问题仍使用业务工具处理，包括复述已授权的查询事实。需要用户补充条件时用clarification和missing。点名机构即使目录未匹配，也要先传org_names核实，不传answer。读到正式目录定义、业务知识或已授权任务状态后可用business_explanation和answer。已检索但无法确认适用资料时用catalog_gap。已有查询结果（含零行）通过正式证据交付。",
     parameters: replyParameters,
     execute: async (id, params, _update, request, _invocation, context) => {
       const type = params.reply_type;
@@ -935,7 +943,10 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
           ...(source ? {export_action: {format: "pdf", source_request_id: source}} : {})}};
       }
       if (isFixedReplyType(type)) {
-        return delivery(fixedReplies[type], request);
+        const draft = params.answer?.trim();
+        if (draft && !consultationProblem(draft))
+          return delivery(draft, request, "model");
+        return delivery(fixedReplies[type], request, "system_action");
       }
       if (type === "clarification") {
         if (!params.missing?.length) return replyNeedsEvidence("请指定真正需要用户补充的查询条件。");
@@ -958,8 +969,12 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
           : missing[0] === "period" && currentTurnMessages(await request.turnMessages?.() ?? []).some(invalidMonthOrdinal)
             ? "所问的月份超出所属期间的范围，请确认要查询的月份。"
             : `请确认${fields[0]}。`;
-        const answer = choices.length > 1 ? `${question} 已找到这些候选指标：${choices.join("、")}。` : question;
-        const reply = delivery(answer, request);
+        const draft = params.answer?.trim();
+        const prose = draft && !consultationProblem(draft, choices) ? draft : undefined;
+        const lead = prose ?? question;
+        const append = choices.length > 1 && !choices.every(name => lead.includes(name));
+        const answer = append ? `${lead}\n\n候选指标：${choices.join("、")}。` : lead;
+        const reply = delivery(answer, request, prose ? append ? "model_rendered" : "model" : "system_action");
         // 复用本轮已核验的候选，避免外部接入方从澄清正文猜测指标。
         const clarification = missing.length === 1 && missing[0] === "metric" && choices.length > 1
           ? {kind: "metric_choice", prompt: question, names: choices} : undefined;
@@ -976,9 +991,14 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
           if(ready) return discoveryAnswer(request,ready,undefined,context.abortSignal,true);
         }
         if (recovery.reason === "route_correction") {
+          const previous = currentTurnMessages(await request.turnMessages?.() ?? []).reverse().find(m => m.role === "toolResult");
+          const correctingParameters = previous?.role === "toolResult" && previous.toolName === CONVERSATION_REPLY &&
+            (previous.details as {validation_stage?: string} | undefined)?.validation_stage === "prerequisite";
           // 这条回执仅指导同一轮继续使用工具，不构成交付或新的调查证据。
           return {
-            content: [{type: "text", text: "这一步只需调用工具。依据本轮原问题、已授权上下文和现有回执处理业务要求，静默略过无关子请求。已有本轮取数回执用analysis_answer交付，历史结果先授权回读。相同失败参数不再提交，按原话修正不符的条件，原意仍不明确时用普通回复工具澄清。解释口径先读取正式资料。整轮只有闲聊或无关请求时选择对应的普通回复类型。"}],
+            content: [{type: "text", text: correctingParameters
+              ? "上次参数未通过，尚未核实该范围。请保留本轮目标，只修改反馈指出的参数。仍有歧义时用 clarification、missing 和 answer 直接提出需要确认的问题，不推测权限。"
+              : "保留当前问题和已核实结果，只补齐缺失依据。机构范围用 organization_scope，点名只交本轮原称，选集合用 scope_operation。已有正式取数回执用 analysis_answer，历史结果先授权回读。仅需用户补充时用 clarification、missing 和 answer 自然提问。普通交流选相应回复类型并保留自然正文。"}],
             details: {kind: CONVERSATION_ROUTE_CORRECTION, status: "retry", no_new_evidence: true},
           };
         }
@@ -993,6 +1013,7 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
             target.pending.map(item => pendingClarificationFields[item.field])));
           return delivery(fields.size ? `请确认本次查询的${[...fields].join("、")}。` : CONVERSATION_INCOMPLETE, request);
         }
+        if (recovery.reason === "incomplete") return incompleteReply(request, CONVERSATION_INCOMPLETE);
         return delivery(recoveryReplies[recovery.reason], request);
       }
 
@@ -1014,7 +1035,9 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
             (receipt.toolName === "business_knowledge_search" && status === "ok")
           );
         }))
-          return delivery(recoveryReplies.catalog_gap, request);
+          return params.answer?.trim() && !consultationProblem(params.answer)
+            ? delivery(params.answer.trim(), request, "model")
+            : delivery(recoveryReplies.catalog_gap, request);
         return replyNeedsEvidence("请先检索正式指标或业务知识，再根据实际检索结果说明缺口。");
       }
       const supported = turnReceipts.some(businessReplySource) && params.answer?.trim();

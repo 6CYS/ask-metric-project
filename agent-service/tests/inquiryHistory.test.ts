@@ -145,6 +145,173 @@ describe("账号范围与指标概览", () => {
     expect((await ask("business_explanation",{answer:"本期余额为900万元。"})).details).toHaveProperty("status","ARGUMENT_ERROR");
   });
 
+  it("点名未确认后改问账号清单，两次不同取证失败不应关闭有效选择，重复相同请求仍收敛", async()=>{
+    const {req,ask}=setup();
+    req.originalMessage="那你把清单列出来我看看";
+    const reply_type="organization_scope";
+    const failed=(id:string,args:Record<string,unknown>)=>[
+      assistant([{type:"toolCall",name:CONVERSATION_REPLY,id,arguments:{reply_type,...args}}]),
+      {...tool(CONVERSATION_REPLY,{kind:"conversation_reply",status:"ARGUMENT_ERROR",validation_stage:"prerequisite"}),
+        isError:true,toolCallId:id},
+    ];
+    const named={org_scope:"named",org_names:["待确认行"]};
+    const check={scope_operation:{operator:"contains",left:"previous_result",right:"named"},org_names:["待确认行"]};
+    const action={reply_type,scope_operation:{operator:"select",left:"authorized"}};
+    const prior=[user(req.originalMessage),...failed("first",named)];
+    const changed=[...prior,...failed("second",check)];
+    const call=assistant([{type:"toolCall",name:CONVERSATION_REPLY,id:"select",arguments:action}]);
+    expect(inquiryToolAdmission(changed,CONVERSATION_REPLY,action)).toBeUndefined();
+    expect(inquiryResponse({...call,stopReason:"toolUse"},req,changed).content).toEqual(call.content);
+    req.turnMessages=()=>Promise.resolve(changed);
+    expect((await ask(reply_type,action)).details).toMatchObject({kind:"organization_scope_read",
+      history_sources:{organizationScopes:[["A","B"]]}});
+    const repeated=[...prior,...failed("again",{...named,answer:"重写正文"})];
+    expect(inquiryToolAdmission(repeated,CONVERSATION_REPLY,{reply_type,...named})).toMatchObject({block:{terminate:false}});
+    expect(inquiryToolAdmission(repeated,CONVERSATION_REPLY,action)).toBeUndefined();
+    expect(inquiryResponse({...call,stopReason:"toolUse"},req,repeated).content).toEqual(call.content);
+    expect(inquiryToolAdmission(repeated,CONVERSATION_REPLY,{reply_type:"clarification",missing:["organization"]})).toBeUndefined();
+    expect(inquiryToolAdmission(repeated,CONVERSATION_REPLY,{reply_type:"greeting"})).toHaveProperty("block");
+  });
+
+  it("改问紫金时历史背景不参与核实，目标仍按本轮别名解析，不能替换或遗漏本轮机构", async () => {
+    const { ask, req, backend } = setup();
+    req.originalMessage = "我能问紫金的贷款数据吗？";
+    const name = "江苏紫金农村商业银行";
+    req.orgCatalog = Promise.resolve({items: [
+      {code: "A", name, aliases: ["紫金"]}, {code: "B", name: "乙行", aliases: []},
+    ]});
+    const resolve = vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({
+      status: "resolved", value: { codes: ["A"] }, metadata: { source_codes: ["A"] },
+    });
+    const args = {org_names: [name], org_context_names: ["美国银行"]};
+    const read = await ask("organization_scope", args);
+    expect(read.details).toMatchObject({kind: "organization_scope_read", history_sources: {organizationScopes: [["A"]]}});
+    expect(resolve.mock.calls.map(call => call[1])).toEqual([[name]]);
+    expect(JSON.stringify(read)).not.toContain("美国银行");
+    resolve.mockResolvedValueOnce({status: "resolved", value: {codes: ["B"]}, metadata: {source_codes: ["A"]}});
+    expect((await ask("organization_scope", {...args, org_names: ["乙行"]})).details).toMatchObject({status:"ARGUMENT_ERROR"});
+    req.originalMessage = "乙行和紫金都能查吗？";
+    resolve.mockResolvedValueOnce({status: "resolved", value: {codes: ["A"]}, metadata: {source_codes: ["B","A"]}});
+    expect((await ask("organization_scope", args)).details).toMatchObject({status:"ARGUMENT_ERROR"});
+  });
+
+  it("普通澄清保留自然量词，多项正式候选保留引导，一并阻止无来源的金额和比例", async () => {
+    const {ask, req} = setup();
+    for (const answer of ["您想确认哪笔贷款的统计口径？", "您想确认哪一笔贷款的统计口径？", "请问统计的是一户还是一笔？"]) {
+      expect((await ask("clarification", {missing:["definition"], answer})).details).toMatchObject({answer,answer_origin:"model"});
+    }
+    for (const answer of ["贷款发放了100笔。", "贷款一万元。", "增幅为**5%**。", "发放三十笔。", "<analysis>内部信息</analysis>"]) {
+      expect((await ask("clarification", {missing:["definition"], answer})).details).not.toHaveProperty("answer",answer);
+    }
+    const answer = "这个问题超出了当前问数范围，我可以帮您查银行经营指标。";
+    expect((await ask("out_of_scope",{answer})).details).toMatchObject({answer,answer_origin:"model"});
+    restoreAnalysisDiscovery(req,[{kind:"analysis_catalog",status:"succeeded",candidate_map:[
+      {code:"M1",name:"贷款余额",binding_ref:"k1"},{code:"M2",name:"贷款日均",binding_ref:"k2"},
+    ]}]);
+    const lead = "想看时点值还是日均值？";
+    const choice = await ask("clarification",{missing:["metric"],metric_choices:["k2","k1"],answer:lead});
+    expect(choice.details).toHaveProperty("answer",expect.stringContaining(lead));
+    expect(choice.details).toMatchObject({clarification:{names:["贷款日均","贷款余额"]}});
+    req.pendingInquiryFields = ["period"];
+    const question = "您想看哪个月的贷款情况？";
+    const free = {...assistant([{type:"text",text:question}]),stopReason:"stop" as const};
+    const call = inquiryResponse(free,req,[user(req.originalMessage)]).content[0];
+    expect(call).toMatchObject({arguments:{reply_type:"clarification",missing:["period"],answer:question}});
+  });
+
+  it("一次直答纠正后出现新的机构入参错误，允许定向修正但不反复纠正无依据直答", () => {
+    const {req} = setup();
+    const free = {...assistant([{type:"text",text:"尚未确认范围。"}]), stopReason:"stop" as const};
+    const initial = [user(req.originalMessage)];
+    const first = inquiryResponse(free,req,initial);
+    const receipt = () => ({...tool(CONVERSATION_REPLY,{kind:"inquiry_route_correction",status:"retry"}),
+      toolCallId:req.conversationReplyRecovery!.toolCallId});
+    const messages = [...initial,first,receipt(),
+      assistant([{type:"toolCall",id:"bad",name:CONVERSATION_REPLY,arguments:{reply_type:"organization_scope",org_names:["旧称"]}}]),
+      {...tool(CONVERSATION_REPLY,{kind:"conversation_reply",status:"ARGUMENT_ERROR",validation_stage:"prerequisite",retryable:true}),
+        isError:true,toolCallId:"bad"}];
+    const retry = inquiryResponse(free,req,messages);
+    expect(req.conversationReplyRecovery?.reason).toBe("route_correction");
+    expect(retry.content).not.toEqual(first.content);
+    const retried = [...messages,retry,receipt()];
+    expect(inquiryToolAdmission(retried,CONVERSATION_REPLY,{reply_type:"organization_scope",org_scope:"all"})).toBeUndefined();
+    inquiryResponse(free,req,retried);
+    expect(req.conversationReplyRecovery?.reason).toBe("incomplete");
+  });
+
+  it("正式资料已有依据时可直接解释，仍拦截未经核实的金额", async () => {
+    const {ask,req}=setup();
+    const answer="日均余额按统计期间内每日余额的平均数计算。";
+    const knowledge=tool("business_knowledge_search",{kind:"business_knowledge_search",status:"ok",entries:[{text:answer}]},answer);
+    const messages=[user("什么是日均余额？"),knowledge];
+    req.turnMessages=()=>Promise.resolve(messages);
+    const free={...assistant([{type:"text",text:answer}]),stopReason:"stop" as const};
+    const call=inquiryResponse(free,req,messages).content[0];
+    expect(call).toMatchObject({arguments:{reply_type:"business_explanation",answer}});
+    expect((await ask("business_explanation",{answer})).details).toMatchObject({answer,answer_origin:"model"});
+    expect((await ask("business_explanation",{answer:"日均余额为3亿元。"})).details).toMatchObject({status:"ARGUMENT_ERROR"});
+    const threshold = "单笔超过50万元属于大额。";
+    const docs = tool("business_knowledge_search",{kind:"business_knowledge_search",status:"ok",entries:[{text:threshold}]},threshold);
+    const unsupported = {...free,content:[{type:"text" as const,text:"本期发放贷款50万元。"}]};
+    expect(inquiryResponse(unsupported,req,[user("贷款情况？"),docs]).content[0])
+      .not.toMatchObject({arguments:{reply_type:"business_explanation"}});
+  });
+
+  it("先核实再交付，草稿和重复取证顺序不影响选择，指标候选不替代权限", async () => {
+    const {req,backend,ask}=setup();
+    req.originalMessage="我能查甲行的贷款吗？";
+    vi.spyOn(backend,"resolveBusinessField").mockResolvedValueOnce({status:"resolved",value:{codes:["A"]},metadata:{source_codes:["A"]}});
+    const initial=[user(req.originalMessage),tool("metric_search",{kind:"analysis_catalog",status:"succeeded",search_pages:[{exact_refs:["M1"]}]})];
+    const read={type:"toolCall" as const,id:"scope",name:CONVERSATION_REPLY,
+      arguments:{reply_type:"organization_scope",org_names:["甲行"]}};
+    const draft={type:"toolCall" as const,id:"draft",name:CONVERSATION_REPLY,
+      arguments:{reply_type:"organization_scope",answer:"甲行在可查范围内。"}};
+    expect(inquiryToolAdmission(initial,CONVERSATION_REPLY,read.arguments)).toBeUndefined();
+    expect(inquiryToolAdmission(initial,CONVERSATION_REPLY,draft.arguments)?.block).toBeDefined();
+    const scope=await ask("organization_scope",read.arguments);
+    const prepared=[...initial,tool(CONVERSATION_REPLY,scope.details)];
+    req.turnMessages=()=>Promise.resolve(prepared);
+    expect(inquiryToolAdmission(prepared,CONVERSATION_REPLY,draft.arguments)).toBeUndefined();
+    expect((await ask("organization_scope",draft.arguments)).details).toMatchObject({answer:draft.arguments.answer});
+    for(const calls of [[read,draft],[draft,read]]) {
+      expect(inquiryResponse({...assistant(calls),stopReason:"toolUse"},req,initial).content).toEqual([read]);
+      expect(inquiryResponse({...assistant(calls),stopReason:"toolUse"},req,prepared).content).toEqual([draft]);
+    }
+  });
+
+  it("目录已核实后保留独立的口径检索，不能把后续检索调用改为固定摘要",async()=>{
+    const {req,ask}=setup();
+    const discovery=await ask("metric_overview");
+    const messages=[user(req.originalMessage),tool(CONVERSATION_REPLY,discovery.details)];
+    const name="business_knowledge_search";
+    const read={type:"toolCall" as const,id:"knowledge",name,arguments:{query:"大额口径"}};
+    const draft={type:"toolCall" as const,id:"answer",name:CONVERSATION_REPLY,
+      arguments:{reply_type:"metric_overview",answer:"提前交付"}};
+    const tools=[{name},{name:"analysis_answer"},{name:CONVERSATION_REPLY}];
+    expect(inquiryPayload({tools},messages,false,"native",req).tools).toContainEqual({name});
+    expect(inquiryToolAdmission(messages,name,read.arguments)).toBeUndefined();
+    for (const calls of [[read],[draft,read],[read,draft]]) {
+      expect(inquiryResponse({...assistant(calls),stopReason:"toolUse"},req,messages).content).toEqual([read]);
+    }
+    const text="单笔超过50万元属于大额。";
+    const knowledge=tool(name,{kind:name,status:"ok",entries:[{text}]},text);
+    const args={reply_type:"business_explanation",answer:"可查存款余额。"+text};
+    const complete=[...messages,knowledge];
+    req.turnMessages=()=>Promise.resolve(complete);
+    const proposal={...draft,arguments:args};
+    expect(inquiryResponse({...assistant([proposal]),stopReason:"toolUse"},req,complete).content).toEqual([proposal]);
+    expect(inquiryToolAdmission(complete,CONVERSATION_REPLY,args)).toBeUndefined();
+    expect((await ask(args.reply_type,args)).details).toMatchObject({answer:args.answer,answer_origin:"model"});
+    expect((await ask(args.reply_type,{answer:"余额为80万元。"})).details).toMatchObject({status:"ARGUMENT_ERROR"});
+    const suggested=tool("metric_search",{kind:"analysis_catalog",status:"succeeded",
+      candidate_map:[{binding_ref:"k1",match_type:"semantic",description:text}]});
+    for(const unverified of [[knowledge,...messages],[...messages,{...knowledge,isError:true}],[...messages,suggested]]) {
+      req.turnMessages=()=>Promise.resolve(unverified);
+      expect(inquiryToolAdmission(unverified,CONVERSATION_REPLY,args)?.block).toBeDefined();
+      expect((await ask(args.reply_type,args)).details).toMatchObject({status:"ARGUMENT_ERROR"});
+    }
+  });
+
   it("正式指标的口径门槛可以引用，搜索词、建议和其他数值不构成依据",async()=>{
     const {ask,req}=setup();
     const description="单户余额50万元以下。";

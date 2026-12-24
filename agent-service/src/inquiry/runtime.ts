@@ -387,6 +387,13 @@ function periodRecovery(failure: Record<string, unknown>): "period_unresolved" |
     return "period_confirmation";
 }
 
+// 范围、目录取证与回答正文共用工具。参数校验失败只限制重复的取证，改写正文不能重置计数。
+function consultationKey(args: unknown) {
+  const {reply_type, org_scope, scope_operation, org_names, org_context_names, metric_request} = inputRecord(args);
+  if (reply_type !== "organization_scope" && reply_type !== "metric_overview") return;
+  return businessKey({reply_type, org_scope, scope_operation, org_names, org_context_names, metric_request});
+}
+
 /** 一批只计一次；成功补查解除旧计数，复用目录和覆盖回执不冒充新进展。 */
 function inquiryAttempts(messages: AgentMessage[]) {
   const current = currentTurnMessages(messages);
@@ -398,6 +405,7 @@ function inquiryAttempts(messages: AgentMessage[]) {
   const ungrounded = new Set<string>();
   let periodFailure: {key: string; reason: "period_unresolved" | "period_confirmation"} | undefined;
   const attemptKey = (tool: string, args: unknown, failure?: Record<string, unknown>) => {
+    if (tool === CONVERSATION_REPLY) return consultationKey(args);
     const input = inputRecord(args);
     const change = inputRecord(input.target_change);
     const expression = inputRecord(change.time).expression;
@@ -425,7 +433,7 @@ function inquiryAttempts(messages: AgentMessage[]) {
     if (!calls.length || calls.some((call) => !saved.has(call.id))) continue;
     const repeated = new Map<string, {failed: boolean; unchanged: boolean}>(),
       failures: string[] = [];
-    let progress = false;
+    let progress = false, attemptedDelivery = false;
     for (const call of calls) {
       const receipt = saved.get(call.id)!;
       const details = inputRecord(receipt.details);
@@ -440,7 +448,9 @@ function inquiryAttempts(messages: AgentMessage[]) {
         const reason = periodRecovery(details);
         periodFailure = key && reason ? {key, reason} : undefined;
       }
-      if (key !== undefined && !["analysis_answer", CONVERSATION_REPLY].includes(call.name)) {
+      const preparation = call.name === CONVERSATION_REPLY && key !== undefined &&
+        details.validation_stage === "prerequisite" && failed;
+      if (key !== undefined && (preparation || !["analysis_answer", CONVERSATION_REPLY].includes(call.name))) {
         // 已复用的原查询和因当前目标被拒的原请求，只有补齐证据或改变条件才值得再试。
         const unchanged = (details.kind === "inquiry_query_reuse" && details.no_new_evidence === true) ||
           (details.kind === "inquiry_query_error" &&
@@ -448,6 +458,8 @@ function inquiryAttempts(messages: AgentMessage[]) {
         const prior = repeated.get(key);
         repeated.set(key, {failed: failed && prior?.failed !== false, unchanged: unchanged && prior?.unchanged !== false});
       }
+      if (preparation) continue;
+      if (call.name === "analysis_answer" || call.name === CONVERSATION_REPLY) attemptedDelivery = true;
       failures.push(
         JSON.stringify([
           call.name,
@@ -470,7 +482,7 @@ function inquiryAttempts(messages: AgentMessage[]) {
       const previous = requests.get(key);
       requests.set(key, {count: (previous?.count ?? 0) + 1, failures: failed ? (previous?.failures ?? 0) + 1 : 0, unchanged});
     }
-    if (calls.some((call) => ["analysis_answer", CONVERSATION_REPLY].includes(call.name))) {
+    if (attemptedDelivery) {
       const signature = businessKey([...new Set(failures)].sort());
       const count = (deliveries.get(signature) ?? 0) + 1;
       deliveries.set(signature, count);
@@ -727,6 +739,10 @@ export function inquiryToolAdmission(
         terminate: false,
       },
     };
+  // 正式指标候选不等于已查数，也不能替代机构权限。点名核实与后续同范围答复均可继续。
+  const input = inputRecord(args);
+  const scopeStep = replyType === "organization_scope" &&
+    (preparedScope(messages) || (!input.answer && (input.org_names || input.scope_operation || input.org_scope)));
   if (
     tool === CONVERSATION_REPLY &&
     isStandaloneReply(args) && !discovery &&
@@ -734,7 +750,7 @@ export function inquiryToolAdmission(
       if (["metric_query", "topic_query", "metric_availability", "analysis_read"].includes(receipt.toolName))
         return true;
       const pages = inputRecord(receipt.details).search_pages;
-      return !requestsDiscovery(tool,args) && receipt.toolName === "metric_search" && Array.isArray(pages) &&
+      return !scopeStep && !requestsDiscovery(tool,args) && receipt.toolName === "metric_search" && Array.isArray(pages) &&
         pages.some(page => {
           const exactRefs = inputRecord(page).exact_refs;
           return Array.isArray(exactRefs) && exactRefs.length > 0;
@@ -761,7 +777,8 @@ export function inquiryToolAdmission(
   if (key !== undefined && (attempts.requests.get(key)?.count ?? 0) >= MAX_ANSWER_ATTEMPTS)
     return {
       block: {
-        reason:
+        reason: tool === CONVERSATION_REPLY
+          ? "相同范围参数已核实失败。请按上次反馈调整操作或对象，无法确定时用 clarification 澄清。" :
           "相同输入已重复失败或复用已有结果，本次不再执行。" + (hasEvidence
             ? "已有正式查询结果（含空结果）时可用analysis_answer交付，确有必要的新事实仍可补查。"
             : "本轮检索后没有适用指标或新线索时，直接用respond_without_business_action简短说明缺口，无需耗尽预算；仍有明确新线索或尚未查询的其他目标时可继续必要调查。"),
@@ -829,7 +846,7 @@ export function inquiryAfterTool(
   messages: AgentMessage[],
 ): HookMap["after_tool"]["result"] {
   const details = event.details as
-    { kind?: string; status?: string; retryable?: boolean; error_code?: string; answer?: string } | undefined;
+    { kind?: string; status?: string; retryable?: boolean; error_code?: string; answer?: string; validation_stage?: string } | undefined;
   if (details?.kind === ORGANIZATION_SCOPE_READ || details?.kind === ORGANIZATION_CHECK || details?.kind===DISCOVERY_READ) return undefined;
   if (isConversationRouteCorrection(event.toolName, event.toolCallId) &&
     details?.kind === CONVERSATION_ROUTE_CORRECTION) return undefined;
@@ -847,7 +864,7 @@ export function inquiryAfterTool(
       (!inquiryDelivered(details) &&
         (details?.retryable === false ||
           details?.status === "error" ||
-          inquiryAnswerAttempts(messages) >= MAX_ANSWER_ATTEMPTS - 1)))
+          (details?.validation_stage !== "prerequisite" && inquiryAnswerAttempts(messages) >= MAX_ANSWER_ATTEMPTS - 1))))
   )
     return inquiryIncomplete(request, details);
   const batch = [...messages]
@@ -878,9 +895,10 @@ function recoveryReply(
   message: SettledMessage,
   request: AskMetricRequestContext,
   reason: ConversationRecovery["reason"],
+  afterParameterError = false,
 ): SettledMessage {
   const toolCallId = reason === "route_correction"
-    ? conversationRouteCorrectionId(request.operationId)
+    ? conversationRouteCorrectionId(request.operationId) + (afterParameterError ? "-parameters" : "")
     : `inquiry-recovery-${request.operationId}`;
   request.conversationReplyRecovery = {toolCallId, reason};
   return {
@@ -952,12 +970,19 @@ function settleUnverifiedText(
   request: AskMetricRequestContext,
   messages: AgentMessage[],
 ): SettledMessage {
-  if (!routeCorrectionAttempted(messages, request.operationId))
-    return recoveryReply(message, request, "route_correction");
-
   const saved = receipts(messages);
   const last = saved.at(-1);
   const details = inputRecord(last?.details);
+  if (!routeCorrectionAttempted(messages, request.operationId))
+    return recoveryReply(message, request, "route_correction");
+
+  // 首次直答后模型已尝试取证，不能仅因用过路由提示就终止。只在新参数错误后再引导一次，
+  // 由模型决定修正取证或提出澄清，不把未核实的直答视为权限结论。
+  const turn = currentTurnMessages(messages);
+  if (saved.length < MAX_INVESTIGATION_CALLS && last?.toolName === CONVERSATION_REPLY &&
+      details.validation_stage === "prerequisite" && details.retryable === true &&
+      turn.filter(isRouteCorrectionReceipt).length === 1 && turn.at(-1) === last)
+    return recoveryReply(message, request, "route_correction", true);
   if (last?.toolName === "metric_search" && (details.error_code ?? details.code) === "ANALYSIS_CATALOG_UNAVAILABLE")
     return recoveryReply(message, request, "catalog_unavailable");
   // 兼容只允许 auto 的网关。只有完整空页被复用且没有其他业务动作时，才说明检索缺口。
@@ -1037,8 +1062,8 @@ export function inquiryResponse(
       : pending && (pending === ORGANIZATION_CHECK || !calls.length) ? ["organization"]
       : saved.some(invalidMonthOrdinal) && !hasEvidence && ["period"];
     if (missing) {
-      // 兼容只支持 auto 的网关。仅在本轮已确定需要机构澄清时接收完整正文，仍经过同一个交付工具。
-      const answer = pending && !calls.length && message.stopReason === "stop"
+      // 兼容只支持 auto 的网关。已确定缺项时保留模型澄清，仍经过同一个交付工具。
+      const answer = !calls.length && message.stopReason === "stop"
         ? message.content.filter(block => block.type === "text").map(block => block.text).join("").trim() : "";
       return {...message, stopReason: "toolUse", content: [{
         type: "toolCall", id: `clarification-${request.operationId}-${saved.length}`, name: CONVERSATION_REPLY,
@@ -1068,7 +1093,10 @@ export function inquiryResponse(
     message = {...message, content: message.content.filter(block => block.type !== "toolCall" || !standaloneReplies.includes(block))};
   }
   // 同批的第二份回复还没读到核实结果，留到模型收到本轮范围后再交付。
-  const scopeCall = standaloneReplies.find(call => call.arguments.reply_type === "organization_scope");
+  const scopes = standaloneReplies.filter(call => call.arguments.reply_type === "organization_scope");
+  const scopeCall = (preparedScope(messages)
+    ? scopes.find(call => call.arguments.answer && !call.arguments.org_names && !call.arguments.scope_operation)
+    : scopes.find(call => !call.arguments.answer)) ?? scopes[0];
   const overviewCall = standaloneReplies.find(call=>call.arguments.reply_type==="metric_overview");
   if(scopeCall && overviewCall && message.content.includes(scopeCall) &&
      !overviewCall.arguments.org_names && !overviewCall.arguments.org_scope){
