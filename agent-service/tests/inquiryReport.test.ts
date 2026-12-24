@@ -126,6 +126,21 @@ const failedAnswer: AgentMessage = {
 };
 
 describe("已执行查询方案的结构报告", () => {
+  it("复合问答自然补充内容在后端核验前提交，终稿仅采用后端交付的内容",async()=>{
+    const test=harness();
+    const proof={kind:"metric_discovery_read",operation_id:test.request.operationId,status:"succeeded",
+      request:{mode:"examples"},scope:"",summary_only:false,pending:[],history_sources:{organizationScopes:[],tasks:[]},
+      facts:{total:1,groups:[{label:"元",total:1,has_more:false,items:[{metric_name:"存款余额"}]}]}};
+    const message:AgentMessage={role:"toolResult",toolName:"respond_without_business_action",toolCallId:"read",timestamp:0,
+      content:[],isError:false,details:proof};
+    test.request.turnMessages=()=>Promise.resolve([message]);
+    const draft="另外目录还可查询存款余额，具体覆盖需另行核实。";
+    const result=await runTool(createInquiryAnswerTool(),{body:"本期利润{{e1.v1}}。",discovery_answer:draft},
+      test.request) as {details:unknown};
+    expect(test.analysisReport.mock.calls[0]?.[0].summary).toContain(draft);
+    expect(result.details).toMatchObject({public_answer:answer,partial_analysis:true});
+    expect(JSON.stringify(result.details)).not.toContain(draft);
+  });
   it("启用目录说明与正式回答分别绑定，目录不能替代数值校验",async()=>{
     const test=harness();
     const proof={kind:"metric_discovery_read",operation_id:test.request.operationId,status:"succeeded",

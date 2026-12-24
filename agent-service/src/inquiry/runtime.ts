@@ -1,3 +1,4 @@
+import {previousOrganizationGroups} from "./comparisonConclusions.js";
 import { Check } from "typebox/value";
 import { DISCOVERY_READ, preparedDiscovery } from "./discovery.js";
 import type { AgentMessage, HookMap } from "@earendil-works/pi-agent-core";
@@ -11,6 +12,8 @@ import {
   CONVERSATION_ROUTE_CORRECTION,
   ORGANIZATION_SCOPE_READ,
   ORGANIZATION_CHECK,
+  canExplainFromSources,
+  consultationDefinitions,
   discoveryInstruction,
   partialOrganizations,
   organizationConfirmationSource,
@@ -196,6 +199,8 @@ export const INQUIRY_TOOLS = new Set([
 ]);
 
 const MAX_ANSWER_ATTEMPTS = 2;
+// 目录证明可问范围，不能替代后续口径说明或正式查询。发送、准入、同批处理共用这一组入口。
+const discoveryFollowups = new Set(["metric_search", "metric_query", "business_knowledge_search"]);
 
 function isRouteCorrectionReceipt(message: AgentMessage): message is Extract<AgentMessage, {role: "toolResult"}> {
   return message.role === "toolResult" &&
@@ -223,7 +228,7 @@ function preparedScope(messages: AgentMessage[]) {
 function requestsDiscovery(tool:string, args:unknown) {
   const input = inputRecord(args);
   return (tool === CONVERSATION_REPLY && !input.answer && (input.reply_type === "metric_overview" &&
-    Boolean(input.org_names || input.org_scope || input.metric_request) ||
+    Boolean(input.org_names || input.org_scope || input.scope_operation || input.metric_request) ||
     input.reply_type === "organization_scope" && !!input.metric_request)) ||
     (tool === "metric_availability" && input.dimension === "metrics");
 }
@@ -509,6 +514,8 @@ export function inquiryPayload(
   const readSkills = visibleBusinessSkills(turn, skills);
   const last = turn.at(-1);
   const correctingRoute = last !== undefined && isRouteCorrectionReceipt(last);
+  const needsCorrection = last?.role === "toolResult" && last.toolName === CONVERSATION_REPLY &&
+    inputRecord(last.details).validation_stage === "prerequisite";
   const discovery = !hasEvidence && preparedDiscovery(messages,request?.operationId);
   const partial = !hasEvidence && partialOrganizations(messages,request?.operationId);
   const clarifyOrg = !hasEvidence && !discovery && organizationConfirmationSource(messages, request?.operationId);
@@ -521,7 +528,7 @@ export function inquiryPayload(
     ? payload.tools.filter((raw) => {
         const tool = raw as { name?: string; function?: { name?: string } };
         const name = tool.function?.name ?? tool.name ?? "";
-        if (discovery && !closing) return [CONVERSATION_REPLY,"metric_search","metric_query"].includes(name);
+        if (discovery && !closing) return name === CONVERSATION_REPLY || discoveryFollowups.has(name);
         if (partial && !closing)
           return [CONVERSATION_REPLY,"metric_availability","metric_search","metric_query"].includes(name);
         return closing || answerFirst || discovery || clarifyOrg === ORGANIZATION_CHECK
@@ -541,8 +548,11 @@ export function inquiryPayload(
     const field = definition.input_schema ? "input_schema" : "parameters";
     const schema = inputRecord(definition[field]), originalProperties = inputRecord(schema.properties);
     if(discovery && definition.name===CONVERSATION_REPLY){
-      const updated={...definition,description:discoveryInstruction(discovery),[field]:{...schema,properties:{
-        reply_type:{type:"string",enum:["metric_overview"]}, answer:{type:"string",description:discoveryInstruction(discovery)}
+      const explain = consultationDefinitions(messages).length > 0;
+      const description = discoveryInstruction(discovery) + (explain
+        ? "结合已读口径说明数值门槛时选 business_explanation，保留目录范围及限制。实际数值仍需正式取数。" : "");
+      const updated={...definition,description,[field]:{...schema,properties:{
+        reply_type:{type:"string",enum:explain ? ["metric_overview","business_explanation"] : ["metric_overview"]}, answer:{type:"string",description}
       },required:["reply_type","answer"]}};
       return definition===fn?{...wrapper,function:updated}:updated;
     }
@@ -552,10 +562,9 @@ export function inquiryPayload(
           reply_type: {type: "string", enum: partial?["clarification","metric_overview"]:["clarification"]},
           ...(partial?{metric_request:originalProperties.metric_request}:{}),
           missing: {type: "array", items: {type: "string", enum: ["organization"]}, minItems: 1, maxItems: 1},
-          answer: {...inputRecord(originalProperties.answer), description: "回应本轮用户最关心的问题，简短解释本次无法确认的具体原因。可用中文引号引用用户原称。这里不重复追问，不推断权限或承诺能查。"},
-          clarification_request: {...inputRecord(originalProperties.clarification_request), description: "请用户补充机构全称或机构编码；若缺少上轮范围则请指明范围。可提议帮忙查看可查名单。与前面说明合成简短回复，避免重复。"},
-        }, required: partial?["reply_type"]:["reply_type", "missing", "clarification_request"]},
-        ...(partial?{description:"还有机构待确认。问哪些数据用metric_overview和metric_request。逐家独立查询可继续metric_search和metric_query，保留全部目标。澄清用clarification、missing和clarification_request，可引用{{org_list}}和{{pending_orgs}}。"}:{})};
+          answer: {...inputRecord(originalProperties.answer), description: "用一段自然语言回应本轮问题，一次说明待确认原因及需要补充的内容，不推断未确认对象的权限。"},
+        }, required: partial?["reply_type"]:["reply_type", "missing", "answer"]},
+        ...(partial?{description:"部分机构待确认。问哪些数据用metric_overview和metric_request。逐家查询可继续正式取数。澄清用clarification、missing和answer，一次说明已确认和待核实对象。"}:{})};
       return definition === fn ? {...wrapper, function: updated} : updated;
     }
     if (scopeReady && definition.name === CONVERSATION_REPLY) {
@@ -563,13 +572,27 @@ export function inquiryPayload(
       const {missing, metric_choices} = originalProperties;
       const countOnly = inputRecord(scopeReady.details).summary_only;
       const answer = {...inputRecord(originalProperties.answer), description: countOnly
-        ? "只写数量短句，直接引用{{org_count}}，例如“还可查{{org_count}}家。”省略所有机构名，包括已排除的机构。"
-        : "只问数量时传summary_only=true并只写{{org_count}}家，不复述机构。其他情形必须用{{org_list}}代替具体名称，单家同样适用。"};
+        ? "只输出最终数字和单位，不写计算过程、名单或附加说明。"
+        : "直接回答用户所问，按本轮运算结果说明范围或包含关系，无需占位符。"};
       const reply_type = {type: "string", enum: ["organization_scope", "clarification", "metric_overview"]};
       const updated = {...definition, description: "用organization_scope和answer回应已核实的范围，仍有歧义才用clarification和missing。",
         [field]: {...schema, properties: {reply_type, answer, missing, metric_choices,metric_request:originalProperties.metric_request,
           ...(!countOnly ? {summary_only: originalProperties.summary_only} : {})}}};
       return definition === fn ? {...wrapper, function: updated} : updated;
+    }
+    if (definition.name === CONVERSATION_REPLY && request && originalProperties.scope_operation) {
+      const refs = [...previousOrganizationGroups(request).keys()].filter(ref => ref.startsWith("h"));
+      if (refs.length) {
+        // 历史集合有多种读法。当前模型使用统一集合运算，旧 org_scope 调用仍由执行器兼容。
+        const operation = inputRecord(originalProperties.scope_operation);
+        const updated = {...definition, description: "机构范围追问用organization_scope和scope_operation直接选择最终运算。排除用difference，是否算入用contains。不要先查全部再心算。" + (typeof definition.description === "string" ? definition.description : ""),
+          [field]: {...schema,properties:{...originalProperties,
+            org_scope:{type:"string",enum:["named","complete_previous"],description:"仅用于点名或补唯一缺项。其他机构权限问题省略此字段，使用scope_operation。"},
+            scope_operation:{...operation, description:"可用集合 authorized（全量）、named（本轮点名）、" + refs.join("、") +
+              "。按历史中permission_operations示例传参。只有要求全量本身才用select和authorized。" + (typeof operation.description === "string" ? operation.description : "")},
+          }}};
+        return definition===fn?{...wrapper,function:updated}:updated;
+      }
     }
     if (definition.name === "analysis_answer" && originalProperties.body) {
       const original = {...originalProperties};
@@ -635,11 +658,9 @@ export function inquiryPayload(
   return {
     ...payload,
     tools: visibleTools,
-    // 未取数时须由模型显式选择调查或普通回复，避免把澄清正文送入需来源的报告入口。
-    // 已有来源的非流式正文仍可直接进入同一报告校验，不按措辞判断回答类型。
-    // 空检索、待确认机构和纠正轮要求结构化选择，仍让模型自行选取数、读取或澄清工具。
-    // 只接受 auto 的网关沿用原有兼容配置。
-    tool_choice: visibleTools.length && toolChoicePolicy !== "auto" && (answerStreaming || correctingRoute || scopeReady || emptySearch || clarifyOrg || discovery)
+    // 已获得可直接回答的机构或目录证据时，工具和自然正文进入同一交付路径。
+    tool_choice: visibleTools.length && toolChoicePolicy !== "auto" && !(scopeReady || clarifyOrg || discovery) &&
+      (answerStreaming || correctingRoute || needsCorrection || emptySearch)
       ? "required" : "auto",
   };
 }
@@ -683,10 +704,11 @@ export function inquiryToolAdmission(
   const hasEvidence = hasInquiryEvidence(messages);
   const discovery = !hasEvidence && preparedDiscovery(messages,recovery?.operationId);
   const pending = !hasEvidence && !discovery && organizationConfirmationSource(messages, recovery?.operationId);
-  const askingMetrics=(tool===CONVERSATION_REPLY && replyType==="metric_overview") ||
+  const discoveryReply = tool === CONVERSATION_REPLY && (replyType === "metric_overview" ||
+    (discovery && replyType === "business_explanation" && consultationDefinitions(messages).length > 0));
+  const askingMetrics=discoveryReply ||
     (tool==="metric_availability" && inputRecord(args).dimension==="metrics");
-  if(discovery && !(tool===CONVERSATION_REPLY && replyType==="metric_overview") &&
-      !["metric_query","metric_search"].includes(tool))
+  if(discovery && !discoveryReply && !discoveryFollowups.has(tool))
     return {block:{reason:discoveryInstruction(discovery),terminate:false}};
   if (pending && (pending === ORGANIZATION_CHECK || tool === CONVERSATION_REPLY) && !isOrganizationClarification(tool, args)
     && !((askingMetrics || tool==="metric_search" || tool==="metric_query") && partialOrganizations(messages,recovery?.operationId)))
@@ -694,6 +716,10 @@ export function inquiryToolAdmission(
   if (tool === CONVERSATION_REPLY && replyType !== "organization_scope" && replyType !== "clarification" &&
       !askingMetrics && preparedScope(messages))
     return {block: {reason: "已核实机构范围，请用organization_scope回答，或澄清尚未明确的条件。", terminate: false}};
+  if (tool === CONVERSATION_REPLY && isStandaloneReply(args) &&
+      replyType !== "organization_scope" && replyType !== "metric_overview" &&
+      receipts(messages).some(entry => entry.toolName === CONVERSATION_REPLY && inputRecord(entry.details).validation_stage === "prerequisite"))
+    return {block: {reason: "请继续核实本轮业务请求或澄清所缺条件。", terminate: false}};
   if (tool === CONVERSATION_REPLY && hasEvidence)
     return {
       block: {
@@ -940,7 +966,8 @@ function settleUnverifiedText(
     return recoveryReply(message, request, "catalog_gap");
   if (request.inquiryAdmission?.targets.some(target => target.pending.length))
     return recoveryReply(message, request, "clarification");
-  const businessInProgress = preparedScope(messages) || request.inquiryAdmission?.targets.length || request.clarificationTarget ||
+  const businessInProgress = saved.some(entry => entry.toolName === CONVERSATION_REPLY) ||
+    request.inquiryAdmission?.targets.length || request.clarificationTarget ||
     request.timeOverride || currentInquiryTarget(messages, request.operationId) ||
     saved.some(entry => ["metric_search", "metric_query", "topic_query", "metric_availability",
       "analysis_read", "business_knowledge_search", "business_skill_read"].includes(entry.toolName));
@@ -968,12 +995,27 @@ export function inquiryResponse(
     const read = calls.find(call => requestsDiscovery(call.name,call.arguments));
     if (!hasEvidence && !discovery && read && calls.some(call => ["metric_query","metric_search"].includes(call.name)))
       return {...message,stopReason:"toolUse",content:[read]};
+    if (!hasEvidence && !discovery && !pending && !calls.length && message.stopReason === "stop" &&
+        !request.pendingInquiryFields && !request.inquiryAdmission?.targets.length &&
+        !currentInquiryTarget(messages, request.operationId) &&
+        !saved.some(m => ["metric_query", "topic_query", "metric_availability", "analysis_read"].includes(m.toolName))) {
+      const answer = message.content.filter(b => b.type === "text").map(b => b.text).join("").trim();
+      const scope = preparedScope(messages);
+      const replyType = scope && inputRecord(scope.details).operation_id === request.operationId
+        ? "organization_scope" : answer && canExplainFromSources(saved, answer) ? "business_explanation" : undefined;
+      if (replyType && answer)
+        return {...message, stopReason: "toolUse", content: [{
+          type: "toolCall", id: "consultation-" + request.operationId + "-" + saved.length, name: CONVERSATION_REPLY,
+          arguments: {reply_type: replyType, answer},
+        }]};
+    }
     if(discovery){
-      const queries = calls.filter(call => ["metric_search","metric_query"].includes(call.name));
+      const queries = calls.filter(call => discoveryFollowups.has(call.name));
       if (queries.length && saved.length < MAX_INVESTIGATION_CALLS)
         message = {...message, stopReason:"toolUse", content:queries};
       else {
-        const final=calls.find(call=>call.name===CONVERSATION_REPLY && call.arguments.reply_type==="metric_overview");
+        const final=calls.find(call=>call.name===CONVERSATION_REPLY &&
+          (call.arguments.reply_type==="metric_overview" || call.arguments.reply_type==="business_explanation"));
         const answer=!calls.length?message.content.filter(block=>block.type==="text").map(block=>block.text).join("").trim():"";
         return {...message,stopReason:"toolUse",content:[final??{type:"toolCall",id:"discovery-"+request.operationId+"-"+saved.length,
           name:CONVERSATION_REPLY,arguments:{reply_type:"metric_overview",answer}}]};
@@ -1210,5 +1252,6 @@ ${targetProtocol}
 按用户指定的篇幅、格式、精度和披露范围作答。限字时为引用展开留足字数，不复述前文。简问直接给结论、日期和所问值。复杂分析分段引用依据，说明关键缺口与建议。区分余额变化与实际流量、测算与实绩。单点不能证明趋势；分项同步变动只作线索，因果和可持续性须说明还需核实的依据。局部修改用analysis_read核验未改段落的来源，原文与引用一起保留。对已改部分只保留新范围内有依据的内容，删除依赖被排除事实的判断。专题报告通过analysis_answer提交body并传document_kind="report"，首行写 Markdown 一级标题。为已有回答配图先用analysis_read复核已有值和缺项，不重查相同事实，不带回已排除的期间。用户明确要求绘图时，普通图先用analysis_chart核实能否成图。成功后省略charts沿用选图。单位不同分图，每组不足两个可比点时改为分列展示并说明未成图和缺项，不补零。正文不写内部工具、标签或校验过程。
 正文所有业务数值用{{e1.v1}}等受控占位符，核对机构、指标和期间。reference_usage=magnitude时按实际正负写“同比增加{{e1.v1|magnitude}}”或“同比减少{{e1.v1|magnitude}}”，零值写持平。表格或直接展示带符号数值用{{e1.v1|signed}}。只问升降或回执为direction_only时用{{e1.v1|direction}}。value_only只能引用数值，无正式比较依据时不声称变化。单位由服务端按正式定义换算，不手写换算的数字或单位。单位未维护或比例编码未确认时说明缺口。measurement_period=unconfirmed时不可把报表日累计值当成期间发生额。
 
-${answerChannel} 调用analysis_answer只提交一份body。工具提供missing_inputs时，用户要求的补数建议另填在该字段。筛选名单和家数由程序根据查询结果生成，正文按需解释筛选结果、说明局限并给出建议，不重复罗列。最终自然正文由服务端核验。按实际校验反馈纠正引用、条件或内容，必要时定向补查，不重新调查已取得的事实。用户仅要求将刚才的回答导出或下载为 PDF 时，直接调用respond_without_business_action，reply_type=export_previous_pdf。若同时要求调整范围、补充分析、改写或生成报告，先按本轮业务要求交付新回答，供用户下载。只问本账号的可查范围、数据权限或有权机构时，用respond_without_business_action的organization_scope。泛问传org_scope=all和answer。点名核实传org_scope=named，从全部机构排除指定机构传exclude，从上轮权限集合排除传exclude_previous，均用org_names提交本轮所指机构原称。仅作背景的机构原称另填org_context_names。沿用上轮权限结果（含上轮排除后的剩余机构）用previous，不重传旧的排除项。除all外先不传answer。收到organization_scope_read后传reply_type=organization_scope和answer；收到organization_check可说明已核实部分，用clarification和clarification_request追问未确认原称，不推测其权限。结合问法组织回答，列名用{{org_list}}，数量用{{org_count}}，不要手写名单或家数。点名直接回答能否查该机构，不把所问子集当作账号总数。仅问数量或不列名时传summary_only=true且只引用家数，追问亦同。无可列机构只引用家数，权限不证明某日有数。泛问指标示例用metric_overview先取依据。点名问能问哪些数据用organization_scope、org_names和metric_request={mode:"examples"}一起核实。已核实部分时也可以继续用metric_overview。实际有过哪些指标用metric_request或metric_availability的dimension=metrics，区间并集union、分别each、每家都有common。区间内有记录不代表同日有有效值。收到metric_discovery_read后用metric_overview和answer直接回应，按回执选择指标示例或引用{{metrics}}，机构用{{org_list}}和{{pending_orgs}}。同时查值时先完成正式查询，把这部分说明放在analysis_answer.discovery_answer。实际取值、同比、排名通过metric_query和analysis_answer。不能把权限清单自动当作下一轮取数目标。只有整轮仅寒暄等普通对话时才用respond_without_business_action的greeting等类型，使用指导用capabilities；需补充查询条件时用respond_without_business_action的clarification，已读取正式资料的解释用business_explanation和answer，已检索无适用资料用catalog_gap；业务数值须有正式查询证据。`;
+${answerChannel} 调用analysis_answer只提交一份body。工具提供missing_inputs时，用户要求的补数建议另填在该字段。筛选名单和家数由程序根据查询结果生成，正文按需解释筛选结果、说明局限并给出建议，不重复罗列。最终自然正文由服务端核验。按实际校验反馈纠正引用、条件或内容，必要时定向补查，不重新调查已取得的事实。用户仅要求将刚才的回答导出或下载为 PDF 时，直接调用respond_without_business_action，reply_type=export_previous_pdf。若同时要求调整范围、补充分析、改写或生成报告，先按本轮业务要求交付新回答，供用户下载。询问可查范围、机构权限、范围内是否包含某些机构时，先用respond_without_business_action的organization_scope取依据，不传answer。全量本身用scope_operation的select和authorized，点名用named，org_names只提交本轮原称，背景用org_context_names。集合运算用scope_operation，不同时传org_scope。依据历史organization_sets选择操作数，authorized是当前账号全部权限，previous_result是上轮完整结果，previous_confirmed仅指上轮点名已确认部分。排除用difference，从左侧范围扣除右侧对象。询问某一范围是否算上点名机构，用contains、该范围和named，再传org_names。若问的是上次差集的原始总数，左侧用previous_base。比较用compare、求交集用intersection、合并用union。用户明确排除已确认对象时可用previous_confirmed，要求处理全部提及机构而含待确认项时必须澄清。只要数量传summary_only=true。权限不证明实际有数。未确认对象用clarification说明限制，问权限无需追问指标或期间。
+泛问可问哪些数据用metric_overview取目录。点名问能问哪些数据用organization_scope、org_names和metric_request={mode:"examples"}一起核实，不把机构名当指标去检索。已核实部分时也可继续用metric_overview。实际有过哪些指标用metric_request或metric_availability的dimension=metrics，区间并集union、分别each、每家都有common。区间有记录不代表同日有有效值。收到organization_scope_read或metric_discovery_read后，根据本轮已核实的结构化数据直接用自然语言回答，不使用占位符或复述内部字段。可以直接写正文或用相应类型和answer。若还要求数值，先完成正式查询，目录说明放在analysis_answer.discovery_answer。实际取值、同比、排名通过metric_query和analysis_answer。不能把权限清单自动当作下一轮取数目标。只有整轮仅寒暄等普通对话时才用respond_without_business_action的greeting等类型，使用指导用capabilities；需补充查询条件时用respond_without_business_action的clarification，已读取正式资料的解释用business_explanation和answer，已检索无适用资料用catalog_gap；业务数值须有正式查询证据。`;
 }

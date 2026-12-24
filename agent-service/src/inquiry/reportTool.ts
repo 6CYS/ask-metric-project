@@ -48,7 +48,7 @@ const lineageChartSchema = Type.Object({
 const parameters = Type.Object(
   {
     discovery_answer: Type.Optional(Type.String({minLength:1, maxLength:2000,
-      description:"仅同时问范围或指标目录时填写，按发现回执用{{metrics}}等引用。取数结论只写入body。"})),
+      description:"仅同时问范围或指标目录时填写，用自然语言说明已核实的目录范围。金额、比率和取数结论只写入body。"})),
     document_kind: Type.Optional(Type.Literal("report", {
       description: "用户要求专题报告时设置。body首行写# 加纯文本标题，空行后分段引用本轮依据。限字简报按用户要点分配篇幅，每点用一句话和最关键的数据，避免重复引用。",
     })),
@@ -840,6 +840,13 @@ export async function executeInquiryReport(
       runRefs,
       targetCoverage,
     } = await prepareInquiryReport(input, request, { fallback, emptyDraftRun, preserveValidConclusions });
+    // 目录原文和分析正文一起交给后端，避免在正式核验完成后追加未经核验的业务结论。
+    const supplement = discovery ? await discoveryAnswer(request, payload.summary_only
+      ? {...discovery, summary_only:true, pending:discovery.pending.map(({index,status})=>({index,status}))}
+      : discovery, payload.summary_only || fallback ? undefined : input.discovery_answer, signal, true) : undefined;
+    const naturalSupplement = supplement && "answer_origin" in supplement.details &&
+      supplement.details.answer_origin === "model" && "answer" in supplement.details ? supplement.details.answer : undefined;
+    if (naturalSupplement) payload.summary = [payload.summary, naturalSupplement].filter(Boolean).join("\n\n");
     const verifiedSourceRefs = new Set(
       [
         ...usable.flatMap(({ evidence }) =>
@@ -975,20 +982,19 @@ export async function executeInquiryReport(
     } else if (fallback) {
       details = markPartialAnalysisReport(details, "corrections_exhausted");
     }
-    // 复合问题的两份证据分别核验。目录回执不能成为数值引用，也不能绕过后端报告校验。
-    if (discovery) {
-      const supplement = await discoveryAnswer(request, payload.summary_only
-        ? {...discovery, summary_only:true, pending:discovery.pending.map(({index,status})=>({index,status}))}
-        : discovery, payload.summary_only ? undefined : input.discovery_answer, signal, true);
-      const valid = "answer" in supplement.details;
+    if (discovery && supplement) {
+      // 自然正文采用后端终稿。只有旧引用渲染和无法继续生成时的核实摘要由目录回执补充。
       const text = "answer" in supplement.details ? supplement.details.answer : "本轮机构或指标范围暂时无法复核。";
       const currentReport = details.report as Record<string, unknown>;
-      const incomplete = !valid || "partial" in supplement.details;
+      const valid = "answer" in supplement.details && (!naturalSupplement ||
+        (typeof details.public_answer === "string" && details.public_answer.includes(naturalSupplement)));
       details = {...details,
-        public_answer: [details.public_answer,text].join("\n\n"),
-        report:{...currentReport,summary:[currentReport.summary ?? details.public_answer,text].join("\n\n")},
+        ...(!naturalSupplement ? {
+          public_answer: [details.public_answer,text].join("\n\n"),
+          report:{...currentReport,summary:[currentReport.summary ?? details.public_answer,text].join("\n\n")},
+        } : {}),
         ...(valid ? {discovery_sources:discovery.history_sources} : {}),
-        ...(incomplete ? {partial_analysis:true}:{}),
+        ...(!valid || "partial" in supplement.details ? {partial_analysis:true}:{}),
       };
     }
     const finalReport = details.report as Record<string, unknown>;

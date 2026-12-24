@@ -1,3 +1,4 @@
+import { calculationSchema } from "../business-context/organizationSet.js";
 import { Type, type Static } from "@earendil-works/pi-ai";
 import { Check } from "typebox/value";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -71,6 +72,7 @@ const proof = Type.Object({
   history_sources: Type.Object({
     organizationScopes: Type.Array(Type.Array(text)),
     excluded: Type.Optional(Type.Array(text)),
+    calculation: Type.Optional(calculationSchema),
   }),
 });
 export type Discovery = Static<typeof proof>;
@@ -291,6 +293,22 @@ export function catalogText(name: string) {
     .trim()
     .replace(/\s+/gu, " ")
     .replace(/[\\`*_[\]<>|]/gu, "\\$&");
+}
+
+// 目录事实与面向用户的表达分离。内部编码只作授权和关联，不作为模型要转述的文本。
+export function discoveryFacts(d: Discovery, names: Map<string, string>) {
+  const {groups, total, limitation, failed_codes} = d.facts;
+  const examples = d.request.mode === "examples";
+  return {
+    request: d.request, total, limitation,
+    ...(examples ? {coverage: catalogLimit} : {}),
+    groups: groups.map(g => ({
+      ...(examples ? {unit: catalogText(g.label)} : g.label ? {organization: organizationLabel(d, names, g.label)} : {}),
+      count: g.total, has_more: g.has_more,
+      ...(!d.summary_only ? {items: g.items.map(item => catalogText(item.metric_name))} : {}),
+    })),
+    ...(failed_codes?.length ? {unavailable: failed_codes.map(code => organizationLabel(d, names, code))} : {}),
+  };
 }
 
 export const catalogLimit = "示例来自全局目录，具体机构和统计日是否有数需另查。";

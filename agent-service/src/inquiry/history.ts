@@ -4,7 +4,7 @@ import { normalizeInputEvidence } from "../business-context/inputEvidence.js";
 import { orgCatalog, organizationValues } from "../business-context/orgCatalog.js";
 import type { AskMetricRequestContext } from "../requestContext.js";
 import { safeWorkingHistory } from "../semantic-task/contextMemory.js";
-import { clarificationFields, CONVERSATION_REPLY, previousOrganizationScope, previousPartialSelection } from "../tools/turnContract.js";
+import { clarificationFields, CONVERSATION_REPLY, organizationSets, previousOrganizationScope, previousPartialSelection } from "../tools/turnContract.js";
 import { preparePreviousAnswerReferences } from "./comparisonConclusions.js";
 import { sourceConditions } from "./sourceConditions.js";
 import { inquiryCatalogView } from "./view.js";
@@ -253,19 +253,36 @@ export async function prepareInquiryHistory(
   const previous = checked.at(-1) ?? [];
   await continueClarification(request, previous);
   const reference = history.at(-1)?.reference;
-  const answerReferences = preparePreviousAnswerReferences(request, previous, historicalAnswer(previous), rows(reference?.sources));
+  const sets = organizationSets(checked);
+  const answerReferences = preparePreviousAnswerReferences(request, previous, historicalAnswer(previous), rows(reference?.sources), sets);
   if (reference) Object.assign(reference, answerReferences);
   const scope = previousOrganizationScope(previous);
   const partial = previousPartialSelection(previous);
   const referenceContext = history.flatMap((turn) => (turn.reference ? [turn.reference] : []));
-  if (scope) referenceContext.push({previous_organization_scope: {org_scope: "previous", count: scope.codes.length}});
-  if (partial) referenceContext.push({previous_partial_scope: {
-    confirmed_codes:partial.codes,pending:partial.pending,metric_request:partial.metric_request,
-    instruction:"只在明确延续时使用。补唯一缺项传complete_previous和该原称，多个缺项不明确时先问。仅查已确认机构用confirmed_previous。"
-  }});
+  referenceContext.push(...organizationReferences(sets,scope,partial));
   return {
     authorizedMessages,
     messages: [...history.flatMap((turn) => turn.messages), ...active],
     referenceContext,
   };
+}
+
+// 用核实过的集合给出操作数与调用方式。历史只提供选择，具体运算始终按本轮授权重算。
+export function organizationReferences(sets: ReadonlyMap<string,string[]>,
+  scope: ReturnType<typeof previousOrganizationScope>, partial: ReturnType<typeof previousPartialSelection>) {
+  const context: Row[] = [];
+  if (sets.size) context.push({
+    organization_sets: [...sets].map(([ref,codes])=>({ref,count:codes.length})),
+    instruction: "h1 是上一轮，h2 是上上轮。result 为完整结果，confirmed 仅指已确认部分，base 为当时基数，excluded 为累计排除项。明确问历史集合的实际指标值才用非空 ref 作为 group_ref。",
+    permission_operations: [...sets.keys()].filter(ref=>ref.startsWith("h1.")).map(ref=>({
+      ref, 从账号全部中扣除此集合:{operator:"difference",left:"authorized",right:ref},
+      此集合是否包含点名对象:{operator:"contains",left:ref,right:"named"},
+    })),
+  });
+  if (scope) context.push({previous_organization_scope: {org_scope:"previous",count:scope.codes.length}});
+  if (partial) context.push({previous_partial_scope: {
+    confirmed_codes:partial.codes,pending:partial.pending,metric_request:partial.metric_request,
+    instruction:"未确认原称只作上下文，不是本轮点名。用户转问账号可查清单时用 scope_operation 的 select 和 authorized，不再传旧原称；要特定子集须选择对应的已核实集合。仅排除上轮已确认部分时，直接调用organization_scope并传scope_operation，不要先查全量或自行做减法。排除所有提及对象且有未决项时先澄清。补唯一缺项用complete_previous和原称。"
+  }});
+  return context;
 }

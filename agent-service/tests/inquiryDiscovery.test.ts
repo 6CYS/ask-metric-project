@@ -12,6 +12,7 @@ import {
   createConversationReplyTool,
   CONVERSATION_REPLY,
   previousPartialSelection,
+  organizationSets,
 } from "../src/tools/turnContract.js";
 import { historySources } from "../src/historySources.js";
 import { MemoryCommandBridge, runTool, testRequestContext } from "../src/tools/testUtils.js";
@@ -123,6 +124,87 @@ const answer = {
 };
 
 describe("机构组合回复", () => {
+  it("目录不强制引用，排除只扣掉上轮已确认对象，追问原始数量是否包含点名对象", async () => {
+    const f = setup();
+    vi.spyOn(f.req.backend,"inspectBusinessGoal").mockResolvedValue({question:"",reference_year:null,fragments:[]});
+    const read = await f.ask({...mixed, metric_request:{mode:"examples"}});
+    expect(JSON.stringify(read)).not.toContain("{{");
+    const draft = "您可以查甲行和乙行。全局目录里有存款余额，具体覆盖要另外核对。待定行还需补充全称。";
+    const partial = await f.ask({...answer,answer:draft});
+    expect(partial.details).toMatchObject({answer:draft, answer_origin:"model",partial:true});
+    expect(organizationSets([f.messages])).toEqual(new Map([["h1.confirmed",["A","B"]]]));
+    f.req.originalMessage = "除了这两家还可以问几家？";
+    f.messages.push(user(f.req.originalMessage));
+    const scope = {reply_type:"organization_scope"};
+    const minus = await f.ask({...scope,summary_only:true,scope_operation:{
+      operator:"difference",left:"authorized",right:"previous_confirmed"}});
+    expect(minus.details).toMatchObject({kind:"organization_scope_read",
+      history_sources:{organizationScopes:[["C"]], excluded:["A","B"]}});
+    const result = await f.ask({...scope,answer:"1家"});
+    expect(result.details).toMatchObject({answer:"1家",answer_origin:"model"});
+    f.req.originalMessage = "原来3家算上甲行和乙行吗？";
+    f.messages.push(user(f.req.originalMessage));
+    const check = await f.ask({...scope,org_names:["乙行","甲行"],scope_operation:{
+      operator:"contains",left:"previous_base",right:"named"}});
+    expect(check.details).toMatchObject({kind:"organization_scope_read",
+      history_sources:{calculation:{operator:"contains",left:["A","B","C"],right:["A","B"]}}});
+    expect((await f.ask({...scope,answer:"算上了。扣除两家后还剩1家。"})).details)
+      .toMatchObject({answer:"算上了。扣除两家后还剩1家。",answer_origin:"model"});
+    expect(f.lookup).not.toHaveBeenCalled();
+  });
+
+  it("要求扣除上轮所有提及对象，有未确认项时不能用已确认子集代替", async () => {
+    const f = setup();
+    vi.spyOn(f.req.backend,"inspectBusinessGoal").mockResolvedValue({question:"",reference_year:null,fragments:[]});
+    await f.ask({...mixed,metric_request:{mode:"examples"}});
+    await f.ask({...answer,answer:"甲行和乙行已确认，请补充待定行全称。"});
+    f.req.originalMessage = "除了我提到的所有银行还能查多少家？";
+    f.messages.push(user(f.req.originalMessage));
+    const r = await f.ask({reply_type:"organization_scope",scope_operation:{
+      operator:"difference",left:"authorized",right:"previous_result"}});
+    expect(r.details).toMatchObject({kind:"organization_check",resolution_status:"missing"});
+    expect(r.details).not.toHaveProperty("history_sources.organizationScopes");
+  });
+  it("两种点名写法都保留部分结果，目录中的金额门槛属于正式名称",async()=>{
+    for(const selection of [{org_scope:"named"},{scope_operation:{operator:"select",left:"named"}}]) {
+      const f = setup();
+      f.overview.mockResolvedValue({total:1,groups:[{unit:"户",count:1,examples:[{code:"M",name:"5万元以下存款户数"}]}]});
+      const read = await f.ask({...mixed,...selection,metric_request:{mode:"examples"}});
+      expect(read.details).toMatchObject({scope:"named",history_sources:{organizationScopes:[["A","B"]]}});
+      const draft="甲行和乙行可查。目录里有5万元以下存款户数，实际记录要另查。待定行请提供编码。";
+      const result=await f.ask({...answer,answer:draft});
+      expect(result.details).toMatchObject({answer_origin:"model",answer:draft,partial:true});
+      const report = receipt({kind:"business_report",status:"succeeded",answer_policy:"verified_report_v1",
+        delivery:"business_evidence_v1",public_answer:draft,report:{summary:draft,sections:[]},
+        discovery_sources:(read.details as {history_sources:unknown}).history_sources},"analysis_answer");
+      expect(organizationSets([[...f.messages.slice(0,-1),report]])).toEqual(new Map([["h1.confirmed",["A","B"]]]));
+      expect(organizationSets([f.messages.slice(0,-1)]).size).toBe(0);
+    }
+  });
+
+  it.each(["余额为**900**元","本期增长 **3**%","本期存款为9亿","本期客户数10000户"])("目录证据不提供业务值 %s",async draft=>{
+    const f=setup();
+    await f.ask({...mixed,metric_request:{mode:"examples"}});
+    expect((await f.ask({...answer,answer:draft})).details).toHaveProperty("error_code","DISCOVERY_DRAFT");
+  });
+
+  it("差集保留累计排除项，加回后仅保留未加回的对象",async()=>{
+    const f=setup();
+    vi.spyOn(f.req.backend,"inspectBusinessGoal").mockResolvedValue({question:"",reference_year:null,fragments:[]});
+    const ask = {reply_type:"organization_scope"};
+    for (const [name,operator,left,excluded] of [
+      ["甲行","difference","authorized",["A"]],
+      ["乙行","difference","previous_result",["A","B"]],
+      ["甲行","union","previous_result",["B"]],
+    ] as const){
+      f.req.originalMessage = name;
+      f.messages.push(user(name));
+      const read = await f.ask({...ask,org_names:[name],scope_operation:{operator,left,right:"named"}});
+      expect(read.details).toMatchObject({history_sources:{excluded}});
+      await f.ask({...ask,answer:operator==="union"?"丙行和甲行":excluded.length===1?"乙行和丙行":"丙行"});
+    }
+  });
+
   it("模型可以按主题引用单个例子，未选的指标不强制列出", async () => {
     const f = setup();
     f.overview.mockResolvedValue({

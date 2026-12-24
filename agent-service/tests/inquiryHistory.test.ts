@@ -131,6 +131,60 @@ describe("账号范围与指标概览", () => {
     return {backend, orgs, metrics, req, ask, inspect};
   }
 
+  it("允许带数量格式的已授权机构全称和有正式依据的口径门槛",async()=>{
+    const {ask,req}=setup();
+    req.orgCatalog=Promise.resolve({items:[{name:"三元银行",code:"A",aliases:[]}]});
+    const input=user(req.originalMessage);
+    const read=await ask("organization_scope",{org_scope:"all"});
+    req.turnMessages=()=>Promise.resolve([input,tool(CONVERSATION_REPLY,read.details)]);
+    expect((await ask("organization_scope",{answer:"三元银行可以查。"})).details).toHaveProperty("answer","三元银行可以查。");
+    const policy="单笔金额超过50万元时按大额分类。";
+    const knowledge=tool("business_knowledge_search",{kind:"business_knowledge_search",status:"ok",entries:[{text:policy}]},policy);
+    req.turnMessages=()=>Promise.resolve([input,knowledge]);
+    expect((await ask("business_explanation",{answer:policy})).details).toHaveProperty("answer",policy);
+    expect((await ask("business_explanation",{answer:"本期余额为900万元。"})).details).toHaveProperty("status","ARGUMENT_ERROR");
+  });
+
+  it("正式指标的口径门槛可以引用，搜索词、建议和其他数值不构成依据",async()=>{
+    const {ask,req}=setup();
+    const description="单户余额50万元以下。";
+    const read=tool("metric_search",{kind:"analysis_catalog",status:"succeeded",candidate_map:[
+      {binding_ref:"k1",name:"小额存款",match_type:"exact",description},
+      {binding_ref:"k2",match_type:"semantic",description:"60万元"},
+    ]},JSON.stringify({keyword:"70万元"}));
+    req.turnMessages=()=>Promise.resolve([user(req.originalMessage),read]);
+    expect((await ask("business_explanation",{answer:description})).details).toHaveProperty("answer",description);
+    for (const answer of ["单户余额60万元以下。","单户余额70万元以下。"])
+      expect((await ask("business_explanation",{answer})).details).toHaveProperty("status","ARGUMENT_ERROR");
+  });
+
+  it("仅取得指标候选不让自由正文中的业务值作为说明直接交付",async()=>{
+    const {ask,req} = setup();
+    const messages = [user("想看余额"),tool("metric_search",{kind:"analysis_catalog",status:"succeeded",
+      candidate_map:[{binding_ref:"k1",name:"存款余额"}]})];
+    req.turnMessages=()=>Promise.resolve(messages);
+    const answer = "本期余额900元，同比增长3%。";
+    const free = {...assistant([{type:"text",text:answer}]),stopReason:"stop" as const};
+    expect(inquiryResponse(free,req,messages).content).not.toMatchObject([{arguments:{reply_type:"business_explanation"}}]);
+    expect((await ask("business_explanation",{answer})).details).toMatchObject({status:"ARGUMENT_ERROR"});
+  });
+
+  it("本轮范围就绪后可直接返回模型正文，核实失败后不能转成能力介绍",async()=>{
+    const {ask,req} = setup();
+    const read = await ask("organization_scope",{org_scope:"all",summary_only:true});
+    const messages = [user(req.originalMessage),tool(CONVERSATION_REPLY,read.details)];
+    const free = {...assistant([{type:"text",text:"2家。"}]),stopReason:"stop" as const};
+    const [call] = inquiryResponse(free,req,messages).content;
+    if (call?.type !== "toolCall") throw new Error("应通过交付工具返回");
+    expect(call.arguments).toMatchObject({reply_type:"organization_scope",answer:"2家。"});
+    req.turnMessages=()=>Promise.resolve(messages);
+    expect((await ask("organization_scope",call.arguments)).details)
+      .toMatchObject({answer:"2家。",answer_origin:"model",history_sources:{organizationScopes:[["A","B"]]}});
+    const failures = [messages[0]!,{...tool(CONVERSATION_REPLY,{kind:"conversation_reply",validation_stage:"prerequisite"}),isError:true}];
+    expect(inquiryToolAdmission(failures,CONVERSATION_REPLY,{reply_type:"capabilities"})).toHaveProperty("block");
+    expect(inquiryToolAdmission(failures,CONVERSATION_REPLY,{reply_type:"organization_scope"})).toBeUndefined();
+  });
+
   it("泛问明确选择全部，保留模型措辞，授权名单按编码去重，历史失权后不能复述", async () => {
     const {ask, req, orgs, metrics, backend} = setup();
     req.orgCatalog = backend.orgCatalog();
@@ -141,7 +195,7 @@ describe("账号范围与指标概览", () => {
     expect((await ask("organization_scope", {...first, answer: "可查范围为{{org_list}}。"})).details)
       .toHaveProperty("answer", "可查范围为甲行、乙行。");
     expect((await ask("organization_scope", {...first, answer: "丙行有权限。"})).details)
-      .toMatchObject({status: "ARGUMENT_ERROR"});
+      .toMatchObject({kind:"organization_scope_read",history_sources:{organizationScopes:[["A","B"]]}});
     expect(orgs).toHaveBeenCalledTimes(1);
     expect(metrics).not.toHaveBeenCalled();
     vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({status: "resolved", value: {codes: ["A"]}});
@@ -169,7 +223,7 @@ describe("账号范围与指标概览", () => {
     req.turnMessages = () => Promise.resolve(messages);
     const tools = [{name: CONVERSATION_REPLY, parameters: createConversationReplyTool().parameters}, {name: "metric_query"}];
     const payload = inquiryPayload({tools}, messages);
-    expect(payload).toMatchObject({tool_choice: "required", tools: [
+    expect(payload).toMatchObject({tool_choice: "auto", tools: [
       {parameters: {properties: {reply_type: {enum: ["organization_scope", "clarification", "metric_overview"]}}}}, {name: "metric_query"},
     ]});
     expect(payload.tools).not.toHaveProperty("0.parameters.properties.org_scope");
@@ -179,7 +233,10 @@ describe("账号范围与指标概览", () => {
     expect(inquiryPayload({tools}, messages, false, "auto").tool_choice).toBe("auto");
     expect(inquiryAnswerAttempts(messages)).toBe(0);
     expect(inquiryDelivered(read.details)).toBe(false);
-    for (const draft of [{answer: "乙行也可查。"}, {answer: "{{org_list}}，乙行也可查。"},
+    const free = "甲行在您的权限范围内。要核对乙行也可以继续问。";
+    expect((await ask("organization_scope", {answer:free})).details)
+      .toMatchObject({answer:free, answer_origin:"model",history_sources:{organizationScopes:[["A"]]}});
+    for (const draft of [{answer: "{{org_list}}，乙行也可查。"},
       {answer: "{{org_list}}，共999个机构。"}, {summary_only: true, answer: "可以查{{org_list}}。"}]) {
       expect((await ask("organization_scope", draft)).details).toMatchObject({status: "ARGUMENT_ERROR"});
     }
@@ -197,7 +254,10 @@ describe("账号范围与指标概览", () => {
     expect(resolve).toHaveBeenCalledTimes(1);
     expect(inquiryDelivered(details)).toBe(true);
     const history = await prepareInquiryHistory(req, [...messages, assistant([]), tool(CONVERSATION_REPLY, details), user("这家呢？")]);
-    expect(history.referenceContext).toEqual([{previous_organization_scope: {org_scope: "previous", count: 1}}]);
+    expect(history.referenceContext).toMatchObject([
+      {organization_sets:[{ref:"h1.result",count:1}]},
+      {previous_organization_scope: {org_scope: "previous", count: 1}},
+    ]);
     req.turnMessages = () => Promise.resolve(history.authorizedMessages);
     const followup = await ask("organization_scope", {org_scope: "previous"});
     expect(followup.details).toMatchObject({kind: "organization_scope_read", history_sources: {organizationScopes: [["A"]]}});
@@ -432,7 +492,7 @@ describe("账号范围与指标概览", () => {
     expect(inquiryToolAdmission(messages, "metric_query")).toHaveProperty("block");
     const tools = [{name: CONVERSATION_REPLY, parameters: createConversationReplyTool().parameters}, {name: "metric_query"}];
     expect(inquiryPayload({tools}, messages, false, "native", req)).toMatchObject({
-      tool_choice: "required", tools: [{parameters: {properties: {reply_type: {enum: ["clarification"]}}}}],
+      tool_choice: "auto", tools: [{parameters: {properties: {reply_type: {enum: ["clarification"]}}}}],
     });
     const answer = "暂时无法确认“东京银行”指的是哪家机构。";
     const clarification_request = "请说明具体是哪家分支机构，我再核实。";
@@ -537,7 +597,7 @@ describe("账号范围与指标概览", () => {
     expect(inquiryAnswerAttempts(messages)).toBe(0);
     const tools = [{name: CONVERSATION_REPLY, parameters: createConversationReplyTool().parameters}];
     expect(inquiryPayload({tools}, messages, false, "native", req)).toMatchObject({
-      tool_choice: "required", tools: [{parameters: {properties: {reply_type: {enum: ["clarification"]}}}}],
+      tool_choice: "auto", tools: [{parameters: {properties: {reply_type: {enum: ["clarification"]}}}}],
     });
     expect(inquiryToolAdmission(messages, CONVERSATION_REPLY, {reply_type: "business_explanation"},
       {operationId: req.operationId, toolCallId: "draft"})).toHaveProperty("block");
@@ -546,8 +606,8 @@ describe("账号范围与指标概览", () => {
       .toMatchObject({status: "answered", reply_type: "clarification", missing, answer});
     const followup = "请问您要查询的是哪家机构的贷款质量？请提供机构全称或编码。";
     expect((await ask("clarification", {missing, answer: followup})).details).toHaveProperty("answer", followup);
-    for (const draft of ["您提到的", "您所问的机构可查五十六家，请确认？", "不良率达到3%吗？", "<think>分析</think>请确认？", "不良率百分之三，想查哪家？",
-      "贷款余额一亿元，您想确认哪家？", "您想问的是甲行吗？", "您没有权限。"]) {
+    for (const draft of ["{{未绑定}}", "不良率达到3%吗？", "<think>分析</think>请确认？", "不良率百分之三，想查哪家？",
+      "贷款余额一亿元，您想确认哪家？"]) {
       req.turnMessages = () => Promise.resolve(messages);
       const retry = await ask("clarification", {missing, answer: draft});
       expect(retry.details).toMatchObject({status: "ARGUMENT_ERROR", retryable: true});
@@ -556,7 +616,7 @@ describe("账号范围与指标概览", () => {
       req.turnMessages = () => Promise.resolve([...messages, rejected]);
       expect((await ask("clarification", {missing, answer})).details).toHaveProperty("answer", answer);
       const fallback = await ask("clarification", {missing, answer: draft});
-      expect(fallback.details).toHaveProperty("answer", expect.stringContaining("机构全称"));
+      expect(fallback.details).toMatchObject({outcome:"incomplete",error_code:"ORG_CLARIFICATION_DRAFT"});
       expect(JSON.stringify(fallback)).not.toContain(draft);
     }
     const free = {...assistant([{type: "text", text: "未核实的正文"}]), stopReason: "stop" as const};
@@ -567,7 +627,7 @@ describe("账号范围与指标概览", () => {
     expect(search).not.toHaveBeenCalled();
   });
 
-  it("同名歧义可以引用本轮原称，不能带出候选名称。自由正文也要经过同一校验", async () => {
+  it("同名歧义可按本轮原称自然澄清，提及候选不改变授权集合", async () => {
     const {ask, req, backend} = setup();
     req.originalMessage = "那我可以问东京银行的数据吗？";
     req.orgCatalog = Promise.resolve({items: ["甲行", "乙行"].map(name => ({name, code: name, aliases: ["东京银行"]}))});
@@ -584,9 +644,9 @@ describe("账号范围与指标概览", () => {
     expect((await ask("clarification", call.arguments)).details).toHaveProperty("answer", answer);
     const clarification_request = "目前还不能唯一定位您提到的银行。请提供完整名称或代码。";
     expect((await ask("clarification", {missing, clarification_request})).details).toHaveProperty("answer", clarification_request);
-    for (const draft of ["您指的是“甲行”吗？", "东京银行不在当前可查机构范围内。"]) {
-      expect((await ask("clarification", {missing, answer: draft})).details).toMatchObject({retryable: true});
-    }
+    const draft = "暂时无法区分这两家，请补充全称或编码";
+    expect((await ask("clarification", {missing, answer:draft})).details)
+      .toMatchObject({answer:draft, reply_type:"clarification",history_sources:{organizationScopes:[]}});
   });
 
   it("没提交机构原称的草稿不能当作权限结论，澄清失败只在本轮修正一次", async () => {
@@ -597,15 +657,15 @@ describe("账号范围与指标概览", () => {
     expect(read.details).toMatchObject({kind: "organization_check", resolution_status: "missing"});
     const messages = [user(req.originalMessage), tool(CONVERSATION_REPLY, read.details)];
     req.turnMessages = () => Promise.resolve(messages);
-    const retry = await ask("clarification", {missing, answer: "您提到的"});
+    const retry = await ask("clarification", {missing, answer: "{{未绑定}}"});
     const failed = {...tool(CONVERSATION_REPLY, retry.details), isError: true};
     req.turnMessages = () => Promise.resolve([...messages, failed]);
     const answer = "你说的“汇丰银行”具体是指哪家机构？可以补充全称或代码，我再帮你查经营情况。";
     expect((await ask("clarification", {missing, answer})).details).toHaveProperty("answer", answer);
     req.turnMessages = () => Promise.resolve([failed, ...messages]);
-    expect((await ask("clarification", {missing, answer: "您提到的"})).details).toMatchObject({retryable: true});
+    expect((await ask("clarification", {missing, answer: "{{未绑定}}"})).details).toMatchObject({retryable: true});
     req.turnMessages = () => Promise.resolve([...messages, {...failed, details: {error_code: "ORG_CLARIFICATION_DRAFT", operation_id: "old"}}]);
-    expect((await ask("clarification", {missing, answer: "您提到的"})).details).toMatchObject({retryable: true});
+    expect((await ask("clarification", {missing, answer: "{{未绑定}}"})).details).toMatchObject({retryable: true});
   });
 
   it("等待机构确认时不同批查另一家，无关空检索不能抹掉待确认状态", async () => {
@@ -632,7 +692,7 @@ describe("账号范围与指标概览", () => {
     expect(inquiryToolAdmission([...initial, failure], "metric_query")).toBeUndefined();
     const messages = [...initial, failure];
     req.turnMessages = () => Promise.resolve(messages);
-    const retry = await ask("clarification", {missing, answer: "您提到的"});
+    const retry = await ask("clarification", {missing, answer: "{{未绑定}}"});
     const rejected = {...tool(CONVERSATION_REPLY, retry.details), isError: true};
     messages.push(rejected);
     const clarification_request = "请补充您要查询的银行名称，以便继续核对。";
