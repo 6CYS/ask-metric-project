@@ -1327,7 +1327,7 @@ export function inquirySystemPrompt(
   topicsEnabled = false,
 ): string {
   const answerChannel = answerStreaming
-    ? "已有正式查询结果时，直接调用analysis_answer，普通取值和比较用body，归因分析也写入body，图表按需提供charts。不先输出assistant正文。"
+    ? "已有正式查询结果时，直接调用analysis_answer。需要选图或关闭图表时先传charts，再写body。普通取值和比较用body，归因分析也写入body。不先输出assistant正文。"
     : "已有正式查询结果时，普通取值和比较直接写正常assistant正文，要求解释原因或贡献时调用analysis_answer。";
   const latest = typeof targetContext === "object" && targetContext.time_contract === 3
     ? "target_change.time=latest，明确要求全员全指标均有值的最近共同日用target_change.time=latest_common。月度走势用trend，time的months填回看月数、今年至今current_year或最新有数期所在年latest_year"

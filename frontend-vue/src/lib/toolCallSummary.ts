@@ -8,6 +8,7 @@ export type ToolCallSummary = {
   answerIncomplete?: boolean
   /** 目录状态用于合并进度，不从展示文案或累计候选快照反推结果。 */
   catalogSearch?: CatalogSearchSummary
+  chart?: { label: string; key?: string }
 }
 
 type CatalogSearchSummary = {
@@ -36,7 +37,7 @@ const toolLabels: Record<string, string> = {
   analysis_read: "读取已有查询结果",
   analysis_answer: "生成回答",
   analysis_partial_present: "说明已取得的部分结果",
-  analysis_chart: "准备图表展示",
+  analysis_chart: "准备分析图表",
   business_knowledge_search: "查阅业务说明",
   respond_without_business_action: "说明或澄清问题",
   business_skill_read: "确认查询方法",
@@ -148,6 +149,8 @@ type Details = {
   inquiry_issues?: unknown
   search_summary?: unknown
   search_pages?: unknown
+  selection?: unknown
+  source_refs?: unknown
 }
 
 function asDetails(value: unknown): Details {
@@ -202,31 +205,42 @@ function catalogSearchNote(summary?: CatalogSearchSummary): string {
   return summary.hasMore ? `${note}，还有后续结果` : note
 }
 
-/** 只归并相邻且已完成的同类目录动作，原始工具事件仍供历史与调试使用。 */
-export function groupCatalogSteps(steps: readonly ToolCallStep[]): ToolCallStep[] {
+const chartLabels = new Map([
+  ["bar", "柱状图"], ["grouped_bar", "分组柱状图"], ["line", "折线图"], ["pie", "饼图"],
+])
+
+function groupedNote(steps: ToolCallStep[]) {
+  if (steps[0]?.tool === "analysis_chart") {
+    const charts = steps.flatMap(step => step.summary?.chart ?? [])
+    const labels = new Set(charts.map(chart => chart.label))
+    const count = new Set(charts.map(chart => chart.key ?? chart)).size
+    return `${count} 张${labels.size === 1 ? charts[0]?.label : "图表"}`
+  }
+  const summaries = steps.map(call => call.summary?.catalogSearch)
+  // 多次检索可能返回同一候选，合并时只保留是否命中，不累加候选数。
+  if (summaries.some(summary => summary?.outcome === "matched")) return "找到可能相关的指标"
+  return summaries.every(summary => summary?.outcome === "empty") ? "暂未找到符合问题的指标" : "已完成指标查找"
+}
+
+/** 只归并连续成功的同类检索或选图，原始工具事件仍供历史与调试使用。 */
+export function groupCompletedSteps(steps: readonly ToolCallStep[]): ToolCallStep[] {
   const grouped: ToolCallStep[] = []
-  let searches: ToolCallStep[] = []
+  let batch: ToolCallStep[] = []
   const flush = () => {
-    const first = searches[0]
+    const first = batch[0]
     if (!first) return
-    if (searches.length === 1) grouped.push(first)
-    else {
-      const summaries = searches.map(call => call.summary?.catalogSearch)
-      const matched = summaries.some(summary => summary?.outcome === "matched")
-      const empty = summaries.every(summary => summary?.outcome === "empty")
-      // 多次检索可能返回同一候选，合并时只保留是否命中，不累加候选数。
-      const note = matched ? "找到可能相关的指标" : empty ? "暂未找到符合问题的指标" : "已完成指标查找"
-      grouped.push({ ...first, count: searches.length, summary: { note },
-        elapsedMs: searches.every(call => call.elapsedMs !== undefined)
-          ? searches.reduce((total, call) => total + (call.elapsedMs ?? 0), 0) : undefined })
-    }
-    searches = []
+    if (batch.length === 1) grouped.push(first)
+    else grouped.push({ ...first, count: batch.length, summary: { note: groupedNote(batch) },
+      elapsedMs: batch.every(call => call.elapsedMs !== undefined)
+        ? batch.reduce((total, call) => total + (call.elapsedMs ?? 0), 0) : undefined })
+    batch = []
   }
   for (const step of steps) {
-    const mergeable = ["metric_search", "analysis_catalog", "metric_catalog_search"].includes(step.tool)
-      && step.status === "done" && !step.summary?.failed
-    if (!mergeable || (searches.length && searches[0]?.tool !== step.tool)) flush()
-    if (mergeable) searches.push(step)
+    const mergeable = step.status === "done" && !step.summary?.failed &&
+      (["metric_search", "analysis_catalog", "metric_catalog_search"].includes(step.tool) ||
+        (step.tool === "analysis_chart" && step.summary?.chart))
+    if (!mergeable || (batch.length && batch[0]?.tool !== step.tool)) flush()
+    if (mergeable) batch.push(step)
     else grouped.push(step)
   }
   flush()
@@ -235,8 +249,8 @@ export function groupCatalogSteps(steps: readonly ToolCallStep[]): ToolCallStep[
 
 /** 保留有效进展、权限拒绝和明确未完成的交付，隐藏内部失败与重试。 */
 export function groupBusinessSteps(steps: readonly ToolCallStep[]): ToolCallStep[] {
-  // 先按真实调用顺序分组，不能跨越被隐藏的重试和失败合并目录耗时。
-  return groupCatalogSteps(steps).filter(step => step.summary?.permissionDenied || step.summary?.answerIncomplete ||
+  // 先按真实调用顺序分组，不能跨越被隐藏的重试和失败。
+  return groupCompletedSteps(steps).filter(step => step.summary?.permissionDenied || step.summary?.answerIncomplete ||
     step.tool === "model_timeout" && step.status === "info" ||
     step.status === "done" && !step.summary?.failed)
 }
@@ -458,7 +472,18 @@ export function toolCallSummary(details: unknown, isError = false, summaryOnly =
   else if (kind === "business_knowledge_search") note = value.status === "ok"
     ? (Array.isArray(value.entries) ? (value.entries.length ? `找到 ${value.entries.length} 条参考信息` : "暂未找到相关业务说明") : "已完成业务说明查找")
     : "业务说明暂不可用"
-  else if (kind === "inquiry_chart") note = value.status === "succeeded" ? "已准备图表展示" : "图表准备未完成"
+  else if (kind === "inquiry_chart") {
+    if (value.status === "succeeded" && !isError) {
+      const selection = value.selection
+      const type = selection && typeof selection === "object" && "type" in selection ? selection.type : undefined
+      const label = typeof type === "string" ? chartLabels.get(type) ?? "图表" : "图表"
+      // 与 Agent 选图去重一致，来源重排仍是同一张图。引用只用于分组。
+      const refs = stringsOf(value.source_refs).sort()
+      const key = refs.length ? JSON.stringify([type, refs]) : undefined
+      return { chart: { label, key }, note: `1 张${label}` }
+    }
+    note = "图表准备未完成"
+  }
   else if (kind === "analysis_answer") {
     note = "正在整理回答所需的数据和依据"
     if (value.status === "ARGUMENT_ERROR") note = "回答尚未生成"

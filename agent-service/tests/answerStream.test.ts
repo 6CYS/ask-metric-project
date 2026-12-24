@@ -1,11 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
-import { BackendApiError } from "../src/backendClient.js";
+import { BackendApiError, type BackendClient } from "../src/backendClient.js";
+import { createInquiryReportPreview } from "../src/inquiry/reportTool.js";
+import { MemoryCommandBridge, testRequestContext } from "../src/tools/testUtils.js";
 import type { HarnessEvent } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   AnswerStreamProjector,
   completeAnswerPrefix,
   type AnswerStreamData,
+  type AnswerPreviewCharts,
 } from "../src/answerStream.js";
 
 function update(text: string, end = false, calls: AssistantMessage["content"] = []): HarnessEvent {
@@ -51,6 +54,47 @@ const tick = async () => {
 };
 
 describe("专题与归因的流式正文", () => {
+  it("选图在正文前时，段落核验后随正文逐张交付，无需等到参数结束", async () => {
+    const items = ["A", "B", "C", "D"].map((org) => ({
+      ref: "amount." + org, type: "fact", metric_code: "amount", metric_name: "余额",
+      org_code: org, org_name: org, unit: "元", date: "2026-08-31", value: "12", display: "12元",
+    }));
+    const analysisReport = vi.fn<BackendClient["analysisReport"]>();
+    const request = testRequestContext({ analysisReport } as unknown as BackendClient, new MemoryCommandBridge(), {
+      answerEvidence: () => Promise.resolve([{ref: "e1", evidence: {
+        kind: "analysis_evidence", status: "succeeded", run_ref: "run", execution_turn_id: "op-1",
+        metric_descriptors: [{code: "amount", name: "余额", unit: "元", value_basis: "current"}],
+        evidence_items: items,
+      }}]),
+      answerStream: mode,
+    });
+    const preview = createInquiryReportPreview();
+    const send = vi.fn();
+    const projector = new AnswerStreamProjector(send,
+      (body, signal, charts, form) => preview(body, request, signal, charts, form));
+    const charts = [["e1.v1", "e1.v2"], ["e1.v3", "e1.v4"]].map(evidence_refs => ({type: "bar", evidence_refs}));
+    const first = "甲{{e1.v1}}，乙{{e1.v2}}。";
+    const second = "丙{{e1.v3}}，丁{{e1.v4}}。";
+    const fragment = (body: string) => update("", false, [{
+      type: "toolCall", id: "answer", name: "analysis_answer", arguments: {charts, body},
+    }]);
+    for (const [text, refs] of [["甲12元，乙12元。", ["amount.A", "amount.B"]],
+      ["丙12元，丁12元。", ["amount.C", "amount.D"]]] as const) {
+      analysisReport.mockResolvedValueOnce({kind: "analysis_report_preview", status: "succeeded",
+        preview_text: text, body_evidence: [{paragraph: 1, evidence_refs: [...refs]}]});
+    }
+    projector.onWatchEvent(fragment(first + "\n\n丙"), mode);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const firstChart = {source_refs: ["amount.A", "amount.B"], placement: {after_paragraph: 1}};
+    expect(send.mock.calls[0]?.[1]).toMatchObject({text: "甲12元，乙12元。", charts: [firstChart]});
+    projector.onWatchEvent(fragment(first + "\n\n" + second + "\n\n后续"), mode);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(send.mock.calls[1]?.[1]).toMatchObject({
+      text: "甲12元，乙12元。\n\n丙12元，丁12元。",
+      charts: [firstChart, {source_refs: ["amount.C", "amount.D"], placement: {after_paragraph: 2}}],
+    });
+    projector.close();
+  });
   it.each(["body", "diagnosis"])("专题 %s 的预览保留交付类型及归因意图", async (field) => {
     const render = vi.fn((text: string) => Promise.resolve(text));
     const projector = new AnswerStreamProjector(vi.fn(), render);
@@ -89,9 +133,23 @@ describe("专题与归因的流式正文", () => {
     expect(send).toHaveBeenCalledWith("answer_delta", expect.objectContaining({text: "已核实的观察。"}));
     projector.close();
   });
+  it("后置选图即便已解析出可用的点也不提前展示，显式无图不触发自动配图", async () => {
+    const render = vi.fn((text: string) => Promise.resolve(text));
+    const body = "余额{{e1.v1}}、{{e1.v2}}。";
+    const charts = [{type: "bar", evidence_refs: ["e1.v1", "e1.v2"]}];
+    for (const args of [{body, charts}, {charts: [], body}]) {
+      const projector = new AnswerStreamProjector(vi.fn(), render);
+      projector.onWatchEvent(update("", false, [
+        {type: "toolCall", id: "answer", name: "analysis_answer", arguments: {...args, body: body + "\n\n后续"}},
+      ]), mode);
+      await tick();
+      projector.close();
+    }
+    expect(render.mock.calls).toEqual(Array(2).fill([body, expect.any(AbortSignal), false, "body"]));
+  });
   it.each([false, true])("自然正文与末个分片相同，参数闭合后按实际选图补发预览（显式关闭=%s）", async (noChart) => {
-    const render = vi.fn((text: string, _signal: AbortSignal, automatic: boolean) =>
-      Promise.resolve(automatic ? {text, charts: []} : text));
+    const render = vi.fn((text: string, _signal: AbortSignal, automatic: AnswerPreviewCharts) =>
+      Promise.resolve(automatic === true ? {text, charts: []} : text));
     const send = vi.fn();
     const projector = new AnswerStreamProjector(send, render);
     const body = "余额{{e1.v1}}。";

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { groupCatalogSteps, toolCallLabel, toolCallSummary } from "../src/lib/toolCallSummary"
+import { groupBusinessSteps, groupCompletedSteps, toolCallLabel, toolCallSummary } from "../src/lib/toolCallSummary"
 
 const catalogDetails = (candidateCount: number, options = {}) => ({
   kind: "analysis_catalog", status: "succeeded",
@@ -78,12 +78,12 @@ describe("工具回执进度摘要", () => {
   it("连续完成的同类检索只派生一项，保留累计次数、已有命中和原始事件", () => {
     const steps = [searchStep("one", 2), searchStep("two", 0), searchStep("three", 0)]
     const original = JSON.stringify(steps)
-    const grouped = groupCatalogSteps(steps)
+    const grouped = groupCompletedSteps(steps)
     expect(grouped).toHaveLength(1)
     expect(grouped[0]).toMatchObject({ id: "one", count: 3, elapsedMs: 30, summary: { note: "找到可能相关的指标" } })
-    expect(groupCatalogSteps(steps.slice(0, 2))[0]?.id).toBe(grouped[0]?.id)
+    expect(groupCompletedSteps(steps.slice(0, 2))[0]?.id).toBe(grouped[0]?.id)
     expect(JSON.stringify(steps)).toBe(original)
-    expect(groupCatalogSteps([searchStep("one", 0), searchStep("two", 0)])[0]?.summary?.note).toBe("暂未找到符合问题的指标")
+    expect(groupCompletedSteps([searchStep("one", 0), searchStep("two", 0)])[0]?.summary?.note).toBe("暂未找到符合问题的指标")
   })
 
   it("失败、运行中、不同动作和查询阶段隔开目录归并，不隐藏失败", () => {
@@ -95,19 +95,19 @@ describe("工具回执进度摘要", () => {
       { tool: "metric_search", status: "done", summary: { failed: true, note: "指标查找未完成" } },
     ]) {
       const steps = [searchStep("one", 0), separator, searchStep("two", 0)]
-      expect(groupCatalogSteps(steps)).toEqual(steps)
+      expect(groupCompletedSteps(steps)).toEqual(steps)
     }
   })
 
   it("合并展示不累加重复候选，未知旧回执不被其后空结果覆盖", () => {
-    const grouped = groupCatalogSteps([
+    const grouped = groupCompletedSteps([
       searchStep("one", 1), searchStep("two", 1, { reused: true }), searchStep("three", 0, { exhausted: true }),
     ])
     expect(grouped[0]).toMatchObject({ count: 3, summary: { note: "找到可能相关的指标" } })
-    expect(groupCatalogSteps([
+    expect(groupCompletedSteps([
       { tool: "metric_search", status: "done", summary: { note: "已完成指标查找" } }, searchStep("two", 0),
     ])[0]?.summary?.note).toBe("已完成指标查找")
-    expect(groupCatalogSteps([
+    expect(groupCompletedSteps([
       { tool: "metric_search", status: "done", summary: { note: "找到匹配指标" } }, searchStep("two", 0),
     ])[0]?.summary?.note).toBe("已完成指标查找")
   })
@@ -159,7 +159,30 @@ describe("工具回执进度摘要", () => {
     expect(toolCallLabel("analysis_answer", { kind: "business_report" })).toBe("生成回答")
     expect(toolCallLabel("business_knowledge_search")).toBe("查阅业务说明")
     expect(toolCallLabel("metric_availability")).toBe("查看数据可用范围")
-    expect(toolCallLabel("analysis_chart")).toBe("准备图表展示")
+    expect(toolCallLabel("analysis_chart")).toBe("准备分析图表")
+  })
+
+  it("选图按类型和来源去重，混合图表不误报成同一种图", () => {
+    const step = (type: string, refs: string[]) => ({
+      tool: "analysis_chart", status: "done", elapsedMs: 8,
+      summary: toolCallSummary({ kind: "inquiry_chart", status: "succeeded", selection: { type }, source_refs: refs }),
+    })
+    const first = step("bar", ["a", "b"])
+    const repeat = step("bar", ["b", "a"])
+    expect(groupBusinessSteps([first, repeat])).toMatchObject([{ elapsedMs: 16, summary: { note: "1 张柱状图" } }])
+    expect(groupBusinessSteps([first, step("line", ["c", "d"])]))
+      .toMatchObject([{ summary: { note: "2 张图表" } }])
+    expect(first.summary?.note).toBe("1 张柱状图")
+    for (const separator of [
+      { tool: "analysis_chart", status: "error", summary: { failed: true } },
+      { tool: "analysis_chart", status: "running" },
+      { tool: "analysis_chart", status: "done", summary: { failed: true, permissionDenied: true } },
+      { tool: "metric_query", status: "done" },
+    ]) {
+      const visible = groupBusinessSteps([first, separator, repeat])
+      expect(visible.filter(call => call.summary?.note === "1 张柱状图")).toHaveLength(2)
+      if (separator.status === "done") expect(visible).toContain(separator)
+    }
   })
 
   it("直接查询较上月指标时，从实际回执展示指标、机构和日期，不虚构两期计算", () => {

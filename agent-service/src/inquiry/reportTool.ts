@@ -1,4 +1,5 @@
-import type { AnswerPreviewForm, AnswerStreamPreview } from "../answerStream.js";
+import { Check } from "typebox/value";
+import type { AnswerPreviewCharts, AnswerPreviewForm, AnswerStreamPreview } from "../answerStream.js";
 import { selectReportSources } from "../analysis/reportSources.js";
 import { emptyCurrentRun, inquiryBatchGaps, inquirySourceGaps, inquiryTargetGaps, markPartialAnalysisReport } from "../tools/partialAnalysis.js";
 import { Type, type Static } from "@earendil-works/pi-ai";
@@ -57,20 +58,20 @@ const parameters = Type.Object(
       maxLength: 1000,
       description: "分行写向谁索取哪些同日资料及用途，不写数值、引用、表格或比较结论。用户未要求补数建议时填空字符串。",
     })),
+    charts: Type.Optional(
+      Type.Array(Type.Union([...reportChartSchema.anyOf, lineageChartSchema]), {
+        maxItems: 12,
+        description:
+          "在 body 前选择本次回答的图。归因或明确下钻时可选一张 lineage，常规比较按需选柱图等。只要文字或表格时传 []，所有图均关闭。省略时按正文自动配常规图。与旧 chart 参数二选一。",
+      }),
+    ),
+    chart: Type.Optional(reportChartSchema),
     body: Type.Optional(
       Type.String({
         minLength: 1,
         maxLength: 24000,
         description:
           "自然回答原问题。数值用{{e1.v1}}，单位和换算由服务端根据正式指标定义确定。用户要求原值、原单位或需引用受限指标的原始记录时，使用{{e1.v1|format=raw}}。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。正式比较按回执方向写“同比增加{{e1.v1|magnitude}}”或“同比减少{{e1.v1|magnitude}}”，零值写持平。magnitude仅展示绝对值；表格或带符号的数值用{{e1.v1|signed}}。只问升降用{{e1.v1|direction}}。{{e1.v1|cite}}只关联出处，页面不显示数值。排名行{{e1.j1|higher_count}}为严格高于本行的家数，lower_count为低于本行，equal_count为同值含本行，三者合计才是有数家数。median为中位数，mean为含本行均值，mean_excluding_self为剔除本行均值。相应差额用difference_from_median、difference_from_mean、difference_from_mean_excluding_self（本行减参照，已说明高低可加|magnitude）；筛选请用{{e1.j1}}展示已签发的结论，按需组织分析和建议。未签发时说明限制，不报家数。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
-      }),
-    ),
-    chart: Type.Optional(reportChartSchema),
-    charts: Type.Optional(
-      Type.Array(Type.Union([...reportChartSchema.anyOf, lineageChartSchema]), {
-        maxItems: 12,
-        description:
-          "选择本次回答的图。归因或明确下钻时可选一张 lineage，常规比较按需选柱图等。只要文字或表格时传 []，所有图均关闭。省略时按正文自动配常规图。与旧 chart 参数二选一。",
       }),
     ),
   },
@@ -195,7 +196,7 @@ export function createInquiryReportTool(): AgentHarnessTool<
     label: "回答业务问题",
     parameters,
     description:
-      "完成必要调查后用一份body回答原问题。解释原因或贡献时，区分已证实的同期间线索与仍缺少的依据。按本轮问题和方案说明决定配图，需要比较时用 charts 选择图形和真实引用，仅需文字或表格时传空数组。来源自动采用本轮成功查询或已鉴权读取的结果，历史结果须先analysis_read。校验错误按所指问题修正，已有数据不重复查询，确实缺少依据时可定向补查。图表只引用现有结果，不提交手写数值。",
+      "完成必要调查后用一份body回答原问题。解释原因或贡献时，区分已证实的同期间线索与仍缺少的依据。按本轮问题和方案说明决定配图，需要比较时先用 charts 选择图形和真实引用，再写 body，仅需文字或表格时传空数组。来源自动采用本轮成功查询或已鉴权读取的结果，历史结果须先analysis_read。校验错误按所指问题修正，已有数据不重复查询，确实缺少依据时可定向补查。图表只引用现有结果，不提交手写数值。",
     prepareArguments: (args) => {
       if (!args || typeof args !== "object" || Array.isArray(args))
         throw new Error("回答参数必须是对象。");
@@ -262,7 +263,7 @@ async function prepareInquiryReport(
       "ANALYSIS_REPORT_FORMAT",
     );
   const needsTargetCoverage = Boolean(request.inquiryTargetContext && !request.inquiryAdmission);
-  const messages = !preview || needsTargetCoverage || topicalReport
+  const messages = !preview || needsTargetCoverage || topicalReport || input.charts?.length
     ? ((await request.turnMessages?.()) ?? []) : [];
   const target = needsTargetCoverage ? currentInquiryTarget(messages, request.operationId) : undefined;
   const {attributionRequest, chartPreference, summaryOnly = request.inquirySummaryOnly} =
@@ -369,8 +370,9 @@ async function prepareInquiryReport(
     ...new Set([
       ...refs.filter((ref) => known.has(ref)),
       ...gapRefs,
+      // 选图不扩展预览的取数范围；未写到的图表数据留到正式报告鉴权。
       ...selections
-        .filter((choice) => choice.available)
+        .filter((choice) => !preview && choice.available)
         .flatMap((choice) => choice.selection.evidence_refs),
     ]),
   ];
@@ -632,6 +634,70 @@ async function prepareInquiryReport(
   };
 }
 
+/** 预览与正式交付复用同一套引用校验、图形选择和单位换算。 */
+async function buildVerifiedCharts(
+  { refs, usable, calculationAtomRefs, selections, automaticCharts, runRefs }: Awaited<ReturnType<typeof prepareInquiryReport>>,
+  report: unknown,
+  valuePresentations: unknown,
+  request: AskMetricRequestContext,
+  signal?: AbortSignal,
+  preview = false,
+) {
+  const verifiedRefs = verifiedNarrativeRefs(report, refs, automaticCharts) ?? [];
+  const charts: BusinessReportChart[] = [];
+  const chartNotices = new Set<string>();
+  if (automaticCharts) {
+    const generated = await buildInquiryChart(
+      usable,
+      undefined,
+      request,
+      verifiedRefs.filter((ref) => !calculationAtomRefs.has(ref)),
+      signal,
+    );
+    charts.push(...presentReportCharts(generated.charts, valuePresentations));
+    if (generated.notice) chartNotices.add(generated.notice);
+  } else {
+    for (const choice of selections) {
+      // 流式阶段只画已逐点核验的图。饼图另需核对组成关系，留给正式报告一次性处理。
+      if (preview && (choice.selection.type === "pie" ||
+        !choice.selection.evidence_refs.every(ref => verifiedRefs.includes(ref)))) continue;
+      if (
+        !choice.available ||
+        !choice.run_refs.every((ref) => runRefs.includes(ref)) ||
+        !reportChartHasNarrativeEvidence(usable, choice.selection, verifiedRefs)
+      ) {
+        chartNotices.add("所选图表与本次回答的数据范围或指标口径不一致，暂未展示。");
+        continue;
+      }
+      const generated = await buildInquiryChart(
+        usable,
+        choice.selection,
+        request,
+        verifiedRefs,
+        signal,
+        valuePresentations,
+      );
+      if (!generated.charts.length && choice.selection.type === "grouped_bar") {
+        // 只用原选点拆成可比的柱图或折线图，按实际展示的来源判断是否有遗漏。
+        const refs = choice.selection.evidence_refs;
+        const split = buildReportChart(usable, undefined, refs);
+        const recovered = presentReportCharts(split.charts, valuePresentations)
+          .filter((chart) => chart.unit.trim());
+        if (recovered.length) {
+          charts.push(...recovered);
+          const shown = new Set(recovered.flatMap((chart) => chart.source_refs));
+          if (refs.some((ref) => !shown.has(ref)))
+            chartNotices.add("分组图已按可比数据拆开，部分选定数据未能绘图。");
+          continue;
+        }
+      }
+      charts.push(...presentReportCharts(generated.charts, valuePresentations));
+      if (generated.notice) chartNotices.add(generated.notice);
+    }
+  }
+  return { charts, chartNotices };
+}
+
 type PreviewBodyEvidence = { paragraph: number; evidence_refs: string[]; chart_refs?: unknown };
 
 /** 旧后端可只返回文字；仅接受与本次渲染段落一一对应的来源映射。 */
@@ -674,19 +740,19 @@ export function createInquiryReportPreview() {
     body: string,
     request: AskMetricRequestContext,
     signal?: AbortSignal,
-    automaticCharts = true,
+    previewCharts: AnswerPreviewCharts = true,
     form: AnswerPreviewForm = "body",
   ): Promise<AnswerStreamPreview | null | undefined> => {
     try {
       signal?.throwIfAborted();
+      const selections = typeof previewCharts === "object" ? previewCharts.selections : undefined;
       const input = {
+        ...(selections && Check(parameters.properties.charts, selections) ? { charts: selections } : {}),
         ...(form === "diagnosis" || form === "report_diagnosis" ? {diagnosis: body} : {body}),
         ...(form === "report_body" || form === "report_diagnosis" ? {document_kind: "report" as const} : {}),
       };
-      const { payload, refs, usable, calculationAtomRefs, automaticCharts: allowAutomaticCharts } =
-        await prepareInquiryReport(input, request, {
-          preview: true,
-        });
+      const prepared = await prepareInquiryReport(input, request, { preview: true });
+      const { payload, automaticCharts } = prepared;
       const { summary, ...sources } = payload;
       const context = JSON.stringify(sources);
       // 来源、历史焦点和计算依赖变化会影响前文核验，必须回到全文。
@@ -729,20 +795,14 @@ export function createInquiryReportPreview() {
               ]
             : undefined;
         let result: AnswerStreamPreview = text;
-        // 参数结束后，仍按本轮已确定的文字偏好、选图和下钻方式决定是否预览常规图。
-        if (automaticCharts && allowAutomaticCharts && bodyEvidence) {
+        const draw = previewCharts === true ? automaticCharts : !!prepared.selections.length;
+        if (draw && bodyEvidence) {
           const report = { summary: text, body_evidence: bodyEvidence };
-          const generated = await buildInquiryChart(
-            usable,
-            undefined,
-            request,
-            (verifiedNarrativeRefs(report, refs, true) ?? []).filter(
-              (ref) => !calculationAtomRefs.has(ref),
-            ),
-            signal,
+          const { charts } = await buildVerifiedCharts(
+            prepared, report, details.value_presentations, request, signal, true,
           );
-          result = { text, charts: layoutReportCharts(presentReportCharts(generated.charts, details.value_presentations), report, true) };
-        } else if (automaticCharts && previous?.bodyEvidence) {
+          result = { text, charts: layoutReportCharts(charts, report, automaticCharts) };
+        } else if (previewCharts && previous?.bodyEvidence) {
           // 映射中途不可用时明确撤下旧图，避免旧图继续附着于无法定位的新正文。
           result = { text, charts: [] };
         }
@@ -825,18 +885,8 @@ export async function executeInquiryReport(
   preserveValidConclusions = false,
 ) {
   try {
-    const {
-      payload,
-      scopeNotices,
-      discovery,
-      refs,
-      usable,
-      calculationAtomRefs,
-      selections,
-      automaticCharts,
-      runRefs,
-      targetCoverage,
-    } = await prepareInquiryReport(input, request, { fallback, emptyDraftRun, preserveValidConclusions });
+    const prepared = await prepareInquiryReport(input, request, { fallback, emptyDraftRun, preserveValidConclusions });
+    const { payload, scopeNotices, discovery, refs, usable, calculationAtomRefs, automaticCharts, targetCoverage } = prepared;
     // 目录原文和分析正文一起交给后端，避免在正式核验完成后追加未经核验的业务结论。
     const supplement = discovery ? await discoveryAnswer(request, payload.summary_only
       ? {...discovery, summary_only:true, pending:discovery.pending.map(({index,status})=>({index,status}))}
@@ -893,56 +943,10 @@ export async function executeInquiryReport(
     )
       throw new Error("INVALID_ANALYSIS_REPORT");
     const report = details.report as Record<string, unknown>;
-    const verifiedRefs = verifiedNarrativeRefs(report, refs, automaticCharts) ?? [];
-    const charts: BusinessReportChart[] = [];
-    const chartNotices = new Set<string>();
+    const { charts, chartNotices } = await buildVerifiedCharts(
+      prepared, report, details.value_presentations, request, signal,
+    );
     const gaps = Array.isArray(details.gaps) ? Array.from<unknown>(details.gaps) : [];
-    if (automaticCharts) {
-      const generated = await buildInquiryChart(
-        usable,
-        undefined,
-        request,
-        verifiedRefs.filter((ref) => !calculationAtomRefs.has(ref)),
-        signal,
-      );
-      charts.push(...presentReportCharts(generated.charts, details.value_presentations));
-      if (generated.notice) chartNotices.add(generated.notice);
-    } else {
-      for (const choice of selections) {
-        if (
-          !choice.available ||
-          !choice.run_refs.every((ref) => runRefs.includes(ref)) ||
-          !reportChartHasNarrativeEvidence(usable, choice.selection, verifiedRefs)
-        ) {
-          chartNotices.add("所选图表与本次回答的数据范围或指标口径不一致，暂未展示。");
-          continue;
-        }
-        const generated = await buildInquiryChart(
-          usable,
-          choice.selection,
-          request,
-          verifiedRefs,
-          signal,
-          details.value_presentations,
-        );
-        if (!generated.charts.length && choice.selection.type === "grouped_bar") {
-          // 只用原选点拆成可比的柱图或折线图，按实际展示的来源判断是否有遗漏。
-          const refs = choice.selection.evidence_refs;
-          const split = buildReportChart(usable, undefined, refs);
-          const recovered = presentReportCharts(split.charts, details.value_presentations)
-            .filter((chart) => chart.unit.trim());
-          if (recovered.length) {
-            charts.push(...recovered);
-            const shown = new Set(recovered.flatMap((chart) => chart.source_refs));
-            if (refs.some((ref) => !shown.has(ref)))
-              chartNotices.add("分组图已按可比数据拆开，部分选定数据未能绘图。");
-            continue;
-          }
-        }
-        charts.push(...presentReportCharts(generated.charts, details.value_presentations));
-        if (generated.notice) chartNotices.add(generated.notice);
-      }
-    }
     const notice = [...chartNotices].join("\n\n");
     gaps.push(...inquiryTargetGaps(targetCoverage));
     // 图表状态和未确认范围随范围栏展示，不改正文或其段落锚点。

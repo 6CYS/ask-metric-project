@@ -35,6 +35,19 @@ const execution: RoundExecutionSnapshot = {
 }
 
 describe("执行过程展示", () => {
+  it.each([true, false])("执行过程合并两张柱状图，保留原始回执（回答中 %s）", async pending => {
+    const calls = [["a", "b"], ["c", "d"]].flatMap((refs, index) => {
+      const receipt = { tool: "analysis_chart", tool_call_id: String(index), isError: false,
+        details: { kind: "inquiry_chart", status: "succeeded", selection: { type: "bar", evidence_refs: refs }, source_refs: refs } }
+      return projectToolReceipt([], receipt, () => "chart")?.toolCalls ?? []
+    })
+    const html = await render(calls, { pending })
+    expect(html.match(/准备分析图表/g)).toHaveLength(1)
+    expect(html).toContain("· 2 张柱状图")
+    expect(html).not.toContain("已准备图表展示")
+    expect(calls).toHaveLength(2)
+  })
+
   it.each(["respond_without_business_action", "result"])(
     "正式送达的未完成说明在实时和历史步骤均不显示成功（%s）",
     async (tool) => {

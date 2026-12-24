@@ -200,7 +200,17 @@ describe("已核验预览图表", () => {
     expect(await test.preview(first, test.request, undefined, false)).toEqual(response("M1", "规模").preview_text);
   });
 
-  it.each(["none", "auto"] as const)("专题正文未指定 charts 时，预览和正式交付同样遵守本轮配图偏好 %s", async preference => {
+  it("模型先选了图，也不能绕过本轮纯文字要求或使用无效图集", async () => {
+    const test = fixture();
+    test.analysisReport.mockResolvedValue(response("M1", "规模"));
+    const selections = [{type: "bar", evidence_refs: ["M1.A", "M1.B"]}];
+    const text = response("M1", "规模").preview_text;
+    expect(await test.preview(first, test.request, undefined, { selections: [...selections, {}] })).toBe(text);
+    test.request.inquirySummaryOnly = true;
+    expect(await createInquiryReportPreview()(first, test.request, undefined, { selections })).toBe(text);
+  });
+
+  it.each(["none", "auto"] as const)("普通正文前置选图和专题自动配图都遵守本轮配图偏好 %s", async preference => {
     const test = fixture();
     test.request.turnMessages = () => Promise.resolve([{
       role: "toolResult", toolName: "metric_query", toolCallId: "query", timestamp: 1, isError: false, content: [],
@@ -225,6 +235,13 @@ describe("已核验预览图表", () => {
     expect(charts).toHaveLength(preference === "none" ? 0 : 1);
     const result: unknown = await runTool(createInquiryReportTool(), {body, document_kind: "report"}, test.request);
     expect(result).toHaveProperty("details.report.charts", charts);
+    test.analysisReport.mockResolvedValueOnce(response("M1", "规模"));
+    const selected = await createInquiryReportPreview()(first, test.request, undefined, {
+      selections: [{type: "bar", evidence_refs: ["M1.A", "M1.B"]}],
+    });
+    expect(typeof selected === "string" ? selected : selected?.text).toBe(response("M1", "规模").preview_text);
+    const selectedCharts = typeof selected === "object" ? selected?.charts ?? [] : [];
+    expect(selectedCharts.map(chart => chart.source_refs)).toEqual(preference === "none" ? [] : [["M1.A", "M1.B"]]);
   });
 
   it("首个章节核验后即可配图，未进入正文的指标不提前展示", async () => {

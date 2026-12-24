@@ -8,6 +8,8 @@ import type { BusinessReportChart } from "./analysis/reportCharts.js";
 export type AnswerStreamMode = NonNullable<AskMetricRequestContext["answerStream"]>;
 export type AnswerResetReason = "tool_call" | "retry" | "error" | "superseded";
 export type AnswerPreviewForm = "body" | "diagnosis" | "report_body" | "report_diagnosis";
+/** 布尔值控制自动配图。前置选图仍是模型输入，由报告工具用正式参数定义核验。 */
+export type AnswerPreviewCharts = boolean | { selections: unknown[] };
 export type AnswerStreamPreview = string | { text: string; charts?: BusinessReportChart[] };
 export type AnswerStreamData =
   | { call_seq: number; mode: "text" | "reply"; text: string; charts?: BusinessReportChart[] }
@@ -67,7 +69,7 @@ export class AnswerStreamProjector {
   private source = "";
   private pending = "";
   private pendingLivePreview = false;
-  private automaticCharts = false;
+  private previewCharts: AnswerPreviewCharts = false;
   private form: AnswerPreviewForm = "body";
   private processed = "";
   private sent = "";
@@ -85,7 +87,7 @@ export class AnswerStreamProjector {
     private readonly render: (
       body: string,
       signal: AbortSignal,
-      automaticCharts: boolean,
+      charts: AnswerPreviewCharts,
       form: AnswerPreviewForm,
     ) => Promise<AnswerStreamPreview | null | undefined>,
     private readonly sendLivePreview = send,
@@ -146,15 +148,27 @@ export class AnswerStreamProjector {
       return;
     }
     const text: unknown = body ?? diagnosis;
-    // 工具参数结束前，正文后面仍可能出现显式选图或空图集。
-    const automaticCharts = ended && call.arguments.chart === undefined && call.arguments.charts === undefined;
+    // 增量解析可能补全尚未闭合的数组。只有正文出现在选图之后，才确认这份选图已写完。
+    const { chart, charts } = call.arguments;
+    let previewCharts: AnswerPreviewCharts = false;
+    if (chart === undefined && charts === undefined) {
+      previewCharts = ended;
+    } else if (chart === undefined || charts === undefined) {
+      const keys = Object.keys(call.arguments);
+      const selectionIndex = keys.indexOf(charts !== undefined ? "charts" : "chart");
+      const selections: unknown = charts !== undefined ? charts : [chart];
+      if (selectionIndex < keys.indexOf(body !== undefined ? "body" : "diagnosis") &&
+          Array.isArray(selections) && selections.length) {
+        previewCharts = { selections };
+      }
+    }
     const document = call.arguments.document_kind === "report";
     const form = body !== undefined ? (document ? "report_body" : "body")
       : (document ? "report_diagnosis" : "diagnosis");
-    this.acceptBody(typeof text === "string" ? text : "", ended, automaticCharts, form, !event.recovery && !!event.runId);
+    this.acceptBody(typeof text === "string" ? text : "", ended, previewCharts, form, !event.recovery && !!event.runId);
   }
 
-  private acceptBody(body: string, ended: boolean, automaticCharts: boolean, form: AnswerPreviewForm, livePreview: boolean): void {
+  private acceptBody(body: string, ended: boolean, charts: AnswerPreviewCharts, form: AnswerPreviewForm, livePreview: boolean): void {
     const prefix = completeAnswerPrefix(body, ended, true);
     if (
       this.pending &&
@@ -163,8 +177,8 @@ export class AnswerStreamProjector {
     )
       this.reset("superseded");
     if (this.pending && this.form !== form) this.reset("superseded");
-    const needsFinalChartPreview = automaticCharts && !this.automaticCharts && prefix === this.processed;
-    this.automaticCharts = automaticCharts;
+    const needsFinalChartPreview = charts === true && !this.previewCharts && prefix === this.processed;
+    this.previewCharts = charts;
     this.form = form;
     this.source = body;
     // 正文可能与末个草稿完全相同；工具参数结束后才知道是否需要自动配图。
@@ -246,7 +260,7 @@ export class AnswerStreamProjector {
       const preview = await this.render(
         body,
         controller.signal,
-        this.automaticCharts,
+        this.previewCharts,
         this.form,
       );
       if (this.closed || generation !== this.generation || controller.signal.aborted) return;
