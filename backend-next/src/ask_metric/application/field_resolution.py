@@ -26,11 +26,14 @@ from ask_metric.domain.semantics import MetricCatalogItem, OrganizationCatalogIt
 from ask_metric.domain.time_expression import (
     LATEST_PERIOD,
     PERIOD_MONTH,
+    RECENT_PERIOD_PATTERN,
     SemanticValidationError,
+    calendar_window,
     normalize_calendar_text,
     parse_discrete_dates,
     parse_time_expression,
-    recent_month_count,
+    recent_period,
+    shift_calendar_day,
 )
 
 # 机构纠错全目录竞争的最低领先幅度；机构短名只有 2-4 字，
@@ -387,7 +390,7 @@ def _strict_calendar_date(value) -> date | None:
     return parsed if parsed.isoformat() == value else None
 
 
-def validate_calendar_value(value: dict, business_date: date) -> dict | None:
+def validate_calendar_value(value: dict | None, business_date: date) -> dict | None:
     """复核上游模型提交的换算日期，通过返回规范化 dict（ISO 字符串），否则 None。
 
     start/end 严格 YYYY-MM-DD、start<=end、跨度不超过 3660 天、end 不晚于业务日期
@@ -402,15 +405,18 @@ def validate_calendar_value(value: dict, business_date: date) -> dict | None:
         return None
     if (end - start).days > 3660 or end > business_date:
         return None
-    normalized = {"start": start.isoformat(), "end": end.isoformat()}
+    normalized: dict = {"start": start.isoformat(), "end": end.isoformat()}
     raw_dates = value.get("dates")
     if raw_dates is not None:
         if not isinstance(raw_dates, list):
             return None
-        points = [_strict_calendar_date(item) for item in raw_dates]
-        if any(point is None for point in points):
-            return None
-        unique = sorted(dict.fromkeys(points))
+        points: set[date] = set()
+        for item in raw_dates:
+            day = _strict_calendar_date(item)
+            if day is None:
+                return None
+            points.add(day)
+        unique = sorted(points)
         if len(unique) < 2 or unique[0] != start or unique[-1] != end:
             return None
         normalized["dates"] = [point.isoformat() for point in unique]
@@ -418,6 +424,52 @@ def validate_calendar_value(value: dict, business_date: date) -> dict | None:
 
 
 _RECENT_PERIOD = re.compile(r"最近|近期|近来|最新|这段时间|这阵子|这阵儿")
+
+
+def _calculate_calendar(value: dict, today: date) -> tuple[str, dict | None]:
+    """模型选择操作，日历运算与边界检查只在服务端执行。"""
+    if "unit" not in value:
+        return "model", validate_calendar_value(value, today)
+    unit = value["unit"]
+    source = "shift" if "shift" in value else "window"
+    try:
+        if source == "shift":
+            base = validate_calendar_value(value.get("base"), today)
+            if not base or not value["shift"]:
+                return source, None
+
+            def move(day: str) -> str:
+                return shift_calendar_day(date.fromisoformat(day), unit, value["shift"]).isoformat()
+
+            result: dict = {"start": move(base["start"]), "end": move(base["end"])}
+            if "dates" in base:
+                points = [move(day) for day in base["dates"]]
+                if len(set(points)) != len(points):
+                    return source, None
+                result["dates"] = points
+        else:
+            anchor = _strict_calendar_date(value["end"]) if "end" in value else today
+            if not anchor or anchor > today:
+                return source, None
+            window = calendar_window(
+                anchor, unit, value["count"], value.get("include_current", True)
+            )
+            if window.start is None or window.end is None:
+                return source, None
+            result = {"start": window.start.isoformat(), "end": window.end.isoformat()}
+        return source, validate_calendar_value(result, today)
+    except (KeyError, ValueError, OverflowError, TypeError):
+        return source, None
+
+
+def _converted_date(value: dict, today: date, metadata: dict, cutoff: date) -> dict:
+    source, normalized = _calculate_calendar(value, today)
+    if normalized is None or normalized["end"] > cutoff.isoformat():
+        reason = "unsupported_expression" if source == "model" else "invalid_conversion"
+        return {"status": "invalid", "metadata": {**metadata, "reason": reason}}
+    return {"status": "resolved", "value": normalized, "metadata": {
+        **metadata, "resolution_source": source,
+    }}
 
 
 def resolve_date_field(
@@ -430,11 +482,11 @@ def resolve_date_field(
 ) -> dict:
     """复用现有日期规则；无界近期返回实际数据策略，不猜日历日期。
 
-    顺序：先处理“近 N 年”歧义（默认滚动 N 年截至今天，附“最近 N 个完整年度”
-    备选口径，不再阻塞澄清），再走确定性解析（离散多点 → 单点/区间）；确定性
-    规则不支持该表达且 model_value 通过 validate_calendar_value 复核时，采纳
-    模型换算结果。解析命中确定性规则时忽略 model_value。
+    顺序：先处理“近 N 年”歧义（默认滚动 N 年截至锚点，附“最近 N 个完整年度”
+    备选口径，不再阻塞澄清）。保留明确的日期和区间约束，其他表达可由结构化
+    窗口、历史平移或显式日历补全，无需整句命中日期文法。
     """
+    anchor_day = today
     try:
         # 探查到有数日后，模型可能改交具体日期。原问的月序约束独立于候选日期。
         metadata = {"resolution_source": "deterministic", "businessDate": today.isoformat()}
@@ -445,13 +497,64 @@ def resolve_date_field(
         # 无界近期是数据覆盖策略，不能采纳模型猜测的日历日期。
         if _RECENT_PERIOD.fullmatch(raw.strip()):
             return {"status": "resolved", "value": {"preset": "latest"}, "metadata": metadata}
-        recent_years = re.fullmatch(r"(?:近|最近|过去)\s*(\d+|[一二两三四五六七八九十]+)\s*个?年", raw.strip())
-        if recent_years:
-            amount = recent_years.group(1)
+        # 结构化窗口和仅传原话的请求共用截止日。不能把另一分句的日期借给本次查询。
+        whole_question = bool(model_value and source_question and raw == source_question)
+        pair = _cutoff_window(raw, field=True)
+        recent = recent_period(raw)
+        spec = model_value if model_value and "count" in model_value else None
+        if whole_question and model_value and "dates" in model_value:
+            pair = None
+        if whole_question and not pair and not recent:
+            # 简写参数没有摘录时，复用原问已知的日期事实。只核验日期格式，不推测业务目标。
+            tokens = list(_SOURCE_CALENDAR.finditer(normalize_calendar_text(raw)))
+            for token in tokens:
+                if re.fullmatch(_YEAR_MONTH_DAY, token.group()):
+                    parse_time_expression(token.group(), today=today)
+            # 局部时间词可能只描述较大范围，不能用它覆盖模型选择的子窗口。
+            periods = [item for token in tokens if (item := recent_period(token.group()))]
+            if spec and periods == [(spec["unit"], spec["count"])]:
+                recent = periods[0]
+        if not pair and recent and source_question:
+            supplied = _cutoff_window(source_question)
+            if supplied and recent_period(supplied[1]) == recent:
+                pair = supplied
+        if pair:
+            raw = pair[1]
+            recent = recent_period(raw)
+        cutoff = pair[0] if pair else None
+        if model_value and not cutoff:
+            cutoff = _explicit_cutoff(raw, source_question)
+        if cutoff:
+            point = parse_time_expression(cutoff, today=today, reference_year=reference_year)
+            if not point.end or point.end != point.start or point.end > today:
+                raise SemanticValidationError(["time"], "Invalid calendar cutoff")
+            anchor_day = point.end
+            if spec:
+                model_value = {**spec, "end": anchor_day.isoformat()}
+        elif recent and spec and "end" in spec:
+            anchor = _strict_calendar_date(spec["end"])
+            if not anchor or anchor > today:
+                return {"status": "invalid", "metadata": {
+                    **metadata, "reason": "invalid_conversion",
+                }}
+            anchor_day = anchor
+        if recent and recent[0] == "year":
+            amount = recent[1]
+            if spec and spec.get("include_current") is False:
+                years = {**spec, "unit": "year", "count": amount, "end": anchor_day.isoformat()}
+                return _converted_date(years, today, metadata, anchor_day)
             # 默认滚动 N 年与备选完整年度共用 time_expression 既有口径；
             # N 非法（非 1..100 或 start 年份溢出）时抛错落入 invalid。
-            rolling = parse_time_expression(f"向前滚动{amount}年，截至今天", today=today)
-            complete = parse_time_expression(f"最近{amount}个完整年度", today=today)
+            rolling = parse_time_expression(f"向前滚动{amount}年，截至今天", today=anchor_day)
+            complete = parse_time_expression(f"最近{amount}个完整年度", today=anchor_day)
+            if not rolling.start or not rolling.end or not complete.start or not complete.end:
+                raise SemanticValidationError(["time"], "Missing relative year boundary")
+            if spec:
+                metadata["resolution_source"] = "window"
+                if (rolling.end - rolling.start).days > 3660:
+                    return {"status": "invalid", "metadata": {
+                        **metadata, "reason": "invalid_conversion",
+                    }}
             return {"status": "resolved", "value": {
                 "start": rolling.start.isoformat(), "end": rolling.end.isoformat(),
             }, "alternative": {
@@ -465,24 +568,21 @@ def resolve_date_field(
                 "end": discrete[-1].isoformat(),
                 "dates": [item.isoformat() for item in discrete],
             }, "metadata": metadata}
-        anchor_day = today
-        window = _cutoff_month_window(raw, field=True)
-        if not window and source_question and (months := recent_month_count(raw)) is not None:
-            source_window = _cutoff_month_window(source_question)
-            if source_window and recent_month_count(source_window[1]) == months:
-                window = source_window
-        if window:
-            cutoff, raw = window
-            point = parse_time_expression(cutoff, today=today, reference_year=reference_year)
-            if point.end is None or point.end != point.start:
-                raise SemanticValidationError(["time"], "A recent-month cutoff must be a calendar day")
-            anchor_day = point.end
-        result = parse_time_expression(raw, today=anchor_day, reference_year=reference_year)
+        if recent and spec:
+            # 已识别的数量和单位优先。结构化窗口仍保留模型选定的完整周期口径。
+            model_value = {
+                **spec, "unit": recent[0], "count": recent[1], "end": anchor_day.isoformat(),
+            }
+            return _converted_date(model_value, today, metadata, anchor_day)
+        result = parse_time_expression(
+            raw, today=anchor_day if recent else today, reference_year=reference_year
+        )
         if result.preset == "latest":
             return {"status": "resolved", "value": {"preset": "latest"}, "metadata": metadata}
         if result.start is None or result.end is None or result.start > result.end:
             return {"status": "invalid", "metadata": {
-                "reason": "incomplete_range" if incomplete_calendar_range(raw) else "unsupported_expression",
+                "reason": ("incomplete_range" if incomplete_calendar_range(raw)
+                           else "unsupported_expression"),
                 "businessDate": today.isoformat(),
             }}
         return {"status": "resolved", "value": {
@@ -492,13 +592,11 @@ def resolve_date_field(
         # 表达不支持时给模型换算一次兜底机会；日历值非法（含 N 越界）不兜底。
         # 只给出一端的区间（“到2026年9月末”）先按确定性形状判为不完整：即使模型
         # 提交了单点换算，也不能据此截掉未说出的起点，仍交用户补充完整范围。
-        incomplete = incomplete_calendar_range(raw)
+        incomplete = incomplete_calendar_range(raw, anchored_window=bool(
+            model_value and "count" in model_value and "end" in model_value
+        ))
         if error.reason == "unsupported_expression" and model_value is not None and not incomplete:
-            normalized = validate_calendar_value(model_value, today)
-            if normalized is not None:
-                return {"status": "resolved", "value": normalized, "metadata": {
-                    **metadata, "resolution_source": "model",
-                }}
+            return _converted_date(model_value, today, metadata, anchor_day)
         return {"status": "invalid", "metadata": {
             "reason": "incomplete_range" if incomplete else error.reason,
             "businessDate": today.isoformat(),
@@ -683,12 +781,17 @@ def _typo_org_matches(text: str, items: Sequence[OrganizationCatalogItem],
 _SOURCE_MONTH = r"[0-9一二两三四五六七八九十]{1,3}月份?(?:末|底)?"
 _RELATIVE_MONTH_OR_QUARTER = re.compile(r"(?:本|上个?)(?:月|季度?)")
 _SOURCE_YEAR = r"(?:\d{4}年|今年|本年|去年|上年|前年)"
-_SOURCE_POINT = rf"(?:(?:{_SOURCE_YEAR})?(?:(?:第)?[一二三四1-4]季度|[上下]半年)|\d{{4}}-\d{{1,2}}-\d{{1,2}}|(?:{_SOURCE_YEAR})?{_SOURCE_MONTH}(?:\d{{1,2}}(?:日|号))?|{_SOURCE_YEAR}(?:末|底|初)?)"
+_SOURCE_POINT = (
+    rf"(?:(?:{_SOURCE_YEAR})?(?:(?:第)?[一二三四1-4]季度|[上下]半年)|"
+    rf"\d{{4}}-\d{{1,2}}-\d{{1,2}}|(?:{_SOURCE_YEAR})?{_SOURCE_MONTH}(?:\d{{1,2}}(?:日|号))?|"
+    rf"{_SOURCE_YEAR}(?:末|底|初)?)"
+)
 _SOURCE_CALENDAR = re.compile(
     r"上个?月(?:末|底)|"
+    rf"{RECENT_PERIOD_PATTERN}|"
     rf"(?:向前)?滚动\s*(?:\d+|[一二两三四五六七八九十]+)\s*年\s*(?:[,，]?\s*截至(?:今天|今日))?|"
     rf"{_SOURCE_POINT}\s*(?:至|到|~|～)\s*{_SOURCE_POINT}|{_SOURCE_POINT}|"
-    r"(?:近|最近|过去)\s*(?:\d+|[一二两三四五六七八九十]+)\s*个?(?:完整)?[年月天]|今天|今日|昨天"
+    r"(?:近|最近|过去)\s*(?:\d+|[一二两三四五六七八九十]+)\s*个?完整[年月天]|今天|今日|昨天"
 )
 
 
@@ -712,8 +815,31 @@ def _invalid_month_ordinal(question: str, today: date) -> str | None:
     return None
 
 
-def _cutoff_month_window(text: str, *, field: bool = False) -> tuple[str, str] | None:
-    """仅绑定成对的截止日和相对月份；独立分句或其他日期继续分别解析。"""
+_YEAR_MONTH_DAY = r"(?:\d{4}-\d{1,2}-\d{1,2}|\d{4}年\d{1,2}月\d{1,2}[日号])"
+_CUTOFF_DATE = rf"(?:{_YEAR_MONTH_DAY}|\d{{1,2}}月\d{{1,2}}[日号])"
+_CUTOFF_DAY = re.compile(rf"(?:截至|截止到?)\s*({_CUTOFF_DATE})")
+
+
+def _explicit_cutoff(raw: str, question: str | None) -> str | None:
+    """结构化窗口只核对明确日期格式，不要求能解析周围的自然语言。"""
+    text = normalize_calendar_text(raw)
+    if question and text:
+        # 只有同一期间所在的分句可提供缺失的截止日。
+        parts = re.split(r"[。；;！？!?\n]", normalize_calendar_text(question))
+        matching = [part for part in parts if text in part]
+        if len(matching) == 1 and not _CUTOFF_DAY.search(text):
+            candidate = matching[0]
+            first = _CUTOFF_DAY.match(candidate)
+            offset = candidate.index(text)
+            if (first and first.end() <= offset
+                    and re.fullmatch(r"[，,]?[^，,]*", candidate[first.end():offset])):
+                text = candidate
+    matches = _CUTOFF_DAY.findall(text)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _cutoff_window(text: str, *, field: bool = False) -> tuple[str, str] | None:
+    """仅绑定成对的截止日和相对周期；独立分句或其他日期继续分别解析。"""
     if "截" not in text:
         return None
     text = normalize_calendar_text(text).strip()
@@ -721,11 +847,9 @@ def _cutoff_month_window(text: str, *, field: bool = False) -> tuple[str, str] |
     if len(tokens) != 2:
         return None
     first, last = tokens
-    period_first = recent_month_count(first.group()) is not None
+    period_first = recent_period(first.group()) is not None
     cutoff, period = (last, first) if period_first else (first, last)
-    if recent_month_count(period.group()) is None or not re.fullmatch(
-        r"(?:\d{4}-\d{1,2}-\d{1,2}|(?:\d{4}年)?\d{1,2}月\d{1,2}[日号])", cutoff.group(),
-    ):
+    if recent_period(period.group()) is None or not re.fullmatch(_CUTOFF_DATE, cutoff.group()):
         return None
     marker = re.search(r"(?:截至|截止到?)\s*$", text[:cutoff.start()])
     if not marker:
@@ -737,8 +861,9 @@ def _cutoff_month_window(text: str, *, field: bool = False) -> tuple[str, str] |
             return None
     else:
         gap = text[cutoff.end():period.start()].strip()
-        # 句首“截至某日，”可限定其后同一分句的月份，机构名可位于两者之间。
-        fronted = not field and marker.start() == 0 and re.fullmatch(r"[，,][^，,。；;！？!?\n]*", gap)
+        # 句首“截至某日，”可限定其后同一分句的周期，机构名可位于两者之间。
+        fronted = (not field and marker.start() == 0
+                   and re.fullmatch(r"[，,][^，,。；;！？!?\n]*", gap))
         if gap not in {"", "的", ",", "，"} and not fronted:
             return None
     return cutoff.group(), period.group()
@@ -760,16 +885,21 @@ _INCOMPLETE_RANGE_LEAD = re.compile(r"^\s*(?:从)?(?:到|至|~|～)\s*")
 _INCOMPLETE_RANGE_TRAIL = re.compile(r"(?:到|至|~|～)\s*$")
 
 
-def incomplete_calendar_range(raw: str) -> bool:
+def incomplete_calendar_range(raw: str, *, anchored_window: bool = False) -> bool:
     """判断表达式是否是缺口形状的区间（只有起点或只有终点）。
 
     只回答“是否缺一端”，不推断缺失值；调用方据此拒绝把单点换算当成完整范围，
     仍由用户补充缺失端。连接符带普通文字（“截至”“截止到”“日期改到”）不算缺口。
     """
     text = normalize_calendar_text(raw).strip()
-    return bool(text and (
-        _INCOMPLETE_RANGE_LEAD.match(text) or _INCOMPLETE_RANGE_TRAIL.search(text)
-    ))
+    if _INCOMPLETE_RANGE_TRAIL.search(text):
+        return True
+    lead = _INCOMPLETE_RANGE_LEAD.match(text)
+    if not lead:
+        return False
+    # 带明确锚点和周期数的完整描述也可以“到”开头。仅有单一终点时仍不能补造起点。
+    tail = text[lead.end():]
+    return not anchored_window or not tail or bool(_SOURCE_CALENDAR.fullmatch(tail))
 
 
 def source_calendar_constraints(question: str, today: date, *, reference_year: int | None = None,
@@ -783,7 +913,7 @@ def source_calendar_constraints(question: str, today: date, *, reference_year: i
     if adopted is not None:
         return {"ranges": [adopted], "unresolved": []}
     text = normalize_calendar_text(question)
-    window = _cutoff_month_window(text)
+    window = _cutoff_window(text)
     if window:
         expression = f"截至{window[0]}的{window[1]}"
         parsed = resolve_date_field(expression, today, reference_year=reference_year)

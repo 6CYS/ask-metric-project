@@ -1,9 +1,7 @@
 """日期表达解析：business-context 日期字段与新执行链共用的确定性日历文法。
 
-确定性规则优先；仅当表达不被文法支持（unsupported_expression）时，
-resolve_date_field 才采纳上游模型随 model_value 提交的换算结果（经
-validate_calendar_value 复核）。文法冻结演进——不新增规则、不调整口径，
-只修 bug；新表达由模型换算路径承接。字段解析采纳后的结果在计划检查、
+保留既有日期文法及口径，模型用结构化周期、平移或日历值承接自由表达。
+resolve_date_field 统一核对锚点、合法性与计算边界。采纳结果在计划检查、
 片段绑定、跨轮修改与准入间复用，本模块只做辅助计算与核验，不再用旧
 词法规则推翻已采纳结果。
 """
@@ -28,11 +26,47 @@ class SemanticValidationError(ValueError):
 
 
 _CALENDAR_MONTH_TOKEN = r"(?:\d{1,2}|[一二三四五六七八九十]{1,3})"
+RECENT_PERIOD_PATTERN = (
+    r"(?:近|最近|过去)\s*(?:半年|(\d+|[一二两三四五六七八九十]+)\s*个?([年月天]))"
+)
 
 
-def recent_month_count(expression: str) -> int | None:
-    match = re.fullmatch(r"(?:近|最近|过去)\s*(\d+|[一二两三四五六七八九十]+)\s*个?月", expression.strip())
-    return _parse_month_count(match[1]) if match else None
+def recent_period(expression: str) -> tuple[str, int] | None:
+    # 兼容只传原文的在途请求。结构化窗口不需要先命中文法。
+    match = re.fullmatch(RECENT_PERIOD_PATTERN, expression.strip())
+    if not match:
+        return None
+    if not match[1]:
+        return "month", 6
+    return {"天": "day", "月": "month", "年": "year"}[match[2]], _parse_month_count(match[1])
+
+
+def shift_calendar_day(day: date, unit: str, amount: int) -> date:
+    """按日历平移。月末仍是目标月末，目标月不存在的日号取该月最后一天。"""
+    if unit in ("day", "week"):
+        return day + timedelta(days=amount * (7 if unit == "week" else 1))
+    months = {"month": 1, "quarter": 3, "year": 12}[unit] * amount
+    year, month = divmod(day.year * 12 + day.month - 1 + months, 12)
+    last = calendar.monthrange(year, month + 1)[1]
+    at_end = day.day == calendar.monthrange(day.year, day.month)[1]
+    return date(year, month + 1, last if at_end else min(day.day, last))
+
+
+def calendar_window(anchor: date, unit: str, count: int, include_current: bool) -> LogicalTimeRange:
+    """按自然周期取窗口。周从周一开始，含当前周期时截止到锚点当天。"""
+    if not 1 <= count <= 3660:
+        raise ValueError("Invalid calendar window")
+    if unit == "day":
+        first = anchor
+    elif unit == "week":
+        first = anchor - timedelta(days=anchor.weekday())
+    else:
+        span = {"month": 1, "quarter": 3, "year": 12}[unit]
+        first = date(anchor.year, (anchor.month - 1) // span * span + 1, 1)
+    return LogicalTimeRange(
+        start=shift_calendar_day(first, unit, int(include_current) - count),
+        end=anchor if include_current else first - timedelta(days=1),
+    )
 
 
 def normalize_calendar_text(text: str) -> str:
@@ -247,14 +281,21 @@ def parse_time_expression(
     if value == "前年":
         year = today.year - 2
         return LogicalTimeRange(start=date(year, 1, 1), end=date(year, 12, 31))
-    complete_years = re.fullmatch(r"(?:近|最近|过去)\s*(\d+|[一二两三四五六七八九十]+)\s*个?完整年(?:度)?", value)
-    rolling_years = re.fullmatch(r"(?:向前)?滚动\s*(\d+|[一二两三四五六七八九十]+)\s*年\s*(?:[,，]?\s*截至(?:今天|今日))?", value)
-    if complete_years or rolling_years:
-        years = _parse_month_count((complete_years or rolling_years).group(1))
+    complete_years = re.fullmatch(
+        r"(?:近|最近|过去)\s*(\d+|[一二两三四五六七八九十]+)\s*个?完整年(?:度)?", value
+    )
+    rolling_years = re.fullmatch(
+        r"(?:向前)?滚动\s*(\d+|[一二两三四五六七八九十]+)\s*年\s*"
+        r"(?:[,，]?\s*截至(?:今天|今日))?", value
+    )
+    if match_years := complete_years or rolling_years:
+        years = _parse_month_count(match_years.group(1))
         if not 1 <= years <= 100 or today.year - years < 1:
             raise SemanticValidationError(["time"], "Relative time is outside supported range")
         if complete_years:
-            return LogicalTimeRange(start=date(today.year - years, 1, 1), end=date(today.year - 1, 12, 31))
+            return LogicalTimeRange(
+                start=date(today.year - years, 1, 1), end=date(today.year - 1, 12, 31)
+            )
         start_year = today.year - years
         start_day = min(today.day, calendar.monthrange(start_year, today.month)[1])
         return LogicalTimeRange(start=date(start_year, today.month, start_day), end=today)
@@ -320,22 +361,12 @@ def parse_time_expression(
     if yearless_date_match:
         target = date(reference_year or today.year, *map(int, yearless_date_match.groups()))
         return LogicalTimeRange(start=target, end=target)
-    recent_match = re.fullmatch(r"近\s*(\d+)\s*天", value)
-    if recent_match:
-        days = int(recent_match.group(1))
-        if days < 1 or days > 3660:
+    recent = recent_period(value)
+    if recent and recent[0] in ("day", "month"):
+        unit, count = recent
+        if not 1 <= count <= (3660 if unit == "day" else 120):
             raise SemanticValidationError(["time"], "Relative time is outside supported range")
-        return LogicalTimeRange(start=today - timedelta(days=days - 1), end=today)
-    months = recent_month_count(value)
-    if months is not None:
-        if months < 1 or months > 120:
-            raise SemanticValidationError(["time"], "Relative time is outside supported range")
-        month_index = today.year * 12 + today.month - months
-        start_year, start_month_zero = divmod(month_index, 12)
-        return LogicalTimeRange(
-            start=date(start_year, start_month_zero + 1, 1),
-            end=today,
-        )
+        return calendar_window(today, unit, count, True)
     raise SemanticValidationError(
         ["time"], f"Unsupported time expression: {expression}", reason="unsupported_expression",
     )

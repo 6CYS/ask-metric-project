@@ -299,7 +299,17 @@ Pydantic 请求格式错误仍使用既有 422 校验响应；缺失或无效 Be
 机构候选在返回前裁剪到当前用户授权范围，日期复用后端确定性解析规则，以 Asia/Shanghai 为当前业务日期。
 接口不调用模型、不查询指标数值、不接受 SQL。正式执行和结果回读仍须分别校验当前权限。
 
-普通问数使用以下可选查询参数。两项均默认 `true`，请求体不变。
+日期解析保留 `raw_values` 中的期间原话。`model_value` 可省略，支持以下三种互斥结构。
+
+| 结构 | 示例 | 用法 |
+| --- | --- | --- |
+| 日历范围 | `{"start":"2024-01-01","end":"2024-02-29"}` | 连续区间或单日。离散日期另传 `dates`，首尾与边界一致。 |
+| 自然周期 | `{"unit":"month","count":6,"end":"2024-02-29"}` | 可用 day、week、month、quarter、year。周一为周首，默认截至业务日。默认包含截止日所属周期，`include_current:false` 排除该周期。 |
+| 历史平移 | `{"unit":"month","shift":-3,"base":{"start":"2023-09-01","end":"2024-02-29"}}` | Agent 从已授权的上轮目标补入 `base`。月末平移保持月末，离散时点不能合并。 |
+
+后端核验日历和明确截止日。换算结果不晚于业务日，首尾相差不超过 3660 天。成功时以 `value` 为准，`metadata.resolution_source` 可为 `deterministic`、`model`、`window` 或 `shift`。旧协议和明确日历范围继续可用。先升级后端，再升级 Agent，回退顺序相反。无需数据库迁移。
+
+普通问数使用以下可选查询参数。两项均默认 `true`。
 
 - `resolve-field?include_source_calendar=false` 保留原问中的截至日，目标日期解析成功时省去整句日期扫描和 `metadata.source_calendar`。解析失败时仍保留原问日历供纠正。
 - `metric-mentions?include_fuzzy_candidates=false` 保留正式名称、别名和同音消歧，省去多义同音候选生成及未匹配文字的模糊补扫。

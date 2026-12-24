@@ -69,6 +69,25 @@ class ModelCalendarValue(BaseModel):
     dates: list[str] | None = Field(default=None, max_length=100)
 
 
+CalendarUnit = Literal["day", "week", "month", "quarter", "year"]
+
+
+class CalendarWindow(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    unit: CalendarUnit
+    count: int = Field(ge=1, le=3660)
+    include_current: bool = True
+    end: str | None = Field(default=None, max_length=10)
+
+
+class CalendarShift(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    unit: CalendarUnit
+    shift: int = Field(ge=-3660, le=3660)
+    # 基期由 Agent 从已重新鉴权的历史目标绑定，模型不能填写。
+    base: ModelCalendarValue
+
+
 class ResolveFieldRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     entity: Literal["metric", "organization", "date"]
@@ -77,8 +96,7 @@ class ResolveFieldRequest(BaseModel):
     reference_year: int | None = Field(default=None, ge=1, le=9999)
     business_date: date | None = None
     source_question: str | None = Field(default=None, min_length=1, max_length=8000)
-    # 仅 entity=date 消费：模型随请求提交的换算结果，确定性解析优先，本字段补长尾。
-    model_value: ModelCalendarValue | None = None
+    model_value: ModelCalendarValue | CalendarWindow | CalendarShift | None = None
 
     @model_validator(mode="after")
     def raw_values_or_suggested_required(self) -> "ResolveFieldRequest":
@@ -486,7 +504,7 @@ def resolve_field(
         # 目标日期已解析时可省去整句扫描。失败时保留原问日历供纠正。
         if payload.source_question and (include_source_calendar or result["status"] != "resolved"):
             adopted = result.get("value") if result.get("metadata", {}).get(
-                "resolution_source") == "model" else None
+                "resolution_source") in ("model", "window", "shift") else None
             result["metadata"] = {**result.get("metadata", {}),
                                   "source_calendar": source_calendar_constraints(
                                       payload.source_question, today,
