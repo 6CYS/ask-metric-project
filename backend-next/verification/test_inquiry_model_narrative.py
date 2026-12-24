@@ -5,12 +5,18 @@ from copy import deepcopy
 import pytest
 from test_analysis_report_availability import setup_report
 from test_analysis_report_recovery import comparison_source, summary_source
+from test_inquiry_calculation import amount_fixture
 from test_inquiry_empty_coverage import empty_period
 from test_inquiry_empty_delivery import empty_delivery, empty_observation_with_history
 from test_inquiry_filter_report import filtered_source
 from test_report_lineage import report_source, two_period_attribution
 
-from ask_metric.application.analysis_report import compose_analysis_report
+from ask_metric.application.analysis_calculation import (
+    AnalysisCalculationRequest,
+    CalculationReference,
+    calculate_analysis_results,
+)
+from ask_metric.application.analysis_report import AnalysisReportRequest, compose_analysis_report
 from ask_metric.application.calculation_service import build_calculation_facts
 from ask_metric.application.ports import PermissionDeniedError
 from ask_metric.application.query_result_status import query_data_status
@@ -94,6 +100,56 @@ def test_partial_values_are_preserved_and_missing_months_remain_in_receipt():
     assert source["gaps"][0] not in report["public_answer"]
     with pytest.raises(ApplicationError, match="未核实的数值"):
         deliver(service, request, body + "另有9999亿元。")
+
+
+@pytest.mark.parametrize("completed", [True, False])
+@pytest.mark.parametrize(("formula", "mode", "amount"), [
+    ("c*a/b-d", "", "1.23"), ("d-c*a/b", "|signed", "-1.23"),
+    ("d-c*a/b", "|magnitude", "1.23"),
+])
+def test_verified_formula_keeps_correct_money_note_only(formula, mode, amount, completed):
+    service, actor, data, source, _ = amount_fixture(denominator="7.29")
+    if completed:
+        source["query_execution"].update(
+            status="completed", failed_queries=0, unfinished_queries=0, truncated=False,
+        )
+    data["formulas"][-1]["expression"] = formula
+    request = AnalysisCalculationRequest.model_validate(data)
+    result = calculate_analysis_results(service, actor, request, "money-note")
+    difference = result["evidence_items"][-1]
+    ref = "{{" + difference["ref"] + mode + "}}"
+    body = f"测算差额**{ref}**（约{amount}亿元）。"
+    draft = AnalysisReportRequest(
+        run_refs=request.run_refs, explicit_comparison_values=True,
+        calculation_refs=[CalculationReference(**result["calculation_ref"])],
+        summary=body, narrative_contract="model_v1",
+    )
+    shown = difference["display"]
+    if mode == "|magnitude":
+        shown = shown.removeprefix("-")
+    assert shown.endswith("万元")
+    report = compose_analysis_report(service, actor, draft)
+    assert report["report"]["summary"] == body.replace(ref, shown)
+    assert (report["query_execution"]["status"] == "completed") is completed
+    draft.summary = f"| 项目 | 金额 |\n| --- | --- |\n| 差额 | {body} |"
+    report = compose_analysis_report(service, actor, draft)
+    assert report["report"]["summary"] == draft.summary.replace(ref, shown)
+    draft.summary = body + "未经计算的金额999亿元。"
+    with pytest.raises(ApplicationError, match="未核实的数值"):
+        compose_analysis_report(service, actor, draft)
+    draft.summary = f"差额约{amount}亿元（{ref}）。"
+    reverse = compose_analysis_report(service, actor, draft)
+    assert reverse["report"]["summary"] == (
+        f"差额约{shown}。" if mode == "|magnitude" else f"差额约{amount}亿元。"
+    )
+    draft.summary += "另有999亿元。"
+    with pytest.raises(ApplicationError, match="未核实的数值"):
+        compose_analysis_report(service, actor, draft)
+    for bad in ("1.24亿元", "1.23万元", "1.23亿元" if amount.startswith("-") else "-1.23亿元"):
+        draft.summary = body.replace(amount + "亿元", bad)
+        with pytest.raises(ApplicationError) as error:
+            compose_analysis_report(service, actor, draft)
+        assert error.value.details["issues"][0]["code"] == "ANALYSIS_REPORT_NUMBER"
 
 
 @pytest.mark.parametrize("status", ["missing", "unverified"])

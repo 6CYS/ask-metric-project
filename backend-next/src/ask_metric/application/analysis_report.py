@@ -1323,7 +1323,10 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 return value, unsigned["display"]
             return value, unsigned_display(atom["display"])
 
+        converted_formula = False
+
         def same_quantity(ref, mode, literal):
+            nonlocal converted_formula
             presentation = presentations.get(ref)
             if mode in {"change", "magnitude"}:
                 _, magnitude = change_value(ref, mode)
@@ -1335,7 +1338,12 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     return False
                 # 查询回执与报告可能选用不同的金额单位。只认原值按正式展示规则换算的结果。
                 atom = atoms[ref]
-                if (atom["type"] == "fact" and atom.get("value") is not None
+                verified_formula = (
+                    model_draft and atom["type"] == "calculation"
+                    and atom.get("value_policy") == "derived_v1"
+                    and atom.get("calculation_id") and atom.get("formula")
+                )
+                if ((atom["type"] == "fact" or verified_formula) and atom.get("value") is not None
                         and atom.get("value_policy") != "source_raw_v1"):
                     amount = Decimal(str(atom["value"]))
                     if mode in {"change", "magnitude"}:
@@ -1343,6 +1351,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     reply = money_reply_fields(amount, atom.get("unit"))
                     if (reply.get("reply_unit") == value.unit
                             and Decimal(reply["reply_value"]) == value.value):
+                        if verified_formula:
+                            converted_formula = True
                         return True
             if not matches_fact_quantity(literal, atoms[ref], presentation):
                 reject_number(literal)
@@ -1363,12 +1373,15 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
 
         def attached_values(match):
             # 不同量纲可独立并列，例如金额后的户数；相同量纲必须与引用一致。
-            return "".join(
-                note[0] for note in amount_note.finditer(match["notes"])
-                if not same_quantity(match["ref"], match["mode"], note["literal"])
-            )
+            def verify_note(note):
+                if not same_quantity(match["ref"], match["mode"], note["literal"]):
+                    return note[0]
+                # 仅在复核副本中遮住已经逐一核准的注释。保留单元格偏移和原稿中的换算。
+                return " " * len(note[0]) if model_draft else ""
 
-        def attached_reference(match):
+            return amount_note.sub(verify_note, match["notes"])
+
+        def attached_reference(match, *, checking=False):
             ref, mode = match["ref"], match["mode"]
             if not same_quantity(ref, mode, match["literal"]):
                 return match[0]
@@ -1376,22 +1389,37 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             if (mode is None and request.explicit_comparison_values and is_temporal_comparison(atom)
                     and atom.get("value") is not None and Decimal(str(atom["value"])) < 0):
                 reject_number("负比较值需要显式方向或有符号引用")
+            first = " " * len(match["first"]) if checking else match["first"]
             kept = (match["reference"] if mode in {"change", "magnitude"}
-                    else match["first"] + "{{" + ref + "|cite}}")
-            return kept + attached_values(match)
+                    else first + "{{" + ref + "|cite}}")
+            checked_notes = attached_values(match)
+            return kept + (match["notes"] if model_draft and not checking else checked_notes)
 
-        value_text = re.sub(
+        checked_text = re.sub(
             rf"(?P<reference>{reference})(?P<notes>(?:{notes})+)",
             lambda match: match["reference"] + attached_values(match), text,
         )
-        value_text = re.sub(
+        reverse = re.compile(
             rf"(?P<first>{quantity})" + bracket(rf"(?P<reference>{reference})")
             + rf"(?P<notes>(?:{notes})*)",
-            attached_reference, value_text,
         )
+        value_text = reverse.sub(attached_reference, text if model_draft else checked_text)
+        if model_draft:
+            # “数值（引用）”和“引用（数值）”均先核对，再检查未绑定的其余数字。
+            checked_text = reverse.sub(lambda m: attached_reference(m, checking=True), checked_text)
+            claim_refs = [*refs, *(references or [])]
+            if (empty_inquiry or empty_followup or strict_reference or filter_sources
+                    or not completed_query
+                    or any(not item["complete"] for item in coverage_sources)):
+                check_followup_numbers(checked_text, set(), claim_refs)
+            elif converted_formula:
+                # 完整结果也只核准该笔换算，同段其他手写金额仍须有独立依据。
+                check_followup_numbers(
+                    checked_text, requested_quantities(), claim_refs, money_only=True,
+                )
         literal_refs: set[str] = set()
         signed_table_cells = []
-        for header, cells in report_table_rows(value_text):
+        for header, cells in report_table_rows(checked_text if model_draft else value_text):
             cell_texts = [
                 plain_cell(re.sub(r"\{\{[^{}|]+\|cite\}\}", "", cell[0])) for cell in cells
             ]
@@ -1634,7 +1662,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
     def plain_explanation(text):
         return not re.search(QUANTITY_OR_SHORT_AMOUNT, plain_cell(text))
 
-    def check_followup_numbers(text, amounts, claim_refs):
+    def check_followup_numbers(text, amounts, claim_refs, *, money_only=False):
         # 保留已核验的显式引用和提问中的假设金额。其余手写数值交原模型纠正，
         # 避免按行静默删掉依据，却留下依赖它的结论。
         fragments, offset = [], 0
@@ -1649,6 +1677,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             # 只核验有明确量纲的业务值。自然周期、范围个数等不构成金额或比率断言。
             for match in re.finditer(QUANTITY_OR_SHORT_AMOUNT, plain_cell(remaining)):
                 literal = match[0]
+                if money_only and not literal.endswith(("元", "亿", "万")):
+                    continue
                 quantity = scenario_quantity(literal)
                 if literal.endswith("家") and filter_sources:
                     raise ApplicationError(
@@ -2090,11 +2120,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             try:
                 # 各段沿用自己的数值口径。单独成段的换算没有引用时才回看原稿。
                 claim_refs = [*prose_refs(text), *(references or [])]
-                if model_draft and (empty_inquiry or empty_followup or strict_reference
-                                    or filter_sources or not completed_query
-                                    or any(not item["complete"] for item in coverage_sources)):
-                    check_followup_numbers(text, set(), claim_refs)
-                elif followup_gap:
+                if followup_gap and not model_draft:
                     check_followup_numbers(text, followup_amounts, claim_refs)
                 if selective_recovery and used_refs is not None and not claim_refs:
                     raise ApplicationError(
