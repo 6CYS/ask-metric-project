@@ -108,7 +108,7 @@ export const inquiryTargetChangeSchema = Type.Object(
           })),
           scope: Type.Union([Type.Literal("named"), Type.Literal("all_banks")]),
           group_ref: Type.Optional(Type.String({minLength: 1, maxLength: 100,
-            description: "延续上轮筛选或变动分组时用answer_groups的group_ref，mode=replace、scope=named，省略names。"})),
+            description: "用户明确指定历史集合时用organization_sets的ref或answer_groups的group_ref，mode=replace、scope=named，省略names。"})),
           exclude_names: Type.Optional({
             ...names,
             description: "授权农商行集合需要扣除的机构名称或编码。仅限all_banks替换，由正式目录及当前权限核验后排除。",
@@ -760,6 +760,8 @@ export async function resolveInquiryTarget(
     return invalid("update须说明改变的字段；全部沿用时使用continue。", "target_update");
   const selection = change.organizations;
   const group = selection?.group_ref ? context.previousGroups?.get(selection.group_ref) : undefined;
+  if (group && group.length > 100)
+    return invalid("本次点名分组超过单次核验上限，请明确较小范围，不能截断或扩大为全部。", "target_group");
   if (selection?.group_ref && (selection.mode !== "replace" || selection.scope !== "named" ||
       selection.names || selection.exclude_names || !group?.length))
     return invalid("分组引用须来自上轮非空结果，使用named替换且不混填名单。无命中不扩大范围，指向不明确时请澄清。", "target_group");

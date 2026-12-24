@@ -130,6 +130,7 @@ export function preparePreviousAnswerReferences(
   messages: readonly AgentMessage[],
   answer: string,
   visibleSources: Row[],
+  scopes?: ReadonlyMap<string, string[]>,
 ) {
   const receipts = messages.flatMap((m) =>
     m.role === "toolResult" && !m.isError
@@ -147,7 +148,7 @@ export function preparePreviousAnswerReferences(
   const runRefs = new Set(strings(delivered?.run_refs));
   const visible = new Map(visibleSources.map((source) => [source.run_ref, source]));
   const answerSources = new Set<string>();
-  const groups = new Map<string, string[]>();
+  const groups = new Map<string, string[]>(scopes);
   const groupChoices: Row[] = [];
   let filterSelection: FilterSelection | undefined;
   const organizations = new Map<string, {org_code: string; org_name: string; run_refs: string[]}>();

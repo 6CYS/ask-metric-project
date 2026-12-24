@@ -1,3 +1,5 @@
+import {Check} from "typebox/value";
+import {calculationSchema, calculateScope} from "./business-context/organizationSet.js";
 import {readInquiryTargetSnapshot} from "./inquiry/target.js";
 import type {PendingQuestion, QuestionBinding} from "./semantic-task/questions.js";
 
@@ -134,6 +136,16 @@ export function historySources(values: unknown[], unavailable: () => never, sele
       if (scope.kind !== "authorized_cohort" || !Array.isArray(scope.exclude_codes)) unavailable();
       for (const code of scope.exclude_codes as unknown[]) omitted.add(text(code));
     }
+    // 结果可能为空。参与计算但未列入结果的两侧成员也属于历史授权来源。
+    for (const source of [object(node.history_sources), object(node.discovery_sources)]) {
+      const calc = source?.calculation;
+      if (calc === undefined) continue;
+      if (!Check(calculationSchema, calc) || !Array.isArray(source?.organizationScopes) ||
+          JSON.stringify(source.organizationScopes.flat()) !== JSON.stringify(calculateScope(calc).result)) unavailable();
+      const accounted = new Set<unknown>((source.organizationScopes as unknown[]).flat());
+      if (Array.isArray(source.excluded)) for (const code of source.excluded as unknown[]) accounted.add(code);
+      for (const code of [...calc.left, ...calc.right]) if (!accounted.has(code)) omitted.add(text(code));
+    }
     if (node.discovery_sources !== undefined) {
       const sources = object(node.discovery_sources);
       if (!sources || !Array.isArray(sources.organizationScopes)) unavailable();
@@ -142,7 +154,10 @@ export function historySources(values: unknown[], unavailable: () => never, sele
         for (const code of scope) omitted.add(text(code));
       }
     }
-    if (omitted.size) organizationScopes.push([...omitted]);
+    if (omitted.size) {
+      const codes = [...omitted];
+      for (let i = 0; i < codes.length; i += 100) organizationScopes.push(codes.slice(i, i + 100));
+    }
     if (targets.size) organizationScopes.push([...targets]);
     // 浏览器副本携带原语义回执；两份表示必须逐一检查，不能只检查外层的最后一个结果。
     if (node.semantic_task !== undefined) collect(node.semantic_task);
@@ -197,7 +212,8 @@ export function historySources(values: unknown[], unavailable: () => never, sele
       if (sources.excluded !== undefined) scopes.push(sources.excluded);
       for (const scope of scopes) {
         if (!Array.isArray(scope) || !scope.length || !scope.every(code => typeof code === "string" && code)) unavailable();
-        organizationScopes.push(scope as string[]); referencesSeen += 1;
+        for (let i = 0; i < scope.length; i += 100) organizationScopes.push(scope.slice(i, i + 100) as string[]);
+        referencesSeen += 1;
       }
       return;
     }

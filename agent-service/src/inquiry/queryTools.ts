@@ -1382,7 +1382,10 @@ async function executeWithInquiryTarget(
           request,
           signal,
           undefined,
-          change.mode === "new" ? undefined : base?.organizations,
+          // 分组来自已重新鉴权的历史，不要求用户逐个重述编码。解析后仍逐项核对目标。
+          change.organizations?.group_ref && names
+            ? {codes: names, names}
+            : change.mode === "new" ? undefined : base?.organizations,
           messages,
           delta,
         );
