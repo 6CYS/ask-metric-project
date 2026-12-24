@@ -34,7 +34,7 @@ import { attributionMetricCodes, selectAttributionConclusions } from "./attribut
 import { MAX_QUERY_METRICS, PLAN_METRIC_LIMIT } from "./limits.js";
 import { isCalendarDate } from "../tools/shared.js";
 import { hasInputEvidence } from "../business-context/inputEvidence.js";
-import { currentTurnMessages, partialOrganizations, prepareDiscovery } from "../tools/turnContract.js";
+import { calendarCorrection, currentTurnMessages, partialOrganizations, prepareDiscovery } from "../tools/turnContract.js";
 import { coverageKind, preparedDiscovery } from "./discovery.js";
 import {queryResultStatus} from "../queryResultStatus.js";
 import type { InquiryAcceptedTarget } from "./admission.js";
@@ -360,7 +360,10 @@ function comparisonReferences(items: readonly ComparisonConclusion[]) {
 function dateResolutionMessage(resolution: FieldResolution): string {
   switch (resolution.metadata?.reason) {
     case "unsupported_expression":
-      return "未能解析期间。仅取最近一期用最新策略，按最新有值日回看月度走势只需月数。其他连续期间保留原表达并核实起止日。";
+    case "invalid_conversion":
+      return calendarCorrection;
+    case "missing_anchor":
+      return "没有可以平移的唯一历史期间。请保留原目标，按上下文补齐原期间或确认基期。";
     case "invalid_calendar":
       return "日期在日历上不成立。若原话就是这个期间，请用clarification请用户确认期间；若摘录有误则按原话修正，不得改查latest或替代日期。";
     case "incomplete_range":

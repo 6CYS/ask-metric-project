@@ -21,6 +21,7 @@ import {
   currentTurnMessages,
   incompleteReply,
   invalidMonthOrdinal,
+  needsCalendarConversion,
   isConversationRouteCorrection,
   isStandaloneReply,
   currentRecordedDates,
@@ -319,6 +320,10 @@ export function inquiryRecoveryAvailable(messages: AgentMessage[], operationId: 
   );
 }
 
+function isParameterCorrection(stage: unknown): boolean {
+  return stage === "prerequisite" || stage === "calendar_conversion";
+}
+
 /** 只统计实际进入正文处理的回执；参数与准入失败由无进展及关闭阶段交付预算收敛。 */
 export function inquiryAnswerAttempts(messages: AgentMessage[]): number {
   let attempts = 0,
@@ -334,7 +339,7 @@ export function inquiryAnswerAttempts(messages: AgentMessage[]): number {
         ["analysis_answer", "business_report"].includes(details?.kind ?? "")) ||
       (message.toolName === CONVERSATION_REPLY &&
         !hasEvidence &&
-        details?.kind === "conversation_reply" && details.validation_stage !== "prerequisite")
+        details?.kind === "conversation_reply" && !isParameterCorrection(details.validation_stage))
     )
       attempts++;
     if (
@@ -437,7 +442,8 @@ function periodRecovery(failure: Record<string, unknown>): "period_unresolved" |
   if (failure.code !== "ANALYSIS_DATE_UNRESOLVED" || failure.validation_stage !== "target_date") return;
   const resolution = inputRecord(failure.resolution);
   const reason = inputRecord(resolution.metadata).reason;
-  if (reason === "period_expression_not_grounded" || reason === "unsupported_expression") return "period_unresolved";
+  if (reason === "period_expression_not_grounded" || reason === "unsupported_expression" ||
+      reason === "invalid_conversion") return "period_unresolved";
   if (resolution.status === "needs_confirmation" || (resolution.status === "invalid" && reason === "invalid_calendar"))
     return "period_confirmation";
 }
@@ -504,7 +510,7 @@ function inquiryAttempts(messages: AgentMessage[]) {
         periodFailure = key && reason ? {key, reason} : undefined;
       }
       const preparation = call.name === CONVERSATION_REPLY && key !== undefined &&
-        details.validation_stage === "prerequisite" && failed;
+        isParameterCorrection(details.validation_stage) && failed;
       if (key !== undefined && (preparation || !["analysis_answer", CONVERSATION_REPLY].includes(call.name))) {
         // 已复用的原查询和因当前目标被拒的原请求，只有补齐证据或改变条件才值得再试。
         const unchanged = (details.kind === "inquiry_query_reuse" && details.no_new_evidence === true) ||
@@ -582,7 +588,7 @@ export function inquiryPayload(
   const last = turn.at(-1);
   const correctingRoute = last !== undefined && isRouteCorrectionReceipt(last);
   const needsCorrection = last?.role === "toolResult" && last.toolName === CONVERSATION_REPLY &&
-    inputRecord(last.details).validation_stage === "prerequisite";
+    isParameterCorrection(inputRecord(last.details).validation_stage);
   const discovery = !hasEvidence && preparedDiscovery(messages,request?.operationId);
   const partial = !hasEvidence && partialOrganizations(messages,request?.operationId);
   const clarifyOrg = !hasEvidence && !discovery && organizationConfirmationSource(messages, request?.operationId);
@@ -738,7 +744,7 @@ export function inquiryPayload(
     tools: visibleTools,
     // 已获得可直接回答的机构或目录证据时，工具和自然正文进入同一交付路径。
     tool_choice: visibleTools.length && toolChoicePolicy !== "auto" && !(scopeReady || clarifyOrg || discovery) &&
-      (answerStreaming || correctingRoute || needsCorrection || emptySearch)
+      (answerStreaming || correctingRoute || needsCorrection || needsCalendarConversion(last) || emptySearch)
       ? "required" : "auto",
   };
 }
@@ -930,7 +936,7 @@ export function inquiryAfterTool(
       (!inquiryDelivered(details) &&
         (details?.retryable === false ||
           details?.status === "error" ||
-          (details?.validation_stage !== "prerequisite" && inquiryAnswerAttempts(messages) >= MAX_ANSWER_ATTEMPTS - 1))))
+          (!isParameterCorrection(details?.validation_stage) && inquiryAnswerAttempts(messages) >= MAX_ANSWER_ATTEMPTS - 1))))
   )
     return inquiryIncomplete(request, details);
   const batch = [...messages]

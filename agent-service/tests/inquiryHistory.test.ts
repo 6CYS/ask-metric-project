@@ -131,6 +131,27 @@ describe("账号范围与指标概览", () => {
     return {backend, orgs, metrics, req, ask, inspect};
   }
 
+  it("可换算的期间先引导补正参数，有具体歧义的自然澄清仍可保留", async () => {
+    const {req, ask} = setup();
+    const failed = {...tool("topic_query", {kind: "inquiry_query_error", code: "ANALYSIS_DATE_UNRESOLVED",
+      validation_stage: "target_date", resolution: {metadata: {reason: "unsupported_expression"}}}), isError: true} as AgentMessage;
+    req.turnMessages = () => Promise.resolve([user("紫金近半年的贷款质量如何？"), failed]);
+    const result = await ask("clarification", {missing: ["period"]});
+    expect(result.details).toMatchObject({status: "ARGUMENT_ERROR", retryable: true});
+    expect(result.details).not.toHaveProperty("answer");
+    const answer = "您指的是截至上月末的六个完整月，还是包含本月？";
+    expect((await ask("clarification", {missing: ["period"], answer})).details).toHaveProperty("answer", answer);
+    const corrected = [user("紫金近半年的贷款质量如何？"), failed, tool(CONVERSATION_REPLY, result.details)];
+    req.turnMessages = () => Promise.resolve(corrected);
+    expect(inquiryAnswerAttempts(corrected)).toBe(0);
+    const afterQuery = [...corrected, tool("topic_query", source),
+      tool("analysis_answer", {kind: "analysis_answer", error_code: "ANALYSIS_REPORT_REFERENCE"})];
+    expect(inquiryAnswerAttempts(afterQuery)).toBe(1);
+    expect(inquiryToolAdmission(afterQuery, "analysis_answer", {body: "修正后的分析"})).toBeUndefined();
+    expect((await ask("clarification", {missing: ["period"]})).details)
+      .toMatchObject({outcome: "incomplete", error_code: "ANALYSIS_DATE_UNRESOLVED"});
+  });
+
   it("允许带数量格式的已授权机构全称和有正式依据的口径门槛",async()=>{
     const {ask,req}=setup();
     req.orgCatalog=Promise.resolve({items:[{name:"三元银行",code:"A",aliases:[]}]});

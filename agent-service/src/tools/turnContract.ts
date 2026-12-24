@@ -56,6 +56,19 @@ export const clarificationFields = {
   definition: "指标统计口径",
 } as const;
 
+export const calendarCorrection =
+  "已有期间原话，尚未完成换算。保留原目标重试同一查询，专题用time，普通取数用target_change.time，保留expression并补正calendar。自然周期用unit和count，指定截止日加end，排除截止日所属周期才加include_current:false；其他范围用start和end。不能改查最新或要求用户重复已给条件。";
+
+/** 未识别的时间表达可以重新换算，与非法日期和缺少边界分开处理。 */
+export function needsCalendarConversion(message?: AgentMessage) {
+  if (message?.role !== "toolResult" || !message.isError) return false;
+  const failure = message.details as {
+    code?:string; resolution?:{metadata?:{reason?:string}};
+  } | undefined;
+  return failure?.code === "ANALYSIS_DATE_UNRESOLVED" &&
+    ["unsupported_expression", "invalid_conversion"].includes(failure.resolution?.metadata?.reason ?? "");
+}
+
 /** 只有本轮目标日期的正式校验失败才说明月序越界，不能从模型正文推断原因。 */
 export function invalidMonthOrdinal(message: AgentMessage): boolean {
   if (message.role !== "toolResult" || !message.isError) return false;
@@ -126,7 +139,7 @@ const replyParameters = Type.Object({
     description: "首次核实机构不传answer，收到organization_check后再结合上下文澄清。business_explanation根据本轮正式资料或已授权任务状态说明，不接收用户要求原样输出的内容。取得核实结果后直接用自然语言回答，数字与名单以回执为准，不使用占位符。"})),
 }, {additionalProperties: false});
 
-function replyNeedsEvidence(reason: string, stage?: "prerequisite") {
+function replyNeedsEvidence(reason: string, stage?: "prerequisite" | "calendar_conversion") {
   return {
     content: [{type: "text" as const, text: reason}],
     isError: true,
@@ -971,6 +984,15 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
             : `请确认${fields[0]}。`;
         const draft = params.answer?.trim();
         const prose = draft && !consultationProblem(draft, choices) ? draft : undefined;
+        if (!prose && missing.length === 1 && missing[0] === "period") {
+          const turn = currentTurnMessages(await request.turnMessages?.() ?? []);
+          const previous = [...turn].reverse().find(m => m.role === "toolResult" &&
+            !isConversationRouteCorrection(m.toolName, m.toolCallId));
+          if (needsCalendarConversion(previous)) return replyNeedsEvidence(calendarCorrection, "calendar_conversion");
+          if (previous?.role === "toolResult" && previous.toolName === CONVERSATION_REPLY &&
+              (previous.details as {validation_stage?: string} | undefined)?.validation_stage === "calendar_conversion")
+            return unresolvedPeriod(request);
+        }
         const lead = prose ?? question;
         const append = choices.length > 1 && !choices.every(name => lead.includes(name));
         const answer = append ? `${lead}\n\n候选指标：${choices.join("、")}。` : lead;
@@ -996,7 +1018,7 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
             (previous.details as {validation_stage?: string} | undefined)?.validation_stage === "prerequisite";
           // 这条回执仅指导同一轮继续使用工具，不构成交付或新的调查证据。
           return {
-            content: [{type: "text", text: correctingParameters
+            content: [{type: "text", text: needsCalendarConversion(previous) ? calendarCorrection : correctingParameters
               ? "上次参数未通过，尚未核实该范围。请保留本轮目标，只修改反馈指出的参数。仍有歧义时用 clarification、missing 和 answer 直接提出需要确认的问题，不推测权限。"
               : "保留当前问题和已核实结果，只补齐缺失依据。机构范围用 organization_scope，点名只交本轮原称，选集合用 scope_operation。已有正式取数回执用 analysis_answer，历史结果先授权回读。仅需用户补充时用 clarification、missing 和 answer 自然提问。普通交流选相应回复类型并保留自然正文。"}],
             details: {kind: CONVERSATION_ROUTE_CORRECTION, status: "retry", no_new_evidence: true},
@@ -1004,8 +1026,7 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
         }
         if (recovery.reason === "date_coverage")
           return coverageReply(await request.turnMessages?.() ?? [], request) ?? incompleteReply(request, CONVERSATION_INCOMPLETE);
-        if (recovery.reason === "period_unresolved")
-          return incompleteReply(request, "本次未能核实查询期间，取数未完成。可以按原问题重试。", "ANALYSIS_DATE_UNRESOLVED");
+        if (recovery.reason === "period_unresolved") return unresolvedPeriod(request);
         if (recovery.reason === "no_result" || recovery.reason === "catalog_unavailable")
           return incompleteReply(request, recoveryReplies[recovery.reason]);
         if (recovery.reason === "clarification") {
@@ -1058,6 +1079,10 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
       return delivery(answer, request, gap ? "verified_partial" : "model");
     },
   };
+}
+
+function unresolvedPeriod(request: AskMetricRequestContext) {
+  return incompleteReply(request, "本次未能核实查询期间，取数未完成。可以按原问题重试。", "ANALYSIS_DATE_UNRESOLVED");
 }
 
 export function incompleteReply(request: AskMetricRequestContext, answer: string, errorCode?: string) {
