@@ -733,6 +733,49 @@ describe("普通问数目标的原生分支与恢复", () => {
         cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}},BACKGROUND_CONTEXT);
     expect((await admit()).request.inquiryTargetContext?.baseline).toBeUndefined();
   });
+  it.each(["retry", "repeat", "other", "revoked", "denied", "barrier", "missing", "differentAction", "chat"])(
+    "平移重试仅可恢复同一请求中冻结并重新授权的基期 %s", async scenario => {
+      const baseline = {...target("prior", ["O2"]),
+        time: {date_selection: "available_in_range", start: "2026-06-01", end: "2026-11-29"}};
+      const question = "沿用刚才的机构和指标，查询期间再往前平移三个月。";
+      await appendTurn(target("older", ["O1"]));
+      const failed = async (id: string, withTarget: boolean) => {
+        const originalMessage = scenario === "other" ? "平移一个月" : question;
+        const record: RequestAssociation = {operationId: id, originalMessage, lane: "main",
+          executionFlow: "inquiry_v1", fingerprint: id, createdAt: 1,
+          inquiryTargetContext: {version: 1, time_contract: 3, ...(withTarget ? {baseline} : {})}};
+        await session.session.setValue(value<RequestAssociation>("askmetric", "request/" + id), record, BACKGROUND_CONTEXT);
+        await session.lane.appendMessage({role: "user", content: originalMessage,
+          requestId: id, timestamp: 1} as AgentMessage, BACKGROUND_CONTEXT);
+        const time = scenario === "differentAction" ? {unit: "month", count: 3} : {unit: "month", shift: -3};
+        await session.lane.appendMessage({role: "assistant", timestamp: 2, stopReason: "toolUse",
+          content: [{type: "toolCall", name: "metric_query", id, arguments: {target_change: {mode: "continue", time}}}],
+          api: "openai-completions", provider: "isolated", model: "isolated",
+          usage: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+            cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0}}}, BACKGROUND_CONTEXT);
+        await session.lane.appendMessage({role: "toolResult", toolName: "metric_query", toolCallId: id,
+          content: [], timestamp: 3, isError: true, details: {}}, BACKGROUND_CONTEXT);
+      };
+      await failed("first", scenario !== "missing");
+      if (scenario === "repeat") await failed("again", false);
+      if (scenario === "chat") {
+        await session.lane.appendMessage({role: "user", content: "谢谢", timestamp: 4}, BACKGROUND_CONTEXT);
+        await session.lane.appendMessage({role: "toolResult", toolName: CONVERSATION_REPLY, toolCallId: "chat",
+          timestamp: 5, content: [], isError: false, details: {kind: "conversation_reply", reply_type: "thanks"}},
+        BACKGROUND_CONTEXT);
+      }
+      if (scenario === "denied") await appendPermissionFailure(403);
+      if (scenario === "revoked") resolveScope.mockResolvedValue({status: "resolved", value: {codes: []}});
+      if (scenario === "barrier") await session.lane.appendMessage({role: "toolResult",
+        toolName: CONVERSATION_REPLY, toolCallId: "scope", timestamp: 4, content: [], isError: false,
+        details: {kind: "organization_scope_read"}}, BACKGROUND_CONTEXT);
+      const result = await host.admitPrompt(session, {...input(), message: question}, deps);
+      if (!result.ok) throw new Error(result.message);
+      expect(result.request.inquiryTargetContext?.baseline)
+        .toEqual(["retry", "repeat"].includes(scenario) ? baseline : undefined);
+      expect(resolveScope.mock.calls.some(([, codes]) => codes.includes("O1"))).toBe(false);
+    });
+
   it("最新目标失权后不回退至更早有权目标", async () => {
     await appendTurn(target("older", ["O1"]));
     await appendTurn(target("revoked", ["O2"]));

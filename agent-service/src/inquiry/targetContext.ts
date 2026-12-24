@@ -18,6 +18,7 @@ import {
   coversTargetPeriod,
   currentInquiryTarget,
   inquiryTargetCoverage,
+  hasCalendarShift,
   hasExactDayFacts,
   inquirySourceContext,
   isLatestSelection,
@@ -145,12 +146,15 @@ function targetScopeAvailable(request: AskMetricRequestContext, target: InquiryT
 export async function freezeInquiryTargetContext(
   lane: Pick<AgentLane, "findEntries">,
   request: AskMetricRequestContext,
+  retryContext?: (requestId: string) => Promise<InquiryTargetContext | undefined>,
 ): Promise<InquiryTargetContext> {
   let cursor: number | undefined;
   let candidate: InquiryTargetSnapshot | undefined;
   const observedDays = new Set<string | undefined>();
   let permissionFailure = false;
   let interrupted = false;
+  let shiftAttempt = false, scopeBarrier = false;
+  let retry: "eligible" | "consecutive" | "closed" = "eligible";
   for (;;) {
     const entries = await lane.findEntries(
       {
@@ -166,6 +170,28 @@ export async function freezeInquiryTargetContext(
       const message = entry.message;
       if (message.role === "user") {
         if (targetBarrier(message)) return { version: 1, time_contract: 3 };
+        // 同一平移请求重发时只恢复该请求入场时冻结的目标。不能穿透到别的旧查询。
+        if (retry !== "closed" && !candidate && interrupted && !permissionFailure && !scopeBarrier && shiftAttempt &&
+            retryContext && !request.timeOverride && message.content === request.originalMessage) {
+          const id = (message as {requestId?: string}).requestId;
+          const frozen = id && await retryContext(id);
+          if (frozen && frozen.time_contract === 3) {
+            if (!frozen.baseline) {
+              // 连续重试可能已有一次丢失基期，只允许再读相同失败请求的冻结记录。
+              retry = "consecutive";
+              interrupted = shiftAttempt = false;
+              continue;
+            }
+            const prior = readInquiryTargetSnapshot(frozen.baseline);
+            if (prior?.time.start && prior.time.end && !isLatestSelection(prior.time.date_selection) &&
+                await targetScopeAvailable(request, prior))
+              return {version: 1, time_contract: 3, baseline: prior};
+          }
+          return {version: 1, time_contract: 3};
+        }
+        if (retry === "consecutive") return {version: 1, time_contract: 3};
+        // 闲聊不阻断原有成功目标的继承，但中间已有其他用户轮时不恢复失败请求。
+        retry = "closed";
         if (candidate) {
           // 最新声明不可访问时停止，不以更早有权目标替代本轮基线。
           const day = observedDays.size === 1 ? [...observedDays][0] : undefined;
@@ -177,14 +203,17 @@ export async function freezeInquiryTargetContext(
         if (permissionFailure || interrupted) return { version: 1, time_contract: 3 };
       } else if (message.role === "assistant") {
         interrupted ||= ["error","aborted","length"].includes(message.stopReason);
+        shiftAttempt ||= retry !== "closed" && message.content.some(block => block.type === "toolCall" &&
+          ["metric_query", "topic_query"].includes(block.name) && hasCalendarShift(block.arguments));
       } else if (message.role === "toolResult") {
         permissionFailure ||=
           authenticationFailure(message.details) || inquiryPermissionDenied(message.details);
         const receipt = message.details as {kind?: string; outcome?: string; reply_type?: string; missing?: unknown} | undefined;
-        interrupted ||= message.isError || receipt?.outcome === "incomplete" ||
+        scopeBarrier ||=
           (receipt?.reply_type === "clarification" && Array.isArray(receipt.missing) && receipt.missing.includes("organization")) ||
           ["organization_check", "organization_scope_read", "metric_discovery_read"].includes(receipt?.kind ?? "") ||
           ["organization_scope", "metric_overview"].includes(receipt?.reply_type ?? "");
+        interrupted ||= message.isError || receipt?.outcome === "incomplete" || scopeBarrier;
         if (!["metric_query", "metric_availability", "topic_query"].includes(message.toolName))
           continue;
         const details = message.details as { inquiry_target_snapshot?: unknown } | undefined;

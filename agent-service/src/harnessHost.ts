@@ -1435,6 +1435,12 @@ export class HarnessHost {
           requestContext.inquiryTargetContext = await freezeInquiryTargetContext(
             hosted.lane,
             requestContext,
+            async id => {
+              const saved = (await hosted.session.getValue(requestValue(id), context))?.value;
+              if (saved?.executionFlow === "inquiry_v1" && saved.originalMessage === input.message &&
+                  !saved.inquiryAdmission && !saved.input?.time_override)
+                return saved.inquiryTargetContext;
+            },
           );
       }
     } catch (error) {

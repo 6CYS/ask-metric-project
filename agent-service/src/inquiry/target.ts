@@ -43,6 +43,14 @@ const calendarShift = Type.Object({
 }, {additionalProperties:false, description:"平移上轮已确认期间，向前为负，向后为正，不能为0。"});
 export const inquiryDateCalendarSchema = Type.Union([calendarRange, calendarWindow, calendarShift]);
 
+/** 失败轮可能只留下模型原始提案。只识别平移操作，不从提案读取基期或授权对象。 */
+export function hasCalendarShift(args: Record<string, unknown>) {
+  const change = args.target_change as {time?: unknown} | undefined;
+  const time = change?.time ?? args.time;
+  const calendar = (time as {calendar?: unknown} | undefined)?.calendar ?? args.date_calendar ?? time;
+  return Check(calendarShift, calendar) && calendar.shift !== 0;
+}
+
 const monthCount = Type.Integer({minimum: 1, maximum: 36, description: "含截止月在内的自然月数"});
 const yearWindow = Type.Union([
   Type.Literal("current_year", {description: "今年年初至今年最新有值日"}),
