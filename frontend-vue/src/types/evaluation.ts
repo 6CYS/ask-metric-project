@@ -120,6 +120,7 @@ export interface RunInput {
 }
 export interface EvaluationTurnDetail {
   report_labels?: { query: string; delivery: string; interpretation: string }
+  answer_quality?: import("./queryLogs").LogTrace["answer_quality"]
   revision_notes?: import("./queryLogs").LogTrace["revision_notes"]
   turn: EvaluationTurn
   messages: AgentSessionMessage[]

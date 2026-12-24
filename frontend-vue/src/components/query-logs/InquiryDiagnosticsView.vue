@@ -470,7 +470,7 @@ defineExpose({ refresh: loadRound, detailBusy })
             </p>
             <p>校验与异常 · {{ trace?.checks.join("、") || "无可用的异常回执" }}</p>
             <p>交付来源 · {{ trace?.delivery || "未记录" }}</p>
-            <ReportRevisions :notes="trace?.revision_notes" />
+            <ReportRevisions :quality="trace?.answer_quality" :notes="trace?.revision_notes" />
             <details v-if="trace?.sources.length">
               <summary>查看来源与段落引用</summary>
               <p v-for="item in trace.sources" :key="item" class="break-all">{{ item }}</p>

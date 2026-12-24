@@ -11,6 +11,10 @@ const searchStep = (id: string, candidateCount: number, options = {}) => ({
 })
 
 describe("工具回执进度摘要", () => {
+  it("部分确认的机构回执保留待确认提示", () => {
+    const summary = toolCallSummary({kind:"conversation_reply",status:"answered",partial:true,reply_type:"organization_scope"})
+    expect(summary?.note).toContain("待确认")
+  })
   it.each([true, false])("指标选择不符合要求时解释本次查询原因，保留失败事实（传输标记 %s）", (isError) => {
     for (const validationStage of ["binding_resolution", "binding_duplicates"]) {
       expect(toolCallSummary({ kind: "inquiry_query_error", status: "error",

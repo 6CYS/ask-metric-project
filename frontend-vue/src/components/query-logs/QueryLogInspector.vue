@@ -156,7 +156,7 @@ function pretty(value: unknown) {
           <p v-for="plan in round.trace.plans" :key="plan">执行方案 · {{ plan }}</p>
           <p>回答来源 · {{ round.trace.delivery || "未记录" }}</p>
         </div>
-        <ReportRevisions :notes="round.access_restricted ? undefined : round.trace?.revision_notes" />
+        <ReportRevisions :quality="round.access_restricted ? undefined : round.trace?.answer_quality" :notes="round.access_restricted ? undefined : round.trace?.revision_notes" />
         <ol class="am-steps">
           <li
             v-for="step in round.steps"

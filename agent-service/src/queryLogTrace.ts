@@ -10,6 +10,15 @@ const text = (value: unknown) =>
   typeof value === "string" ? diagnosticTextSafe(value).slice(0, 320) : "";
 const strings = (value: unknown) => (Array.isArray(value) ? value.map(text).filter(Boolean) : []);
 
+const answerSources = new Map([
+  ["model_with_notice", "模型正文与取数未完成提示"],
+  ["model", "模型原文"], ["model_rendered", "模型正文与旧版引用"],
+  ["verified_partial", "已核实事实摘要"], ["system_action", "系统操作或引导"], ["system_fallback", "系统收尾"],
+]);
+const operations = new Map([
+  ["select", "选择"], ["difference", "差集"], ["contains", "包含核对"],
+  ["intersection", "交集"], ["union", "并集"], ["compare", "差异比较"],
+]);
 const datePolicies = new Map([
   ["exact", "指定日期"],
   ["latest_snapshot", "最新有效日"],
@@ -68,6 +77,9 @@ function reportDelivery(data: Record<string, unknown>): ReportLabels {
 /** 只投影当前已复核的工具回执。旧目标、引用或基期缺失时不从自然语言猜测。 */
 export function queryLogTrace(messages: ProjectedMessage[], operation: string, hasRevisions = false) {
   const conditions = new Set<string>();
+  const quality = new Set<string>();
+  let origin: string | undefined;
+  let examples: string[] = [];
   const bases = new Set<string>();
   const plans = new Set<string>();
   const sources = new Set<string>();
@@ -133,6 +145,10 @@ export function queryLogTrace(messages: ProjectedMessage[], operation: string, h
         // 读过来源不等于沿用目标。只有宿主核实同主题及父链后签发的关联才能补充本轮声明。
         parent = data.inquiry_reuse_target_ref;
       }
+      if (data.kind === "inquiry_route_correction") quality.add("曾纠正工具选择");
+      if (data.validation_stage === "prerequisite") quality.add("曾缺少必要依据");
+      if (data.error_code === "DISCOVERY_DRAFT" || data.error_code === "ORG_CLARIFICATION_DRAFT")
+        quality.add("曾要求修订草稿");
       const failed = data.status === "failed" || data.status === "error";
       if (message.is_error || failed || data.validation_stage || data.error_code) {
         checks.add(
@@ -142,6 +158,10 @@ export function queryLogTrace(messages: ProjectedMessage[], operation: string, h
         );
       }
       if (message.is_error || failed) continue;
+      if (data.kind === "metric_discovery_read" && data.status === "succeeded" && data.operation_id === operation &&
+          data.summary_only !== true && record(data.facts) && record(data.request) && data.request.mode === "examples") {
+        examples = rows(data.facts.groups).flatMap(g=>rows(g.items).map(item=>text(item.metric_name)).filter(Boolean));
+      }
       if (data.kind === "analysis_evidence" && data.status === "succeeded") {
         const metrics = rows(data.metric_descriptors).map((item) =>
           [text(item.name), text(item.code)].filter(Boolean).join(" "),
@@ -200,6 +220,9 @@ export function queryLogTrace(messages: ProjectedMessage[], operation: string, h
         record(data.report) &&
         data.public_answer
       ) {
+        origin = "正式取数报告";
+        if (hasRevisions || data.narrative_repaired === true) quality.add("核对改写前后的分析");
+        if (data.partial_analysis === true) quality.add("部分交付");
         reportLabels = reportDelivery(data);
         const labels = [reportLabels.query, reportLabels.delivery, reportLabels.interpretation];
         if (hasRevisions) labels.push("正文已改写");
@@ -216,6 +239,28 @@ export function queryLogTrace(messages: ProjectedMessage[], operation: string, h
       } else if (data.kind === "conversation_reply" && data.status === "answered") {
         reportLabels = undefined;
         delivery = data.reply_type === "clarification" ? "澄清答复" : "会话答复";
+        origin = answerSources.get(text(data.answer_origin));
+        if (data.partial === true || data.answer_origin === "verified_partial") quality.add("部分交付");
+        if (data.answer_origin === "system_fallback") quality.add("系统收尾");
+        // 仅核对明确的纯数量格式。复核提示不改写、不参与运行时准入和成功判定。
+        if (examples.length && data.metric_request && typeof data.answer === "string") {
+          const answer = data.answer.replaceAll("\\", "");
+          if (!examples.some(name=>answer.includes(name))) quality.add("未直接使用目录示例原名，复核举例依据");
+        }
+        const sources = record(data.history_sources) ? data.history_sources : undefined;
+        const calc = record(sources?.calculation) ? sources.calculation : undefined;
+        if (calc && operations.has(text(calc.operator))) plans.add("机构集合 · " + operations.get(text(calc.operator)));
+        if (data.reply_type === "organization_scope" && data.summary_only === true &&
+            !data.metric_request && Array.isArray(sources?.organizationScopes) &&
+            calc?.operator !== "contains" && calc?.operator !== "compare") {
+          const count = /^\s*(\d+)\s*(?:家(?:机构)?)?[。.]?\s*$/u.exec(text(data.answer).replaceAll("**", ""));
+          if (!count) quality.add("汇总答复含额外内容，复核范围与数量");
+          else if (Number(count[1]) !== sources.organizationScopes.flat().length)
+            quality.add("纯数量答复与机构集合计数不一致");
+        }
+      } else if (data.kind === "runtime_delivery" && data.outcome === "incomplete") {
+        origin = "系统收尾";
+        quality.add("未完成交付");
       }
     }
   }
@@ -226,6 +271,7 @@ export function queryLogTrace(messages: ProjectedMessage[], operation: string, h
     bases: [...bases],
     plans: [...plans],
     checks: [...checks],
+    ...(origin || quality.size ? {answer_quality: {origin, review: [...quality]}} : {}),
     delivery,
     ...(reportLabels ? { report_labels: reportLabels } : {}),
     sources: [...sources],

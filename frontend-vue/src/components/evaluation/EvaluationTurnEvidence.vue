@@ -57,7 +57,7 @@ const evidence = computed(() =>
         }}
       </p>
     </section>
-    <ReportRevisions :notes="detail.revision_notes" />
+    <ReportRevisions :quality="detail.answer_quality" :notes="detail.revision_notes" />
     <BaseDisclosure
       v-if="evidence.length"
       :default-open="!collapseEvidence"

@@ -131,6 +131,7 @@ type Details = {
   result_reused?: unknown
   reused?: unknown
   complete?: unknown
+  partial?: unknown
   partial_analysis?: unknown
   entries?: unknown
   results?: unknown
@@ -464,6 +465,7 @@ export function toolCallSummary(details: unknown, isError = false, summaryOnly =
   }
   else if (kind === "conversation_reply") {
     if (value.status !== "answered") note = "说明或澄清未完成"
+    else if (value.partial === true) note = "已说明已核实部分，仍有待确认项"
     else if (value.reply_type === "organization_scope") note = "已说明可查询的机构范围"
     else if (value.reply_type === "metric_overview") note = "已介绍可查询的指标"
     else note = "已生成说明或澄清问题"

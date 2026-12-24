@@ -257,6 +257,11 @@ function decodeDetail(value: unknown): EvaluationTurnDetail {
   const notes = Array.isArray(value.revision_notes) ? value.revision_notes.slice(0, 8).flatMap((row: unknown) =>
     isRecord(row) && typeof row.before === "string" && typeof row.after === "string" && typeof row.reason === "string"
       ? [{ before: row.before, after: row.after, reason: row.reason }] : []) : []
+  const quality = value.answer_quality
+  const answerQuality = isRecord(quality) && Array.isArray(quality.review) &&
+    quality.review.every((item: unknown) => typeof item === "string")
+    ? { origin: typeof quality.origin === "string" ? quality.origin : undefined, review: quality.review }
+    : undefined
   const labels = value.report_labels
   const report = isRecord(labels) &&
     typeof labels.query === "string" &&
@@ -267,6 +272,7 @@ function decodeDetail(value: unknown): EvaluationTurnDetail {
   return {
     turn: decodeTurn(value.turn),
     messages,
+    ...(answerQuality ? { answer_quality: answerQuality } : {}),
     ...(notes.length ? { revision_notes: notes } : {}),
     ...(report ? { report_labels: report } : {}),
   }

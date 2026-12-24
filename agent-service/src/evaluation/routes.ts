@@ -129,7 +129,7 @@ export function createEvaluationRoutes(
       context.req.param("turnId"),
     );
     const { turn, messages } = detail;
-    // 测评专属会话不进入日志列表。只为已授权的报告复核复用同一日志投影，不把草稿落入批次快照。
+    // 测评专属会话不进入日志列表。只为已授权的回答复核复用同一日志投影，不把草稿落入批次快照。
     if (
       readLog &&
       canReadAllLogs(actor) &&
@@ -145,7 +145,7 @@ export function createEvaluationRoutes(
           m.details &&
           typeof m.details === "object" &&
           "kind" in m.details &&
-          m.details.kind === "business_report",
+          ["business_report", "conversation_reply"].includes(String(m.details.kind)),
       )
     ) {
       const log = await readLog(actor, turn.session_id, token);
@@ -160,8 +160,10 @@ export function createEvaluationRoutes(
                 r.status === "success",
             )
           : undefined;
-      if (round?.trace?.revision_notes?.length)
-        return context.json({ ...detail, revision_notes: round.trace.revision_notes });
+      const trace = round?.trace;
+      if (trace?.revision_notes?.length || trace?.answer_quality)
+        return context.json({ ...detail, ...(trace.revision_notes?.length ? {revision_notes: trace.revision_notes} : {}),
+          ...(trace.answer_quality ? {answer_quality: trace.answer_quality} : {}) });
     }
     return context.json(detail);
   });
