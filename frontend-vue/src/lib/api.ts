@@ -44,14 +44,10 @@ import type {
   MetricRelationWriteResult,
   MetricRelationshipWorkbook,
 } from "@/types/metricRelationships"
-import {
-  clearAccessToken,
-  getAccessToken,
-  setAuthFailureReason,
-} from "@/lib/authSession"
+import { getAccessToken, invalidateSession } from "@/lib/authSession"
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly code?: string) {
     super(message)
     this.name = "ApiError"
   }
@@ -108,26 +104,24 @@ const browserSessionRequest = {
   cache: "no-store" as const,
 }
 
-/**
- * 提取 FastAPI 的 detail 错误，同时兼容非 JSON 响应，页面可直接展示有意义的失败原因。
- */
-async function getRequestErrorMessage(response: Response): Promise<string> {
-  const fallback = `Request failed: ${response.status}`
+/** 保留结构化错误码供登录流程判断，兼容其他接口的 detail 和非 JSON 响应。 */
+async function getRequestError(response: Response, token?: string | null): Promise<ApiError> {
   const text = await response.text()
-  if (!text) return fallback
-
+  let message = text.trim() || `Request failed: ${response.status}`
+  let code: string | undefined
   try {
-    const data = JSON.parse(text) as { detail?: unknown; code?: string; message?: string }
-    if (typeof data.message === "string" && data.message.trim()) {
-      return data.code ? `${data.message} (${data.code})` : data.message
+    const data = JSON.parse(text) as { detail?: unknown; code?: unknown; message?: unknown } | null
+    if (typeof data?.code === "string") code = data.code
+    if (typeof data?.message === "string" && data.message.trim()) {
+      message = code && !code.startsWith("AUTH_") ? `${data.message} (${code})` : data.message
+    } else if (data?.detail !== undefined) {
+      message = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)
     }
-    if (typeof data.detail === "string" && data.detail.trim()) return data.detail
-    if (data.detail !== undefined) return JSON.stringify(data.detail)
   } catch {
-    // 非 JSON 错误正文也应原样反馈，便于定位代理或后端异常。
+    // 其他业务接口仍可使用原始错误信息，登录页只按错误码选择提示。
   }
-
-  return text.trim() || fallback
+  if (response.status === 401 && token) invalidateSession(token, code)
+  return new ApiError(message, response.status, code)
 }
 
 async function request<T>(path: string, init?: RequestInit, authenticated = true): Promise<T> {
@@ -141,17 +135,7 @@ async function request<T>(path: string, init?: RequestInit, authenticated = true
     },
   })
 
-  if (!response.ok) {
-    const message = await getRequestErrorMessage(response)
-    // A request started by the previous login can finish after the user has
-    // already signed in again. Only invalidate the token that actually sent
-    // this request so a stale 401 cannot log out the new session.
-    if (response.status === 401 && authenticated && clearAccessToken(token)) {
-      setAuthFailureReason(message)
-      window.dispatchEvent(new CustomEvent("ask-metric:auth-invalid", { detail: message }))
-    }
-    throw new ApiError(message, response.status)
-  }
+  if (!response.ok) throw await getRequestError(response, authenticated ? token : null)
   if (response.status === 204 || response.headers.get("content-length") === "0") return undefined as T
   return response.json() as Promise<T>
 }
@@ -162,7 +146,7 @@ async function downloadAuthenticated(path: string, fallbackName: string, signal?
     ...(signal ? { signal } : {}),
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   })
-  if (!response.ok) throw new Error(await getRequestErrorMessage(response))
+  if (!response.ok) throw await getRequestError(response, token)
   const disposition = response.headers.get("content-disposition") ?? ""
   const encoded = disposition.match(/filename\*=UTF-8''([^;]+)/)?.[1]
   const filename = encoded ? decodeURIComponent(encoded) : fallbackName

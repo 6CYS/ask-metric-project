@@ -11,7 +11,8 @@ import LoginView from "@/views/LoginView.vue"
 import KnowledgeView from "@/views/KnowledgeView.vue"
 import { useAuth } from "@/composables/useAuth"
 import { canAccess } from "@/config/navigation"
-import { setAuthFailureReason } from "@/lib/authSession"
+import { ApiError } from "@/lib/api"
+import { authFailureMessage, setAuthFailureReason } from "@/lib/authSession"
 
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
@@ -63,8 +64,7 @@ router.beforeEach(async (to) => {
       const redirect = typeof to.query.redirect === "string" ? to.query.redirect : ""
       return redirect || (to.name === "login" ? { path: "/chat" } : { path: to.path, query: cleanQuery })
     } catch (reason) {
-      const message = reason instanceof Error ? reason.message : "单点登录失败，请稍后重试。"
-      setAuthFailureReason(message)
+      setAuthFailureReason(authFailureMessage("sso", reason instanceof ApiError ? reason.code : undefined))
       return { name: "login", query: { redirect: cleanLocation } }
     }
   }

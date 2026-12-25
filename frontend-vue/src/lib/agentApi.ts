@@ -1,4 +1,4 @@
-import { clearAccessToken, getAccessToken, setAuthFailureReason } from "@/lib/authSession"
+import { getAccessToken, invalidateSession } from "@/lib/authSession"
 import { agentApiBase } from "@/lib/apiBase"
 import type { AssistantBlock } from "@/lib/assistantText"
 import type { AnalysisReportView, BackendNextClarification, BusinessReportChart, TimeVariant } from "@/types/api"
@@ -268,19 +268,19 @@ export type AgentStreamEvent =
     }
   | { type: "error"; message?: string }
 
-/** 提取 agent-service 的 detail 错误，兼容非 JSON 响应，页面可直接展示失败原因。 */
-async function getRequestErrorMessage(response: Response): Promise<string> {
-  const fallback = `智能助手请求失败（${response.status}）`
+/** 普通请求与流式连接统一处理鉴权失败，其他错误保留原有 detail。 */
+async function getRequestErrorMessage(response: Response, token: string | null): Promise<string> {
   const text = await response.text()
-  if (!text) return fallback
+  let data: unknown
   try {
-    const data = JSON.parse(text) as { detail?: unknown }
-    if (typeof data.detail === "string" && data.detail.trim()) return data.detail
-    if (data.detail !== undefined) return JSON.stringify(data.detail)
+    data = JSON.parse(text)
   } catch {
     // 非 JSON 错误正文原样反馈，便于定位代理或服务异常。
   }
-  return text.trim() || fallback
+  const body = data && typeof data === "object" ? data : {}
+  if (response.status === 401) invalidateSession(token, "code" in body ? body.code : undefined)
+  if ("detail" in body) return typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail)
+  return text.trim() || `智能助手请求失败（${response.status}）`
 }
 
 async function requestResponse(path: string, init?: RequestInit): Promise<Response> {
@@ -299,12 +299,7 @@ async function requestResponse(path: string, init?: RequestInit): Promise<Respon
     throw new AgentApiError("无法连接智能助手服务，请确认服务已启动后重试。", 0)
   }
   if (!response.ok) {
-    const message = await getRequestErrorMessage(response)
-    // 与主接口一致：仅使本次请求实际使用的令牌失效，避免过期 401 顶掉新登录会话。
-    if (response.status === 401 && clearAccessToken(token)) {
-      setAuthFailureReason(message)
-      window.dispatchEvent(new CustomEvent("ask-metric:auth-invalid", { detail: message }))
-    }
+    const message = await getRequestErrorMessage(response, token)
     if (response.status === 404) throw new AgentSessionNotFoundError(message)
     throw new AgentApiError(message, response.status)
   }
@@ -479,11 +474,7 @@ async function streamAgentSession(sessionId: string, input: AgentPromptInput | u
     throw new AgentApiError("无法连接智能助手服务，请确认服务已启动后重试。", 0)
   }
   if (!response.ok) {
-    const messageText = await getRequestErrorMessage(response)
-    if (response.status === 401 && clearAccessToken(token)) {
-      setAuthFailureReason(messageText)
-      window.dispatchEvent(new CustomEvent("ask-metric:auth-invalid", { detail: messageText }))
-    }
+    const messageText = await getRequestErrorMessage(response, token)
     if (response.status === 404) throw new AgentSessionNotFoundError(messageText)
     throw new AgentApiError(messageText, response.status)
   }

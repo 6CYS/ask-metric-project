@@ -2,6 +2,7 @@ import { computed, readonly, ref } from "vue"
 
 import { ApiError, getCurrentUser, loginUser, logoutUser, restoreBrowserSession, ssoLoginUser } from "@/lib/api"
 import {
+  authFailureMessage,
   clearAccessToken,
   hasAccessToken,
   setAccessToken,
@@ -39,9 +40,11 @@ async function initializeAuth() {
         }
       } catch (error) {
         if (revision !== authRevision) return
-        if (!(error instanceof ApiError && error.status === 401)) {
-          setAuthFailureReason("恢复登录状态暂时失败，请稍后刷新重试。")
-        }
+        setAuthFailureReason(
+          error instanceof ApiError && (error.status === 401 || error.code === "AUTH_INVALID_ORGANIZATION_ROLE")
+            ? authFailureMessage("session", error.code)
+            : "恢复登录状态暂时失败，请稍后刷新重试。",
+        )
         // 只清理页面内存；网络故障不删除仍有效的服务端恢复凭据。
         clearAuth()
       } finally {

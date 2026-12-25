@@ -1,4 +1,4 @@
-import { clearAccessToken, getAccessToken, setAuthFailureReason } from "./authSession"
+import { getAccessToken, invalidateSession } from "./authSession"
 import { isScorecard, canPassReview } from "./evaluationScoring"
 import { agentApiBase } from "./apiBase"
 import { isRecord, parseDatasetInput } from "./evaluation"
@@ -326,11 +326,7 @@ async function request(path: string, init: RequestInit = {}, timeoutMs = 30_000)
           : isRecord(body) && typeof body.detail === "string"
             ? body.detail
             : `测评请求失败（${response.status}），请稍后重试。`
-      if (response.status === 401 && clearAccessToken(token)) {
-        setAuthFailureReason(message)
-        if (typeof window !== "undefined")
-          window.dispatchEvent(new CustomEvent("ask-metric:auth-invalid", { detail: message }))
-      }
+      if (response.status === 401) invalidateSession(token, isRecord(body) ? body.code : undefined)
       throw new EvaluationApiError(message, response.status)
     }
     return body

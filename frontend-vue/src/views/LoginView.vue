@@ -18,8 +18,8 @@ import BaseAlert from "@/components/ui/BaseAlert.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import { useAuth } from "@/composables/useAuth"
-import { consumeAuthFailureReason } from "@/lib/authSession"
-import { getLoginOptions } from "@/lib/api"
+import { authFailureMessage, consumeAuthFailureReason } from "@/lib/authSession"
+import { ApiError, getLoginOptions } from "@/lib/api"
 
 const route = useRoute()
 const router = useRouter()
@@ -64,7 +64,7 @@ async function submit() {
     await login(username.value.trim(), password.value, administrator.value)
     await router.replace(redirect.value)
   } catch (reason) {
-    error.value = reason instanceof Error ? reason.message : "登录失败，请检查账号和密码。"
+    error.value = authFailureMessage("password", reason instanceof ApiError ? reason.code : undefined)
   } finally {
     loading.value = false
   }
@@ -99,7 +99,7 @@ async function submit() {
         <h1 id="login-heading" class="text-2xl font-semibold tracking-tight md:text-[26px]">
           {{ administrator ? "超级管理员登录" : "用户登录" }}
         </h1>
-        <BaseAlert v-if="error" class="mt-5" title="无法登录" variant="destructive">
+        <BaseAlert v-if="error" class="mt-5" title="登录提示" variant="destructive">
           <template #icon><CircleAlert /></template>
           {{ error }}
         </BaseAlert>
@@ -166,9 +166,10 @@ async function submit() {
           <p role="alert" class="text-sm">暂时无法获取登录方式。</p>
           <BaseButton variant="outline" class="mt-4" @click="loadOptions">重新加载</BaseButton>
         </div>
-        <p v-else class="mt-8 text-sm leading-6 text-muted-foreground" role="status">
-          {{ loginMode === "sso" ? "请从数字农商工作台进入智能问数。" : "正在读取登录方式…" }}
+        <p v-else-if="loginMode === 'sso'" class="mt-8 text-sm leading-6 text-muted-foreground" role="status">
+          {{ error ? "请重新从数字农商工作台进入智能问数。" : "请从数字农商工作台进入智能问数。" }}
         </p>
+        <p v-else class="mt-8 text-sm leading-6 text-muted-foreground" role="status">正在读取登录方式…</p>
 
         <RouterLink
           :to="administrator ? '/login' : '/admin/login'"

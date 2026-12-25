@@ -128,6 +128,13 @@ export function createApp(
       return next();
     } catch (error) {
       if (error instanceof BackendApiError && (error.status === 401 || error.status === 403)) {
+        // 仅传递需要用户处理的登录原因，不暴露后端异常详情。
+        if (error.status === 401 && error.code === "AUTH_SESSION_REPLACED") {
+          return c.json({ code: error.code, detail: "账号已在其他位置登录，请重新登录。" }, 401);
+        }
+        if (error.code === "AUTH_USER_DISABLED" || error.code === "AUTH_INVALID_ORGANIZATION_ROLE") {
+          return c.json({ code: error.code, detail: "当前账号无法登录，请联系管理员。" }, 401);
+        }
         return c.json({ detail: "访问令牌无效或已过期" }, 401);
       }
       return c.json({ detail: "身份校验服务暂不可用" }, 503);

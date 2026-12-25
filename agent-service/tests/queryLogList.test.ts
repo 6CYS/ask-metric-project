@@ -66,6 +66,25 @@ afterEach(async () => {
 const get = (suffix = "") => app.request("/query-logs" + suffix, {
   headers: { Authorization: "Bearer fixture" },
 });
+
+it("仅传递需处理的登录原因，不泄露内部详情", async () => {
+  for (const [status, code, visible] of [
+    [401, "AUTH_SESSION_REPLACED", true],
+    [401, "AUTH_USER_DISABLED", true],
+    [403, "AUTH_INVALID_ORGANIZATION_ROLE", true],
+    [401, "AUTH_TOKEN_EXPIRED", false],
+    [401, "INTERNAL_UNKNOWN", false],
+  ] as const) {
+    me.mockRejectedValueOnce(new BackendApiError(status, "内部错误详情", code));
+    const response = await get();
+    expect(response.status).toBe(401);
+    const body: unknown = await response.json();
+    if (visible) expect(body).toMatchObject({ code });
+    else expect(body).not.toHaveProperty("code");
+    expect(JSON.stringify(body)).not.toContain("内部错误详情");
+  }
+});
+
 async function list(params = ""): Promise<ReturnType<typeof filterLogSessions>> {
   const response = await get("?" + params);
   expect(response.status).toBe(200);
