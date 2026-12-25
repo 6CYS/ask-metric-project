@@ -11,6 +11,28 @@ import type { LogRound, LogSession } from "../src/queryLogs.js";
 const identity = { session_id: "session", request_id: "second", operation_id: "operation" };
 
 describe("问数诊断证据", () => {
+  it("后台标记疑似误拦、修订和中断，不复制原文或凭模型措辞认定完成", () => {
+    const trace = (...items:Record<string,unknown>[]) => queryLogTrace(items.map((details, index) => ({
+      role:"tool" as const, tool:"analysis_answer", tool_call_id:String(index), timestamp:index,
+      entry_id:String(index),is_error:details.status==="ARGUMENT_ERROR", details,
+    })), "op");
+    const soft = trace({kind:"conversation_reply",status:"answered",answer_origin:"model",
+      quantity_review:true,answer:"请统一成机构全称。"});
+    expect(soft?.answer_quality?.origin).toBe("模型原文");
+    expect(soft?.answer_quality?.review.join("")).toContain("量词");
+    expect(JSON.stringify(soft)).not.toContain("请统一成");
+    const failed = {kind:"analysis_answer",status:"ARGUMENT_ERROR",error_code:"ANALYSIS_REPORT_NUMBER",final_revision:true};
+    const verified = {kind:"business_report",status:"succeeded",report:{},partial_analysis:true,
+      public_answer:"已核实内容",answer_origin:"model_limited"};
+    expect(trace(failed, verified)?.answer_quality?.review.join("")).toContain("误拦");
+    const interrupted = trace(failed, {...verified,answer_origin:"system_status",validation_failure:"ANALYSIS_REPORT_NUMBER"});
+    expect(interrupted?.report_labels?.delivery).toBe("分析未完成");
+    expect(interrupted?.checks.join("")).toContain("最终复核");
+    const comparison = trace({...verified,report:{presentation:{changes:[{direction:"down"}]}}});
+    expect(comparison?.answer_quality?.review.join("")).toContain("变化方向");
+    expect(trace({...verified,answer_origin:"system_status",narrative_repaired:true})?.delivery).not.toContain("正文");
+    expect(trace({...verified,history_redacted:true})).toBeUndefined();
+  });
   it("正常摘要即使丢掉早期事件，也区分召回、附带、成功读取与未知用量", async () => {
     const snapshots: InquiryDiagnostic[] = [];
     const collector = RoundDiagnostics.create(

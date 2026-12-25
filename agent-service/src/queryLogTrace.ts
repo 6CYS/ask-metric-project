@@ -11,6 +11,7 @@ const text = (value: unknown) =>
 const strings = (value: unknown) => (Array.isArray(value) ? value.map(text).filter(Boolean) : []);
 
 const answerSources = new Map([
+  ["model_revision", "模型修订稿"], ["model_limited", "模型依据已核实部分作答"], ["system_status", "系统中断说明"],
   ["model_with_notice", "模型正文与取数未完成提示"],
   ["model", "模型原文"], ["model_rendered", "模型正文与旧版引用"],
   ["verified_partial", "已核实事实摘要"], ["system_action", "系统操作或引导"], ["system_fallback", "系统收尾"],
@@ -61,7 +62,8 @@ function reportDelivery(data: Record<string, unknown>): ReportLabels {
   const execution = record(data.query_execution) ? data.query_execution.status : undefined;
   const verification = data.interpretation_verification;
   let delivery = "交付完整性未确认";
-  if (data.result_completeness === "empty") delivery = "缺数说明";
+  if (data.answer_origin === "system_status") delivery = "分析未完成";
+  else if (data.result_completeness === "empty") delivery = "缺数说明";
   else if (data.partial_analysis === true || data.result_completeness === "partial")
     delivery = "部分交付";
   else if (data.result_completeness === "complete") delivery = "完整交付";
@@ -146,8 +148,14 @@ export function queryLogTrace(messages: ProjectedMessage[], operation: string, h
         parent = data.inquiry_reuse_target_ref;
       }
       if (data.kind === "inquiry_route_correction") quality.add("曾纠正工具选择");
+      if (data.quantity_review === true) quality.add("中文数词或量词有歧义，保留原文待复核");
+      if (data.final_revision === true) quality.add("连续校验未通过，已请求模型按可信事实修订");
+      if (data.kind === "analysis_answer" && data.status === "ARGUMENT_ERROR" && data.error_code &&
+          !data.validation_stage) quality.add("复核退修依据与原稿，排查误拦");
+      if (data.validation_failure) checks.add("最终复核 · " + text(data.validation_failure));
       if (data.validation_stage === "prerequisite") quality.add("曾缺少必要依据");
-      if (data.error_code === "DISCOVERY_DRAFT" || data.error_code === "ORG_CLARIFICATION_DRAFT")
+      if (data.error_code === "DISCOVERY_DRAFT" || data.error_code === "ORG_CLARIFICATION_DRAFT" ||
+          data.error_code === "CONVERSATION_VALUE" || data.error_code === "CONVERSATION_MARKUP")
         quality.add("曾要求修订草稿");
       const failed = data.status === "failed" || data.status === "error";
       if (message.is_error || failed || data.validation_stage || data.error_code) {
@@ -220,13 +228,19 @@ export function queryLogTrace(messages: ProjectedMessage[], operation: string, h
         record(data.report) &&
         data.public_answer
       ) {
-        origin = "正式取数报告";
-        if (hasRevisions || data.narrative_repaired === true) quality.add("核对改写前后的分析");
+        origin = answerSources.get(text(data.answer_origin)) ?? "正式取数报告";
+        if (data.answer_origin === "model_limited") quality.add("复核原问题覆盖和保留内容");
+        const statusOnly = data.answer_origin === "system_status";
+        if (statusOnly) quality.add("未生成可交付正文，复核中断原因");
+        else if (hasRevisions || data.narrative_repaired === true) quality.add("核对改写前后的分析");
+        const presentation = data.report.presentation;
+        if (!statusOnly && (bases.size || (record(presentation) && rows(presentation.changes).length)))
+          quality.add("核对比较基期、变化方向与文字解读");
         if (data.partial_analysis === true) quality.add("部分交付");
         reportLabels = reportDelivery(data);
         const labels = [reportLabels.query, reportLabels.delivery, reportLabels.interpretation];
-        if (hasRevisions) labels.push("正文已改写");
-        else if (data.narrative_repaired === true && data.result_completeness !== "empty")
+        if (!statusOnly && hasRevisions) labels.push("正文已改写");
+        else if (!statusOnly && data.narrative_repaired === true && data.result_completeness !== "empty")
           labels.push("正文已恢复");
         delivery = labels.join(" · ");
         sources.clear();
