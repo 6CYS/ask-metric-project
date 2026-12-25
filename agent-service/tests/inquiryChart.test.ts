@@ -101,19 +101,14 @@ describe("普通调查图表选择", () => {
     expect(result.details).not.toHaveProperty("selection");
   });
 
-  it("直接提交不可比柱图时允许一次更正，重复选错仍交付已核验正文和缺口", async () => {
+  it("不可比柱图不触发正文重写，首次交付已核验正文和图表缺口", async () => {
     const test = fixture();
     Object.assign(test.evidence.evidence_items[1] ?? {}, {
       metric_code: "R", metric_name: "比率", unit: "%", value_encoding: "percent", display: "-3.25%",
     });
     const input = {body: "比较{{e1.v1}}与{{e1.v2}}。", charts: [{type: "bar", evidence_refs: ["e1.v1", "e1.v2"]}]};
-    const first: unknown = await runTool(createInquiryAnswerTool(), input, test.request);
-    expect(first).toMatchObject({details: {kind: "analysis_answer", status: "ARGUMENT_ERROR",
-      error_code: "ANALYSIS_CHART_SELECTION", retryable: true}});
-    const receipt = first as {content: {type: "text"; text: string}[]; details: unknown};
-    test.messages.push({role: "toolResult", toolName: "analysis_answer", toolCallId: "first",
-      content: receipt.content, details: receipt.details, isError: true, timestamp: 1});
     const second: unknown = await runTool(createInquiryAnswerTool(), input, test.request);
+    expect(second).toHaveProperty("details.gaps.0");
     expect(second).toMatchObject({terminate: true, details: {status: "succeeded",
       partial_analysis: true, report: {charts: []}}});
     expect(second).toHaveProperty("details.public_answer", expect.stringContaining("已核验正文"));

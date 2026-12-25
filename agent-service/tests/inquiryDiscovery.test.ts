@@ -307,17 +307,22 @@ describe("机构组合回复", () => {
     expect(f.lookup).toHaveBeenCalledTimes(3);
     expect(f.lookup.mock.calls[2]?.[0]).toMatchObject({ ...period, org_codes: ["C"] });
   });
-  it("保留独立可核实的事实，模型两次未按引用提交时不放行伪造数值", async () => {
+  it.each([true,false])("目录连续两次无依据数值后由模型限范围修订，无程序拼接（成功=%s）", async corrected => {
     const f = setup();
     f.overview.mockRejectedValue(new BackendApiError(503, "unavailable"));
     await f.ask({ ...mixed, metric_request: { mode: "examples" } });
     const bad = { ...answer, answer: "余额为900元，丙行也可查。" };
     expect((await f.ask(bad)).details).toMatchObject({ error_code: "DISCOVERY_DRAFT" });
-    const safe = await f.ask(bad);
-    expect(safe.details).toMatchObject({
-      partial: true,
-      answer: expect.stringMatching(/甲行、乙行[\s\S]*暂时无法核实[\s\S]*待定行/u) as unknown,
-    });
+    expect((await f.ask(bad)).details).toMatchObject({error_code:"DISCOVERY_DRAFT",final_revision:true});
+    expect(inquiryPayload({tools:[{name:CONVERSATION_REPLY},{name:"metric_query"}]}, f.messages).tools)
+      .toMatchObject([{name:CONVERSATION_REPLY}]);
+    expect(inquiryToolAdmission(f.messages,"metric_query")).toHaveProperty("block");
+    expect(inquiryToolAdmission(f.messages,CONVERSATION_REPLY,{reply_type:"metric_overview"})).toBeUndefined();
+    const draft = "甲行和乙行均在授权范围内，指标目录暂时无法核实。请补充待定行的全称。";
+    const safe = await f.ask(corrected ? {...answer,answer:draft} : bad);
+    expect(safe.details).toMatchObject(corrected
+      ? {partial:true,answer:draft,answer_origin:"model_limited"}
+      : {outcome:"incomplete",error_code:"DISCOVERY_DRAFT"});
     expect(JSON.stringify(safe)).not.toMatch(/900|丙行|共0/);
   });
   it("空的点名范围和排除缺项不能执行全量扫描", async () => {

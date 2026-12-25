@@ -47,8 +47,8 @@ async function runScenario(scenario: Scenario) {
       : ["query-schema-varying", "query-schema-invalid", "query-schema-stalled-evidence"].includes(scenario) ? 17
       : scenario === "query-schema-late-corrected" ? 5
       : scenario === "calculation-stalled-query" ? 5
-      : scenario.startsWith("calculation-stalled-") ? 4
-      : ["clarification-schema-invalid", "report-fallback", "query-schema-invalid", "query-schema-corrected", "schema-batched-corrected"].includes(scenario) ? 3 : 2;
+      : scenario.startsWith("calculation-stalled-") || scenario === "report-fallback" ? 4
+      : ["clarification-schema-invalid", "query-schema-invalid", "query-schema-corrected", "schema-batched-corrected"].includes(scenario) ? 3 : 2;
     if (modelCalls > maxCalls)
       throw new Error("UNEXPECTED_INQUIRY_CONTINUATION");
     const content: AssistantMessage["content"] = scenario === "batched-delivery"
@@ -93,7 +93,7 @@ async function runScenario(scenario: Scenario) {
       : scenario === "clarification"
       ? [call(CONVERSATION_REPLY, "clarification", {reply_type:"clarification",missing:["metric"],answer: clarification})]
       : scenario === "report-fallback" && modelCalls > 1
-      ? [{type: "text", text: "本期存款余额为{{e1.v1}}。"}]
+      ? [{type: "text", text: modelCalls < 4 ? "本期存款余额为999元。" : "本期存款余额为{{e1.v1}}。"}]
       : modelCalls === 1
         ? [call("metric_query", "initial-query", {phase: "initial"}),
           ...(scenario === "forbidden" ? [call("metric_query", "trailing-query", {phase: "trailing"})] : [])]
@@ -139,7 +139,8 @@ async function runScenario(scenario: Scenario) {
     reportCalls++;
     if (scenario === "report-fallback" && reportCalls <= 2)
       throw new BackendApiError(422, "草稿数字无依据", "ANALYSIS_REPORT_NUMBER");
-    expect(payload).toMatchObject({run_refs: ["run"], ...(["report-fallback", "query-schema-stalled-evidence"].includes(scenario)
+    if (scenario === "report-fallback") expect(payload).toMatchObject({narrative_contract:"model_v1"});
+    expect(payload).toMatchObject({run_refs: ["run"], ...(scenario === "query-schema-stalled-evidence"
       ? {summary: "", sections: [], fallback: true} : {summary: "本期存款余额为{{run.f1}}。"})});
     return Promise.resolve({kind: "business_report", status: "succeeded", answer_policy: "verified_report_v1", public_answer: confirmed,
       org_codes: [TEST_ACTOR.org_code], tasks: [], gaps: [],
@@ -194,16 +195,17 @@ describe("普通调查终态与无证据回答的实际链路", () => {
       (item.details as {kind?: string})?.kind === "business_report")).toBe(true);
   });
 
-  it("正文两次数字校验失败后直接交付核验事实，不再追加模型调用或查询", async () => {
+  it("正文两次数值退修后模型按原回执交付，最后一次只修正文不重复取数", async () => {
     const result = await runScenario("report-fallback");
     expect(result.operationStatus).toBe("completed");
-    expect(result.modelCalls).toBe(3);
+    expect(result.modelCalls).toBe(4);
     expect(result.reportCalls).toBe(3);
     expect(result.queryPhases).toEqual(["initial"]);
-    expect(result.receipts.filter(item => item.toolName === "analysis_answer")).toHaveLength(2);
-    expect(result.receipts.at(-1)?.details).toMatchObject({kind: "business_report", status: "succeeded"});
-    expect(result.answers.at(-1)).toContain(confirmed);
-    expect(result.answers.at(-1)).toContain("本轮未能完成分析回答");
+    expect(result.receipts.filter(item => item.toolName === "analysis_answer")).toHaveLength(3);
+    expect(result.receipts.at(-1)?.details).toMatchObject({kind: "business_report", status: "succeeded",
+      answer_origin:"model_limited", partial_analysis:true});
+    expect(result.answers.at(-1)).toBe(confirmed);
+    expect(result.answers.join("")).not.toContain("999元");
     expect(result.answers).not.toContain("本次未能完成回答，请稍后重试。");
   });
 

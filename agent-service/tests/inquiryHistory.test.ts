@@ -1100,7 +1100,7 @@ describe("账号范围与指标概览", () => {
     const result=await ask("metric_overview",{answer:"{{org_list}}可查。{{metrics}}"});
     expect(result.details).toMatchObject({partial:true,answer:expect.stringContaining("取数未完成") as unknown});
   });
-  it("发现后终态超时保留可核实事实，取消及登录拒绝按原策略终止",async()=>{
+  it("目录已读取但模型超时，保留回执并说明原因，取消及登录拒绝按原策略终止",async()=>{
     const {req,ask}=setup();
     const read=await ask("metric_overview");
     const prepared=[user(req.originalMessage),tool(CONVERSATION_REPLY,read.details)];
@@ -1111,7 +1111,9 @@ describe("账号范围与指标概览", () => {
     expect(inquiryResponse(error,req,prepared,true).content).toMatchObject([{arguments:{reply_type:"runtime_recovery"}}]);
     const recovered=await runTool(createConversationReplyTool(),{reply_type:"runtime_recovery"},req,undefined,
       req.conversationReplyRecovery!.toolCallId) as {details:unknown};
-    expect(recovered.details).toMatchObject({partial:true,answer:expect.stringContaining("存款余额") as unknown});
+    expect(recovered.details).toMatchObject({outcome:"incomplete",public_answer:expect.stringContaining("超时") as unknown});
+    expect(JSON.stringify(recovered.details)).not.toContain("存款余额");
+    expect(JSON.stringify(prepared)).toContain("存款余额");
   });
   it("同批的草稿不能在核实前交付", () => {
     const {req} = setup();

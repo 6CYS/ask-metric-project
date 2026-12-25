@@ -226,10 +226,15 @@ describe("已查结果的受控计算", () => {
       content: [], timestamp: 0, isError: true,
       details: {kind: "analysis_answer", status: "ARGUMENT_ERROR", error_code: "ANALYSIS_REPORT_NUMBER"}}]);
     test.analysisReport.mockRejectedValueOnce(new BackendApiError(422, "正文数字无依据", "ANALYSIS_REPORT_NUMBER"));
+    const failure = await runTool(createInquiryAnswerTool(), {body: "差额{{e2.v1}}，阈值999元。"}, test.request) as {details:unknown};
+    expect(failure.details).toMatchObject({final_revision:true});
+    const previous = await test.request.turnMessages();
+    test.request.turnMessages = () => Promise.resolve([...previous, {role:"toolResult",toolName:"analysis_answer",toolCallId:"second",
+      content:[],timestamp:1,isError:true,details:failure.details}]);
     const delivered: unknown = await runTool(createInquiryAnswerTool(), {body: "差额{{e2.v1}}。"}, test.request);
     expect(delivered).toMatchObject({terminate: true, details: {kind: "business_report"}});
     expect(test.analysisReport).toHaveBeenLastCalledWith(expect.objectContaining({
-      fallback: true, preserve_valid_conclusions: true, summary: "差额{{calculation.calc.difference}}。",
+      narrative_contract:"model_v1", summary: "差额{{calculation.calc.difference}}。",
       run_refs: ["run-1"], context_run_refs: ["run-1"],
       focus_refs: ["calculation.calc.difference"], calculation_refs: [{task_id: "task", calculation_id: "calc"}],
     }), expect.anything());

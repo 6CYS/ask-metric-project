@@ -7,6 +7,7 @@ import { createTopicQueryTool } from "../src/inquiry/topics/tool.js";
 import { testLoanPlan, testPlanMetrics } from "./topicPlanFixture.js";
 import {
   createInquiryAnswerTool,
+  inquiryAfterTool,
   inquiryAnswerAttempts,
   inquiryBudgetExhausted,
   inquiryPayload,
@@ -404,7 +405,7 @@ describe("调查交付边界", () => {
     ).toBe(0);
   });
 
-  it("交付预算耗尽后只能交付固定失败说明，不能借普通回复输出未核验正文", () => {
+  it("交付预算耗尽仅接受服务端恢复身份，不能伪造固定失败说明", () => {
     const messages: AgentMessage[] = [
       {
         role: "toolResult",
@@ -435,7 +436,10 @@ describe("调查交付边界", () => {
       inquiryToolAdmission(messages, CONVERSATION_REPLY, {
         answer: "本次未能完成回答，请稍后重试。",
       }),
-    ).toBeUndefined();
+    ).toMatchObject({block:{terminate:true}});
+    const toolCallId = "inquiry-recovery-op";
+    expect(inquiryToolAdmission(messages, CONVERSATION_REPLY, {reply_type:"runtime_recovery"},
+      {operationId:"op", toolCallId, conversation: {toolCallId, reason:"incomplete"}})).toBeUndefined();
   });
 
   it("回答修正期间保留预算内的补查和图表工具", () => {
@@ -1149,15 +1153,18 @@ describe("连续无进展的原生工具批次", () => {
     }
   });
 
-  it("SDK参数失败计入总预算，失败耗尽后不能用操作承诺标记回答成功", () => {
+  it("SDK参数失败计入总预算，失败耗尽后不能用操作承诺标记回答成功", async () => {
     const messages = Array.from({ length: 16 }, (_, index) => batch(`schema-${index}`, [{}])).flat();
     const next = batch("reply", [{ name: CONVERSATION_REPLY, args: { answer: "请稍等，我将为您执行查询。" } }])[0];
     if (next?.role !== "assistant") throw new Error("缺少下一次调用");
     const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
     expect(inquiryResponse({ ...next, stopReason: "toolUse" }, request, messages).content).toEqual([{
       type: "toolCall", id: `inquiry-recovery-${request.operationId}`,
-      name: CONVERSATION_REPLY, arguments: { answer: "本次未能完成回答，请稍后重试。" },
+      name: CONVERSATION_REPLY, arguments: { reply_type: "runtime_recovery" },
     }]);
+    const blocked: unknown = await runTool(createConversationReplyTool(), {reply_type:"runtime_recovery"},
+      request, undefined, request.conversationReplyRecovery!.toolCallId);
+    expect(blocked).toMatchObject({terminate:true,details:{kind:"runtime_delivery",outcome:"incomplete"}});
   });
 
   it.each(["ambiguous", "missing", "not_found", "needs_confirmation"])("预算结束时%s仍允许依据真实候选澄清", (resolution_status) => {
@@ -2077,6 +2084,67 @@ describe("调查预算关闭后的目标缺口恢复", () => {
       turnMessages: () => Promise.resolve(messages),
       answerEvidence: () => Promise.resolve([{ ref: "e1", evidence: source }]),
     });
+
+  it("终稿机会受持久回执约束，只能提交一个回答，仍有数值错误时重验本轮来源且不复用失败正文", async () => {
+    const error = {kind:"analysis_answer",status:"ARGUMENT_ERROR",error_code:"ANALYSIS_REPORT_NUMBER",retryable:true};
+    const first = [...queried(),receipt("analysis_answer", error, true)];
+    const last = {...error, final_revision:true};
+    const messages = [...first,receipt("analysis_answer",last,true)];
+    const request = requestFor(messages);
+    delete request.inquiryTargetContext;
+    const draft = answer.content[0]!;
+    const extra = {type:"toolCall" as const, id:"extra", name:"analysis_answer", arguments:{body:"不能提前消费"}};
+    const query = {...extra,name:"metric_query",arguments:{}};
+    expect(inquiryResponse({...answer,content:[draft, extra]},request,first).content).toEqual([draft]);
+    expect(inquiryResponse({...answer,content:[draft, query]},request,first).content).toEqual([draft]);
+    expect(inquiryResponse({...answer,content:[draft, query]},request,first.slice(-2)).content).toEqual([query]);
+    expect(inquiryResponse({...answer,content:[query, draft]},request,messages).content).toEqual([draft]);
+    const blank = {...extra, arguments:{body:"  "}};
+    expect(inquiryResponse({...answer,content:[blank, draft]},request,messages).content).toEqual([draft]);
+    for (const content of [[], [query], [blank], [{...extra, arguments:{}}]]) {
+      const result = inquiryResponse({...answer, content}, request, messages);
+      expect(result.content).toMatchObject([{name: PARTIAL_ANALYSIS, arguments:{reason:"model_failure"}}]);
+    }
+    const hook = (details:unknown) => ({toolName:"analysis_answer",toolCallId:"second",details} as Parameters<typeof inquiryAfterTool>[0]);
+    expect(inquiryAfterTool(hook(last),request,first)).toEqual({isError:true,terminate:false});
+    expect(inquiryBudgetExhausted(messages)).toBe(false);
+    expect(inquiryPayload({tools:[{name:"analysis_answer"},{name:"metric_query"}]},messages).tools)
+      .toEqual([{name:"analysis_answer"}]);
+    expect(inquiryToolAdmission(messages,"metric_query")).toHaveProperty("block");
+    expect(inquiryToolAdmission(messages,"analysis_answer")).toBeUndefined();
+    expect(inquiryResponse({...answer,content:[{type:"text",text:"建议先核实报送期间。"}]},request,messages))
+      .toMatchObject({content:[{name:"analysis_answer",arguments:{body:"建议先核实报送期间。"}}]});
+    const report = vi.spyOn(request.backend,"analysisReport")
+      .mockRejectedValueOnce(new BackendApiError(422,"数值错误","ANALYSIS_REPORT_NUMBER"))
+      .mockResolvedValueOnce({kind:"business_report",status:"succeeded",public_answer:"系统状态",
+        answer_origin:"system_status",report:{summary:"系统状态",presentation:{scope:"所查期间"}}});
+    const final: unknown = await runTool(createInquiryAnswerTool(),{body:"没有数据，另有999元。"},request);
+    expect(report).toHaveBeenCalledTimes(2);
+    expect(report.mock.calls[1]![0]).toMatchObject({summary:"",run_refs:["run-current"],concise_incomplete:true});
+    expect(final).toMatchObject({terminate:true,details:{partial_analysis:true,answer_origin:"system_status",
+      validation_failure:"ANALYSIS_REPORT_NUMBER",fallback_reason:"corrections_exhausted"}});
+    expect(JSON.stringify(final)).not.toContain("999");
+    expect(inquiryBudgetExhausted([...messages,receipt("analysis_answer",error,true)])).toBe(true);
+    expect(inquiryBudgetExhausted([...messages,{role:"user",content:"换个问题",timestamp:1}])).toBe(false);
+  });
+
+  it("仅汇总的异常恢复保留披露边界并传递真实超时原因", async () => {
+    const messages = queried(1);
+    const request = requestFor(messages);
+    request.inquirySummaryOnly = true;
+    const report = vi.spyOn(request.backend,"analysisReport").mockResolvedValue({
+      kind:"business_report", status:"succeeded", answer_origin:"system_status",public_answer:"响应中断",
+      report:{summary:"响应中断",presentation:{scope:"汇总范围"}},
+    });
+    const result: unknown = await runTool(createPartialAnalysisTool(),{reason:"model_timeout"},request);
+    expect(report.mock.calls[0]![0]).toMatchObject({summary_only:true,summary:"",concise_incomplete:true});
+    expect(result).toMatchObject({details:{inquiry_summary_only:true,partial_analysis:true,fallback_reason:"model_timeout"}});
+    expect(result).toHaveProperty("details.public_answer",expect.stringContaining("超时"));
+    const withheld: unknown = await runTool(createPartialAnalysisTool("ANALYSIS_REPORT_SUMMARY_ONLY"),
+      {reason:"corrections_exhausted"},request);
+    expect(withheld).toHaveProperty("details.public_answer",expect.stringContaining("汇总范围以外"));
+    expect(withheld).not.toHaveProperty("details.public_answer",expect.stringContaining("数值"));
+  });
 
   it.each(["调查用尽", "重复覆盖拒绝"])("%s后保留本轮重新核验的部分数据，不再重交必然失败的正文", async reason => {
     const attempts = ["answer-1", "answer-2"].flatMap(id => [

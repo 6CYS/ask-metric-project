@@ -61,7 +61,7 @@ function setup() {
 const input = { body: "全省存款下滑。" };
 
 describe("inquiry 报告修正保留真实来源和失败原因", () => {
-  it("数字校验失败先返回修正，下一次失败由 runtime 重新核验原来源事实", async () => {
+  it("连续数字退修后只重验模型按原来源提交的终稿，不自动重建正文", async () => {
     const test = setup();
     const invalid = new BackendApiError(422, "正文数字未通过校验", "ANALYSIS_REPORT_NUMBER");
     test.analysisReport.mockRejectedValueOnce(invalid).mockRejectedValueOnce(invalid);
@@ -72,29 +72,31 @@ describe("inquiry 报告修正保留真实来源和失败原因", () => {
     expect(first).not.toHaveProperty("terminate", true);
     expect(test.analysisReport).toHaveBeenCalledOnce();
     test.remember(first);
-    const result: unknown = await runTool(createInquiryAnswerTool(), input, test.request);
+    const retry: unknown = await runTool(createInquiryAnswerTool(), input, test.request);
+    expect(retry).toMatchObject({
+      terminate: false,
+      details: { status: "ARGUMENT_ERROR", error_code: "ANALYSIS_REPORT_NUMBER", final_revision: true },
+    });
+    expect(test.analysisReport).toHaveBeenCalledTimes(2);
+    test.remember(retry);
+    const result: unknown = await runTool(
+      createInquiryAnswerTool(), { body: test.final.public_answer }, test.request,
+    );
     expect(result).toMatchObject({
       terminate: true,
       details: {
         kind: "business_report",
         status: "succeeded",
         partial_analysis: true,
+        answer_origin: "model_limited",
+        public_answer: test.final.public_answer,
       },
     });
-    expect(result).toHaveProperty(
-      "details.public_answer",
-      expect.stringContaining(test.final.public_answer),
-    );
-    expect(result).toHaveProperty("details.gaps", [
-      expect.stringContaining("本轮未能完成分析回答"),
-    ]);
     expect(test.analysisReport).toHaveBeenCalledTimes(3);
-    expect(test.analysisReport.mock.calls[2]![0]).toEqual({
-      ...test.analysisReport.mock.calls[1]![0],
-      summary: "",
-      sections: [],
-      fallback: true,
+    expect(test.analysisReport.mock.calls[2]![0]).toMatchObject({
+      run_refs: ["run-1"], summary: test.final.public_answer, narrative_contract: "model_v1",
     });
+    expect(test.analysisReport.mock.calls.every(([payload]) => !payload.fallback)).toBe(true);
   });
 
   it.each([
@@ -237,7 +239,7 @@ describe("inquiry 报告修正保留真实来源和失败原因", () => {
       expect(partial).toMatchObject({ details: { status: "succeeded", partial_analysis: true } });
       expect(test.analysisReport).toHaveBeenCalledTimes(1);
       expect(test.analysisReport.mock.calls[0]![0]).toEqual({
-        run_refs: ["run-1"], summary: "", sections: [], fallback: true,
+        run_refs: ["run-1"], summary: "", sections: [], fallback: true, concise_incomplete: true,
       });
     } else {
       expect(partial).toMatchObject({ details: { status: "failed" } });
@@ -247,7 +249,7 @@ describe("inquiry 报告修正保留真实来源和失败原因", () => {
     expect(JSON.stringify(partial)).not.toContain("让我调用");
   });
 
-  it.each([false, true])("再次提交未知引用时，正常回答入口以原空运行重建（含缺数引用=%s）", async gap => {
+  it.each([false, true])("再次提交未知引用时只允许模型依据原空运行修订（含缺数引用=%s）", async gap => {
     const test = setup();
     if (gap) {
       const current = await test.request.answerEvidence!();
@@ -257,9 +259,23 @@ describe("inquiry 报告修正保留真实来源和失败原因", () => {
     }
     const draft = {body:"{{unknown.fact}}"};
     test.remember(await runTool(createInquiryAnswerTool(), draft, test.request));
-    const result: unknown = await runTool(createInquiryAnswerTool(), draft, test.request);
-    expect(result).toMatchObject({details:{status:"succeeded"}});
-    expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({run_refs:["run-1"], summary:"", fallback:true});
+    const retry: unknown = await runTool(createInquiryAnswerTool(), draft, test.request);
+    expect(retry).toMatchObject({terminate:false, details:{
+      status:"ARGUMENT_ERROR", error_code:"ANALYSIS_REPORT_REFERENCE", final_revision:true,
+    }});
+    expect(test.analysisReport).not.toHaveBeenCalled();
+    test.remember(retry);
+    const body = "所查期间没有可用于比较的数值。";
+    test.analysisReport.mockResolvedValueOnce({
+      ...test.final, public_answer: body, report: {...test.final.report, summary: body},
+    });
+    const result: unknown = await runTool(createInquiryAnswerTool(), {body}, test.request);
+    expect(result).toMatchObject({details:{status:"succeeded",public_answer:body,answer_origin:"model_limited"}});
+    expect(test.analysisReport).toHaveBeenCalledOnce();
+    expect(test.analysisReport.mock.calls[0]?.[0]).toMatchObject({
+      run_refs:["run-1"], summary:body, narrative_contract:"model_v1",
+    });
+    expect(test.analysisReport.mock.calls[0]?.[0].fallback).not.toBe(true);
     expect(JSON.stringify(test.analysisReport.mock.calls)).not.toContain("unknown.fact");
   });
 

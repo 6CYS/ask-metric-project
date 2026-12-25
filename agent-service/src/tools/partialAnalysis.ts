@@ -2,7 +2,7 @@ import {verifiedOrganizationCodes} from "../business-context/organizationResolut
 import {selectReportSources} from "../analysis/reportSources.js";
 import type {AnalysisEvidence} from "../analysis/tools.js";
 import type {InquiryEvidence} from "../inquiry/queryTools.js";
-import {currentInquiryTarget, inquiryTargetCoverage, type InquiryTargetCoverage} from "../inquiry/target.js";
+import {currentInquiryAnswerIntent, currentInquiryTarget, inquiryTargetCoverage, type InquiryTargetCoverage} from "../inquiry/target.js";
 import {isInquiryCalculation} from "../inquiry/calculationTool.js";
 import type {EvidenceReference} from "../answerEvidence.js";
 import {Type} from "@earendil-works/pi-ai";
@@ -168,6 +168,22 @@ function appendMissingNotices(body: string, gaps: readonly string[], otherText =
 
 /** 正文、刷新恢复与交付状态使用同一部分结果说明。 */
 export function markPartialAnalysisReport(details: Record<string, unknown>, reason: keyof typeof notices): Record<string, unknown> {
+  if (details.answer_origin === "system_status") {
+    // 无可交付正文时只说明本次中断的原因。范围、明细与缺口单独展示，不展开成分析段落。
+    const summary = {
+      corrections_exhausted: details.validation_failure === "ANALYSIS_REPORT_SUMMARY_ONLY"
+        ? "修订稿仍包含汇总范围以外的明细，未展示该稿。"
+        : "修订后的业务数值或引用仍未通过核实，未展示该稿。",
+      tool_budget: "已达到本轮查询次数上限，未能完成分析。",
+      action_incomplete: "查询范围未能全部核实，后续分析未完成。",
+      model_failure: "模型未返回可交付的正文，未能完成分析。",
+      model_timeout: "模型响应超时，未能生成完整回答。",
+    }[reason];
+    const report = details.report as {presentation?: {scope?: string}};
+    const scope = report.presentation?.scope;
+    return {...details, report: {...report, summary}, public_answer: [scope, summary].filter(Boolean).join("\n\n"),
+      partial_analysis: true, fallback_reason: reason};
+  }
   const notice = notices[reason];
   const body = details.public_answer as string;
   const report = details.report as {summary?: string; sections?: Array<{title: string; text: string}>;
@@ -192,7 +208,7 @@ export function markPartialAnalysisReport(details: Record<string, unknown>, reas
 }
 
 /** 宿主的有界降级动作：不让模型重写事实，仍走原生工具回执和当前身份授权。 */
-export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestContext, typeof parameters> {
+export function createPartialAnalysisTool(validationFailure?: string): AgentHarnessTool<AskMetricRequestContext, typeof parameters> {
   return {name: PARTIAL_ANALYSIS, label: "交付已核验的部分分析", parameters,
     description: "内部交付动作：模型异常、纠错或调用预算用尽后，重新授权当前回合证据并呈现已有事实，明确分析未完成。",
     execute: async (_id, input, _update, request, _invocation, context) => {
@@ -238,8 +254,11 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
         if (focused) {
           // 恢复仍核验本轮查询或追问已绑定的范围，不铺开上一轮整个经营报告。
           const gaps = [...inquiryBatchGaps(messages, request.operationId), ...inquirySourceGaps(sources)];
+          const summaryOnly = request.executionFlow === "inquiry_v1" &&
+            (currentInquiryAnswerIntent(messages, request.operationId).summaryOnly ?? request.inquirySummaryOnly);
           const details = await request.backend.analysisReport({
             ...focused, fallback: true, concise_incomplete: true,
+            ...(summaryOnly ? {summary_only: true} : {}),
             ...(input.reason === "model_timeout" ? {fallback_summary: true} : {}),
             ...(gaps.length ? { planning_gaps: gaps } : {}),
           }, {signal: context.abortSignal});
@@ -249,11 +268,15 @@ export function createPartialAnalysisTool(): AgentHarnessTool<AskMetricRequestCo
             request.inquiryTargetContext && !request.inquiryAdmission
             ? currentInquiryTarget(messages, request.operationId) : undefined;
           const coverage = target && inquiryTargetCoverage(messages, target, request);
-          const partial = markPartialAnalysisReport(coverage ? {
+          const authorized = summaryOnly ? {
+            ...details, inquiry_summary_only: true,
+          } : coverage ? {
             ...details,
             target_coverage: coverage,
             gaps: [...(Array.isArray(details.gaps) ? Array.from<unknown>(details.gaps) : []), ...inquiryTargetGaps(coverage)],
-          } : details, input.reason);
+          } : details;
+          const partial = markPartialAnalysisReport(validationFailure
+            ? {...authorized, validation_failure: validationFailure} : authorized, input.reason);
           return {content: [{type: "text", text: partial.public_answer as string}], details: partial, terminate: true};
         }
         const reports: Array<Record<string, unknown>> = [];

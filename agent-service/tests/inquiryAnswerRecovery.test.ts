@@ -98,23 +98,38 @@ describe("正文修正不能抹去未解决的证据错误", () => {
         kind: "runtime_delivery",
         outcome: "incomplete",
         error_code: "ANALYSIS_REPORT_FORMAT",
-        public_answer: "本次回答整理未完成，请稍后重试。",
+        public_answer: expect.stringContaining("格式"),
       },
     });
   });
 
-  it("只有正文数值问题时继续复用原有最后一次事实恢复", async () => {
+  it("只有正文数值问题时反馈给模型，修订稿须用原来源重新核验", async () => {
     const test = setup("ANALYSIS_REPORT_NUMBER", "ANALYSIS_REPORT_NUMBER");
     const result: unknown = await runTool(
       createInquiryAnswerTool(),
       { body: "待核验的回答。" },
       test.request,
     );
-    expect(test.analysisReport).toHaveBeenCalledTimes(2);
-    expect(result).toMatchObject({ terminate: true, details: { kind: "business_report" } });
-    expect(test.analysisReport.mock.calls[1]?.[0]).toMatchObject({
-      run_refs: ["run-1"],
-      fallback: true,
+    expect(test.analysisReport).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({
+      terminate: false,
+      content: [{ type: "text", text: expect.stringContaining("revise_from_verified") }],
+      details: { status: "ARGUMENT_ERROR", error_code: "ANALYSIS_REPORT_NUMBER", final_revision: true },
     });
+    test.messages.push({
+      role: "toolResult", toolName: "analysis_answer", toolCallId: "attempt-2",
+      content: [], timestamp: 1, isError: true, details: (result as {details: unknown}).details,
+    });
+    const body = "已核验事实。";
+    const revised: unknown = await runTool(createInquiryAnswerTool(), { body }, test.request);
+    expect(revised).toMatchObject({
+      terminate: true,
+      details: { kind: "business_report", answer_origin: "model_limited", public_answer: body },
+    });
+    expect(test.analysisReport).toHaveBeenCalledTimes(2);
+    expect(test.analysisReport.mock.calls[1]?.[0]).toMatchObject({
+      run_refs: ["run-1"], summary: body, narrative_contract: "model_v1",
+    });
+    expect(test.analysisReport.mock.calls[1]?.[0].fallback).not.toBe(true);
   });
 });

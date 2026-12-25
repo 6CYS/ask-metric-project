@@ -246,7 +246,11 @@ async function prepareInquiryReport(
   const topicalReport = input.document_kind === "report";
   if (input.body !== undefined && input.diagnosis !== undefined && input.body !== input.diagnosis)
     throw new NarrativeReferenceError("两份正文不同，请用body重新提交一份完整回答。");
-  const body = input.body ?? input.diagnosis;
+  const draft = input.body ?? input.diagnosis;
+  // 旧客户端偶尔把模型建议拆在独立字段。有正文时合并校验，空字段也不能切回旧的生成方式。
+  const advice = input.missing_inputs?.trim();
+  const body = !fallback && draft?.trim() && advice && !draft.includes(advice)
+    ? draft + "\n\n" + advice : draft;
   // 模型偶尔将工具信封写进正文参数。预览和正式提交共用入口，只拒绝协议标记，不解析或执行其中的参数。
   if (body && /<\/?(?:[｜|]DSML[｜|]|tool_calls?\b|analysis_chart\b|invoke\s+name\s*=)/iu.test(body))
     throw new NarrativeReferenceError("正文含工具标签。保留已有分析，图表用 charts 和已有引用提交，正文只写给用户的内容。");
@@ -581,7 +585,7 @@ async function prepareInquiryReport(
   // 服务端重读不可变运行并校验权限、来源、范围、数字、单位和日期。
   const payload = {
     run_refs: runRefs,
-    ...(!fallback && input.missing_inputs === undefined ? {narrative_contract: "model_v1" as const} : {}),
+    ...(!fallback && !legacyAdvice ? {narrative_contract: "model_v1" as const} : {}),
     ...(summaryOnly ? { summary_only: true } : {}),
     context_run_refs: contextRefs,
     ...(historyAvailable ? { history_available: true } : {}),
@@ -612,11 +616,12 @@ async function prepareInquiryReport(
       : {}),
     ...(availability.length ? { availability_requests: availability } : {}),
     ...(planningGaps.length ? { planning_gaps: planningGaps } : {}),
-    ...(!preview && (!fallback || preserveValidConclusions) && input.missing_inputs?.trim()
-      ? {missing_inputs: input.missing_inputs.trim()} : {}),
+    ...(!preview && (legacyAdvice || (fallback && preserveValidConclusions)) && advice
+      ? {missing_inputs: advice} : {}),
   };
   return {
     payload,
+    aliases,
     scopeNotices,
     discovery: preparedDiscovery(messages, request.operationId),
     refs: refs.filter((ref) => known.has(ref)),
@@ -857,21 +862,28 @@ export function createInquiryReportPreview() {
 }
 
 /** 只把公开的校验位置和纠正方式送回原模型，不透传异常对象或内部快照。 */
-export function reportCorrection(error: BackendApiError) {
+export function reportCorrection(error: BackendApiError, aliases = new Map<string, string>()) {
   const code = error.code ?? "INQUIRY_REPORT_FAILED";
   if (code === "INQUIRY_TARGET_INCOMPLETE")
     return {code, action: "complete_target", message: error.message, target_coverage: error.details};
   const detail = error.details as {issues?: unknown; reason?: unknown; truncated?: unknown} | undefined;
-  const issues = Array.isArray(detail?.issues) ? detail.issues.flatMap((item: unknown) =>
-    item && typeof item === "object" && "code" in item && "message" in item &&
-    typeof item.code === "string" && typeof item.message === "string"
-      ? [{code: item.code, message: item.message}] : []) : [];
+  const readable = new Map([...aliases].map(([alias, ref]) => [ref, alias]));
+  const issues = Array.isArray(detail?.issues) ? detail.issues.slice(0, 12).flatMap((item: unknown) => {
+    if (!item || typeof item !== "object" || !("code" in item) || !("message" in item) ||
+        typeof item.code !== "string" || typeof item.message !== "string") return [];
+    // 只返回当前模型可见的短引用，不能把内部运行标识或其他段落的数值当作正确答案。
+    const references = "source_refs" in item && Array.isArray(item.source_refs)
+      ? item.source_refs.flatMap((ref:unknown) => typeof ref === "string" ? readable.get(ref) ?? [] : []).slice(0, 12) : [];
+    return [{code: item.code, message: item.message,
+      ...("location" in item && typeof item.location === "string" ? {location: item.location} : {}),
+      ...(references.length ? {paragraph_refs: references} : {})}];
+  }) : [];
   return {
     code, action: "revise_answer",
     ...(typeof detail?.reason === "string" ? {reason: detail.reason} : {}),
     issues: issues.length ? issues : [{code, message: error.message}],
     ...(detail?.truncated === true ? {truncated: true} : {}),
-    instruction: "保留有效事实、分析、限定和建议，只修正指出的问题及依赖结论，重新提交完整回答。已有的正常缺数无需再查。",
+    instruction: "保留有效事实、分析、限定和建议，只修正指出的问题及依赖结论，重新提交完整回答。paragraph_refs 是该段已有来源，请核对原回执的指标、对象和日期后引用，不可按数值猜测。已有的正常缺数无需再查。",
   };
 }
 
@@ -884,15 +896,19 @@ export async function executeInquiryReport(
   emptyDraftRun?: string,
   preserveValidConclusions = false,
 ) {
+  let draftAliases = new Map<string, string>();
   try {
     const prepared = await prepareInquiryReport(input, request, { fallback, emptyDraftRun, preserveValidConclusions });
     const { payload, scopeNotices, discovery, refs, usable, calculationAtomRefs, automaticCharts, targetCoverage } = prepared;
+    draftAliases = prepared.aliases;
     // 目录原文和分析正文一起交给后端，避免在正式核验完成后追加未经核验的业务结论。
     const supplement = discovery ? await discoveryAnswer(request, payload.summary_only
       ? {...discovery, summary_only:true, pending:discovery.pending.map(({index,status})=>({index,status}))}
       : discovery, payload.summary_only || fallback ? undefined : input.discovery_answer, signal, true) : undefined;
-    const naturalSupplement = supplement && "answer_origin" in supplement.details &&
-      supplement.details.answer_origin === "model" && "answer" in supplement.details ? supplement.details.answer : undefined;
+    const legacySupplement = supplement && "answer_origin" in supplement.details &&
+      supplement.details.answer_origin === "model_rendered";
+    const naturalSupplement = supplement && !legacySupplement && "answer" in supplement.details
+      ? supplement.details.answer : undefined;
     if (naturalSupplement) payload.summary = [payload.summary, naturalSupplement].filter(Boolean).join("\n\n");
     const verifiedSourceRefs = new Set(
       [
@@ -998,17 +1014,18 @@ export async function executeInquiryReport(
       details = markPartialAnalysisReport(details, "corrections_exhausted");
     }
     if (discovery && supplement) {
-      // 自然正文采用后端终稿。只有旧引用渲染和无法继续生成时的核实摘要由目录回执补充。
-      const text = "answer" in supplement.details ? supplement.details.answer : "本轮机构或指标范围暂时无法复核。";
+      // 只展开模型明确要求的旧目录引用。缺失或无效的补充说明记缺口，不拼接目录模板。
+      const text = "answer" in supplement.details ? supplement.details.answer : undefined;
       const currentReport = details.report as Record<string, unknown>;
       const valid = "answer" in supplement.details && (!naturalSupplement ||
         (typeof details.public_answer === "string" && details.public_answer.includes(naturalSupplement)));
       details = {...details,
-        ...(!naturalSupplement ? {
+        ...(legacySupplement && text ? {
           public_answer: [details.public_answer,text].join("\n\n"),
           report:{...currentReport,summary:[currentReport.summary ?? details.public_answer,text].join("\n\n")},
         } : {}),
         ...(valid ? {discovery_sources:discovery.history_sources} : {}),
+        ...(!valid ? {gaps:[...new Set([...details.gaps as string[], "目录补充说明未能核实。"])]} : {}),
         ...(!valid || "partial" in supplement.details ? {partial_analysis:true}:{}),
       };
     }
@@ -1031,7 +1048,6 @@ export async function executeInquiryReport(
     return {
       content: [{ type: "text" as const, text: details.public_answer as string }],
       details,
-      ...(notice && !charts.length && (input.charts?.length || input.chart) ? { chartFailure: notice } : {}),
       terminate: true,
     };
   } catch (caught) {
@@ -1042,7 +1058,7 @@ export async function executeInquiryReport(
     if (signal?.aborted || (error instanceof BackendApiError && [401, 403].includes(error.status)))
       throw error;
     const invalid = error instanceof BackendApiError && error.status === 422;
-    const feedback = invalid ? reportCorrection(error) : undefined;
+    const feedback = invalid ? reportCorrection(error, draftAliases) : undefined;
     if (!(error instanceof BackendApiError)) {
       // 原始异常可能含 SQL 或凭据，只记录请求关联与调用帧；已知后端异常由后端审计。
       console.error(
@@ -1063,6 +1079,7 @@ export async function executeInquiryReport(
     }
     return {
       terminate: false,
+      ...(feedback ? {correction:feedback} : {}),
       content: [
         {
           type: "text" as const,

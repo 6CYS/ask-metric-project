@@ -219,9 +219,10 @@ describe("并行调查尾部拒绝与正文交付预算分开", () => {
       {
         type: "toolCall",
         name: CONVERSATION_REPLY,
-        arguments: { answer: "本次未能完成回答，请稍后重试。" },
+        arguments: { reply_type: "runtime_recovery" },
       },
     ]);
+    expect(request.conversationReplyRecovery?.reason).toBe("incomplete");
   });
 
   it("未达到调查边界时，重复交付无进展仍在两批后收敛", () => {

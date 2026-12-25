@@ -4,7 +4,6 @@ import { DISCOVERY_READ, preparedDiscovery } from "./discovery.js";
 import type { AgentMessage, HookMap } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { currentTurnEvidence, isCurrentAnalysisEvidence } from "../answerEvidence.js";
-import { BackendApiError } from "../backendClient.js";
 import type { AskMetricRequestContext } from "../requestContext.js";
 import {
   CONVERSATION_INCOMPLETE as INCOMPLETE,
@@ -28,10 +27,10 @@ import {
   currentRecordedDates,
   type ConversationRecovery,
 } from "../tools/turnContract.js";
-import { hasUnresolvedReportEvidenceError, PARTIAL_ANALYSIS } from "../tools/partialAnalysis.js";
+import { createPartialAnalysisTool, hasUnresolvedReportEvidenceError, PARTIAL_ANALYSIS } from "../tools/partialAnalysis.js";
 import { modelFailure } from "../modelFailure.js";
 
-import { createInquiryReportTool, executeInquiryReport, onlyEmptyObservations, onlyVerifiedEmptyQueries, reportCorrection } from "./reportTool.js";
+import { createInquiryReportTool, onlyEmptyObservations, onlyVerifiedEmptyQueries } from "./reportTool.js";
 import { MAX_INVESTIGATION_CALLS } from "./limits.js";
 import { businessDate } from "../business-context/resolvers.js";
 import { businessKey } from "../business-context/service.js";
@@ -555,6 +554,7 @@ function inquiryAttempts(messages: AgentMessage[]) {
 }
 
 export function inquiryBudgetExhausted(messages: AgentMessage[]): boolean {
+  if (pendingFinalRevision(messages)) return false;
   // 关闭调查后的参数及准入失败也占交付机会，并行批尾部的非交付拒绝不占用。
   const closingDeliveries = receipts(messages)
     .slice(MAX_INVESTIGATION_CALLS)
@@ -574,11 +574,13 @@ export function inquiryPayload(
   toolChoicePolicy: "native" | "auto" = "native",
   request?: Pick<AskMetricRequestContext, "operationId" | "inquiryTargetContext" | "inquiryAdmission" | "businessSkills" | "businessSkillUnavailable">,
 ): Record<string, unknown> {
+  const finalRevision = pendingFinalRevision(messages);
   const closing =
+    finalRevision ||
     receipts(messages).length >= MAX_INVESTIGATION_CALLS ||
     inquiryAttempts(messages).deliveryStalled;
   const hasEvidence = hasInquiryEvidence(messages);
-  const deliveryTool = hasEvidence ? "analysis_answer" : CONVERSATION_REPLY;
+  const deliveryTool = finalRevision || (hasEvidence ? "analysis_answer" : CONVERSATION_REPLY);
   const scopeReady = !hasEvidence && preparedScope(messages);
   const calculationAvailable = inquiryCalculationAvailable(messages);
   // 本轮完整工具回执仍在发送上下文中时，不再提供已全部读取的方法入口。
@@ -785,6 +787,12 @@ export function inquiryToolAdmission(
     return undefined;
   const exhausted = inquiryBudgetExhausted(messages);
   if (exhausted) return { block: { reason: INCOMPLETE, terminate: true } };
+  const finalTool = pendingFinalRevision(messages);
+  if (finalTool) {
+    if (tool === finalTool && (tool === "analysis_answer" || replyType === "metric_overview" ||
+        replyType === "business_explanation" && consultationDefinitions(messages).length)) return undefined;
+    return {block: {reason: "请仅依据已核实的结果完成本轮回答。", terminate: true}};
+  }
   if (!INQUIRY_TOOLS.has(tool))
     return { block: { reason: "请使用本轮提供的指标查询与回答工具。", terminate: false } };
   const hasEvidence = hasInquiryEvidence(messages);
@@ -886,41 +894,55 @@ export function inquiryIncomplete(
   return incompleteReply(request, answer, code);
 }
 
-/** 报告工具只校验一次；运行模块依据持久回执决定最后一次事实恢复。 */
+/** 两次正文校验后，仅凭服务端本轮回执开放一次限定事实的模型修订。 */
+function pendingFinalRevision(messages: AgentMessage[]) {
+  const last = receipts(messages).at(-1);
+  const data = inputRecord(last?.details);
+  if (data.status !== "ARGUMENT_ERROR" || data.final_revision !== true ||
+      inquiryAnswerAttempts(messages) !== MAX_ANSWER_ATTEMPTS || hasUnresolvedReportEvidenceError(messages)) return;
+  if (last?.toolName === "analysis_answer" && data.kind === "analysis_answer") return "analysis_answer";
+  if (last?.toolName === CONVERSATION_REPLY && data.kind === "conversation_reply" &&
+      data.error_code === "DISCOVERY_DRAFT" && !hasInquiryEvidence(messages) &&
+      typeof data.operation_id === "string" && preparedDiscovery(messages, data.operation_id))
+    return CONVERSATION_REPLY;
+}
+
 export function createInquiryAnswerTool(): ReturnType<typeof createInquiryReportTool> {
   const tool = createInquiryReportTool();
   return {
     ...tool,
     execute: async (id, input, update, request, invocation, context) => {
       const result = await tool.execute(id, input, update, request, invocation, context);
-      const details = result.details as {
-        error_code?: string; status?: string; draft_reference_error?: boolean; empty_draft_run_ref?: string;
-      } | undefined;
-      // 只纠正本次显式选图失败，自动配图和纯文字照常交付；不追加正文预算。
-      if ("chartFailure" in result && typeof result.chartFailure === "string" && !context.abortSignal?.aborted) {
-        const messages = await request.turnMessages?.() ?? [];
-        if (inquiryAnswerAttempts(messages) < MAX_ANSWER_ATTEMPTS - 1 && !inquiryBudgetExhausted(messages))
-          return {
-            content: [{type: "text" as const, text: JSON.stringify(reportCorrection(new BackendApiError(422,
-              result.chartFailure + "保留正文和引用，选择同单位、同口径的数据。若数据不足，请说明未成图并提交 charts=[]。",
-              "ANALYSIS_CHART_SELECTION")))}],
-            details: {kind: "analysis_answer", status: "ARGUMENT_ERROR", retryable: true, error_code: "ANALYSIS_CHART_SELECTION"},
-          };
+      if (context.abortSignal?.aborted) return result;
+      const details = inputRecord(result.details);
+      const messages = await request.turnMessages?.() ?? [];
+      const finalRevision = pendingFinalRevision(messages);
+      if (inquiryDelivered(details)) {
+        // 配图未通过时，报告自身已有图表缺口和部分交付状态，不能否决已核验的文字。
+        return {...result, details: {...details,
+          answer_origin: finalRevision ? "model_limited" : inquiryAnswerAttempts(messages) ? "model_revision" : "model",
+          ...(finalRevision ? {partial_analysis: true} : {}),
+        }};
       }
-      if (
-        details?.status !== "ARGUMENT_ERROR" ||
-        (details.error_code !== "ANALYSIS_REPORT_NUMBER" && details.error_code !== "ANALYSIS_REPORT_SUMMARY_ONLY" && !details.draft_reference_error) ||
-        context.abortSignal?.aborted
-      )
+      if (details.status !== "ARGUMENT_ERROR" ||
+          (details.error_code !== "ANALYSIS_REPORT_NUMBER" && details.error_code !== "ANALYSIS_REPORT_SUMMARY_ONLY" &&
+            !details.draft_reference_error) || hasUnresolvedReportEvidenceError(messages))
         return result;
-      const messages = (await request.turnMessages?.()) ?? [];
-      // 当前调用尚未落盘，不另设内存计数；第一次错误仍交给模型局部修正。
-      if (
-        inquiryAnswerAttempts(messages) < MAX_ANSWER_ATTEMPTS - 1 ||
-        hasUnresolvedReportEvidenceError(messages)
-      )
-        return result;
-      return executeInquiryReport(input, request, context.abortSignal, true, details.empty_draft_run_ref, true);
+      if (finalRevision && inquiryRecoveryAvailable(messages, request.operationId)) {
+        // 最终稿仍有可证实的错误。只重新授权并保留本轮结果和失败原因，不提交被拒稿件。
+        const partial = await createPartialAnalysisTool(String(details.error_code)).execute(id, {reason: "corrections_exhausted"},
+          update, request, invocation, context);
+        return {...partial, details: {...inputRecord(partial.details), validation_failure: details.error_code}};
+      }
+      if (inquiryAnswerAttempts(messages) !== MAX_ANSWER_ATTEMPTS - 1) return result;
+      if (!("correction" in result) || !result.correction) return result;
+      return {...result,
+        content: [{type: "text" as const, text: JSON.stringify({
+          ...inputRecord(result.correction), action: "revise_from_verified",
+          instruction: "只用现有已核实事实重新提交一份完整正文。保留独立有效的分析、建议和限制，省去仍无依据的断言及其推论，明确哪些部分无法确认。遵守原范围及仅汇总要求，不再取数。",
+        })}],
+        details: {...details, final_revision: true},
+      };
     },
   };
 }
@@ -936,21 +958,12 @@ export function inquiryAfterTool(
   if (isConversationRouteCorrection(event.toolName, event.toolCallId) &&
     details?.kind === CONVERSATION_ROUTE_CORRECTION) return undefined;
   const delivery = ["analysis_answer", CONVERSATION_REPLY].includes(event.toolName);
+  if (delivery && inputRecord(details).final_revision === true && inquiryAnswerAttempts(messages) === MAX_ANSWER_ATTEMPTS - 1)
+    return {isError: true, terminate: false};
   // after_tool 在回执持久化前调用；此前次数与本次失败共同占用回答预算。
-  if (
-    delivery &&
-    ((event.toolName === CONVERSATION_REPLY &&
-      event.toolCallId === `inquiry-recovery-${request.operationId}` &&
-      details?.answer === INCOMPLETE) ||
-      inquiryBudgetExhausted(messages) ||
-      (inquiryAttempts(messages).deliveryStalled &&
-        event.toolName === CONVERSATION_REPLY &&
-        details?.answer === INCOMPLETE) ||
-      (!inquiryDelivered(details) &&
-        (details?.retryable === false ||
-          details?.status === "error" ||
-          (!isParameterCorrection(details?.validation_stage) && inquiryAnswerAttempts(messages) >= MAX_ANSWER_ATTEMPTS - 1))))
-  )
+  if (delivery && !inquiryDelivered(details) &&
+      (inquiryBudgetExhausted(messages) || details?.retryable === false || details?.status === "error" ||
+        (!isParameterCorrection(details?.validation_stage) && inquiryAnswerAttempts(messages) >= MAX_ANSWER_ATTEMPTS - 1)))
     return inquiryIncomplete(request, details);
   const batch = [...messages]
     .reverse()
@@ -1092,6 +1105,15 @@ function settleUnverifiedText(
   return recoveryReply(message, request, businessInProgress ? "incomplete" : "guidance");
 }
 
+function recoverEvidence(
+  message: SettledMessage, request: AskMetricRequestContext,
+  reason: "model_failure" | "model_timeout" | "action_incomplete",
+): SettledMessage {
+  return {...message, stopReason: "toolUse", content: [{
+    type: "toolCall", id: `inquiry-recovery-${request.operationId}`, name: PARTIAL_ANALYSIS, arguments: {reason},
+  }]};
+}
+
 export function inquiryResponse(
   message: SettledMessage,
   request: AskMetricRequestContext,
@@ -1101,10 +1123,43 @@ export function inquiryResponse(
   const truncated = message.stopReason === "length";
   const exhausted = inquiryBudgetExhausted(messages);
   const saved = receipts(messages);
+  const finalTool = pendingFinalRevision(messages);
+  if (finalTool && (message.stopReason === "stop" || message.stopReason === "toolUse")) {
+    if (finalTool === CONVERSATION_REPLY) {
+      const reply = message.content.find(block => block.type === "toolCall" && block.name === finalTool &&
+        (block.arguments.reply_type === "metric_overview" ||
+          block.arguments.reply_type === "business_explanation" && consultationDefinitions(messages).length) &&
+        typeof block.arguments.answer === "string" && block.arguments.answer.trim());
+      if (reply) return {...message, stopReason:"toolUse", content:[reply]};
+      const answer = message.content.filter(block => block.type === "text").map(block => block.text).join("\n").trim();
+      if (!answer) return recoveryReply(message, request, "no_result");
+      return {...message,stopReason:"toolUse",content:[{type:"toolCall",id:"discovery-final-"+request.operationId,
+        name:finalTool,arguments:{reply_type:"metric_overview",answer}}]};
+    }
+    const answer = message.content.find(block => {
+      if (block.type !== "toolCall" || block.name !== "analysis_answer") return false;
+      const args = inputRecord(block.arguments);
+      const draft = args.body ?? args.diagnosis;
+      return typeof draft === "string" && draft.trim().length > 0;
+    });
+    if (answer) return {...message, stopReason: "toolUse", content: [answer]};
+    const body = message.content.filter(block => block.type === "text").map(block => block.text).join("\n").trim();
+    if (body) return {...message, stopReason:"toolUse", content:[{
+      type:"toolCall", id:`inquiry-answer-${request.operationId}-final`, name:"analysis_answer", arguments:{body},
+    }]};
+    if (!inquiryRecoveryAvailable(messages, request.operationId))
+      return recoveryReply(message, request, "no_result");
+    // 最后一次修订没有返回正文，沿用模型中断的重授权路径，不执行额外查询。
+    return recoverEvidence(message, request, "model_failure");
+  }
   if ((truncated || terminalModelFailure && modelFailure(message.errorMessage ?? "").retryable) &&
       message.stopReason !== "aborted" && !hasInquiryEvidence(messages) &&
-      preparedDiscovery(messages, request.operationId))
-    return recoveryReply(message, request, "incomplete");
+      preparedDiscovery(messages, request.operationId)) {
+    const code = terminalModelFailure ? modelFailure(message.errorMessage ?? "").code : undefined;
+    return recoveryReply(message, request,
+      code === "MODEL_FIRST_RESPONSE_TIMEOUT" || code === "MODEL_STREAM_IDLE_EXCEEDED"
+        ? "discovery_timeout" : "incomplete");
+  }
   if ((message.stopReason === "toolUse" || message.stopReason === "stop") && !exhausted) {
     const hasEvidence = hasInquiryEvidence(messages);
     const discovery=!hasEvidence && preparedDiscovery(messages,request.operationId);
@@ -1185,7 +1240,16 @@ export function inquiryResponse(
     if (content.some((block, index) => block !== message.content[index])) message = {...message, content};
   }
   // 同批要求查询时，独立回复不能抢先终止仍待执行的业务请求。
-  const settledCalls = message.content.filter((block) => block.type === "toolCall");
+  let settledCalls = message.content.filter((block) => block.type === "toolCall");
+  const draft = settledCalls.find(call => call.name === "analysis_answer");
+  if (draft && settledCalls.length > 1 && message.stopReason === "toolUse" &&
+      (inquiryAnswerAttempts(messages) > 0 || settledCalls.some(call => call !== draft && call.name === "analysis_answer"))) {
+    // 首次单稿按原顺序核验，成功后准入会拦下尾随查询。多稿或退修批不能提前消费修订机会。
+    const queries = settledCalls.filter(call => INQUIRY_TOOLS.has(call.name) &&
+      call.name !== "analysis_answer" && call.name !== CONVERSATION_REPLY);
+    settledCalls = queries.length && saved.length < MAX_INVESTIGATION_CALLS ? queries : [draft];
+    message = {...message, content:settledCalls};
+  }
   const standaloneReplies = settledCalls.filter(call => call.name === CONVERSATION_REPLY && isStandaloneReply(call.arguments));
   if (standaloneReplies.length && settledCalls.some(block =>
     ["metric_search", "metric_query", "topic_query", "metric_availability",
@@ -1221,26 +1285,16 @@ export function inquiryResponse(
     calls.length > 0 &&
     calls.every((call) => !["analysis_answer", CONVERSATION_REPLY].includes(call.name));
   // 预算内的截断工具参数交给 Pi 拒绝执行；耗尽后统一结束，避免原生失败回执反复续跑。
-  if (truncated && !exhausted && calls.length && !(investigationClosed && investigationOnly))
+  if (truncated && !exhausted && !pendingFinalRevision(messages) && calls.length && !(investigationClosed && investigationOnly))
     return message;
   if (
     (terminalModelFailure || truncated) &&
     inquiryRecoveryAvailable(messages, request.operationId)
   ) {
     const code = terminalModelFailure ? modelFailure(message.errorMessage ?? "").code : undefined;
-    return {
-      ...message,
-      content: [
-        {
-          type: "toolCall",
-          id: `inquiry-recovery-${request.operationId}`,
-          name: PARTIAL_ANALYSIS,
-          arguments: { reason: code === "MODEL_FIRST_RESPONSE_TIMEOUT" || code === "MODEL_STREAM_IDLE_EXCEEDED"
-            ? "model_timeout" : "model_failure" },
-        },
-      ],
-      stopReason: "toolUse",
-    };
+    return recoverEvidence(message, request,
+      code === "MODEL_FIRST_RESPONSE_TIMEOUT" || code === "MODEL_STREAM_IDLE_EXCEEDED"
+        ? "model_timeout" : "model_failure");
   }
   if (truncated) {
     // 截断前未选出工具时，丢弃草稿并给原问题一次重新选择工具的机会。
@@ -1316,18 +1370,7 @@ export function inquiryResponse(
     if (!closingInvestigation && inquiryAnswerAttempts(messages) === 0 &&
         !routeCorrectionAttempted(messages, request.operationId))
       return recoveryReply(message, request, "route_correction");
-    return {
-      ...message,
-      content: [
-        {
-          type: "toolCall",
-          id: `inquiry-recovery-${request.operationId}`,
-          name: PARTIAL_ANALYSIS,
-          arguments: { reason: "action_incomplete" },
-        },
-      ],
-      stopReason: "toolUse",
-    };
+    return recoverEvidence(message, request, "action_incomplete");
   }
   if (periodReason && !request.inquiryAdmission && !request.timeOverride && !hasInquiryEvidence(messages))
     return recoveryReply(message, request, periodReason);

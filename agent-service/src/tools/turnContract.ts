@@ -927,40 +927,38 @@ export async function discoveryAnswer(
     !consultationValues(visibleText(prose)).values.length &&
     !alteredCount.test(draft) &&
     !hasUnboundOrganization(prose, catalog?.items ?? [], new Set())));
-  const corrected = currentTurnMessages(messages).some(
+  const failures = currentTurnMessages(messages).filter(
     (m) =>
       m.role === "toolResult" &&
       m.toolName === CONVERSATION_REPLY &&
-      (m.details as { error_code?: string })?.error_code === "DISCOVERY_DRAFT",
-  );
-  if (!valid && !recovery && !corrected) {
-    const retry = replyNeedsEvidence(discoveryInstruction(d) + (consultationDefinitions(messages).length
-      ? "如需复述资料中的数值门槛，请用 business_explanation 说明口径，实际业务值须另行取数。" : ""));
+      (m.details as { error_code?: string })?.error_code === "DISCOVERY_DRAFT" &&
+      (m.details as { operation_id?: string }).operation_id === request.operationId,
+  ).length;
+  if (!valid) {
+    if (recovery || failures >= 2) return incompleteReply(request, draft
+      ? "目录说明含有未核实的数值或引用，无法确认这份回答。"
+      : "已读取目录，模型未能返回可展示的范围说明。", "DISCOVERY_DRAFT");
+    const retry = replyNeedsEvidence(JSON.stringify({
+      action: failures ? "revise_from_verified" : "revise_answer",
+      issues: [{code:"DISCOVERY_DRAFT",message: draft
+        ? "目录不能证明具体业务数值。请移除未核实的值或无效引用，保留独立说明。"
+        : "请提供回答正文。"}],
+      instruction: discoveryInstruction(d) + (consultationDefinitions(messages).length
+        ? "如需复述资料中的数值门槛，请用 business_explanation 说明口径。" : ""),
+    }));
     return {
       ...retry,
       details: {
         ...retry.details,
         error_code: "DISCOVERY_DRAFT",
+        ...(failures ? {final_revision:true} : {}),
         operation_id: request.operationId,
       },
     };
   }
-  const answer = valid
-    ? draft
-        .replace(/\{\{org_count\}\}\s*家(?:机构)?/gu, "{{org_count}}")
-        .replace(pattern, (_, key: string) => refs.get(key)!) +
-      (selected ? "\n\n" + catalogLimit : "")
-    : [
-        list
-          ? "已核实可查的机构有" + refs.get("org_list") + "。"
-          : refs.has("org_count")
-            ? "已核实可查" + codes.length + "家机构。"
-            : "",
-        refs.get("metrics"),
-        pending ? "请补充" + pending + "的机构全称或编码。" : "",
-      ]
-        .filter(Boolean)
-        .join("\n\n");
+  const answer = natural ? draft : draft
+    .replace(/\{\{org_count\}\}\s*家(?:机构)?/gu, "{{org_count}}")
+    .replace(pattern, (_, key: string) => refs.get(key)!) + (selected ? "\n\n" + catalogLimit : "");
   const unfinished =
     !currentTurnEvidence(messages).some(
       (item) => item.evidence.kind === "analysis_evidence" && item.evidence.status === "succeeded",
@@ -976,7 +974,8 @@ export async function discoveryAnswer(
     ...reply,
     details: {
       ...reply.details,
-      answer_origin: valid ? unfinished ? "model_with_notice" : natural ? "model" : "model_rendered" : "verified_partial",
+      answer_origin: unfinished ? "model_with_notice" : !natural ? "model_rendered"
+        : failures >= 2 ? "model_limited" : failures ? "model_revision" : "model",
       reply_type: pending ? "clarification" : d.scope ? "organization_scope" : "metric_overview",
       ...(pending
         ? {
@@ -984,7 +983,7 @@ export async function discoveryAnswer(
             organization_selection: { codes, pending: d.pending, metric_request: d.request },
           }
         : {}),
-      ...(pending || d.facts.limitation || !valid || unfinished ? { partial: true } : {}),
+      ...(pending || d.facts.limitation || failures >= 2 || unfinished ? { partial: true } : {}),
       metric_request: d.request,
       history_sources: d.history_sources,
     },
