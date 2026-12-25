@@ -12,7 +12,7 @@ import {
 import { computed, onMounted, ref } from "vue"
 import { useRoute, useRouter } from "vue-router"
 
-import brandMark from "@/assets/ask-data.svg?no-inline"
+import brandMark from "@/assets/ask-metric.svg?no-inline"
 import loginWave from "@/assets/login-wave.webp"
 import BaseAlert from "@/components/ui/BaseAlert.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
@@ -82,18 +82,11 @@ async function submit() {
       <div
         class="relative overflow-hidden px-7 pt-8 sm:px-12 md:bg-gradient-to-b md:from-[#f9fafb] md:to-[#e9eef4] md:pt-16 lg:px-14 dark:md:from-neutral-800 dark:md:to-neutral-900"
       >
-        <div class="relative z-10 flex items-center gap-3.5 md:gap-4">
-          <img :src="brandMark" alt="" class="size-11 rounded-[20%] md:size-14 dark:invert" />
-          <div>
-            <p class="text-2xl leading-none font-semibold tracking-[-0.04em] md:text-[32px]">
-              Ask Data
-            </p>
-            <p
-              class="mt-2 text-sm leading-none tracking-[0.06em] text-muted-foreground md:text-[15px]"
-            >
-              智能问数工作台
-            </p>
-          </div>
+        <div class="relative z-10 flex items-center gap-3 md:gap-3.5">
+          <img :src="brandMark" alt="" class="size-10 md:size-13 dark:invert" />
+          <p class="text-2xl leading-none font-semibold tracking-[-0.04em] md:text-[32px]">
+            Ask Metric
+          </p>
         </div>
         <img
           :src="loginWave"
