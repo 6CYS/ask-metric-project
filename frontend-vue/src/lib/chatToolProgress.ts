@@ -85,10 +85,10 @@ export function projectToolReceipt(
       elapsedMs: batch === 0 ? elapsedMs : undefined,
     }
   })
-  // 纠正参数或补查时才收到偏好，前面的具名条件也不应继续展示。
+  // 补查时才收到仅汇总偏好，也要移除前序条件和范围说明里的机构明细。
   const toolCalls = summaryOnly && !previousSummaryOnly
-    ? calls.map(call => call.summary?.conditions
-      ? { ...call, summary: { ...call.summary, conditions: undefined } } : call)
+    ? calls.map(call => call.summary?.conditions || call.summary?.scopeNotes
+      ? { ...call, summary: { ...call.summary, conditions: undefined, scopeNotes: undefined } } : call)
     : [...calls]
   if (index >= 0) toolCalls.splice(index, 1, ...steps)
   else toolCalls.push(...steps)

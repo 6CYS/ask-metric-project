@@ -123,6 +123,36 @@ describe("执行过程展示", () => {
     expect(html).toContain("当前账号无权查询这项数据")
   })
 
+  it.each([true, false])("数据范围说明默认折叠，保留查询条件和按条去重的计数（回答中 %s）", async pending => {
+    const gaps = ["对公存款缺少月份\n未补零", "个人存款缺少月份", "各项存款缺少月份"]
+    const details = { kind: "business_report", status: "succeeded", partial_analysis: true,
+      metric_names: ["存款余额"], gaps: [...gaps, " ", gaps[0]] }
+    const receipt = { details, tool: "analysis_answer", tool_call_id: "answer", isError: false }
+    const step = projectToolReceipt(pending ? [{ id: "answer", tool: receipt.tool, status: "running" }] : [],
+      receipt, () => "restored")
+    const html = await render(step?.toolCalls ?? [], { pending })
+    expect(html).toContain("存款余额")
+    expect(html).toContain("已生成部分结果说明")
+    expect(html).toContain("数据范围与说明（3项）")
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).not.toMatch(/缺少月份|未补零/)
+    expect(step?.toolCalls[0]?.summary?.scopeNotes).toEqual(gaps)
+  })
+
+  it("无有效说明时不显示折叠入口，后续仅汇总也不会保留之前的具名说明", async () => {
+    const details = { kind: "business_report", status: "succeeded", partial_analysis: true }
+    const receipt = { tool: "analysis_answer", isError: false }
+    const empty = projectToolReceipt([], { ...receipt, details: { ...details, gaps: ["", " "] } }, () => "empty")
+    expect(await render(empty?.toolCalls ?? [])).not.toContain("数据范围与说明")
+    const first = projectToolReceipt([], { ...receipt, details: { ...details, gaps: ["甲机构缺报"] } }, () => "first")
+    expect(first?.toolCalls[0]?.summary?.scopeNotes).toEqual(["甲机构缺报"])
+    const next = projectToolReceipt(first?.toolCalls ?? [], { ...receipt, details: {
+      kind: "analysis_evidence", status: "succeeded", inquiry_summary_only: true,
+    } }, () => "next")
+    expect(next?.toolCalls[0]?.summary?.scopeNotes).toBeUndefined()
+    expect(await render(next?.toolCalls ?? [])).not.toContain("数据范围与说明")
+  })
+
   it("仅汇总时实时和历史步骤均不列机构，下一轮恢复普通查询与缺报名单", async () => {
     const query = { kind: "analysis_evidence", status: "succeeded", org_codes: ["A", "B"],
       org_names: ["甲机构", "乙机构"], metric_names: ["指标甲"], actual_dates: ["2026-08-31"] }
@@ -145,13 +175,16 @@ describe("执行过程展示", () => {
       expect(html).toContain("指标甲")
       expect(html).toContain("2026-08-31")
       expect(html).toContain("已生成部分结果说明")
+      expect(html).toContain("数据范围与说明（1项）")
+      expect(html).not.toContain("乙机构当日无可用数值")
       expect(step?.details[0]).toMatchObject(query)
       expect(final?.details[0]).toEqual(report)
       if (only) {
         expect(progress).not.toMatch(/甲机构|乙机构/)
         expect(html).not.toMatch(/甲机构|乙机构/)
         expect(html).toContain("2 家")
-        expect(html).toContain("1 家")
+        expect(final?.toolCalls.find(call => call.id === "report")?.summary?.scopeNotes)
+          .toEqual(["1 家机构存在缺数，仅展示汇总。"])
         const partial = projectToolReceipt(step?.toolCalls ?? [], {
           details: { ...report, data_availability: { sources: [{ queries: [
             { missing_scope_truncated: true, missing: [{ org_code: "B" }] },
@@ -160,9 +193,11 @@ describe("执行过程展示", () => {
         const partialHtml = await render(partial?.toolCalls ?? [])
         expect(partialHtml).toContain("数据范围与说明")
         expect(partialHtml).not.toMatch(/甲机构|乙机构|1 家机构/)
+        expect(partial?.toolCalls.find(call => call.id === "partial")?.summary?.scopeNotes)
+          .toEqual(["部分结果未完整提供，仅展示汇总。"])
       } else {
         expect(progress).toContain("甲机构、乙机构")
-        expect(html).toContain("乙机构当日无可用数值")
+        expect(final?.toolCalls.find(call => call.id === "report")?.summary?.scopeNotes).toEqual(report.gaps)
       }
     }
   })

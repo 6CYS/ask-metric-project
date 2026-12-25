@@ -283,15 +283,15 @@ describe("工具回执进度摘要", () => {
     expect(toolCallSummary({ kind: "metric_calculate", status: "succeeded" })).toEqual({ note: "计算完成" })
   })
 
-  it("部分回答展示公开的未完成项，长说明允许换行", () => {
-    const gap = "营业收入金额较同期增幅的数值口径尚待确认，暂不用于分析。"
+  it("部分回答按可见条目去重，保留说明内部换行，不包含失败和内部回执", () => {
+    const gap = "营业收入金额较同期增幅的数值口径尚待确认，\n暂不用于分析。"
+    const other = "业务及管理费金额较同期增幅的数值口径尚待确认，暂不用于分析。"
     expect(toolCallSummary({ kind: "business_report", status: "succeeded", partial_analysis: true,
-      gaps: [gap, "", gap, "业务及管理费金额较同期增幅的数值口径尚待确认，暂不用于分析。"] }))
-      .toEqual({ note: "已生成部分结果说明", conditions: [{ label: "数据范围与说明", wrap: true,
-        value: `${gap}\n业务及管理费金额较同期增幅的数值口径尚待确认，暂不用于分析。` }] })
-    expect(toolCallSummary({ kind: "business_report", status: "failed", partial_analysis: true, gaps: [gap] })?.conditions)
+      gaps: [gap, "", gap, other] }))
+      .toEqual({ note: "已生成部分结果说明", scopeNotes: [gap, other] })
+    expect(toolCallSummary({ kind: "business_report", status: "failed", partial_analysis: true, gaps: [gap] })?.scopeNotes)
       .toBeUndefined()
-    expect(toolCallSummary({ kind: "analysis_evidence", status: "succeeded", gaps: ["内部诊断"] })?.conditions)
+    expect(toolCallSummary({ kind: "analysis_evidence", status: "succeeded", gaps: ["内部诊断"] })?.scopeNotes)
       .toBeUndefined()
   })
 })

@@ -1,6 +1,8 @@
 /** 执行过程中每个步骤的用户可读摘要：已确定的查询条件与一句结果说明。 */
 export type ToolCallSummary = {
-  conditions?: { label: string; value: string; wrap?: boolean }[]
+  conditions?: { label: string; value: string }[]
+  /** 本轮可见的数据范围说明，按回执条目计数，单条说明可能包含换行。 */
+  scopeNotes?: string[]
   note?: string
   /** 部分历史回执未同步传输失败标记，按已知回执状态恢复展示。 */
   failed?: boolean
@@ -440,6 +442,7 @@ export function toolCallSummary(details: unknown, isError = false, summaryOnly =
   if (permissionDenied(details)) return {permissionDenied: true, failed: true, note: "当前账号无权查询这项数据"}
   const kind = typeof value.kind === "string" ? value.kind : ""
   let conditions: ToolCallSummary["conditions"] = summaryOnly ? undefined : conditionsOf(value)
+  let scopeNotes: string[] | undefined
   let note: string | undefined
   let catalogSearch: CatalogSearchSummary | undefined
   if (metricResultKinds.has(kind)) note = resultNote(value)
@@ -450,8 +453,7 @@ export function toolCallSummary(details: unknown, isError = false, summaryOnly =
     if (kind === "business_report" && value.status === "succeeded" && value.partial_analysis === true) {
       // 报告 gaps 已经由服务端转换为可见业务说明，与正式正文使用相同来源。
       const gaps = stringsOf(value.gaps)
-      if (gaps.length) conditions = [...(conditions ?? []), { label: "数据范围与说明",
-        value: summaryOnly ? gapSummary(value.data_availability) : gaps.join("\n"), wrap: true }]
+      if (gaps.length) scopeNotes = summaryOnly ? [gapSummary(value.data_availability)] : gaps
     }
   }
   else if (kind === "semantic_results") note = batchResultNote(value)
@@ -522,6 +524,7 @@ export function toolCallSummary(details: unknown, isError = false, summaryOnly =
   const failed = isError || ["tool_schema_error", "inquiry_query_error"].includes(kind) || emptyFailedQueries
     || (typeof value.status === "string" && ["error", "failed", "ARGUMENT_ERROR", "unsupported", "TEMPORARY_ERROR"].includes(value.status))
   return conditions || note ? { ...(conditions ? { conditions } : {}), ...(note ? { note } : {}),
+    ...(scopeNotes ? { scopeNotes } : {}),
     ...(catalogSearch ? { catalogSearch } : {}),
     ...(failed ? { failed: true } : {}),
   } : undefined

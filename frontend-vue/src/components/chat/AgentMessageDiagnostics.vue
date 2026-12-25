@@ -4,6 +4,7 @@ import { Bug, Check, Clock3, ChevronRight, CircleAlert, LoaderCircle } from "@lu
 import { computed, onUnmounted, ref, useId, watch } from "vue"
 import BackendNextDebugPanel from "@/components/chat/BackendNextDebugPanel.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
+import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
 import BaseSelect from "@/components/ui/BaseSelect.vue"
 import { getBackendNextTask } from "@/lib/api"
 import { currentRetryReason, useExecutionStageTitle } from "@/lib/executionStagePresentation"
@@ -228,6 +229,23 @@ function toggle(next: "timing" | "debug") { mode.value = mode.value === next ? n
               <span class="min-w-0 whitespace-pre-line break-words text-foreground/80">{{ condition.value }}</span>
             </li></BaseTooltip>
           </ul>
+          <BaseDisclosure
+            v-if="call.summary?.scopeNotes?.length"
+            class="mt-1"
+            trigger-class="min-h-6 rounded-md bg-muted/60 px-1.5 tabular-nums hover:bg-muted hover:text-foreground"
+          >
+            <template #trigger>数据范围与说明（{{ call.summary.scopeNotes.length }}项）</template>
+            <ul
+              class="mt-1 w-fit max-w-full list-none rounded-md bg-muted/50 px-2 leading-5 text-foreground/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+              :class="{ 'max-h-[7.5rem] overflow-y-auto overscroll-contain': call.summary.scopeNotes.length > 5 }"
+              :tabindex="call.summary.scopeNotes.length > 5 ? 0 : undefined"
+              aria-label="数据范围与说明"
+            >
+              <li v-for="note in call.summary.scopeNotes" :key="note" class="whitespace-pre-line py-0.5 [overflow-wrap:anywhere]">
+                {{ note }}
+              </li>
+            </ul>
+          </BaseDisclosure>
         </li>
         <li v-if="!pending && !finishedSteps.length" class="py-1">本轮暂无可展示的执行步骤。</li>
       </ol>
