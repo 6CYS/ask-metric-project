@@ -192,15 +192,55 @@ export function initializeManagementConfiguration(adminToken: string) {
   )
 }
 
-export function getAgentRuntime() {
-  return request<AgentRuntimeSnapshot>(apiUrl(backendNextBase, "/api/v1/runtime-config/agent-runtime"), { cache: "no-store" })
+const agentRuntimePath = "/api/v1/runtime-config/agent-runtime"
+
+export function getAgentRuntime(signal?: AbortSignal) {
+  return request<AgentRuntimeSnapshot>(apiUrl(backendNextBase, agentRuntimePath + "?management=true"), {
+    cache: "no-store",
+    signal,
+  })
 }
 
-export function updateAgentRuntime(document: AgentRuntimeDocument, revision: string, adminToken: string) {
-  return request<AgentRuntimeSnapshot>(apiUrl(backendNextBase, "/api/v1/runtime-config/agent-runtime"), {
-    method: "PUT", headers: { "X-Model-Admin-Token": adminToken },
-    body: JSON.stringify({ document, revision }),
+function agentRuntimeWrite(
+  document: AgentRuntimeDocument,
+  revision: string,
+  adminToken: string,
+  apiKey?: string,
+  signal?: AbortSignal,
+): RequestInit {
+  return {
+    headers: { "X-Model-Admin-Token": adminToken },
+    body: JSON.stringify({ document, revision, ...(apiKey?.trim() ? { api_key: apiKey.trim() } : {}) }),
+    cache: "no-store",
+    redirect: "error",
+    signal,
+  }
+}
+
+export function updateAgentRuntime(
+  document: AgentRuntimeDocument,
+  revision: string,
+  adminToken: string,
+  apiKey?: string,
+  signal?: AbortSignal,
+) {
+  return request<AgentRuntimeSnapshot>(apiUrl(backendNextBase, agentRuntimePath), {
+    ...agentRuntimeWrite(document, revision, adminToken, apiKey, signal),
+    method: "PUT",
   })
+}
+
+export function testAgentRuntime(
+  document: AgentRuntimeDocument,
+  revision: string,
+  adminToken: string,
+  apiKey?: string,
+  signal?: AbortSignal,
+) {
+  return request<{ ok: boolean; duration_ms: number; summary: string }>(
+    apiUrl(backendNextBase, agentRuntimePath + "/test"),
+    { ...agentRuntimeWrite(document, revision, adminToken, apiKey, signal), method: "POST" },
+  )
 }
 
 export async function loginUser(username: string, password: string, administrator = false) {

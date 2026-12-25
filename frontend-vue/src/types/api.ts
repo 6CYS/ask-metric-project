@@ -532,7 +532,7 @@ export type AgentRuntimeDocument = {
   model: {
     baseUrl: string
     name: string
-    apiKeyEnv: "AGENT_MODEL_API_KEY"
+    apiKeyEnv: string
     authHeader: string
     authPrefix: string
     userMessageSuffix: string
@@ -549,6 +549,8 @@ export type AgentRuntimeDocument = {
 }
 
 export type AgentRuntimeSnapshot = {
+  storage?: "nacos" | "database" | "file"
+  api_key_configured?: boolean | null
   version_id: string
   revision: string
   document: AgentRuntimeDocument

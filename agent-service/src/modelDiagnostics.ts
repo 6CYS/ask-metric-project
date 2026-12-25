@@ -242,13 +242,9 @@ export function createModelDiagnosticRoutes(config: AgentServiceConfig) {
             ),
           );
           const maxTokens = Math.min(MAX_OUTPUT_TOKENS, runtime.config.model.maxTokens);
-          const { models, model } = createAskMetricModels({
-            ...runtime.config,
-            model: {
-              ...runtime.config.model,
-              maxTokens,
-              extraBody: { ...extraBody, n: 1 },
-            },
+          const { models, model } = createAskMetricModels(runtime.config, undefined, {
+            maxTokens,
+            extraBody: { ...extraBody, n: 1 },
           });
           const source = models.streamSimple(
             model,

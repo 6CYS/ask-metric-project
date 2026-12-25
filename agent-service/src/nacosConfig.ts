@@ -1,10 +1,11 @@
-/** Nacos 仅加载启动配置；中心故障时拒绝启动，不回退本机业务变量。 */
+/** 启动配置和按版本取用的模型密钥共用 Nacos 连接，中心故障不回退本机配置。 */
 import { loadConfig, type AgentServiceConfig } from "./config.js";
 import { isEncryptedConfigValue } from "./sm4ConfigCrypto.js";
 import { loginNacos, readNacosConnection } from "./nacosConnection.js";
 
 const runtimeId = "sznsznws_agent_runtime.json";
 const securityId = "sznsznws_agent_security.json";
+export const versionedModelKey = /^AGENT_MODEL_API_KEY_[0-9A-F]{32}$/u;
 const runtimeKeys = new Set([
   "BACKEND_TIMEOUT_MS", "AGENT_MODEL_BASE_URL", "AGENT_MODEL_NAME",
   "AGENT_EVALUATION_JUDGE_MODEL",
@@ -21,37 +22,39 @@ const nodeKeys = ["AGENT_SERVICE_HOST", "AGENT_SERVICE_PORT", "AGENT_DATA_DIR",
   "BACKEND_BASE_URL", "BUSINESS_CONFIGURATION_STORAGE", "AGENT_SCENE_KEY",
   "ASK_METRIC_CONFIG_SM4_KEY_FILE", "ASK_METRIC_CONFIG_SM4_KEY", "AGENT_DIAGNOSTICS_CLEANUP_ENABLED"];
 
-export async function loadRuntimeConfig(
-  env: NodeJS.ProcessEnv = process.env, request: typeof fetch = fetch,
-): Promise<AgentServiceConfig> {
+function nacosConfigReader(env: NodeJS.ProcessEnv, request: typeof fetch, signal?: AbortSignal) {
   const enabled = (env.NACOS_CONFIG_ENABLED ?? "false").trim().toLowerCase();
   if (!["true", "false", "1", "0"].includes(enabled)) {
     throw new Error("NACOS_CONFIG_ENABLED 必须为 true/false");
   }
-  if (enabled === "false" || enabled === "0") return loadConfig(env);
+  if (enabled === "false" || enabled === "0") return undefined;
   const group = env.NACOS_CONFIG_GROUP?.trim();
   if (!group) throw new Error("必须填写 NACOS_CONFIG_GROUP");
   const connection = readNacosConnection(env);
   const { servers, namespace, timeout, username } = connection;
 
-  async function readDocument(dataId: string): Promise<Record<string, unknown>> {
+  return async (dataId: string): Promise<Record<string, unknown>> => {
     for (const server of servers) {
+      signal?.throwIfAborted();
       try {
+        const deadline = AbortSignal.timeout(timeout);
+        const nodeSignal = signal ? AbortSignal.any([deadline, signal]) : deadline;
         const token = username
-          ? (await loginNacos(server, connection, request, AbortSignal.timeout(timeout))).token : "";
-        const params = new URLSearchParams({ dataId, groupName: group!, namespaceId: namespace });
+          ? (await loginNacos(server, connection, request, nodeSignal)).token : "";
+        const params = new URLSearchParams({ dataId, groupName: group, namespaceId: namespace });
         if (token) params.set("accessToken", token);
-        let response = await request(`${server}/v3/client/cs/config?${params.toString()}`, { signal: AbortSignal.timeout(timeout) });
+        const options = { signal: nodeSignal, redirect: "error" } satisfies RequestInit;
+        let response = await request(`${server}/v3/client/cs/config?${params.toString()}`, options);
         let text = await response.text();
         let envelope: { code?: number; data?: { content?: string } } = {};
         try { envelope = JSON.parse(text) as typeof envelope; } catch { /* 2.x 路由可能返回 HTML */ }
         let content: string;
         // 仅路由不存在时探测 2.x；3.x 配置缺失与权限错误不得触发旧接口回退。
         if (response.status === 404 && envelope.code === undefined) {
-          const legacy = new URLSearchParams({ dataId, group: group! });
+          const legacy = new URLSearchParams({ dataId, group });
           if (namespace !== "public") legacy.set("tenant", namespace);
           if (token) legacy.set("accessToken", token);
-          response = await request(`${server}/v1/cs/configs?${legacy.toString()}`, { signal: AbortSignal.timeout(timeout) });
+          response = await request(`${server}/v1/cs/configs?${legacy.toString()}`, options);
           text = await response.text();
           if (!response.ok) throw new Error("配置读取失败");
           content = text;
@@ -67,8 +70,30 @@ export async function loadRuntimeConfig(
       } catch { /* 只读请求可切换节点，错误不包含地址、令牌或响应内容。 */ }
     }
     throw new Error(`无法从 Nacos 读取有效配置：${dataId}`);
-  }
+  };
+}
 
+/** 仅在未启用 Nacos 时返回 undefined，已启用却找不到密钥时必须中止本轮。 */
+export async function readNacosModelCredential(
+  env: NodeJS.ProcessEnv, reference: string, signal?: AbortSignal,
+): Promise<string | undefined> {
+  if (!versionedModelKey.test(reference)) throw new Error("无效的模型密钥引用");
+  const readDocument = nacosConfigReader(env, fetch, signal);
+  if (!readDocument) return undefined;
+  const entries = Object.entries(await readDocument(securityId))
+    .filter(([name]) => name.toUpperCase() === reference);
+  const value = entries[0]?.[1];
+  if (entries.length !== 1 || !isEncryptedConfigValue(value)) {
+    throw new Error("Nacos 中的模型密钥配置缺失或无效");
+  }
+  return value;
+}
+
+export async function loadRuntimeConfig(
+  env: NodeJS.ProcessEnv = process.env, request: typeof fetch = fetch,
+): Promise<AgentServiceConfig> {
+  const readDocument = nacosConfigReader(env, request);
+  if (!readDocument) return loadConfig(env);
   const selected: NodeJS.ProcessEnv = {};
   for (const key of nodeKeys) if (env[key] !== undefined) selected[key] = env[key];
   for (const dataId of [runtimeId, securityId]) {
@@ -78,6 +103,11 @@ export async function loadRuntimeConfig(
       const name = rawName.toUpperCase();
       if (normalized.has(name)) throw new Error(`Nacos 配置字段重复：${name}`);
       normalized.add(name);
+      if (dataId === securityId && versionedModelKey.test(name)) {
+        // 启动时不展开历史密钥，业务轮次只解密其快照所引用的版本。
+        if (!isEncryptedConfigValue(value)) throw new Error("Nacos 模型密钥必须使用 SM4 密文");
+        continue;
+      }
       const allowed = dataId === securityId ? ["AGENT_MODEL_API_KEY", "AGENT_SESSION_DATABASE_URL"].includes(name) : runtimeKeys.has(name);
       if (!allowed) throw new Error(`Nacos 配置字段不支持：${name}`);
       if (name === "AGENT_MODEL_EXTRA_BODY" && value && typeof value === "object" && !Array.isArray(value)) {

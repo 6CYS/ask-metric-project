@@ -2,6 +2,7 @@ import { createSSRApp, type Component, type ComponentPublicInstance } from "vue"
 import { renderToString } from "vue/server-renderer"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import * as api from "../src/lib/api"
+import type { SamplingDraft } from "../src/lib/agentModelDraft"
 import type {
   AgentRuntimeSnapshot,
   ConfigVersion,
@@ -14,12 +15,20 @@ import AgentRuntimePanel from "../src/components/llm/AgentRuntimePanel.vue"
 
 vi.mock("@/components/AppShell.vue", () => ({ default: { render: () => null } }))
 
-async function setup<T>(component: Component, props = {}) {
+async function setup<T>(
+  component: Component,
+  props = {},
+  beforeRender?: (state: T) => Promise<void>,
+) {
   const app = createSSRApp(component, props)
   let state: T | undefined
   app.mixin({
     created(this: ComponentPublicInstance) {
       if (this.$parent === null) state = Reflect.get(this.$, "setupState") as T
+    },
+    // SSR 完成后 Vue 会释放同步侦听器，依赖实时输入的测试在渲染完成前执行。
+    async serverPrefetch(this: ComponentPublicInstance) {
+      if (this.$parent === null && state && beforeRender) await beforeRender(state)
     },
   })
   await renderToString(app)
@@ -304,18 +313,20 @@ describe("智能配置的写入与回读", () => {
   })
 })
 
-it("问数模型刷新期间不可重复保存，读取失败保留旧快照并清理过期成功信息", async () => {
-  const previous: AgentRuntimeSnapshot = {
+function agentSnapshot(): AgentRuntimeSnapshot {
+  return {
+    storage: "nacos",
+    api_key_configured: true,
     version_id: "v1",
     revision: "r1",
     document: {
       schema_version: 1,
       model: {
         name: "isolated",
-        baseUrl: "",
+        baseUrl: "https://gateway.test/v1",
         apiKeyEnv: "AGENT_MODEL_API_KEY",
-        authHeader: "",
-        authPrefix: "",
+        authHeader: "Authorization",
+        authPrefix: "Bearer",
         userMessageSuffix: "",
         extraBody: {},
         contextWindow: 256,
@@ -329,19 +340,34 @@ it("问数模型刷新期间不可重复保存，读取失败保留旧快照并�
       compaction: { enabled: false, reserveTokens: 32, keepRecentTokens: 32 },
     },
   }
+}
+
+type AgentPanel = {
+  load(): Promise<void>
+  save(): Promise<void>
+  test(): Promise<void>
+  requestRefresh(): Promise<void>
+  deactivate(): void
+  apiKey: string
+  error: string
+  message: string
+  dirty: boolean
+  keyStatus: string
+  snapshot: AgentRuntimeSnapshot
+  sampling: SamplingDraft
+  confirmRefresh: boolean
+}
+
+it("问数模型刷新期间不可重复保存，读取失败保留旧快照并清理过期成功信息", async () => {
+  const previous = agentSnapshot()
   const read = vi.spyOn(api, "getAgentRuntime").mockResolvedValue(previous)
   const write = vi
     .spyOn(api, "updateAgentRuntime")
     .mockResolvedValue({ ...previous, revision: "r2" })
-  const agent = await setup<{
-    load(): Promise<void>
-    save(): Promise<void>
-    message: string
-    error: string
-    snapshot: AgentRuntimeSnapshot
-    requestRefresh(): Promise<void>
-    confirmRefresh: boolean
-  }>(AgentRuntimePanel as Component, { canWrite: true, adminToken: "" })
+  const agent = await setup<AgentPanel>(AgentRuntimePanel as Component, {
+    canWrite: true,
+    adminToken: "",
+  })
   await agent.load()
   await agent.save()
   expect(agent.message).toContain("保存")
@@ -356,4 +382,174 @@ it("问数模型刷新期间不可重复保存，读取失败保留旧快照并�
   expect(agent.confirmRefresh).toBe(true)
   expect(read).toHaveBeenCalledTimes(2)
   expect(agent.snapshot.document.model.name).toBe("未保存")
+})
+
+describe("问数模型管理", () => {
+  async function loadAgent(snapshot = agentSnapshot(), canWrite = true) {
+    vi.spyOn(api, "getAgentRuntime").mockResolvedValue(snapshot)
+    const agent = await setup<AgentPanel>(AgentRuntimePanel as Component, {
+      canWrite,
+      adminToken: "",
+    })
+    await agent.load()
+    return agent
+  }
+
+  it("从 Nacos 反显思考模式，测试与保存使用同一份草稿，成功后采用新的版本和清空密钥输入", async () => {
+    const current = agentSnapshot()
+    current.document.model.extraBody = { thinking: { type: "disabled" }, seed: 99 }
+    const agent = await loadAgent(current)
+    expect(agent.keyStatus).toBe("已配置")
+    expect(agent.sampling.mode).toBe("disabled")
+    expect(agent.dirty).toBe(false)
+    expect(agent.apiKey).toBe("")
+    const test = vi
+      .spyOn(api, "testAgentRuntime")
+      .mockResolvedValue({ ok: true, duration_ms: 5, summary: "OK" })
+    const write = vi
+      .spyOn(api, "updateAgentRuntime")
+      .mockImplementation((document) => Promise.resolve({ ...current, document, revision: "next" }))
+    agent.sampling.mode = "enabled"
+    agent.sampling.temperature = 0.2
+    agent.apiKey = "isolated-input"
+    expect(agent.dirty).toBe(true)
+    await Promise.all([agent.test(), agent.save()])
+    expect(write).not.toHaveBeenCalled()
+    expect(agent.message).toContain("草稿尚未保存")
+    expect(agent.snapshot.revision).toBe("r1")
+    expect(agent.apiKey).toBe("isolated-input")
+    await agent.save()
+    expect(write.mock.calls[0]?.slice(0, 4)).toEqual(test.mock.calls[0]?.slice(0, 4))
+    expect(write.mock.calls[0]?.[0].model.extraBody).toEqual({
+      thinking: { type: "enabled" },
+      temperature: 0.2,
+      seed: 99,
+    })
+    expect(write.mock.calls[0]?.[3]).toBe("isolated-input")
+    expect(agent.snapshot.revision).toBe("next")
+    expect(agent.message).toContain("Nacos")
+    expect(agent.dirty).toBe(false)
+    expect(agent.apiKey).toBe("")
+  })
+
+  async function withLiveAgent(check: (agent: AgentPanel) => Promise<void>) {
+    vi.spyOn(api, "getAgentRuntime").mockResolvedValue(agentSnapshot())
+    let report: unknown
+    let checked = false
+    await setup<AgentPanel>(
+      AgentRuntimePanel as Component,
+      { canWrite: true, adminToken: "" },
+      async (agent) => {
+        try {
+          await agent.load()
+          await check(agent)
+          checked = true
+        } catch (error) {
+          report = error
+        }
+      },
+    )
+    if (report instanceof Error) throw report
+    expect(checked).toBe(true)
+  }
+  it("地址变化立即清空旧地址的输入，禁止携带旧密钥测试和发布，切换页签只丢弃新密钥", () =>
+    withLiveAgent(async (agent) => {
+      const test = vi.spyOn(api, "testAgentRuntime")
+      const write = vi.spyOn(api, "updateAgentRuntime")
+      agent.apiKey = "isolated-input"
+      agent.snapshot.document.model.baseUrl = "https://other.test/v1"
+      expect(agent.apiKey).toBe("")
+      await agent.test()
+      await agent.save()
+      expect(test).not.toHaveBeenCalled()
+      expect(write).not.toHaveBeenCalled()
+      expect(agent.error).toContain("新地址")
+      agent.apiKey = "new-input"
+      agent.deactivate()
+      expect(agent.apiKey).toBe("")
+      expect(agent.dirty).toBe(true)
+    }))
+
+  it("草稿测试失败不发布、不回显错误携带的密钥，编辑后去掉旧检测状态", () =>
+    withLiveAgent(async (agent) => {
+      vi.spyOn(api, "testAgentRuntime").mockRejectedValue(new Error("失败 isolated-input"))
+      const save = vi.spyOn(api, "updateAgentRuntime")
+      agent.apiKey = "isolated-input"
+      await agent.test()
+      expect(save).not.toHaveBeenCalled()
+      expect(agent.error).toContain("操作未完成")
+      expect(agent.error).not.toContain("isolated-input")
+      agent.apiKey = ""
+      expect(agent.error).toBe("")
+    }))
+
+  it("超出新限制的历史超时和重试参数可以原样保留，新值须在范围内", async () => {
+    const current = agentSnapshot()
+    current.document.modelFirstResponseTimeoutMs = 700000
+    current.document.modelStreamIdleTimeoutMs = 800000
+    current.document.modelRetry = { enabled: true, maxRetries: 9, baseDelayMs: 70000 }
+    const agent = await loadAgent(current)
+    const test = vi
+      .spyOn(api, "testAgentRuntime")
+      .mockResolvedValue({ ok: true, duration_ms: 5, summary: "OK" })
+    agent.snapshot.document.model.name = "alternative"
+    await agent.test()
+    expect(test).toHaveBeenCalledTimes(1)
+    const doc = agent.snapshot.document
+    doc.modelRetry.maxRetries = 7
+    await agent.test()
+    expect(agent.error).toContain("重试次数")
+    doc.modelRetry.maxRetries = 2
+    doc.modelRetry.baseDelayMs = 65000
+    await agent.test()
+    expect(agent.error).toContain("重试间隔")
+    doc.modelRetry.baseDelayMs = 60000
+    doc.modelFirstResponseTimeoutMs = 630000
+    await agent.test()
+    expect(agent.error).toContain("首响应")
+    doc.modelFirstResponseTimeoutMs = 600000
+    doc.modelStreamIdleTimeoutMs = 690000
+    await agent.test()
+    expect(agent.error).toContain("流式空闲")
+    expect(test).toHaveBeenCalledTimes(1)
+    doc.modelStreamIdleTimeoutMs = 30000
+    await agent.test()
+    expect(test).toHaveBeenCalledTimes(2)
+  })
+
+  it("只读状态拒绝保存和测试，过期测试返回不能污染草稿", async () => {
+    const test = vi
+      .spyOn(api, "testAgentRuntime")
+      .mockResolvedValue({ ok: true, duration_ms: 5, summary: "OK" })
+    const save = vi.spyOn(api, "updateAgentRuntime")
+    const readonly = await loadAgent(agentSnapshot(), false)
+    await Promise.all([readonly.test(), readonly.save()])
+    expect(test).not.toHaveBeenCalled()
+    expect(save).not.toHaveBeenCalled()
+    const agent = await loadAgent()
+    const pending = agent.test()
+    agent.deactivate()
+    await pending
+    expect(test.mock.calls[0]?.[4]?.aborted).toBe(true)
+    expect(agent.message).toBe("")
+  })
+
+  it("管理读取显式申请状态，空白密钥不发送，只有测试或保存草稿才发送新密钥", async () => {
+    const request = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(() => Promise.resolve(Response.json(agentSnapshot())))
+    const { document, revision } = await api.getAgentRuntime()
+    await api.updateAgentRuntime(document, revision, "", " ")
+    await api.testAgentRuntime(document, revision, "isolated", "input")
+    expect(request.mock.calls[0]?.[0]).toMatch(/agent-runtime\?management=true$/)
+    expect(request.mock.calls[1]?.[1]?.method).toBe("PUT")
+    expect(request.mock.calls[1]?.[1]?.body).toBe(JSON.stringify({ document, revision }))
+    expect(request.mock.calls[2]?.[0]).toMatch(/agent-runtime\/test$/)
+    expect(request.mock.calls[2]?.[1]).toMatchObject({
+      method: "POST",
+      headers: { "X-Model-Admin-Token": "isolated" },
+      redirect: "error",
+      body: JSON.stringify({ document, revision, api_key: "input" }),
+    })
+  })
 })

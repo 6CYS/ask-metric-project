@@ -118,6 +118,7 @@ describe("剩余统一输入控件集成", () => {
         const state = setupState(this)
         const setModelDraft = state.setModelDraft as (config: ModelRuntimeConfig) => void
         setModelDraft(modelConfig())
+        state.activeTab = "model"
         state.isLoading = false
       },
     })

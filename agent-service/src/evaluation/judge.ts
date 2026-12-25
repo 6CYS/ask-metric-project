@@ -99,9 +99,10 @@ export async function judgeEvaluationTurn(input: JudgeInput): Promise<Evaluation
       typeof chat_template_kwargs.enable_thinking === "boolean"
     )
       extras.chat_template_kwargs = { enable_thinking: chat_template_kwargs.enable_thinking };
-    const { models, model } = createAskMetricModels({
-      ...config,
-      model: { ...config.model, name, maxTokens, extraBody: extras },
+    const { models, model } = createAskMetricModels(config, undefined, {
+      name,
+      maxTokens,
+      extraBody: extras,
     });
     const message = await models
       .streamSimple(

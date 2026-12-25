@@ -129,7 +129,10 @@ export function wrapStreamsWithAuthorization(
     const {timeoutMs: _requestTimeoutMs, ...rest} = options ?? {};
     void _requestTimeoutMs;
     const diagnostic = activeDiagnostic(), callId = diagnostic?.currentCallId ?? null;
-    const observedFetch = createModelTransportDiagnostics(options?.fetch ?? globalThis.fetch, summary => {
+    const send = options?.fetch ?? globalThis.fetch;
+    // 认证头可能是网关自定义字段，禁止自动跟随重定向将密钥转发给其他服务。
+    const observedFetch = createModelTransportDiagnostics((input, init) =>
+      send(input, { ...init, redirect: "error" }), summary => {
       const {provider_request_ids, ...timing} = summary;
       diagnostic?.record("model.transport", {...timing,model_call_id:callId,provider_request_ids:JSON.stringify(provider_request_ids)},
         summary.error_code || (summary.status !== null && summary.status >= 400) ? "failed" : "info");
@@ -294,14 +297,19 @@ function normalizeProviderResponse(
 export function createAskMetricModels(
   config: AgentServiceConfig,
   authorize: () => boolean = () => true,
+  overrides?: Partial<Pick<AgentServiceConfig["model"], "name" | "maxTokens" | "extraBody">>,
 ): ModelBundle {
-  const { model: modelConfig } = config;
+  // 诊断与测评只覆盖请求参数，密钥总是取自当前轮次，不依赖对象展开复制它。
+  const apiKey = config.model.apiKey;
+  const modelConfig = overrides ? { ...config.model, ...overrides } : config.model;
   let endpoint: URL | undefined;
   try { endpoint = new URL(modelConfig.baseUrl); } catch { /* 请求时报告配置问题，历史会话仍可打开。 */ }
   const configurationError = () => !endpoint || !["http:", "https:"].includes(endpoint.protocol)
-    || !endpoint.hostname || !modelConfig.name.trim() || !modelConfig.apiKey.trim()
+    || !endpoint.hostname || !modelConfig.name.trim() || !apiKey.trim()
     ? "MODEL_CONFIGURATION_INVALID: 模型地址、名称或凭据未正确配置，请联系管理员。" : undefined;
   const siliconFlow = !!endpoint && /(^|\.)siliconflow\.(cn|com)$/iu.test(endpoint.hostname);
+  // 兼容旧配置默认温度 0；显式 null 表示省略 temperature，交由模型服务决定。
+  const { temperature = 0, ...extraBody } = modelConfig.extraBody;
   const model: Model<"openai-completions"> = {
     id: modelConfig.name,
     name: modelConfig.name,
@@ -315,15 +323,12 @@ export function createAskMetricModels(
     maxTokens: modelConfig.maxTokens,
     // 此供应商使用max_tokens；SDK默认max_completion_tokens可能被兼容接口忽略。
     ...(siliconFlow ? {compat: {maxTokensField: "max_tokens" as const}} : {}),
-    // 网关/模型扩展参数（如 Qwen 的 enable_thinking），由运行配置注入；
-    // 采样默认 temperature=0 保证确定性，AGENT_MODEL_EXTRA_BODY 可按键覆盖。
-    samplingParams: { temperature: 0, ...modelConfig.extraBody },
+    samplingParams: temperature === null ? extraBody : { ...extraBody, temperature },
   };
 
   // 行内网关的鉴权头可配置：默认 Authorization: Bearer，也支持 accessKey 等自定义头
   const authHeader = modelConfig.authHeader;
   const authPrefix = modelConfig.authPrefix.trimEnd();
-  const apiKey = modelConfig.apiKey;
   const headerValue = authPrefix ? `${authPrefix} ${apiKey}` : apiKey;
   const provider = createProvider({
     id: ASK_METRIC_PROVIDER_ID,

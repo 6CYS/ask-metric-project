@@ -17,7 +17,9 @@ class AgentModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
     baseUrl: str
     name: str
-    apiKeyEnv: Literal["AGENT_MODEL_API_KEY"] = "AGENT_MODEL_API_KEY"
+    apiKeyEnv: str = Field(
+        default="AGENT_MODEL_API_KEY", pattern=r"^AGENT_MODEL_API_KEY(?:_[0-9A-F]{32})?$"
+    )
     authHeader: str = Field(pattern=r"^[A-Za-z0-9-]+$")
     authPrefix: str
     userMessageSuffix: str

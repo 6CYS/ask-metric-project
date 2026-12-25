@@ -1,4 +1,4 @@
-"""单体部署的 Agent 模型 JSON。凭据始终由 Agent 启动配置提供。"""
+"""单体部署的 Agent 模型 JSON。仅保存密钥引用，密文与模型参数分开存放。"""
 
 import hashlib
 import os

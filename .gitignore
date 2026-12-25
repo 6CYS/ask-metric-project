@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+AGENT_MODEL_API_KEY_*.key
 
 # Python
 __pycache__/

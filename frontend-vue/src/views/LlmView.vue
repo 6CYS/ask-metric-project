@@ -41,7 +41,9 @@ const tabs = [
 type Tab = (typeof tabs)[number]["key"]
 type PromptField = "system" | "user_template" | "query_prefix" | "query_template"
 
-const activeTab = ref<Tab>("model")
+const activeTab = ref<Tab>("agent")
+const agentPanel = ref<{ busy: boolean; requestRefresh(): Promise<void> } | null>(null)
+const currentAgent = ref<{ source: string; model: string } | null>(null)
 const skillRefreshKey = ref(0)
 const inquiryPrompts = ref(true)
 const configResponse = ref<SmartConfigResponse | null>(null)
@@ -81,14 +83,14 @@ const needsToken = computed(() => access.value?.write_enabled && access.value.wr
 const stats = computed(() => [
   {
     icon: Server,
-    title: "模型服务商",
-    value: configResponse.value?.config.provider || "—",
+    title: activeTab.value === "agent" ? "配置来源" : "模型服务商",
+    value: (activeTab.value === "agent" ? currentAgent.value?.source : configResponse.value?.config.provider) || "—",
     text: true,
   },
   {
     icon: BrainCircuit,
-    title: "对话模型",
-    value: configResponse.value?.config.models.chat.model || "—",
+    title: activeTab.value === "agent" ? "当前问数模型" : "对话模型",
+    value: (activeTab.value === "agent" ? currentAgent.value?.model : configResponse.value?.config.models.chat.model) || "—",
     text: true,
   },
   {
@@ -237,6 +239,11 @@ async function loadAll(refresh = false, discard = false) {
 
 async function requestRefresh() {
   if (busy.value) return
+  if (activeTab.value === "agent" && agentPanel.value) {
+    // 问数模型只刷新自身快照及页面权限，不丢弃其他页签的草稿。
+    await Promise.all([agentPanel.value.requestRefresh(), loadAll()])
+    return
+  }
   if (promptDirty.value || modelDirty.value) pending.value = { kind: "refresh" }
   else await loadAll(true)
 }
@@ -428,7 +435,7 @@ onActivated(() => loadAll())
         title="智能配置"
         :stats="stats"
         :refreshing="isRefreshing"
-        :refresh-disabled="busy"
+        :refresh-disabled="busy || agentPanel?.busy"
         @refresh="requestRefresh"
       >
         <TabsList class="workspace-tabs" aria-label="智能配置分区">
@@ -463,6 +470,8 @@ onActivated(() => loadAll())
         <KeepAlive>
           <AgentRuntimePanel
             v-if="!isLoading && activeTab === 'agent'"
+            ref="agentPanel"
+            @loaded="currentAgent = $event"
             :key="String(setupStatus?.missing_resources.includes('agent-runtime') ?? false)"
             :can-write="canWrite"
             :admin-token="adminToken"

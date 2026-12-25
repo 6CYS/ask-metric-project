@@ -173,6 +173,7 @@ class Settings(BaseSettings):
     # 生产环境必须显式配置，且不得提交到 Git。
     sm2_private_key: str = Field(default_factory=str, repr=False)
     ask_metric_config_sm4_key_file: Path | None = None
+    ask_metric_agent_credential_dir: Path | None = None
     database_pool_size: int = Field(default=10, gt=0)
     database_max_overflow: int = Field(default=20, ge=0)
     database_pool_timeout: float = Field(default=30, gt=0)
