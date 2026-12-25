@@ -27,6 +27,14 @@ describe("正文交付通道提示", () => {
     expect(prompt).toContain('document_kind="report"');
   });
 
+  it.each([false, true])("通用提示不预置损益公式和盈利分析方法，专题开关为 %s", topicsEnabled => {
+    const prompt = inquirySystemPrompt("2026-10-28", true, true, topicsEnabled);
+    expect(prompt).not.toContain("拨备前利润");
+    expect(prompt).not.toContain("信用减值损失");
+    expect(prompt).not.toContain("盈利专题");
+    expect(prompt).not.toContain("收入结构或集中度");
+  });
+
   it("默认及关闭流式时保留自然 assistant 正文契约", () => {
     const prompt = inquirySystemPrompt("2026-10-28");
     expect(prompt).toBe(inquirySystemPrompt("2026-10-28", false, false));
