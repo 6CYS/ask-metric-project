@@ -16,6 +16,7 @@ import { createApp } from "./routes.js";
 import { createSessionEvaluationClient } from "./evaluation/sessionClient.js";
 import { DatabaseEvaluationStore } from "./evaluation/databaseStore.js";
 import { EvaluationStore } from "./evaluation/store.js";
+import { judgeEvaluationTurn } from "./evaluation/judge.js";
 import { EvaluationService } from "./evaluation/service.js";
 import { BusinessSkillStore } from "./businessSkillStore.js";
 import { databaseBusinessSkillSnapshot } from "./databaseBusinessSkills.js";
@@ -79,16 +80,34 @@ async function main(): Promise<void> {
       await evaluationStore.ready();
       databaseEvaluations = evaluationStore;
     }
-    evaluations = new EvaluationService(evaluationStore, evaluationClient, config, databaseSkills ? {
-      configuration: async (token) => {
-        const backend = new BackendClient(config.backendBaseUrl, token, config.backendTimeoutMs);
-        const [runtime, skills] = await Promise.all([databaseAgentRuntimeSnapshot(backend, undefined, undefined, "current"), databaseBusinessSkillSnapshot(backend)]);
-        return { config: materializeAgentRuntime(config, runtime.document), versions: {
-          agentRuntimeVersion: runtime.version_id, businessSkillVersion: skills.version_id,
-          ...(runtime.inquiryPrompt ? { inquiryPromptVersion: runtime.inquiryPrompt.version_id } : {}),
-        } };
-      },
-    } : {});
+    evaluations = new EvaluationService(evaluationStore, evaluationClient, config, {
+      judge: judgeEvaluationTurn,
+      ...(databaseSkills
+        ? {
+            configuration: async (token) => {
+              const backend = new BackendClient(
+                config.backendBaseUrl,
+                token,
+                config.backendTimeoutMs,
+              );
+              const [runtime, skills] = await Promise.all([
+                databaseAgentRuntimeSnapshot(backend, undefined, undefined, "current"),
+                databaseBusinessSkillSnapshot(backend),
+              ]);
+              return {
+                config: materializeAgentRuntime(config, runtime.document),
+                versions: {
+                  agentRuntimeVersion: runtime.version_id,
+                  businessSkillVersion: skills.version_id,
+                  ...(runtime.inquiryPrompt
+                    ? { inquiryPromptVersion: runtime.inquiryPrompt.version_id }
+                    : {}),
+                },
+              };
+            },
+          }
+        : {}),
+    });
   } catch {
     // 独立维护模块不可用时保留现有问数服务，测评接口明确返回不可用。
     console.error("测评存储初始化失败，测评接口暂不可用");

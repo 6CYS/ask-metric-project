@@ -16,10 +16,11 @@ function object(value: unknown): value is Record<string, unknown> {
 
 // 原问和人工录入可以描述用户自己的计划，只检查内部通道、工具协议和敏感内容。
 // 旧日志沿用原有改写片段脱敏规则，不能用它拦截本轮的公开回答。
-function safeFragment(
+export function safeFragment(
   raw: unknown,
   limit: number,
   source: "revision" | "regression",
+  verifiedAmount?: (source: string, offset: number, digits: string) => boolean,
 ): string | undefined {
   if (
     typeof raw !== "string" ||
@@ -35,7 +36,9 @@ function safeFragment(
     return;
   return diagnosticTextSafe(raw.trim())
     .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/giu, "〔邮箱〕")
-    .replace(/(?:\d[ -]?){10,}\d[Xx]?/gu, "〔号码〕")
+    .replace(/(?:\d[ -]?){10,}\d[Xx]?/gu, (digits: string, offset: number, text: string) =>
+      verifiedAmount?.(text, offset, digits) ? digits : "〔号码〕",
+    )
     .replace(
       /(?:姓名|客户名|联系人|身份证号?|卡号|手机号|账号)\s*[:：=]?\s*[^\s，；。]+/gu,
       "〔个人信息〕",

@@ -1,7 +1,15 @@
 import type { ProjectedMessage } from "../sessionProjection.js";
 import type { ConfigurationVersions } from "../configurationVersions.js";
 
+export interface EvaluationJudgment {
+  score: 0 | 0.5 | 1 | null;
+  reason: string;
+  model: string;
+  updated_at: string;
+}
 export interface EvaluationQuestion {
+  category?: string;
+  criteria?: string;
   id: string;
   question: string;
   expected: string;
@@ -39,8 +47,9 @@ export interface EvaluationPricing {
   source: string
 }
 export interface EvaluationReview {
+  simple?: boolean;
   scorecard?: EvaluationScorecard
-  verdict: "passed" | "failed" | "needs_review";
+  verdict: "passed" | "partial" | "failed" | "needs_review";
   note: string;
   updated_at: string;
   reviewer: string;
@@ -67,6 +76,9 @@ export interface AcceptedExecution extends ExecutionIdentity {
   timings_ms: Record<string, number | number[] | null>;
 }
 export interface EvaluationTurn {
+  category?: string;
+  criteria?: string;
+  ai_score?: EvaluationJudgment;
   id: string;
   group_id: string;
   question: string;
@@ -130,6 +142,12 @@ export interface SessionEvaluationClient {
     onIdentity?: (identity: ExecutionIdentity) => void | Promise<void>;
     cancel?: () => Promise<void>;
   }): Promise<ExecutionResult>;
+  readTurns?(
+    token: string,
+    sessionId: string,
+    ids: string[],
+    signal: AbortSignal,
+  ): Promise<ProjectedMessage[][]>;
   readTurn(token: string, sessionId: string, userEntryId: string): Promise<ProjectedMessage[]>;
   cancelTurn(token: string, sessionId: string, requestId: string): Promise<void>;
 }

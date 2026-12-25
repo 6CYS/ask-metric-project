@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { SessionDatabase, SessionSql, SqlRow } from "../sessionDatabase.js";
-import type { EvaluationPersistence } from "./persistence.js";
+import type { EvaluationPersistence, RejudgeLease } from "./persistence.js";
 import {
   EvaluationError,
   evaluationIdentity,
+  evaluationHash,
+  evaluationRecord,
   evaluationVersion,
   frozenRun,
   MAX_STORED_JSON_BYTES,
@@ -19,6 +22,13 @@ export function evaluationDocument(value: unknown): string {
     throw new EvaluationError(400, "EVALUATION_STORAGE_LIMIT", "测评记录超过存储容量限制");
   return content;
 }
+function runDocument(run: EvaluationRun): string {
+  return evaluationDocument({
+    ...run,
+    turns: run.turns.map((turn) => ({ ...turn, review: null })),
+  });
+}
+
 function conflict(): never {
   throw new EvaluationError(409, "EVALUATION_VERSION_CONFLICT", "测评记录已变化，请刷新后重试");
 }
@@ -208,10 +218,7 @@ export class DatabaseEvaluationStore implements EvaluationPersistence {
     identity(owner, run.id);
     storedRun(run);
     if (run.actor.id !== owner) missing("RUN");
-    const body = evaluationDocument({
-      ...run,
-      turns: run.turns.map((turn) => ({ ...turn, review: null })),
-    });
+    const body = runDocument(run);
     const revision = await this.io(() =>
       this.database.transaction(async (sql) => {
         if (this.leases.has(run)) await this.executionRow(sql, run);
@@ -239,6 +246,84 @@ export class DatabaseEvaluationStore implements EvaluationPersistence {
     );
     this.revisions.set(run, revision);
   }
+  async acquireRejudge(run: EvaluationRun, turn: EvaluationTurn): Promise<RejudgeLease> {
+    const owner = run.actor.id;
+    identity(owner, run.id);
+    evaluationIdentity(turn.id);
+    // 独立题目互不占用 batch 槽。只在领租约与落分时短暂锁定归属行，远程调用在事务外。
+    const key = "judge:" + evaluationHash([owner, run.id, turn.id]).slice(0, 26);
+    // 每次领取都有独立标识，即使旧节点恢复，条件删除也碰不到新持有人的记录。
+    const holder = randomUUID();
+    const lockedTurn = async (sql: SessionSql) => {
+      const row = await this.runRow(sql, owner, run.id, true);
+      const latest = await this.materialize(sql, owner, row);
+      const current = latest.turns.find((item) => item.id === turn.id);
+      if (
+        latest.status !== run.status ||
+        current?.status !== "completed" ||
+        current.request_id !== turn.request_id ||
+        !isDeepStrictEqual(current.ai_score, turn.ai_score)
+      )
+        conflict();
+      return { latest, current };
+    };
+    const release = async (sql: SessionSql) =>
+      sql.execute(
+        "DELETE FROM evaluation_execution_slots WHERE slot_key = ? AND lease_owner = ?",
+        [key, holder],
+      );
+    await this.io(() =>
+      this.database.transaction(async (sql) => {
+        await lockedTurn(sql);
+        const [slot] = await sql.query(
+          "SELECT lease_until_ms FROM evaluation_execution_slots WHERE slot_key = ?",
+          [key],
+        );
+        const now = await sql.now();
+        if (slot && Number(slot.lease_until_ms) > now)
+          throw new EvaluationError(409, "EVALUATION_BUSY", "当前题目正在重评");
+        if (slot)
+          await sql.execute(
+            "DELETE FROM evaluation_execution_slots WHERE slot_key = ? AND lease_until_ms <= ?",
+            [key, now],
+          );
+        // 评分总预算为 45 秒，额外留出提交时间；进程异常退出也允许按数据库时钟接管。
+        await sql.execute(
+          "INSERT INTO evaluation_execution_slots (slot_key, owner_user_id, run_id, lease_owner, lease_token, lease_until_ms, cancel_requested, cancel_confirmed) VALUES (?, ?, ?, ?, 1, ?, 0, 0)",
+          [key, owner, run.id, holder, now + 60_000],
+        );
+      }),
+    );
+    let committed = false;
+    return {
+      commit: async (result, signal) => {
+        const saved = await this.io(() =>
+          this.database.transaction(async (sql) => {
+            const { latest, current } = await lockedTurn(sql);
+            const [slot] = await sql.query(
+              "SELECT lease_owner, lease_until_ms FROM evaluation_execution_slots WHERE slot_key = ? FOR UPDATE",
+              [key],
+            );
+            if (slot?.lease_owner !== holder || Number(slot.lease_until_ms) <= (await sql.now()))
+              throw new EvaluationError(409, "EVALUATION_LEASE_LOST", "重评租约已失效，请刷新后重试");
+            signal.throwIfAborted();
+            current.ai_score = result;
+            await sql.execute(
+              "UPDATE evaluation_runs SET revision = revision + 1, content_json = ? WHERE owner_user_id = ? AND id = ?",
+              [runDocument(latest), owner, run.id],
+            );
+            await release(sql);
+            return current;
+          }),
+        );
+        committed = true;
+        return saved;
+      },
+      release: async () => {
+        if (!committed) await this.io(() => release(this.database));
+      },
+    };
+  }
   async reviewTurn(
     owner: string,
     runId: string,
@@ -263,6 +348,18 @@ export class DatabaseEvaluationStore implements EvaluationPersistence {
             "EVALUATION_REVIEW_NOT_READY",
             "该轮尚未结束，不能人工复核",
           );
+        if (!review.scorecard) {
+          const [existing] = await sql.query(
+            "SELECT content_json FROM evaluation_reviews WHERE owner_user_id = ? AND run_id = ? AND turn_id = ?",
+            [owner, runId, turnId],
+          );
+          if (existing && evaluationRecord(JSON.parse(String(existing.content_json))).scorecard)
+            throw new EvaluationError(
+              409,
+              "EVALUATION_REVIEW_CONFLICT",
+              "已有专项复核，请使用完整评分卡修改",
+            );
+        }
         await sql.execute(
           "DELETE FROM evaluation_reviews WHERE owner_user_id = ? AND run_id = ? AND turn_id = ?",
           [owner, runId, turnId],
@@ -330,10 +427,7 @@ export class DatabaseEvaluationStore implements EvaluationPersistence {
         "EVALUATION_RUN_ACTIVE",
         "请先确认原测评停止，不能导入运行中批次",
       );
-    const body = evaluationDocument({
-      ...run,
-      turns: run.turns.map((turn) => ({ ...turn, review: null })),
-    });
+    const body = runDocument(run);
     return this.io(() =>
       this.database.transaction(async (sql) => {
         const [row] = await sql.query(

@@ -18,6 +18,8 @@ export interface AgentServiceConfig {
   diagnosticsEnabled?: boolean;
   diagnosticsRetentionDays?: number;
   diagnosticsCleanupEnabled?: boolean;
+  /** 裁判仅切换同一网关的模型名称，未指定时使用本批实际生效的问数模型。 */
+  evaluationJudgeModel?: string;
   /** 首次有效输出后，相邻有效输出的最大空闲时间；不限制整次调用总时长。 */
   modelStreamIdleTimeoutMs?: number;
   /** 从发出请求到收到第一段有效模型输出的时限；超出后按重试策略自动重试。 */
@@ -156,6 +158,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentServiceCo
     diagnosticsEnabled: parseBoolean(env.AGENT_DIAGNOSTICS_ENABLED, true, "AGENT_DIAGNOSTICS_ENABLED"),
     diagnosticsRetentionDays: parsePositiveInt(env.AGENT_DIAGNOSTICS_RETENTION_DAYS, 30, "AGENT_DIAGNOSTICS_RETENTION_DAYS"),
     diagnosticsCleanupEnabled: parseBoolean(env.AGENT_DIAGNOSTICS_CLEANUP_ENABLED, false, "AGENT_DIAGNOSTICS_CLEANUP_ENABLED"),
+    ...(env.AGENT_EVALUATION_JUDGE_MODEL?.trim() ? { evaluationJudgeModel: env.AGENT_EVALUATION_JUDGE_MODEL.trim() } : {}),
     modelStreamIdleTimeoutMs: parsePositiveInt(env[modelStreamIdleTimeoutName], 30_000, modelStreamIdleTimeoutName),
     modelFirstResponseTimeoutMs: parsePositiveInt(env.AGENT_MODEL_FIRST_RESPONSE_TIMEOUT_MS, 30_000,
       "AGENT_MODEL_FIRST_RESPONSE_TIMEOUT_MS"),

@@ -194,7 +194,10 @@ function handleImport(event: Event) {
       <aside class="evaluation-dataset-list" aria-label="问题集列表">
         <header class="evaluation-dataset-list-header">
           <div class="flex items-center justify-between gap-2">
-            <h2 class="text-sm font-semibold">问题集 <span class="text-xs font-normal text-muted-foreground">{{ datasets.length }}</span></h2>
+            <h2 class="text-sm font-semibold">
+              问题集
+              <span class="text-xs font-normal text-muted-foreground">{{ datasets.length }}</span>
+            </h2>
             <BaseButton
               data-evaluation-new-dataset
               variant="outline"
@@ -301,7 +304,8 @@ function handleImport(event: Event) {
             </label>
           </div>
           <p class="field-help">
-            人工期望仅供复核；保存会生成新版本，已有批次保留原题目与期望。每个问题集最多 100 轮。
+            AI
+            优先按自定义标准评分。预期要求与评分标准都留空时，仅支持人工复核。保存后，已有批次保留原题和标准。
           </p>
           <article
             v-for="(group, groupIndex) in draft.groups"
@@ -360,13 +364,25 @@ function handleImport(event: Event) {
               :key="turn.id"
               class="evaluation-turn-editor"
             >
-              <div class="flex items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-3">
                 <strong class="text-xs"
                   >第 {{ turnIndex + 1 }} 轮{{
                     turnIndex ? " · 依赖前文" : " · 新会话首问"
                   }}</strong
                 >
-                <div class="flex gap-1">
+                <label
+                  class="flex items-center gap-2 whitespace-nowrap text-xs text-muted-foreground"
+                >
+                  题型
+                  <input
+                    v-model="turn.category"
+                    class="form-control w-40"
+                    maxlength="64"
+                    placeholder="可选，用于分类统计"
+                    :disabled="editorBusy"
+                  />
+                </label>
+                <div class="ml-auto flex gap-1">
                   <BaseButton
                     variant="ghost"
                     size="icon"
@@ -402,15 +418,29 @@ function handleImport(event: Event) {
                   :disabled="editorBusy"
                 />
               </label>
-              <label class="form-field"
-                >人工期望（可留空）<textarea
-                  v-model="turn.expected"
-                  class="form-control resize-y py-2 leading-6"
-                  rows="2"
-                  :disabled="editorBusy"
-                  placeholder="需要核对的机构、期间、来源、数值或回答要点"
-                />
-              </label>
+              <div class="grid gap-3 xl:grid-cols-2">
+                <label class="form-field">
+                  预期要求或参考答案（可选）
+                  <textarea
+                    v-model="turn.expected"
+                    class="form-control resize-y py-2 leading-6"
+                    rows="3"
+                    :disabled="editorBusy"
+                    placeholder="需要核对的机构、期间、来源、数值或回答要点"
+                  />
+                </label>
+                <label class="form-field">
+                  自定义评分标准（可选）
+                  <textarea
+                    v-model="turn.criteria"
+                    class="form-control resize-y py-2 leading-6"
+                    rows="3"
+                    maxlength="2000"
+                    :disabled="editorBusy"
+                    placeholder="说明得 1 分、0.5 分和 0 分的条件。留空使用默认标准。"
+                  />
+                </label>
+              </div>
               <BaseDisclosure class="text-xs text-muted-foreground" content-class="mt-2 break-all">
                 <template #trigger>稳定身份</template>
                 <p>会话 {{ group.id }} · 轮次 {{ turn.id }}</p>
@@ -447,7 +477,7 @@ function handleImport(event: Event) {
       </div>
       <div v-else class="evaluation-panel evaluation-empty">
         <h3>维护可重复验证的问题集</h3>
-        <p>从左侧选择已有问题集，或新建一组真实业务问题，按业务目标填写首问、追问与人工期望。</p>
+        <p>从左侧选择已有问题集，或新建一组真实业务问题，按业务目标填写首问、追问与预期要求。</p>
       </div>
     </div>
     <ConfirmDialog

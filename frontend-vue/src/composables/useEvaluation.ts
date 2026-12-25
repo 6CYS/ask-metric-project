@@ -1,5 +1,5 @@
 import { computed, onScopeDispose, ref, shallowRef } from "vue"
-import { evaluationApi, type EvaluationApi } from "../lib/evaluationApi"
+import { evaluationApi, EvaluationApiError, type EvaluationApi } from "../lib/evaluationApi"
 import { sameCard } from "../lib/evaluationScoring"
 import { isActiveRun } from "../lib/evaluation"
 import type {
@@ -43,6 +43,7 @@ export function useEvaluation(api: EvaluationApi = evaluationApi) {
   let listRequest: AbortController | null = null
   let runRequest: AbortController | null = null
   let detailRequest: AbortController | null = null
+  let scoreRequest: AbortController | null = null
   let timer: ReturnType<typeof setTimeout> | null = null
 
   function stopPolling() {
@@ -74,8 +75,14 @@ export function useEvaluation(api: EvaluationApi = evaluationApi) {
       return
     }
     const nextTurn = run.turns.find((turn) => turn.id === selectedTurnId.value)
-    if (previousTurn && nextTurn && previousTurn.status !== nextTurn.status)
-      await selectTurn(run.id, nextTurn.id)
+    if (
+      previousTurn &&
+      nextTurn &&
+      (previousTurn.status !== nextTurn.status ||
+        previousTurn.ai_score?.updated_at !== nextTurn.ai_score?.updated_at ||
+        previousTurn.review?.updated_at !== nextTurn.review?.updated_at)
+    )
+      await selectTurn(run.id, nextTurn.id, previousTurn.status === nextTurn.status)
   }
   async function updateRun(run: EvaluationRun) {
     runs.value = [run, ...runs.value.filter((item) => item.id !== run.id)].sort((a, b) =>
@@ -136,29 +143,37 @@ export function useEvaluation(api: EvaluationApi = evaluationApi) {
       if (sequence === runSequence) runLoading.value = false
     }
   }
-  function clearDetail() {
+  function invalidateDetailRequest() {
     ++detailSequence
     detailRequest?.abort()
+    detailLoading.value = false
+  }
+  function clearDetail() {
+    invalidateDetailRequest()
     detail.value = null
     selectedTurnId.value = ""
     detailError.value = ""
-    detailLoading.value = false
   }
-  async function selectTurn(runId: string, turnId: string) {
+  async function selectTurn(runId: string, turnId: string, preserveDraft = false) {
     const sequence = ++detailSequence
     detailRequest?.abort()
     const request = new AbortController()
     detailRequest = request
     selectedTurnId.value = turnId
-    detail.value = null
+    // 同轮评分可能晚于回答到达。保留编辑器和草稿，失权或请求失败时清除旧详情。
+    const keep = preserveDraft && detail.value?.turn.id === turnId && selectedRunId.value === runId
+    if (!keep) detail.value = null
     detailError.value = ""
-    detailLoading.value = true
+    detailLoading.value = !keep
     try {
       const loaded = await api.getTurn(runId, turnId, request.signal)
       if (loaded.turn.id !== turnId) throw new Error("返回详情不属于所选轮次，请重新读取。")
       if (sequence === detailSequence) detail.value = loaded
     } catch (error) {
-      if (sequence === detailSequence && !cancelled(error)) detailError.value = message(error)
+      if (sequence === detailSequence && !cancelled(error)) {
+        detail.value = null
+        detailError.value = message(error)
+      }
     } finally {
       if (sequence === detailSequence) detailLoading.value = false
     }
@@ -243,17 +258,65 @@ export function useEvaluation(api: EvaluationApi = evaluationApi) {
     if (stopped) await updateRun(stopped)
     return stopped
   }
+  async function rejudgeTurn() {
+    const run = selectedRun.value
+    const turn = detail.value?.turn
+    if (!run || !turn || busy.value || activeRun.value || turn.status !== "completed") return
+    const controller = new AbortController()
+    scoreRequest = controller
+    const scored = await mutate(async () => {
+      const result = await api
+        .rejudgeTurn(run.id, turn.id, controller.signal)
+        .catch((error: unknown) => {
+          // 失权后须同时撤下原依据和迟到的详情，不能影响已切换的批次或轮次。
+          if (
+            !controller.signal.aborted &&
+            error instanceof EvaluationApiError &&
+            (error.status === 401 || error.status === 403) &&
+            selectedRunId.value === run.id &&
+            selectedTurnId.value === turn.id
+          ) {
+            invalidateDetailRequest()
+            detail.value = null
+            detailError.value = message(error)
+            return null
+          }
+          throw error
+        })
+      if (!result) return null
+      if (
+        !result.ai_score ||
+        result.id !== turn.id ||
+        result.request_id !== turn.request_id ||
+        result.session_id !== turn.session_id
+      )
+        throw new Error("评分回执不属于当前轮次，请刷新后核对。")
+      return result
+    })
+    if (scoreRequest === controller) scoreRequest = null
+    if (!scored) return
+    const current = runs.value.find((item) => item.id === run.id) ?? run
+    await updateRun({
+      ...current,
+      turns: current.turns.map((item) => (item.id === scored.id ? scored : item)),
+    })
+  }
   async function saveReview(
     runId: string,
     turnId: string,
-    review: Pick<EvaluationReview, "verdict" | "note" | "scorecard">,
+    review: Pick<EvaluationReview, "verdict" | "note" | "scorecard" | "simple">,
   ) {
+    const listed =
+      selectedRun.value?.id === runId
+        ? selectedRun.value.turns.find((item) => item.id === turnId)
+        : undefined
     const turn =
-      selectedRunId.value === runId && detail.value?.turn.id === turnId
-        ? detail.value.turn
-        : selectedRun.value?.id === runId
-          ? selectedRun.value.turns.find((item) => item.id === turnId)
-          : undefined
+      selectedRunId.value === runId && detail.value?.turn.id === turnId ? detail.value.turn : listed
+    // 列表先于详情返回时，旧表单还可见，不能用它覆盖刚发现的新记录。
+    if (listed && turn?.review?.updated_at !== listed.review?.updated_at) {
+      actionError.value = "复核记录已变更，请刷新并核对最新记录后再保存。"
+      return null
+    }
     const reviewed = await mutate(async () => {
       const result = await api.reviewTurn(runId, turnId, review)
       // 同一问题集在多批次中复用轮次 ID，须核对本次执行身份和服务端实际保存的内容。
@@ -262,12 +325,22 @@ export function useEvaluation(api: EvaluationApi = evaluationApi) {
         (turn &&
           (turn.session_id !== result.session_id || turn.request_id !== result.request_id)) ||
         result.review?.verdict !== review.verdict ||
-        result.review.note !== review.note.trim() || !sameCard(review.scorecard,result.review.scorecard)
+        result.review.note !== review.note.trim() ||
+        !sameCard(review.scorecard, result.review.scorecard)
       )
         throw new Error("复核回执与提交的轮次或内容不符，请刷新核对。")
       return result
     })
     if (reviewed) {
+      // 本地保存已核对回执，先采用新的人工复核，避免重读或被更早的详情覆盖。
+      // 如同时收到新的 AI 评分，仍由 updateRun 重新鉴权读取依据。
+      if (detail.value?.turn.id === turnId && selectedRunId.value === runId) {
+        invalidateDetailRequest()
+        detail.value = {
+          ...detail.value,
+          turn: { ...detail.value.turn, review: reviewed.review },
+        }
+      }
       const run =
         runs.value.find((item) => item.id === runId) ??
         (selectedRun.value?.id === runId ? selectedRun.value : null)
@@ -276,8 +349,6 @@ export function useEvaluation(api: EvaluationApi = evaluationApi) {
           ...run,
           turns: run.turns.map((turn) => (turn.id === turnId ? reviewed : turn)),
         })
-      if (detail.value?.turn.id === turnId && selectedRunId.value === runId)
-        detail.value = { ...detail.value, turn: reviewed }
     }
     return reviewed
   }
@@ -288,6 +359,7 @@ export function useEvaluation(api: EvaluationApi = evaluationApi) {
   function deactivate() {
     active = false
     ++lifecycleSequence
+    scoreRequest?.abort()
     stopPolling()
     ++listSequence
     ++runSequence
@@ -340,6 +412,7 @@ export function useEvaluation(api: EvaluationApi = evaluationApi) {
     createRun,
     cancelRun,
     saveReview,
+    rejudgeTurn,
     activate,
     deactivate,
   }

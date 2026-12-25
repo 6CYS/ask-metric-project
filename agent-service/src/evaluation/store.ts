@@ -112,7 +112,11 @@ export function parseDatasetInput(value: unknown, previous?: EvaluationDataset):
       turnIds.add(turnId);
       if (++count > 100)
         throw new EvaluationError(400, "EVALUATION_TURN_LIMIT", "每批最多支持 100 轮问题");
+      const category = evaluationText(question.category ?? "", "题型", 64, true);
+      const criteria = evaluationText(question.criteria ?? "", "评分标准", 2_000, true);
       return {
+        ...(category ? { category } : {}),
+        ...(criteria ? { criteria } : {}),
         id: turnId,
         question: evaluationText(question.question, "问题", 4_000),
         expected: evaluationText(question.expected, "人工期望", 8_000, true),

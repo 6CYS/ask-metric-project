@@ -173,18 +173,36 @@ export function confirmedScore(turn?: EvaluationTurn | null) {
   const card = turn?.review?.scorecard
   return card && (verdict === "passed" || verdict === "failed") ? scored(card) : null
 }
-export function scoreText(turn?: EvaluationTurn | null) {
-  const score = confirmedScore(turn)
-  return [
-    turn?.review?.scorecard?.vetoes.length ? "一票否决" : "",
-    score === null ? "" : score + " 分",
-  ]
-    .filter(Boolean)
-    .join(" · ")
+// 人工选择待复核同样是有效决定，不能回落到之前的自动评分。
+export function effectiveScore(turn: EvaluationTurn): 0 | 0.5 | 1 | null {
+  if (turn.status !== "completed") return null
+  if (!turn.review) return turn.ai_score?.score ?? null
+  switch (reviewVerdict(turn)) {
+    case "passed":
+      return 1
+    case "partial":
+      return 0.5
+    case "failed":
+      return 0
+    default:
+      return null
+  }
 }
+
+export function scoreText(turn?: EvaluationTurn | null) {
+  if (!turn || turn.status !== "completed") return "—"
+  const score = effectiveScore(turn)
+  if (score === null) return turn.review ? "人工待复核" : "未评分 · 待复核"
+  return (turn.review ? "人工" : "AI") + " · " + score + " 分"
+}
+
+export function rateText(rate: number | null) {
+  return rate === null ? "—" : Number((rate * 100).toFixed(1)) + "%"
+}
+
 export function scoreDetails(review: EvaluationReview) {
   const card = review.scorecard
-  if (!card) return ["历史复核未记录分项评分"]
+  if (!card) return review.simple ? [] : ["历史复核未记录分项评分"]
   return [
     dimensions
       .map(

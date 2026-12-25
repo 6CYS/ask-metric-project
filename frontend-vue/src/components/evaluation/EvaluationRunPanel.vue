@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { reviewVerdict,runConsumption,scoreText } from "@/lib/evaluationScoring"
-import { computed } from "vue"
+import { runConsumption, scoreText } from "@/lib/evaluationScoring"
+import { computed, ref, watch } from "vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
+import EvaluationRunSummary from "./EvaluationRunSummary.vue"
+import BaseSelect from "@/components/ui/BaseSelect.vue"
 import BaseBadge from "@/components/ui/BaseBadge.vue"
 import EvaluationStatusBadge from "./EvaluationStatusBadge.vue"
 import {
@@ -10,30 +12,74 @@ import {
   evaluationDate,
   evaluationSummary,
   isActiveRun,
-  reviewLabel,
+  groupSummary,
   turnDuration,
 } from "@/lib/evaluation"
 import type { EvaluationRun } from "@/types/evaluation"
 const props = defineProps<{ run: EvaluationRun; selectedTurnId: string; busy: boolean }>()
-const emit = defineEmits<{ select: [id: string]; cancel: []; rerun: [failedOnly:boolean]; delete: [] }>()
-const usage=computed(()=>runConsumption(props.run))
+const emit = defineEmits<{
+  select: [id: string]
+  cancel: []
+  rerun: [failedOnly: boolean]
+  resume: [ids: string[]]
+  delete: []
+}>()
+const usage = computed(() => runConsumption(props.run))
 const summary = computed(() => evaluationSummary(props.run))
-function turnNumber(groupId: string, turnId: string) {
-  return (
-    (props.run.dataset.groups
-      .find((group) => group.id === groupId)
-      ?.turns.findIndex((turn) => turn.id === turnId) ?? -1) + 1
-  )
+const groups = computed(() => groupSummary(props.run))
+const category = ref("")
+const filter = ref("all")
+const categories = computed(() => [
+  { value: "", label: "全部题型" },
+  ...summary.value.byCategory.map((item) => ({ value: item.category, label: item.category })),
+])
+const filters = {
+  all: "全部",
+  full: "满分",
+  partial: "半分",
+  zero: "零分",
+  unscored: "未评分",
+  failed: "执行异常",
+  remaining: "其他未完成",
 }
-function groupName(id: string) {
-  return props.run.dataset.groups.find((group) => group.id === id)?.name || id
-}
+const rows = computed(() =>
+  summary.value.rows
+    .filter((row) => !category.value || row.category === category.value)
+    .map((row) => {
+      let state: keyof typeof filters = "remaining"
+      if (row.valid && row.turn?.status === "failed") state = "failed"
+      else if (row.valid && row.turn?.status === "completed") {
+        if (row.score === 1) state = "full"
+        else if (row.score === 0.5) state = "partial"
+        else if (row.score === 0) state = "zero"
+        else state = "unscored"
+      }
+      return { ...row, state }
+    }),
+)
+const counts = computed(() =>
+  Object.entries(filters).map(([value, label]) => ({
+    value,
+    label,
+    count: value === "all" ? rows.value.length : rows.value.filter((r) => r.state === value).length,
+  })),
+)
+const visibleRows = computed(() =>
+  rows.value.filter((row) => filter.value === "all" || filter.value === row.state),
+)
+watch(
+  () => props.run.id,
+  () => {
+    filter.value = "all"
+    category.value = ""
+  },
+)
 </script>
 <template>
   <section class="evaluation-panel">
     <header class="evaluation-panel-header">
-      <div>
-        <div class="flex items-center gap-3">
+      <div class="min-w-0 [overflow-wrap:anywhere]">
+        <div class="flex flex-wrap items-center gap-3">
           <h2>{{ run.name }}</h2>
           <EvaluationStatusBadge :status="run.status" batch />
         </div>
@@ -43,13 +89,25 @@ function groupName(id: string) {
         </p>
       </div>
       <div class="flex flex-wrap gap-2">
-        <BaseButton v-if="run.status!=='deleting' && !isActiveRun(run)" variant="outline"
-          :disabled="busy" @click="emit('rerun',true)">仅重测失败题</BaseButton>
+        <BaseButton
+          v-if="summary.resumeIds.length"
+          variant="outline"
+          :disabled="busy"
+          @click="emit('resume', summary.resumeIds)"
+          >继续未完成题</BaseButton
+        >
+        <BaseButton
+          v-if="run.status !== 'deleting' && !isActiveRun(run)"
+          variant="outline"
+          :disabled="busy"
+          @click="emit('rerun', true)"
+          >重测失分和失败题</BaseButton
+        >
         <BaseButton
           v-if="run.status !== 'deleting'"
           variant="outline"
           :disabled="busy"
-          @click="emit('rerun',false)"
+          @click="emit('rerun', false)"
           >新建批次重跑</BaseButton
         ><BaseButton
           v-if="isActiveRun(run)"
@@ -84,28 +142,21 @@ function groupName(id: string) {
       <p v-if="summary.missing.length" class="evaluation-note break-all px-5 py-3" role="status">
         以下冻结题目缺执行记录，保留在总轮数中。{{ summary.missing.join("、") }}
       </p>
-      <p v-if="summary.inconsistent.length" class="evaluation-note break-all px-5 py-3" role="status">
+      <p
+        v-if="summary.inconsistent.length"
+        class="evaluation-note break-all px-5 py-3"
+        role="status"
+      >
         以下执行记录与冻结题目不符，未计入业务统计。{{ summary.inconsistent.join("、") }}
       </p>
-      <div class="evaluation-stat-grid">
-        <div>
-          <span>执行完成</span><strong>{{ summary.completed }} / {{ summary.total }}</strong>
-        </div>
-        <div>
-          <span>业务通过</span><strong>{{ summary.passed }}</strong>
-        </div>
-        <div>
-          <span>业务未通过</span><strong>{{ summary.failed }}</strong>
-        </div>
-        <div>
-          <span>待复核</span><strong>{{ summary.pendingReview }}</strong>
-        </div>
-        <div>
-          <span>执行失败</span><strong>{{ summary.executionFailed }}</strong>
-        </div>
-      </div>
-      <p class="evaluation-note px-5 py-3">累计耗时 {{usage.duration}} · 总 Token {{usage.tokens}} · 估算成本 {{usage.cost}}
-        <span v-if="run.pricing">（{{run.pricing.source}} · 每百万 Token 综合输入 {{run.pricing.input}} 元、输出 {{run.pricing.output}} 元）</span>
+      <EvaluationRunSummary :summary="summary" :groups="groups" />
+      <p class="evaluation-note px-5 py-3">
+        问数累计耗时 {{ usage.duration }} · 总 Token {{ usage.tokens }} · 估算成本
+        {{ usage.cost }}（不含 AI 评分）
+        <span v-if="run.pricing"
+          >（{{ run.pricing.source }} · 每百万 Token 综合输入 {{ run.pricing.input }} 元、输出
+          {{ run.pricing.output }} 元）</span
+        >
       </p>
       <BaseDisclosure
         class="border-y bg-muted/20 px-5 py-3 text-xs"
@@ -139,49 +190,92 @@ function groupName(id: string) {
           </div>
         </dl>
       </BaseDisclosure>
-      <p class="evaluation-note px-5 py-3">
-        执行完成仅表示本轮执行结束。通过数只计入执行完成且人工判定通过的轮次。
-      </p>
+      <div class="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+        <div class="flex flex-wrap gap-1" role="group" aria-label="按成绩筛选">
+          <BaseButton
+            v-for="item in counts"
+            :key="item.value"
+            :variant="filter === item.value ? 'secondary' : 'ghost'"
+            size="sm"
+            :aria-pressed="filter === item.value"
+            @click="filter = item.value"
+            >{{ item.label }} {{ item.count }}</BaseButton
+          >
+        </div>
+        <BaseSelect
+          v-model="category"
+          :options="categories"
+          aria-label="筛选题型"
+          class="w-40! text-xs!"
+        />
+      </div>
       <div class="overflow-x-auto">
-        <table class="evaluation-table min-w-[650px]">
+        <table class="evaluation-table min-w-[760px]">
           <thead>
             <tr>
-              <th>会话 / 轮次</th>
+              <th>题型 / 会话</th>
               <th>原始问题</th>
               <th>执行</th>
-              <th>业务复核</th>
+              <th>得分</th>
               <th>实际耗时</th>
               <th scope="col" class="text-center!">详情</th>
             </tr>
           </thead>
           <tbody>
-            <tr
-              v-for="turn in run.turns"
-              :key="turn.id"
-              :class="{ selected: selectedTurnId === turn.id }"
-            >
-              <td class="text-xs">
-                {{ groupName(turn.group_id) }}
-                <p class="evaluation-note">组内第 {{ turnNumber(turn.group_id, turn.id) }} 轮</p>
+            <tr v-if="!visibleRows.length">
+              <td colspan="6" class="text-center! text-muted-foreground">
+                当前筛选没有匹配的轮次。
               </td>
-              <td class="max-w-sm whitespace-pre-wrap break-words">{{ turn.question }}</td>
-              <td><EvaluationStatusBadge :status="turn.status" /></td>
+            </tr>
+            <tr
+              v-for="row in visibleRows"
+              :key="row.id"
+              :class="{ selected: selectedTurnId === row.id }"
+            >
+              <td class="max-w-48 text-xs [overflow-wrap:anywhere]">
+                {{ row.category }} · 第 {{ row.index + 1 }} 轮
+                <p class="evaluation-note">{{ row.group.name }}</p>
+              </td>
+              <td class="max-w-sm whitespace-pre-wrap [overflow-wrap:anywhere]">
+                {{ row.question }}
+              </td>
+              <td>
+                <EvaluationStatusBadge v-if="row.valid && row.turn" :status="row.turn.status" />
+                <span v-else class="text-xs text-destructive">{{
+                  row.turn === undefined ? "缺记录" : "记录不符"
+                }}</span>
+              </td>
               <td>
                 <BaseBadge
+                  v-if="row.valid && row.turn?.status === 'completed'"
                   :variant="
-                    turn.status === 'completed' && reviewVerdict(turn) === 'passed'
+                    row.score === 1
                       ? 'success'
-                      : reviewVerdict(turn) === 'failed'
-                        ? 'destructive'
-                        : 'outline'
+                      : row.score === 0.5
+                        ? 'warning'
+                        : row.score === 0
+                          ? 'destructive'
+                          : 'outline'
                   "
-                  >{{ reviewLabel(turn) }} {{ scoreText(turn) }}</BaseBadge
+                  >{{ row.completePrefix ? scoreText(row.turn) : "前序执行不完整" }}</BaseBadge
                 >
+                <span v-else>—</span>
               </td>
-              <td class="whitespace-nowrap text-xs">{{ turnDuration(turn) }}<p class="evaluation-note">{{runConsumption(run,turn).tokens}} Token</p><p class="evaluation-note">{{runConsumption(run,turn).cost}}</p></td>
+              <td class="whitespace-nowrap text-xs">
+                <template v-if="row.valid && row.turn">
+                  {{ turnDuration(row.turn) }}
+                  <p class="evaluation-note">{{ runConsumption(run, row.turn).tokens }} Token</p>
+                  <p class="evaluation-note">{{ runConsumption(run, row.turn).cost }}</p>
+                </template>
+                <span v-else>—</span>
+              </td>
               <td class="text-center align-middle!">
-                <BaseButton variant="ghost" size="sm" @click="emit('select', turn.id)"
-                  >查看并复核</BaseButton
+                <BaseButton
+                  v-if="row.valid && row.turn"
+                  variant="ghost"
+                  size="sm"
+                  @click="emit('select', row.id)"
+                  >{{ row.turn.status === "completed" ? "查看并复核" : "查看详情" }}</BaseButton
                 >
               </td>
             </tr>

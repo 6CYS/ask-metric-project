@@ -77,9 +77,12 @@ const proof = Type.Object({
   }),
 });
 export type Discovery = Static<typeof proof>;
+export function isDiscovery(value: unknown): value is Discovery {
+  return Check(proof, value);
+}
 export function preparedDiscovery(messages: readonly AgentMessage[], operation?: string) {
   for (const m of currentTurnMessages([...messages]).reverse()) {
-    if (m.role !== "toolResult" || m.isError || !Check(proof, m.details)) continue;
+    if (m.role !== "toolResult" || m.isError || !isDiscovery(m.details)) continue;
     if (!operation || operation === m.details.operation_id) return m.details;
   }
 }

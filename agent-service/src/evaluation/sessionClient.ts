@@ -260,6 +260,11 @@ export function createSessionEvaluationClient(
       }
     },
     cancelTurn,
+    async readTurns(token, sessionId, ids, signal) {
+      // 一次鉴权读取同一会话，按已保存的身份拆分，避免逐轮重复拉取整个历史。
+      const { messages } = await snapshot(token, sessionId, signal);
+      return ids.map((id) => currentTurn(messages, id));
+    },
     async readTurn(token, sessionId, userEntryId) {
       return currentTurn((await snapshot(token, sessionId)).messages, userEntryId);
     },

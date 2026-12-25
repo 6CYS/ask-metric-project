@@ -26,7 +26,10 @@ import { reviewScorecard, runOptions, selectDataset } from "./assessment.js";
 import type { EvaluationPersistence } from "./persistence.js";
 import type { ConfigurationVersions } from "../configurationVersions.js";
 
+import { readScoringContext, scoreSummary, scoreTurn, type TurnJudge } from "./scoring.js";
+
 interface ActiveBatch {
+  runtime: AgentServiceConfig;
   service: EvaluationService;
   run: EvaluationRun;
   token: string;
@@ -109,13 +112,20 @@ function runInput(value: unknown): RunInput {
 
 function reviewInput(value: unknown, user: BackendUser): EvaluationReview {
   const body = evaluationRecord(value);
-  if (body.verdict !== "passed" && body.verdict !== "failed" && body.verdict !== "needs_review") {
+  if (
+    body.verdict !== "passed" &&
+    body.verdict !== "partial" &&
+    body.verdict !== "failed" &&
+    body.verdict !== "needs_review"
+  ) {
     throw new EvaluationError(400, "EVALUATION_REVIEW_INVALID", "人工复核结论无效");
   }
+  const simple =
+    (body.simple === true || body.verdict === "partial") && body.scorecard === undefined;
   return {
-    ...reviewScorecard(body.scorecard, body.verdict),
+    ...(simple ? { simple: true } : reviewScorecard(body.scorecard, body.verdict)),
     verdict: body.verdict,
-    note: evaluationText(body.note, "复核说明", 4_000, true),
+    note: evaluationText(body.note, "复核说明", 4_000, !simple),
     updated_at: new Date().toISOString(),
     reviewer: user.display_name || user.username,
   };
@@ -140,6 +150,7 @@ function skipPending(run: EvaluationRun, groupId?: string): void {
 export class EvaluationService {
   private localBatch: ActiveBatch | undefined;
   private localStarting = false;
+  private rejudging: { abort: AbortController; task: Promise<EvaluationTurn> } | undefined;
   private get batch() {
     return this.store.shared ? this.localBatch : fileBatch;
   }
@@ -164,6 +175,7 @@ export class EvaluationService {
     private readonly client: SessionEvaluationClient,
     private readonly config: AgentServiceConfig,
     private readonly options: {
+      judge?: TurnJudge;
       configuration?: (
         token: string,
       ) => Promise<{ config: AgentServiceConfig; versions: ConfigurationVersions }>;
@@ -293,7 +305,7 @@ export class EvaluationService {
   async startRun(user: BackendUser, token: string, value: unknown): Promise<EvaluationRun> {
     await this.ready;
     const input = runInput(value);
-    if (this.batch || this.starting)
+    if (this.batch || this.starting || this.rejudging)
       throw new EvaluationError(409, "EVALUATION_BUSY", "已有测评批次正在执行或停止");
     this.starting = true;
     try {
@@ -368,6 +380,7 @@ export class EvaluationService {
       else await this.store.saveRun(user.id, run);
       const batch: ActiveBatch = {
         service: this,
+        runtime,
         run,
         token,
         abort: new AbortController(),
@@ -456,6 +469,10 @@ export class EvaluationService {
   }
 
   async shutdown(): Promise<void> {
+    if (this.rejudging) {
+      this.rejudging.abort.abort();
+      await this.rejudging.task.catch(() => undefined);
+    }
     const batch = this.batch;
     if (!batch || batch.service !== this) return;
     try {
@@ -569,7 +586,13 @@ export class EvaluationService {
     const current = plan.run.turns
       .slice()
       .reverse()
-      .find((turn) => turn.session_id && turn.request_id);
+      // 问数结束后仍可能在等待评分。只有未收束的原生请求需要跨节点取消。
+      .find(
+        (turn) =>
+          turn.session_id &&
+          turn.request_id &&
+          (turn.status === "running" || turn.result?.error_code === "EVALUATION_CANCEL_UNCONFIRMED"),
+      );
     if (current?.session_id && current.request_id)
       await this.client.cancelTurn(token, current.session_id, current.request_id);
     try {
@@ -662,15 +685,98 @@ export class EvaluationService {
       );
     const turn = findTurn(run, turnId);
     // 只保存执行身份；正文必须通过当前令牌重新授权读取正式会话投影。
-    const messages =
+    const context = turn.ai_score
+      ? await readScoringContext(this.client, token, run, turn, AbortSignal.timeout(25_000))
+      : undefined;
+    const messages = context?.messages ?? (
       turn.session_id && turn.result?.user_entry_id
         ? await this.client.readTurn(token, turn.session_id, turn.result.user_entry_id)
-        : [];
+        : []);
     const labels =
       turn.status === "completed" && turn.result?.operation_id
         ? queryLogTrace(messages, turn.result.operation_id)?.report_labels
         : undefined;
-    return { turn, messages, ...(labels ? { report_labels: labels } : {}) };
+    return {
+      turn: context?.authorized ? turn : scoreSummary(turn),
+      messages,
+      ...(labels ? { report_labels: labels } : {}),
+    };
+  }
+
+  async rejudge(
+    userId: string,
+    token: string,
+    runId: string,
+    turnId: string,
+    signal = new AbortController().signal,
+  ): Promise<EvaluationTurn> {
+    if (!this.options.judge)
+      throw new EvaluationError(503, "EVALUATION_JUDGE_UNAVAILABLE", "评分服务暂不可用");
+    if (this.rejudging || this.batch || this.starting)
+      throw new EvaluationError(409, "EVALUATION_BUSY", "请等待当前测评或评分结束");
+    const abort = new AbortController();
+    const task = this.performRejudge(
+      userId,
+      token,
+      runId,
+      turnId,
+      this.options.judge,
+      AbortSignal.any([signal, abort.signal]),
+    );
+    this.rejudging = { abort, task };
+    try {
+      return await task;
+    } finally {
+      this.rejudging = undefined;
+    }
+  }
+
+  private async performRejudge(
+    userId: string,
+    token: string,
+    runId: string,
+    turnId: string,
+    judge: TurnJudge,
+    signal: AbortSignal,
+  ): Promise<EvaluationTurn> {
+    const run = await this.getRun(userId, runId);
+    const turn = findTurn(run, turnId);
+    if (["running", "cancelling", "deleting"].includes(run.status) || turn.status !== "completed")
+      throw new EvaluationError(
+        409,
+        "EVALUATION_NOT_READY",
+        "只能重评已结束批次中执行完成的题目",
+      );
+    const runtime = (await this.options.configuration?.(token))?.config ?? this.config;
+    signal.throwIfAborted();
+    const lease = await this.store.acquireRejudge?.(run, turn);
+    try {
+      const result = await scoreTurn(this.client, judge, runtime, token, run, turn, signal);
+      signal.throwIfAborted();
+      if (result.score === null && turn.ai_score && turn.ai_score.score !== null)
+        throw new EvaluationError(
+          503,
+          "EVALUATION_RESCORE_FAILED",
+          "本次重评未得到有效分数，保留上次结果",
+        );
+      if (lease) return await lease.commit(result, signal);
+      // 文件模式须重新读取并保留评分期间保存的人工复核。
+      const latest = await this.getRun(userId, runId);
+      const current = findTurn(latest, turnId);
+      if (
+        latest.status !== run.status ||
+        turn.request_id !== current.request_id ||
+        turn.ai_score?.updated_at !== current.ai_score?.updated_at
+      )
+        throw new EvaluationError(409, "EVALUATION_CHANGED", "批次已变化，请刷新后重试");
+      current.ai_score = result;
+      await this.store.saveRun(userId, latest);
+      return current;
+    } finally {
+      await lease?.release().catch(() => {
+        console.warn("重评租约释放失败，等待租约过期后接管");
+      });
+    }
   }
 
   async reviewTurn(
@@ -695,6 +801,12 @@ export class EvaluationService {
     if (turn.status === "pending" || turn.status === "running" ||
             (turn.status !== "completed" && (review.verdict !== "needs_review" || review.scorecard)))
       throw new EvaluationError(409, "EVALUATION_REVIEW_NOT_READY", "该轮尚未结束，不能人工复核");
+    if (!review.scorecard && turn.review?.scorecard)
+      throw new EvaluationError(
+        409,
+        "EVALUATION_REVIEW_CONFLICT",
+        "已有专项复核，请使用完整评分卡修改",
+      );
     turn.review = review;
     await this.store.saveRun(user.id, run);
     return structuredClone(turn);
@@ -798,7 +910,28 @@ export class EvaluationService {
           skipPending(run, group.id);
           break;
         }
+        // 问数已经完成。停止评分不得回写成问数取消，也不能让评分故障打断后续追问。
+        batch.currentTurn = null;
         await this.store.saveRun(run.actor.id, run);
+        if (this.options.judge && !batch.abort.signal.aborted) {
+          try {
+            turn.ai_score = await scoreTurn(
+              this.client,
+              this.options.judge,
+              batch.runtime,
+              batch.token,
+              run,
+              turn,
+              batch.abort.signal,
+            );
+          } catch (error) {
+            if (!authenticationFailure(error)) throw error;
+            run.status = "failed";
+            skipPending(run);
+            break;
+          }
+          await this.store.saveRun(run.actor.id, run);
+        }
       }
       await this.store.saveRun(run.actor.id, run);
       if (run.status === "failed") break;

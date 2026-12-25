@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { effectScope } from "vue"
-import { evaluationApi } from "../src/lib/evaluationApi"
+import { evaluationApi, EvaluationApiError } from "../src/lib/evaluationApi"
 import { useEvaluation } from "../src/composables/useEvaluation"
 import type { EvaluationRun, EvaluationTurnDetail, EvaluationTurn } from "../src/types/evaluation"
 import { runFixture } from "./evaluationFixtures"
@@ -530,4 +530,168 @@ describe("测评页面请求生命周期", () => {
     expect(state.selectedRun.value?.turns[0]?.review).toBeNull()
     scope.stop()
   })
+})
+
+it.each([401, 403])("重评返回 %s 后清除同轮详情，迟到的旧回执不能恢复正文", async (status) => {
+  const run = runFixture()
+  const turn = run.turns[0]
+  if (!turn) throw new Error("缺少轮次")
+  const loaded = {
+    turn: {
+      ...turn,
+      ai_score: { score: 1 as const, reason: "原理由", updated_at: "1", model: "judge" },
+    },
+    messages: [{ role: "assistant", text: "原正文", timestamp: null }],
+  }
+  const pending = deferred<EvaluationTurnDetail>()
+  const getTurn = vi
+    .fn<typeof evaluationApi.getTurn>()
+    .mockResolvedValueOnce(loaded)
+    .mockImplementationOnce(() => pending.promise)
+  const scope = effectScope()
+  const state = scope.run(() =>
+    useEvaluation({
+      ...baseApi(),
+      getRun: () => Promise.resolve(run),
+      getTurn,
+      rejudgeTurn: () => Promise.reject(new EvaluationApiError("无权读取", status)),
+    }),
+  )
+  if (!state) throw new Error("页面未激活")
+  try {
+    await state.selectRun(run.id)
+    await state.selectTurn(run.id, turn.id)
+    const reading = state.selectTurn(run.id, turn.id, true)
+    expect(state.detail.value).toEqual(loaded)
+    await state.rejudgeTurn()
+    expect(state.detailError.value).toBe("无权读取")
+    expect(state.selectedTurnId.value).toBe(turn.id)
+    expect(state.detail.value).toBeNull()
+    expect(getTurn.mock.calls[1]?.[2]?.aborted).toBe(true)
+    pending.resolve(loaded)
+    await reading
+    expect(state.detail.value).toBeNull()
+  } finally {
+    scope.stop()
+  }
+})
+
+it("重评失权的迟到响应不清除另一批次同名轮次", async () => {
+  const a = runFixture()
+  const b = runFixture({ id: "run-b" })
+  const turn = b.turns[0]
+  if (!turn) throw new Error("缺少轮次")
+  const pending = deferred<void>()
+  const scope = effectScope()
+  const state = scope.run(() =>
+    useEvaluation({
+      ...baseApi(),
+      getRun: (id) => Promise.resolve(id === a.id ? a : b),
+      getTurn: (id) => Promise.resolve({ turn: { ...turn, session_id: id }, messages: [] }),
+      rejudgeTurn: async () => {
+        await pending.promise
+        throw new EvaluationApiError("无权读取", 403)
+      },
+    }),
+  )
+  if (!state) throw new Error("页面未激活")
+  try {
+    await state.selectRun(a.id)
+    await state.selectTurn(a.id, turn.id)
+    const scoring = state.rejudgeTurn()
+    await state.selectRun(b.id)
+    await state.selectTurn(b.id, turn.id)
+    pending.resolve()
+    await scoring
+    expect(state.detail.value?.turn.session_id).toBe(b.id)
+  } finally {
+    scope.stop()
+  }
+})
+
+it("其他窗口仅更新人工复核时，刷新也重读同轮详情", async () => {
+  const run = runFixture()
+  const turn = run.turns[0]
+  if (!turn) throw new Error("缺少轮次")
+  const updated = {
+    ...turn,
+    review: { verdict: "failed" as const, note: "已复核", reviewer: "测试", updated_at: "2" },
+  }
+  const pending = deferred<EvaluationTurnDetail>()
+  const reviewTurn = vi.fn<typeof evaluationApi.reviewTurn>()
+  const getTurn = vi
+    .fn<typeof evaluationApi.getTurn>()
+    .mockResolvedValueOnce({ turn, messages: [] })
+    .mockImplementationOnce(() => pending.promise)
+  const scope = effectScope()
+  const state = scope.run(() =>
+    useEvaluation({
+      ...baseApi(),
+      getRun: () => Promise.resolve(run),
+      listRuns: () => Promise.resolve([{ ...run, turns: [updated] }]),
+      getTurn,
+      reviewTurn,
+    }),
+  )
+  if (!state) throw new Error("页面未激活")
+  try {
+    await state.selectRun(run.id)
+    await state.selectTurn(run.id, turn.id)
+    const refreshing = state.refresh()
+    await vi.waitFor(() => expect(getTurn).toHaveBeenCalledTimes(2))
+    await state.saveReview(run.id, turn.id, { verdict: "passed", note: "旧草稿" })
+    expect(reviewTurn).not.toHaveBeenCalled()
+    pending.resolve({ turn: updated, messages: [] })
+    await refreshing
+    expect(state.detail.value?.turn.review).toEqual(updated.review)
+    await state.refresh()
+    expect(getTurn).toHaveBeenCalledTimes(2)
+  } finally {
+    scope.stop()
+  }
+})
+
+it("同轮 AI 评分到达时保留详情草稿，重新授权失败后清除旧内容", async () => {
+  const run = runFixture()
+  const turn = run.turns[0]
+  if (!turn) throw new Error("缺少轮次")
+  const scope = effectScope()
+  const request = deferred<EvaluationTurnDetail>()
+  const pending = vi
+    .fn<typeof evaluationApi.getTurn>()
+    .mockResolvedValueOnce({ turn, messages: [] })
+    .mockImplementationOnce(() => request.promise)
+    .mockRejectedValueOnce(new Error("权限已撤销"))
+  const updated = {
+    ...turn,
+    ai_score: { score: 1 as const, model: "judge", reason: "", updated_at: "1" },
+  }
+  const state = scope.run(() =>
+    useEvaluation({
+      ...baseApi(),
+      getRun: () => Promise.resolve(run),
+      listRuns: () => Promise.resolve([{ ...run, turns: [updated] }]),
+      getTurn: pending,
+    }),
+  )
+  if (!state) throw new Error("页面未激活")
+  try {
+    await state.selectRun(run.id)
+    await state.selectTurn(run.id, turn.id)
+    const refreshing = state.refresh()
+    await vi.waitFor(() => expect(pending).toHaveBeenCalledTimes(2))
+    expect(state.detail.value?.turn.id).toBe(turn.id)
+    request.resolve({
+      turn: { ...updated, ai_score: { ...updated.ai_score, reason: "评分已到达" } },
+      messages: [],
+    })
+    await refreshing
+    expect(state.detail.value?.turn.ai_score?.reason).toBe("评分已到达")
+    updated.ai_score.updated_at = "2"
+    await state.refresh()
+    expect(state.detail.value).toBeNull()
+    expect(state.detailError.value).toBe("权限已撤销")
+  } finally {
+    scope.stop()
+  }
 })

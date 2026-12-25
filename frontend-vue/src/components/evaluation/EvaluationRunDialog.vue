@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useId, watch } from "vue"
+import EvaluationExecutionPanel from "./EvaluationExecutionPanel.vue"
 import BaseModal from "@/components/ui/BaseModal.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseAlert from "@/components/ui/BaseAlert.vue"
@@ -13,6 +14,8 @@ import {
 } from "@/lib/evaluationSelection"
 import type { EvaluationRun, EvaluationDataset, RunInput } from "@/types/evaluation"
 const props = defineProps<{
+  inline?: boolean
+  targetIds?: string[]
   open: boolean
   runs?: EvaluationRun[]
   source?: EvaluationRun
@@ -71,7 +74,19 @@ const facets = (key: "ability" | "difficulty") => [
     label: value,
   })),
 ]
-const selection = computed(() => chooseGroups(history.value, filter.value))
+const selection = computed(() => {
+  if (!props.targetIds) return chooseGroups(history.value, filter.value)
+  // 与服务端选题规则一致，重放到组内最后一个目标轮次，预览中明确列出前文。
+  const targets = new Set(props.targetIds)
+  return history.value.flatMap((item) => {
+    if (item.offline) return []
+    let end = 0
+    item.group.turns.forEach((turn, index) => {
+      if (targets.has(turn.id)) end = index + 1
+    })
+    return end ? [{ ...item, turns: item.group.turns.slice(0, end) }] : []
+  })
+})
 const offline = computed(() => !!dataset.value && offlineDataset(dataset.value))
 const turnIds = computed(() =>
   offline.value ? [] : selection.value.flatMap((g) => g.turns.map((t) => t.id)),
@@ -99,11 +114,13 @@ watch(
     datasetId.value = props.initialDatasetId || props.datasets[0]?.id || ""
     filter.value = initialFilter()
     inputPrice.value = outputPrice.value = priceSource.value = ""
-    name.value = ""
+    name.value =
+      props.targetIds && props.source ? ("定向复测 · " + props.source.name).slice(0, 120) : ""
     versionLabel.value = ""
     dataLabel.value = ""
     validationError.value = ""
   },
+  { immediate: true },
 )
 async function start() {
   if (props.busy || props.blocked) return
@@ -149,7 +166,8 @@ async function start() {
 }
 </script>
 <template>
-  <BaseModal
+  <component
+    :is="inline ? EvaluationExecutionPanel : BaseModal"
     :open="open"
     :busy="busy"
     size="lg"
@@ -199,7 +217,12 @@ async function start() {
       </p>
       <BaseAlert v-if="offline" title="仅限离线">此问题集不可发起真实问数。</BaseAlert>
       <template v-else-if="dataset">
-        <div class="grid gap-3 sm:grid-cols-3">
+        <p v-if="targetIds" class="evaluation-note">
+          已选择 {{ targetIds.length }} 轮，另含
+          {{ turnIds.length - targetIds.length }} 轮必要前文。
+          仅重放这些问题，将生成独立批次并保留原成绩。
+        </p>
+        <div v-else class="grid gap-3 sm:grid-cols-3">
           <label class="form-field"
             >测评范围<BaseSelect
               v-model="filter.mode"
@@ -242,7 +265,7 @@ async function start() {
         <p class="evaluation-note" v-if="filter.mode === 'failed'">
           {{
             failedOnly ? "本批次" : "同题集最近已确认的"
-          }}业务未通过和执行失败自动归集，仅带至最后一道失败题的连续前文。待复核不抵消旧失败。
+          }}半分、零分和执行失败自动归集，仅带至最后一道失败题的连续前文。待复核不抵消旧失败。
         </p>
         <p class="evaluation-note" v-else-if="filter.mode === 'deducted'">
           仅选已复核通过且综合评分未满分的题目，保留连续前文。
@@ -261,7 +284,7 @@ async function start() {
               {{ t.id }} · {{ t.question }}
               {{
                 g.failures.includes(t.id)
-                  ? "（业务或执行失败）"
+                  ? "（失分或执行失败）"
                   : g.deducted.includes(t.id)
                     ? "（通过但扣分）"
                     : ""
@@ -342,11 +365,16 @@ async function start() {
         数据条件是人工说明，不是数据库快照。使用当前登录账号及服务当前模型配置，批次会记录实际模型和配置摘要。
       </p>
       <p class="evaluation-note">
-        本次将访问真实问数链路并消耗模型资源。执行结束后仍需逐题人工复核。
+        本次将访问真实问数链路并消耗模型资源。逐轮自动进行 AI
+        评分，依据不足或评分失败的回答标为待复核。
       </p>
     </form>
     <template #footer
-      ><BaseButton variant="outline" :disabled="busy" @click="emit('update:open', false)"
+      ><BaseButton
+        v-if="!inline"
+        variant="outline"
+        :disabled="busy"
+        @click="emit('update:open', false)"
         >取消</BaseButton
       ><BaseButton
         type="submit"
@@ -355,5 +383,5 @@ async function start() {
         >{{ busy ? "正在发起…" : "开始测评" }}</BaseButton
       ></template
     >
-  </BaseModal>
+  </component>
 </template>

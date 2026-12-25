@@ -1,23 +1,8 @@
-import { executionMode, indexedRun } from "./evaluation"
-import { confirmedScore, reviewVerdict } from "./evaluationScoring"
-import type { EvaluationDataset, EvaluationGroup, EvaluationRun } from "../types/evaluation"
+import { executionMode, groupLabels, indexedRun, sameQuestion } from "./evaluation"
+import { confirmedScore, effectiveScore } from "./evaluationScoring"
+import type { EvaluationDataset, EvaluationRun } from "../types/evaluation"
 
-export function groupLabels(group: EvaluationGroup) {
-  const [ability, difficulty, ...rest] = group.name.split("｜").map((s) => s.trim())
-  // 旧正式包是序号、业务分类、用例编号。只有明确的基础查询归到基础难度。
-  const legacy = ability?.replace(/^【[^】]*】/u, "")
-  if (legacy === "追问" && difficulty && /^TC-\d+$/iu.test(rest[rest.length - 1] ?? ""))
-    return { ability: "追问", difficulty: "未分级", topic: [difficulty, ...rest].join("｜") }
-  if (legacy && /^\d+$/.test(legacy) && difficulty)
-    return {
-      ability: difficulty,
-      difficulty: difficulty === "基础查询" ? "基础" : "未分级",
-      topic: rest.join("｜") || group.name,
-    }
-  return ability && difficulty && rest.join("｜")
-    ? { ability, difficulty, topic: rest.join("｜") }
-    : { ability: "未分类", difficulty: "未分级", topic: group.name }
-}
+export { groupLabels }
 export function offlineDataset(dataset: EvaluationDataset) {
   return executionMode(dataset.execution_mode, dataset.name, dataset.description) === "offline"
 }
@@ -46,21 +31,20 @@ export function groupHistory(dataset: EvaluationDataset, runs: EvaluationRun[]) 
           !entry.completePrefix ||
           entry.index !== i ||
           turn.group_id !== group.id ||
-          turn.question !== item.question ||
-          turn.expected !== item.expected
+          !sameQuestion(turn, item)
         ) {
           complete = false
           break
         }
-        const verdict = reviewVerdict(turn)
-        const failed = turn.status === "failed" || verdict === "failed"
+        const score = effectiveScore(turn)
+        const failed = turn.status === "failed" || score === 0 || score === 0.5
         const deduction = !failed && (confirmedScore(turn) ?? 100) < 100
-        if (failed || verdict === "passed") {
+        if (failed || score === 1) {
           if (!known.has(item.id))
             known.set(item.id, failed ? "failed" : deduction ? "deducted" : "passed")
         }
         if (turn.status === "failed" || turn.status === "completed") any = true
-        if (failed || deduction || verdict !== "passed") complete = false
+        if (failed || deduction || score !== 1) complete = false
       }
       if (!any) continue
       if (!latest) latest = run.created_at

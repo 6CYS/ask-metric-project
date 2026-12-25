@@ -169,3 +169,30 @@ it("报告回执独立解码，忽略历史空缺、不完整字段和额外自�
   expect((await evaluationApi.getTurn("run", "turn")).report_labels).toBeUndefined()
   expect((await evaluationApi.getTurn("run", "turn")).report_labels).toBeUndefined()
 })
+
+it("按原执行身份请求复评，接收半分、待复核并拒绝非法档位", async () => {
+  const turn = runFixture().turns[0]
+  let score: number | null = 0.5
+  const fetcher = vi.fn(() =>
+    Promise.resolve(
+      Response.json({
+        ...turn,
+        criteria: "标准",
+        category: "查询",
+        ai_score: { score, model: "judge", reason: "", updated_at: "2026-01-01" },
+      }),
+    ),
+  )
+  vi.stubGlobal("fetch", fetcher)
+  const result = await evaluationApi.rejudgeTurn("run/1", "q/1")
+  expect(fetcher).toHaveBeenCalledWith(
+    "/agent-api/evaluations/runs/run%2F1/turns/q%2F1/rejudge",
+    expect.objectContaining({ method: "POST" }),
+  )
+  expect(result.ai_score?.score).toBe(0.5)
+  expect(result.criteria).toBe("标准")
+  score = null
+  expect((await evaluationApi.rejudgeTurn("run/1", "q/1")).ai_score?.score).toBeNull()
+  score = 0.8
+  await expect(evaluationApi.rejudgeTurn("run/1", "q/1")).rejects.toThrow("无法识别")
+})

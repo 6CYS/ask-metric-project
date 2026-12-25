@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { canReadAllLogs } from "../auditOwnership.js";
 import type { QueryLogReader } from "../queryLogs.js";
 import { BackendApiError, type BackendUser } from "../backendClient.js";
+import { runSummary, scoreSummary } from "./scoring.js";
 import { EvaluationService } from "./service.js";
 import { EvaluationError, evaluationRecord, evaluationVersion } from "./store.js";
 
@@ -72,7 +73,7 @@ export function createEvaluationRoutes(
     );
   });
   router.get("/runs", async (context) =>
-    context.json({ items: await service.listRuns(context.get("user").id) }),
+    context.json({ items: (await service.listRuns(context.get("user").id)).map(runSummary) }),
   );
   router.delete("/datasets/:id", async (context) => {
     const body = evaluationRecord(await readBody(context.req.raw));
@@ -108,14 +109,27 @@ export function createEvaluationRoutes(
     ),
   );
   router.get("/runs/:id", async (context) =>
-    context.json(await service.getRun(context.get("user").id, context.req.param("id"))),
+    context.json(runSummary(await service.getRun(context.get("user").id, context.req.param("id")))),
   );
   router.post("/runs/:id/cancel", async (context) =>
     context.json(
-      await service.cancelRun(
+      runSummary(await service.cancelRun(
         context.get("user").id,
         context.get("token"),
         context.req.param("id"),
+      )),
+    ),
+  );
+  router.post("/runs/:id/turns/:turnId/rejudge", async (context) =>
+    context.json(
+      scoreSummary(
+        await service.rejudge(
+          context.get("user").id,
+          context.get("token"),
+          context.req.param("id"),
+          context.req.param("turnId"),
+          context.req.raw.signal,
+        ),
       ),
     ),
   );
@@ -173,12 +187,12 @@ export function createEvaluationRoutes(
   ] as const)
     router.put(path, async (context) =>
       context.json(
-        await service.reviewTurn(
+        scoreSummary(await service.reviewTurn(
           context.get("user"),
           context.req.param("id"),
           context.req.param("turnId"),
           await readBody(context.req.raw),
-        ),
+        )),
       ),
     );
   return router;

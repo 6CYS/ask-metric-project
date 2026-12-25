@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BackendApiError, type BackendUser } from "../src/backendClient.js";
 import { loadConfig } from "../src/config.js";
+import type { TurnJudge } from "../src/evaluation/scoring.js";
 import { EvaluationService } from "../src/evaluation/service.js";
 import { createSessionEvaluationClient } from "../src/evaluation/sessionClient.js";
 import { EvaluationError, EvaluationStore } from "../src/evaluation/store.js";
@@ -258,8 +259,8 @@ describe("EvaluationService", () => {
     const ready = new Promise<void>((resolve) => {
       started = resolve;
     });
-    const client = boundary((turn) => {
-      turn.onIdentity?.({ operation_id: "accepted-operation", user_entry_id: "accepted-user" });
+    const client = boundary(async (turn) => {
+      await turn.onIdentity?.({ operation_id: "accepted-operation", user_entry_id: "accepted-user" });
       started?.();
       return new Promise<ExecutionResult>((resolve) => {
         release = resolve;
@@ -296,8 +297,8 @@ describe("EvaluationService", () => {
     const ready = new Promise<void>((resolve) => {
       started = resolve;
     });
-    const client = boundary((turn) => {
-      turn.onIdentity?.({ operation_id: "accepted-operation", user_entry_id: "accepted-user" });
+    const client = boundary(async (turn) => {
+      await turn.onIdentity?.({ operation_id: "accepted-operation", user_entry_id: "accepted-user" });
       started?.();
       return new Promise<ExecutionResult>((resolve) => {
         turn.signal.addEventListener("abort", () => resolve({ ...success, status: "cancelled" }));
@@ -813,5 +814,223 @@ describe("EvaluationService", () => {
     await expect(service.getRun(user.id, run.id)).rejects.toThrow("持久化失败");
     await expect(service.listRuns(user.id)).rejects.toThrow("持久化失败");
     log.mockRestore();
+  });
+});
+
+describe("按轮自动评分与独立复评", () => {
+  let root: string;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "evaluation-scoring-"));
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+  function setup(withNextGroup = false) {
+    const store = new EvaluationStore(root);
+    const client = boundary();
+    let count = 0;
+    const executeTurn = vi.fn(() => Promise.resolve({ ...success, user_entry_id: "e" + ++count }));
+    const readTurns = vi.fn<NonNullable<SessionEvaluationClient["readTurns"]>>(
+      (_token, _session, ids) =>
+        Promise.resolve(
+          ids.map((entry_id) => [
+            { role: "user" as const, text: "问题", entry_id, timestamp: null },
+            {
+              role: "tool" as const,
+              tool: "reply",
+              tool_call_id: "reply",
+              entry_id: "reply",
+              is_error: false,
+              details: { kind: "conversation_reply", status: "answered" },
+              timestamp: null,
+            },
+            {
+              role: "assistant" as const,
+              text: "原回答",
+              entry_id: "assistant",
+              timestamp: null,
+              tools: [],
+            },
+          ]),
+        ),
+    );
+    client.readTurns = readTurns;
+    client.executeTurn = executeTurn;
+    const judge = vi.fn<TurnJudge>(() =>
+      Promise.resolve({
+        score: 0.5 as const,
+        reason: "判分详情",
+        model: "judge",
+        updated_at: new Date().toISOString(),
+      }),
+    );
+    const service = new EvaluationService(store, client, config(), { judge });
+    const dataset = store.createDataset(user.id, {
+      ...datasetInput,
+      groups: [
+        {
+          id: "a",
+          name: "组",
+          turns: [
+            { id: "q1", question: "问题", expected: "" },
+            { id: "q2", question: "问题", expected: "", category: "对比", criteria: "需解释原因" },
+          ],
+        },
+        ...(withNextGroup
+          ? [
+              {
+                id: "b",
+                name: "独立组",
+                turns: [{ id: "q3", question: "新问题", expected: "要求" }],
+              },
+            ]
+          : []),
+      ],
+    });
+    return {
+      service,
+      client,
+      judge,
+      readTurns,
+      executeTurn,
+      request: {
+        dataset_id: dataset.id,
+        dataset_version: 1,
+        name: "批次",
+        version_label: "",
+        data_label: "",
+      },
+    };
+  }
+  it("保留空期望前文，逐题复核授权，人工优先且重新评分不执行问数", async () => {
+    const { service, readTurns, executeTurn, judge, request } = setup();
+    const run = await service.startRun(user, "token", request);
+    await service.waitForIdle();
+    const saved = await service.getRun(user.id, run.id);
+    expect(saved.turns[1]?.ai_score?.score).toBe(0.5);
+    expect(saved.turns[1]?.category).toBe("对比");
+    expect(judge).toHaveBeenCalledTimes(1);
+    expect(judge.mock.calls[0]?.[0].turn.criteria).toBe("需解释原因");
+    expect(judge.mock.calls[0]?.[0].history.map((turn) => turn.question)).toEqual(["问题"]);
+    await service.reviewTurn(user, run.id, "q2", {
+      simple: true,
+      verdict: "partial",
+      note: "说明不足",
+    });
+    await expect(service.rejudge("other", "token", run.id, "q2")).rejects.toMatchObject({
+      status: 404,
+    });
+    const rescored = await service.rejudge(user.id, "fresh", run.id, "q2");
+    expect(rescored.review?.verdict).toBe("partial");
+    expect(readTurns).toHaveBeenLastCalledWith(
+      "fresh",
+      "session-1",
+      ["e1", "e2"],
+      expect.any(AbortSignal),
+    );
+    expect(executeTurn).toHaveBeenCalledTimes(2);
+    expect(judge).toHaveBeenCalledTimes(2);
+  });
+  it("评分异常不伪造分数，不中断批次；权限拒绝不调用评分模型", async () => {
+    const { service, client, judge, request } = setup();
+    judge.mockRejectedValueOnce(new Error("secret"));
+    const run = await service.startRun(user, "token", request);
+    await service.waitForIdle();
+    const saved = await service.getRun(user.id, run.id);
+    expect(saved.status).toBe("completed");
+    expect(saved.turns[1]?.ai_score?.score).toBeNull();
+    expect(JSON.stringify(saved)).not.toContain("secret");
+    client.readTurns = () => Promise.reject(new BackendApiError(403, "denied"));
+    await expect(service.rejudge(user.id, "expired", run.id, "q2")).rejects.toMatchObject({
+      status: 403,
+    });
+    expect(judge).toHaveBeenCalledTimes(1);
+  });
+
+  it("停止评分保留已交付回答，不对已完成问数发起取消", async () => {
+    const { service, client, judge, request } = setup();
+    const cancel = vi.fn(() => Promise.resolve());
+    client.cancelTurn = cancel;
+    judge.mockImplementationOnce(
+      ({ signal }) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        }),
+    );
+    const run = await service.startRun(user, "token", request);
+    await vi.waitFor(() => expect(judge).toHaveBeenCalledOnce());
+    await service.cancelRun(user.id, "token", run.id);
+    await service.waitForIdle();
+    const saved = await service.getRun(user.id, run.id);
+    expect(saved.status).toBe("cancelled");
+    expect(saved.turns[1]?.status).toBe("completed");
+    expect(saved.turns[1]?.ai_score?.score).toBeNull();
+    expect(cancel).not.toHaveBeenCalled();
+  });
+  it("重评失败保留有效原分，简易部分正确必须填写说明", async () => {
+    const { service, judge, request } = setup();
+    const run = await service.startRun(user, "token", request);
+    await service.waitForIdle();
+    const before = (await service.getRun(user.id, run.id)).turns[1]?.ai_score;
+    judge.mockRejectedValueOnce(new Error("failed"));
+    await expect(service.rejudge(user.id, "token", run.id, "q2")).rejects.toMatchObject({
+      status: 503,
+    });
+    expect((await service.getRun(user.id, run.id)).turns[1]?.ai_score).toEqual(before);
+    await expect(
+      service.reviewTurn(user, run.id, "q2", { simple: true, verdict: "partial", note: " " }),
+    ).rejects.toMatchObject({ status: 400 });
+  });
+
+  it.each([
+    ["HISTORY_SCOPE_UNAVAILABLE", "completed", "completed", 1],
+    ["HISTORY_PERMISSION_DENIED", "failed", "skipped", 0],
+  ] as const)("前文受限 %s 时区分依据失效与撤权，不泄露理由", async (code, status, next, calls) => {
+    const { service, client, readTurns, judge, request } = setup(true);
+    client.readTurns = async (...params) =>
+      (await readTurns(...params)).map((round) =>
+        round.map((message) =>
+          message.role === "tool" && round[0]?.entry_id === "e1"
+            ? { ...message, is_error: true, details: { history_redacted: true, error_code: code } }
+            : message,
+        ),
+      );
+    const run = await service.startRun(user, "token", request);
+    await service.waitForIdle();
+    const saved = await service.getRun(user.id, run.id);
+    expect(saved.status).toBe(status);
+    expect(saved.turns[1]?.status).toBe("completed");
+    expect(saved.turns[2]?.status).toBe(next);
+    expect(judge).toHaveBeenCalledTimes(calls);
+    if (status === "completed") {
+      expect(saved.turns[1]?.ai_score?.score).toBeNull();
+      expect(saved.turns[2]?.ai_score?.score).toBe(0.5);
+      expect((await service.turnDetail(user.id, "token", run.id, "q2")).turn.ai_score?.reason).toBe(
+        "",
+      );
+    }
+  });
+
+  it.each([0, 1])("历史投影第 %i 轮撤权时，禁止读取追问旧评分依据或重发模型", async (index) => {
+    const { service, client, readTurns, judge, request } = setup();
+    const run = await service.startRun(user, "token", request);
+    await service.waitForIdle();
+    expect((await service.turnDetail(user.id, "token", run.id, "q2")).turn.ai_score?.reason).toBe(
+      "判分详情",
+    );
+    client.readTurns = async (...params) =>
+      (await readTurns(...params)).map((round, i) =>
+        i !== index
+          ? round
+          : round.map((m) =>
+              m.role === "tool"
+                ? { ...m, is_error: true, details: { history_redacted: true, status: "denied" } }
+                : m,
+            ),
+      );
+    const restricted = await service.turnDetail(user.id, "token", run.id, "q2");
+    expect(restricted.turn.ai_score?.reason).toBe("");
+    await expect(service.rejudge(user.id, "token", run.id, "q2")).rejects.toMatchObject({
+      status: 403,
+    });
+    expect(judge).toHaveBeenCalledTimes(1);
   });
 });

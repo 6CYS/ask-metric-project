@@ -195,6 +195,48 @@ it.each([true, false])("测评列表首次读取失败与成功空列表分别�
 })
 
 describe("测评页离开与停止确认", () => {
+  it.each([true, false])(
+    "同轮人工复核变更时同步表单，保留有冲突的本地草稿（编辑中 %s）",
+    async (editing) => {
+      const review = { verdict: "passed", note: "原记录", reviewer: "复核员", updated_at: "1" }
+      const turn = reactive({ ...runFixture().turns[0], review })
+      const onReview = vi.fn()
+      const app = createSSRApp(EvaluationTurnDetail as Component, {
+        detail: { turn, messages: [] },
+        loading: false,
+        error: "",
+        busy: false,
+        onReview,
+      })
+      const captured = capture(app, EvaluationTurnDetail as Component)
+      app.mixin({
+        created(this: ComponentPublicInstance) {
+          if (this.$parent) return
+          if (editing) captured().note = "我的草稿"
+          turn.review = { ...review, verdict: "failed", note: "外部复核", updated_at: "2" }
+        },
+      })
+      const html = await renderToString(app)
+      const editor = captured() as {
+        note: string
+        verdict: string
+        saved: boolean
+        save(): void
+        resetDraft(): void
+      }
+      expect(html.includes("复核结果已更新")).toBe(editing)
+      if (editing) {
+        expect(editor.note).toBe("我的草稿")
+        expect(editor.saved).toBe(false)
+        editor.save()
+        expect(onReview).not.toHaveBeenCalled()
+        editor.resetDraft()
+      }
+      expect(editor.note).toBe("外部复核")
+      expect(editor.verdict).toBe("failed")
+      expect(editor.saved).toBe(true)
+    },
+  )
   it("已有复核再编辑时撤下已记录提示，提交前后均以实际回执为准", async () => {
     const review = { verdict: "passed", note: "已核对", reviewer: "复核员", updated_at: "" }
     const onReview = vi.fn()
@@ -214,7 +256,7 @@ describe("测评页离开与停止确认", () => {
     expect(editor.saved).toBe(false)
     editor.verdict = "failed"
     editor.save()
-    expect(onReview).toHaveBeenCalledWith({ verdict: "failed", note: "有疑问" })
+    expect(onReview).toHaveBeenCalledWith({ verdict: "failed", note: "有疑问", simple: true })
     expect(editor.saved).toBe(false)
     editor.note = review.note
     expect(editor.saved).toBe(false)
@@ -407,4 +449,45 @@ describe("测评页离开与停止确认", () => {
       state.state.deactivate()
     }
   })
+})
+
+it.each(["needs_review", "partial"] as const)(
+  "执行页按人工复核 %s 统计已评分轮数",
+  async (verdict) => {
+    const run = runFixture({ status: "running", finished_at: null })
+    const turn = run.turns[0]
+    if (!turn) throw new Error("缺少轮次")
+    if (verdict === "needs_review")
+      turn.ai_score = { score: 1, reason: "", model: "judge", updated_at: "1" }
+    turn.review = { verdict, note: "复核", reviewer: "测试", updated_at: "2" }
+    const html = await renderExecution(run)
+    expect(html).toContain(`已评分 ${verdict === "needs_review" ? 0 : 1} 轮`)
+  },
+)
+
+async function renderExecution(active?: EvaluationRun) {
+  const run = runFixture()
+  vi.spyOn(evaluationApi, "listDatasets").mockResolvedValue([run.dataset])
+  vi.spyOn(evaluationApi, "listRuns").mockResolvedValue(active ? [active] : [])
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: "/evaluations", name: "evaluations", component: EvaluationView as Component }],
+  })
+  await router.push("/evaluations?tab=execute")
+  const app = createSSRApp(RouterView).use(router)
+  app.mixin({
+    async serverPrefetch(this: ComponentPublicInstance) {
+      if (this.$.type !== EvaluationView) return
+      const { state } = Reflect.get(this.$, "setupState") as { state: { refresh(): Promise<void> } }
+      await state.refresh()
+    },
+  })
+  return renderToString(app)
+}
+
+it("只保留测评集、执行测评和测评结果三个分区，执行页直接配置测评", async () => {
+  const html = await renderExecution()
+  for (const label of ["测评集", "执行测评", "测评结果", "测评范围", "开始测评", "AI 评分"])
+    expect(html).toContain(label)
+  expect(html).not.toContain("逐题人工复核")
 })

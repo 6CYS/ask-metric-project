@@ -11,7 +11,11 @@ import { runFixture, reportEvidenceFixture } from "./evaluationFixtures"
 
 describe("测评业务统计", () => {
   it("执行完成但未人工复核，不能计为业务通过", () => {
-    expect(evaluationSummary(runFixture())).toEqual({
+    expect(evaluationSummary(runFixture())).toMatchObject({
+      scored: 0,
+      partial: 0,
+      scoreRate: null,
+      fullRate: null,
       total: 1,
       missing: [],
       inconsistent: [],

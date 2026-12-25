@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { rateText } from "@/lib/evaluationScoring"
 import { computed, ref } from "vue"
 import BaseSearch from "@/components/ui/BaseSearch.vue"
 import ManagementRowActions from "@/components/ManagementRowActions.vue"
@@ -26,9 +27,7 @@ const shown = computed(() =>
   ),
 )
 
-const summaries = computed(
-  () => new Map(shown.value.map((run) => [run.id, evaluationSummary(run)])),
-)
+const batches = computed(() => shown.value.map((run) => ({ run, summary: evaluationSummary(run) })))
 </script>
 <template>
   <section aria-label="测评批次列表" tabindex="-1">
@@ -49,14 +48,18 @@ const summaries = computed(
             <th>批次 / 版本</th>
             <th>问题集</th>
             <th>执行状态</th>
-            <th>业务复核</th>
+            <th>得分率 / 评分进度</th>
             <th>发起时间</th>
             <th scope="col" class="text-center!">操作</th>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="run in shown" :key="run.id" :class="{ selected: run.id === selectedId }">
-            <td>
+          <tr
+            v-for="{ run, summary } in batches"
+            :key="run.id"
+            :class="{ selected: run.id === selectedId }"
+          >
+            <td class="max-w-56 [overflow-wrap:anywhere]">
               <button
                 type="button"
                 class="evaluation-link font-medium text-left"
@@ -66,32 +69,41 @@ const summaries = computed(
               </button>
               <p class="evaluation-note">{{ run.version_label || "未登记版本说明" }}</p>
             </td>
-            <td>
+            <td class="max-w-48 [overflow-wrap:anywhere]">
               {{ run.dataset.name }}
-              <p class="evaluation-note">
-                v{{ run.dataset.version }} · {{ summaries.get(run.id)?.total }} 轮
-              </p>
+              <p class="evaluation-note">v{{ run.dataset.version }} · {{ summary.total }} 轮</p>
             </td>
             <td>
               <EvaluationStatusBadge :status="run.status" batch />
               <p v-if="run.status !== 'deleting'" class="evaluation-note">
-                {{ summaries.get(run.id)?.completed }}/{{ summaries.get(run.id)?.total }} 轮执行完成
+                {{ summary.completed }}/{{ summary.total }} 轮执行完成
               </p>
             </td>
             <td>
               <p v-if="run.status === 'deleting'" class="evaluation-note">部分记录可能已清理</p>
-              <template v-else
-                ><p>
-                  {{ summaries.get(run.id)?.passed }} 通过 ·
-                  {{ summaries.get(run.id)?.failed }} 未通过
+              <template v-else>
+                <div class="flex flex-wrap items-center gap-x-2 tabular-nums">
+                  <strong class="text-base font-semibold">{{ rateText(summary.scoreRate) }}</strong>
+                  <span class="text-xs text-muted-foreground"
+                    >已评 {{ summary.scored }}/{{ summary.total }}</span
+                  >
+                </div>
+                <p class="evaluation-note">
+                  半分 {{ summary.partial }} · 零分 {{ summary.failed }} · 未评分
+                  {{ summary.pendingReview }}
                 </p>
-                <p class="evaluation-note">{{ summaries.get(run.id)?.pendingReview }} 待复核</p>
-                <p v-if="summaries.get(run.id)?.missing.length" class="evaluation-note">
-                  {{ summaries.get(run.id)?.missing.length }} 缺执行记录
+                <p v-if="summary.executionFailed" class="text-xs text-destructive">
+                  执行异常 {{ summary.executionFailed }} 轮
+                </p>
+                <p
+                  v-if="summary.missing.length || summary.inconsistent.length"
+                  class="evaluation-note"
+                >
+                  缺失 {{ summary.missing.length }} · 记录不符 {{ summary.inconsistent.length }}
                 </p>
               </template>
             </td>
-            <td class="text-xs">{{ evaluationDate(run.created_at) }}</td>
+            <td class="max-w-32 text-xs">{{ evaluationDate(run.created_at) }}</td>
             <td class="align-middle!">
               <ManagementRowActions>
                 <BaseButton variant="ghost" size="sm" @click="emit('select', run.id)"

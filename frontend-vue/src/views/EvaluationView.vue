@@ -14,7 +14,7 @@ import EvaluationRunPanel from "@/components/evaluation/EvaluationRunPanel.vue"
 import EvaluationTurnDetail from "@/components/evaluation/EvaluationTurnDetail.vue"
 import EvaluationComparison from "@/components/evaluation/EvaluationComparison.vue"
 import { useEvaluation } from "@/composables/useEvaluation"
-import { isActiveRun } from "@/lib/evaluation"
+import { evaluationSummary, isActiveRun } from "@/lib/evaluation"
 import type {
   DatasetInput,
   EvaluationDataset,
@@ -46,14 +46,26 @@ const {
   activeRun,
 } = state
 const tabs = [
-  { id: "datasets", label: "问题集" },
-  { id: "runs", label: "测评批次" },
-  { id: "compare", label: "版本对比" },
+  { id: "datasets", label: "测评集" },
+  { id: "execute", label: "执行测评" },
+  { id: "runs", label: "测评结果" },
 ]
 const currentTab = computed(() =>
   tabs.some((tab) => tab.id === route.query.tab) ? String(route.query.tab) : "runs",
 )
+const compare = computed(() => route.query.tab === "compare")
 const runDialogOpen = ref(false)
+const targetIds = ref<string[]>()
+const executionPage = computed(() => currentTab.value === "execute" && hasLoaded.value)
+const executionProgress = computed(() => {
+  const turns = activeRun.value?.turns ?? []
+  return {
+    total: turns.length,
+    finished: turns.filter((turn) => !["pending", "running"].includes(turn.status)).length,
+    scored: activeRun.value ? evaluationSummary(activeRun.value).scored : 0,
+    current: turns.find((turn) => turn.status === "running"),
+  }
+})
 type PendingLeave = { message: string; resolve: (allow: boolean) => void }
 const pendingLeave = ref<PendingLeave | null>(null)
 const pendingCancelRun = ref<EvaluationRun | null>(null)
@@ -94,7 +106,7 @@ async function navigate(query: Record<string, string | undefined>) {
   }
 }
 function changeTab(tab: string) {
-  if (tab === currentTab.value || pendingLeave.value) return
+  if ((tab === currentTab.value && !compare.value) || pendingLeave.value) return
   navigate({ tab }).catch(reportError)
 }
 function resolveLeave(leave: boolean) {
@@ -175,11 +187,17 @@ onBeforeRouteUpdate((to, from) => {
   return true
 })
 
-async function openRun(dataset?: EvaluationDataset, source?: EvaluationRun, failures=false) {
+async function openRun(
+  dataset?: EvaluationDataset,
+  source?: EvaluationRun,
+  failures = false,
+  ids?: string[],
+) {
   if (busy.value || pendingLeave.value || !(await confirmDraft("放弃修改并发起测评"))) return
   // 创建批次先切换本地详情再更新路由，必须在打开对话框前处理原草稿。
   if (datasetEditor.value?.isDirty()) ++activationKey.value
   if (reviewEditor.value?.isDirty()) reviewEditor.value.resetDraft()
+  targetIds.value=ids
   frozenSource.value=source?.id??""
   failedOnly.value=failures
   initialDatasetId.value = source?.dataset.id ?? dataset?.id ?? selectedRun.value?.dataset.id ?? ""
@@ -281,7 +299,7 @@ async function confirmCancelRun() {
     stoppingRun.value = false
   }
 }
-async function review(input: Pick<EvaluationReview, "verdict" | "note" | "scorecard">) {
+async function review(input: Pick<EvaluationReview, "verdict" | "note" | "scorecard" | "simple">) {
   if (selectedRun.value && detail.value)
     await state.saveReview(selectedRun.value.id, detail.value.turn.id, input)
 }
@@ -315,7 +333,7 @@ function retryDetail() {
           </button>
         </nav>
 
-        <template #primary>
+        <template v-if="currentTab !== 'execute'" #primary>
           <BaseButton
             :disabled="!hasLoaded || !datasets.length || busy || Boolean(activeRun)"
             @click="openRun()"
@@ -333,12 +351,14 @@ function retryDetail() {
         ></BaseAlert
       >
       <BaseAlert
-        v-if="actionError && !runDialogOpen && !pendingCancelRun && !pendingDelete"
+        v-if="
+          actionError && !executionPage && !runDialogOpen && !pendingCancelRun && !pendingDelete
+        "
         title="操作未完成"
         variant="destructive"
         >{{ actionError }}</BaseAlert
       >
-      <div v-if="activeRun" class="evaluation-active-notice" role="status">
+      <div v-if="activeRun && !executionPage" class="evaluation-active-notice" role="status">
         <ClipboardCheck class="size-4 shrink-0" /><span
           >“{{ activeRun.name }}”{{
             activeRun.status === "cancelling" ? "正在停止" : "正在执行"
@@ -361,7 +381,60 @@ function retryDetail() {
         @run="openRun"
         @delete="requestDeleteDataset"
       />
-      <template v-else-if="currentTab === 'runs'">
+      <template v-else-if="executionPage">
+        <section
+          v-if="activeRun"
+          class="evaluation-panel mx-auto max-w-4xl p-5 space-y-4"
+          aria-live="polite"
+        >
+          <h2 class="break-words">
+            {{ activeRun.name }} ·
+            {{ activeRun.status === "cancelling" ? "正在停止" : "测评进行中" }}
+          </h2>
+          <progress
+            class="w-full accent-primary"
+            aria-label="测评执行进度"
+            :value="executionProgress.finished"
+            :max="executionProgress.total"
+          />
+          <p class="text-sm">
+            已结束 {{ executionProgress.finished }}/{{ executionProgress.total }} 轮 · 已评分
+            {{ executionProgress.scored }} 轮
+          </p>
+          <p v-if="executionProgress.current" class="evaluation-note break-words">
+            {{ executionProgress.current.question }}
+          </p>
+          <div class="flex gap-2">
+            <BaseButton @click="selectRun(activeRun.id)">查看批次</BaseButton>
+            <BaseButton variant="outline" :disabled="busy" @click="cancelRun(activeRun)"
+              >停止测评</BaseButton
+            >
+          </div>
+        </section>
+        <div v-else-if="!datasets.length" class="evaluation-panel evaluation-empty">
+          <h2>还没有测评集</h2>
+          <BaseButton @click="changeTab('datasets')">创建或导入测评集</BaseButton>
+        </div>
+      </template>
+      <template v-else>
+        <div class="flex gap-2" aria-label="测评结果视图" role="group">
+          <BaseButton
+            :variant="compare ? 'outline' : 'default'"
+            size="sm"
+            :aria-pressed="!compare"
+            @click="changeTab('runs')"
+            >批次成绩</BaseButton
+          >
+          <BaseButton
+            :variant="compare ? 'default' : 'outline'"
+            size="sm"
+            :aria-pressed="compare"
+            @click="changeTab('compare')"
+            >批次对比</BaseButton
+          >
+        </div>
+        <EvaluationComparison v-if="compare" :runs="runs" @detail="comparisonDetail" />
+        <template v-else>
         <EvaluationRunList
           :runs="runs"
           :selected-id="selectedRunId"
@@ -389,6 +462,7 @@ function retryDetail() {
           @select="selectTurn"
           @cancel="cancelRun(selectedRun)"
           @rerun="openRun(undefined,selectedRun??undefined,$event)"
+          @resume="openRun(undefined,selectedRun??undefined,false,$event)"
           @delete="requestDeleteRun(selectedRun)"
         />
         <EvaluationTurnDetail
@@ -401,14 +475,15 @@ function retryDetail() {
           :busy="busy"
           @close="closeDetail"
           @retry="retryDetail"
+          :rejudge-disabled="Boolean(activeRun)"
+          @rejudge="state.rejudgeTurn()"
           @review="review"
         />
+        <div v-if="selectedRun && detail && detail.turn.status === 'completed' && !activeRun" class="flex justify-end">
+          <BaseButton variant="outline" :disabled="busy" @click="openRun(undefined, selectedRun ?? undefined, false, detail ? [detail.turn.id] : undefined)">带前文重测本题</BaseButton>
+        </div>
+        </template>
       </template>
-      <EvaluationComparison
-        v-else-if="currentTab === 'compare'"
-        :runs="runs"
-        @detail="comparisonDetail"
-      />
       <ConfirmDialog
         :open="Boolean(pendingLeave)"
         title="放弃未保存修改"
@@ -456,10 +531,18 @@ function retryDetail() {
         }}</BaseAlert>
       </ConfirmDialog>
       <EvaluationRunDialog
-        v-model:open="runDialogOpen"
+        v-if="runDialogOpen || (executionPage && !activeRun && datasets.length)"
+        :key="executionPage ? 'inline' : 'dialog'"
+        :inline="executionPage"
+        :open="runDialogOpen || executionPage"
+        @update:open="runDialogOpen = $event"
         :datasets="datasets"
-        :initial-dataset-id="initialDatasetId"
-        :runs="runs" :source="sourceRun" :frozen="!!frozenSource" :failed-only="failedOnly"
+        :initial-dataset-id="executionPage ? '' : initialDatasetId"
+        :runs="runs"
+        :source="executionPage ? undefined : sourceRun"
+        :target-ids="executionPage ? undefined : targetIds"
+        :frozen="!executionPage && !!frozenSource"
+        :failed-only="!executionPage && failedOnly"
         :busy="busy"
         :error="actionError"
         :blocked="Boolean(activeRun)"

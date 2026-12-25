@@ -4,7 +4,7 @@ import { X } from "@lucide/vue"
 import BaseAlert from "@/components/ui/BaseAlert.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
-import { scoreDetails } from "@/lib/evaluationScoring"
+import { scoreDetails, scoreText } from "@/lib/evaluationScoring"
 import { evaluationDate, reviewLabel, turnDuration } from "@/lib/evaluation"
 import type { EvaluationComparisonRow } from "@/lib/evaluation"
 import type {
@@ -72,11 +72,12 @@ const sides = computed(() => [
           <div v-if="side.turn" class="flex flex-wrap items-center gap-2 text-xs">
             <EvaluationStatusBadge :status="side.turn.status" />
             <span>{{ turnDuration(side.turn) }}</span>
-            <span>{{ reviewLabel(side.turn) }}</span>
+            <span>{{ scoreText(side.turn) }}</span>
+            <span v-if="side.turn.review">人工复核 · {{ reviewLabel(side.turn) }}</span>
             <template v-if="side.turn.result && side.turn.result.status !== 'running'">
               <span>首段 {{ side.turn.result.timings_ms.first_visible_ms != null ? side.turn.result.timings_ms.first_visible_ms + ' 毫秒' : '未记录' }}</span>
               <span v-if="side.turn.result.usage">
-                模型 {{ side.turn.result.usage.model_calls }} 次 · 工具 {{ side.turn.result.usage.tool_calls }} 次 ·
+                问数模型 {{ side.turn.result.usage.model_calls }} 次 · 工具 {{ side.turn.result.usage.tool_calls }} 次 ·
                 已知输入 {{ side.turn.result.usage.input_tokens ?? '未记录' }} Token
               </span>
               <span v-else>调用用量未记录</span>
@@ -105,6 +106,13 @@ const sides = computed(() => [
                 </p>
               </div>
             </BaseDisclosure>
+            <div
+              v-if="side.state.detail?.turn.ai_score?.reason"
+              class="rounded-md bg-muted/30 p-3 text-xs leading-6 [overflow-wrap:anywhere]"
+            >
+              <p>AI 评分 · {{ side.state.detail.turn.ai_score.model }}</p>
+              <p class="whitespace-pre-wrap">{{ side.state.detail.turn.ai_score.reason }}</p>
+            </div>
             <div v-if="side.turn.review" class="rounded-md bg-muted/30 p-3 text-xs leading-6">
               <p v-for="line in scoreDetails(side.turn.review)" :key="line">{{line}}</p>
               <p class="text-muted-foreground">

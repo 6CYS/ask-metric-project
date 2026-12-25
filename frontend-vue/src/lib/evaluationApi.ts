@@ -6,6 +6,7 @@ import type { AgentSessionMessage } from "./agentApi"
 import type {
   DatasetInput,
   EvaluationDataset,
+  EvaluationJudgment,
   EvaluationReview,
   EvaluationRun,
   EvaluationTurn,
@@ -72,16 +73,25 @@ function isTurnStatus(value: unknown): value is TurnStatus {
 }
 function decodeReview(value: unknown): EvaluationReview | null {
   if (value === null) return null
-  if (!isRecord(value) || !["passed", "failed", "needs_review"].includes(String(value.verdict)))
-    return invalidResponse()
+  if (!isRecord(value)) return invalidResponse()
   const verdict = value.verdict
-  if (verdict !== "passed" && verdict !== "failed" && verdict !== "needs_review")
+  if (
+    verdict !== "partial" &&
+    verdict !== "passed" &&
+    verdict !== "failed" &&
+    verdict !== "needs_review"
+  )
     return invalidResponse()
-  const card=value.scorecard
-  if(card!==undefined && !isScorecard(card)) return invalidResponse()
+  const card = value.scorecard
+  if (card !== undefined && !isScorecard(card)) return invalidResponse()
   return {
-    ...(card ? {scorecard:card} : {}),
-    verdict:card?.vetoes.length?"failed":card && verdict==="passed" && !canPassReview(card)?"needs_review":verdict,
+    ...(card ? { scorecard: card } : {}),
+    ...(value.simple === true ? { simple: true } : {}),
+    verdict: card?.vetoes.length
+      ? "failed"
+      : card && verdict === "passed" && !canPassReview(card)
+        ? "needs_review"
+        : verdict,
     note: requiredString(value.note),
     reviewer: requiredString(value.reviewer),
     updated_at: requiredString(value.updated_at),
@@ -162,11 +172,25 @@ function decodeResult(value: unknown): EvaluationTurn["result"] {
     timings_ms: timings,
   }
 }
+function decodeJudgment(value: unknown): EvaluationJudgment {
+  if (!isRecord(value)) return invalidResponse()
+  const { score } = value
+  if (score !== null && score !== 0 && score !== 0.5 && score !== 1) return invalidResponse()
+  return {
+    score,
+    reason: requiredString(value.reason),
+    model: requiredString(value.model),
+    updated_at: requiredString(value.updated_at),
+  }
+}
 function decodeTurn(value: unknown): EvaluationTurn {
   if (!isRecord(value) || !isTurnStatus(value.status)) return invalidResponse()
   return {
     id: requiredString(value.id),
     group_id: requiredString(value.group_id),
+    ...(value.category !== undefined ? { category: requiredString(value.category) } : {}),
+    ...(value.criteria !== undefined ? { criteria: requiredString(value.criteria) } : {}),
+    ...(value.ai_score !== undefined ? { ai_score: decodeJudgment(value.ai_score) } : {}),
     question: requiredString(value.question),
     expected: requiredString(value.expected),
     status: value.status,
@@ -277,13 +301,13 @@ function decodeDetail(value: unknown): EvaluationTurnDetail {
     ...(report ? { report_labels: report } : {}),
   }
 }
-async function request(path: string, init: RequestInit = {}): Promise<unknown> {
+async function request(path: string, init: RequestInit = {}, timeoutMs = 30_000): Promise<unknown> {
   const token = getAccessToken()
   const controller = new AbortController()
   const cancel = () => controller.abort()
   init.signal?.addEventListener("abort", cancel, { once: true })
   if (init.signal?.aborted) controller.abort()
-  const timer = setTimeout(cancel, 30_000)
+  const timer = setTimeout(cancel, timeoutMs)
   try {
     const response = await fetch(`${agentApiBase}/evaluations${path}`, {
       ...init,
@@ -364,10 +388,19 @@ export const evaluationApi = {
       await request(`/runs/${encoded(runId)}/turns/${encoded(turnId)}`, { signal }),
     )
   },
+  async rejudgeTurn(runId: string, turnId: string, signal?: AbortSignal) {
+    return decodeTurn(
+      await request(
+        `/runs/${encoded(runId)}/turns/${encoded(turnId)}/rejudge`,
+        { method: "POST", signal },
+        60_000,
+      ),
+    )
+  },
   async reviewTurn(
     runId: string,
     turnId: string,
-    input: Pick<EvaluationReview, "verdict" | "note" | "scorecard">,
+    input: Pick<EvaluationReview, "verdict" | "note" | "scorecard" | "simple">,
   ) {
     return decodeTurn(
       await request(`/runs/${encoded(runId)}/turns/${encoded(turnId)}/${input.scorecard?"scorecard":"review"}`, {

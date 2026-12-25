@@ -1,6 +1,14 @@
 import type { AgentSessionMessage } from "../lib/agentApi"
 
+export interface EvaluationJudgment {
+  score: 0 | 0.5 | 1 | null
+  reason: string
+  model: string
+  updated_at: string
+}
 export interface EvaluationQuestion {
+  category?: string
+  criteria?: string
   id: string
   question: string
   expected: string
@@ -38,8 +46,9 @@ export interface EvaluationPricing {
   source: string
 }
 export interface EvaluationReview {
+  simple?: boolean
   scorecard?: EvaluationScorecard
-  verdict: "passed" | "failed" | "needs_review"
+  verdict: "passed" | "partial" | "failed" | "needs_review"
   note: string
   updated_at: string
   reviewer: string
@@ -74,6 +83,9 @@ export interface AcceptedExecution extends ExecutionIdentity {
   timings_ms: Record<string, number | number[] | null>
 }
 export interface EvaluationTurn {
+  category?: string
+  criteria?: string
+  ai_score?: EvaluationJudgment
   id: string
   group_id: string
   question: string
