@@ -747,17 +747,21 @@ export async function resolveInquiryTarget(
       "请使用本轮参考资料中的目标引用，不从历史查询集合合并目标。",
     );
   // 只记录尚未满足的结构条件，补齐一项可继续；改写已有主题或日期不构成格式纠正。
-  const invalidNewFields = [
-    ...(change.base_ref ? ["base_ref"] : []),
-    ...(!change.topic ? ["topic"] : []),
-    ...(!hasTime && !change.date ? [context.timeContract !== undefined ? "time" : "date"] : []),
-    ...(change.organizations?.mode !== "replace" ? ["organizations"] : []),
-  ];
-  if (change.mode === "new" && invalidNewFields.length)
-    return invalid(
-      "新目标须明确主题、机构和期间；存量会话没有目标时依据用户问题声明，不能自动把来源升级为目标。",
-      `target_new:${invalidNewFields.join(",")}`,
-    );
+  if (change.mode === "new") {
+    const issues = [
+      ...(change.base_ref ? [{field:"base_ref", message:"独立新目标移除 base_ref，沿用目标时选择 update 或 continue。"}] : []),
+      ...(!change.topic ? [{field:"topic", message:"用非空字符串明确本轮所问的指标和分析目标。"}] : []),
+      ...(!hasTime && !change.date ? [{field:context.timeContract !== undefined ? "time" : "date", message:"声明本轮查询期间或最新策略。"}] : []),
+      ...(change.organizations?.mode !== "replace" ? [{field:"organizations", message:"用 replace 声明新目标的完整机构范围。"}] : []),
+    ];
+    if (issues.length)
+      throw new InquiryTargetError(
+        "INQUIRY_TARGET_INVALID",
+        "请仅修正列出的 target_change 字段，保留其余已提交的条件。不要将历史来源自动当成本轮目标。",
+        `target_new:${issues.map(issue => issue.field).join(",")}`,
+        {action:"correct_target_change",issues:issues.map(issue => ({...issue,field:"target_change."+issue.field}))},
+      );
+  }
   if (
     change.mode === "continue" &&
     (change.topic || change.date || hasTime || change.selection || change.organization_alignment || change.organizations)

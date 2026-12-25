@@ -1802,6 +1802,25 @@ describe("从上轮比较事实下钻", () => {
 
 describe("普通追问的执行目标绑定", () => {
   const goalQuery = { purpose: "读取余额", metric_refs: ["k1"], method: "observe" };
+  it("新目标缺主题时仅反馈 topic，模型补齐后保持日期、机构和指标", async () => {
+    const f = fixture();
+    f.request.inquiryTargetContext = {version:1,time_contract:3};
+    f.request.originalMessage="截至2026年8月27日的存款余额是多少？";
+    await f.call("metric_search",{keywords:["余额"]});
+    const day = "2026-08-27";
+    const change = {mode:"new",organizations:{mode:"replace",scope:"named",names:["3200"]},
+      time:{expression:"截至2026年8月27日",calendar:{start:day,end:day}}};
+    const retry = await f.call("metric_query",{...goalQuery,target_change:change});
+    expect(retry.details).toMatchObject({code:"INQUIRY_TARGET_INVALID",validation_stage:"target_new:topic"});
+    expect(JSON.parse(retry.content[0].text)).toMatchObject({resolution:{action:"correct_target_change",
+      issues:[{field:"target_change.topic"}]}});
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+    f.resolveDate.mockResolvedValue({status:"resolved",value:change.time.calendar});
+    const result = await f.call("metric_query",{...goalQuery,target_change:{...change,topic:"存款余额"}});
+    expect(result.details).toMatchObject({inquiry_date:{start:day,end:day},
+      inquiry_target_snapshot:{topic:"存款余额",organizations:{codes:["3200"]}}});
+    expect(f.backend.analysisExecute).toHaveBeenCalledOnce();
+  });
   it.each([
     {question:"看下余额的环比、同比和较年初变化", periods:undefined, selected:["D1","D2","D3"]},
     {question:"和上个月、去年同期比较呢", periods:["mom","yoy"], selected:["D1","D2"]},

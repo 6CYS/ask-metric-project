@@ -1012,8 +1012,17 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
           return replyNeedsEvidence("运行时收尾由服务端生成。请使用对应的业务工具或说明类型。");
         delete request.conversationReplyRecovery;
         if (recovery.reason==="incomplete" || recovery.reason==="no_result") {
-          const ready=preparedDiscovery(await request.turnMessages?.()??[],request.operationId);
+          const messages=await request.turnMessages?.()??[];
+          const ready=preparedDiscovery(messages,request.operationId);
           if(ready) return discoveryAnswer(request,ready,undefined,context.abortSignal,true);
+          // 重复拒绝不带执行器详情，保留最近一次真正的目标校验失败，不能把它当作查空。
+          const last = currentTurnMessages(messages).reverse().find(m => m.role === "toolResult" &&
+            !isConversationRouteCorrection(m.toolName,m.toolCallId) && m.details !== undefined && m.details !== null);
+          if (last?.role === "toolResult" && last.isError && ["metric_query","metric_availability"].includes(last.toolName)) {
+            const data = last.details as {code?:string;resolution?:{action?:string}};
+            if (data.code === "INQUIRY_TARGET_INVALID" && data.resolution?.action === "correct_target_change")
+              return incompleteReply(request,"本轮未能完整确认查询目标，相关查询尚未执行。可重试或分步查询。",data.code);
+          }
         }
         if (recovery.reason === "route_correction") {
           const previous = currentTurnMessages(await request.turnMessages?.() ?? []).reverse().find(m => m.role === "toolResult");

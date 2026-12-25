@@ -260,6 +260,23 @@ describe("账号范围与指标概览", () => {
     expect(req.conversationReplyRecovery?.reason).toBe("incomplete");
   });
 
+  it("重复拒绝保留本轮未执行的目标错误，不能把上一轮错误带到新提问",async()=>{
+    const {req,ask}=setup();
+    const failure=(id:string,details?:unknown):AgentMessage=>({role:"toolResult",toolName:"metric_query",
+      toolCallId:id,content:[],isError:true,timestamp:0,details});
+    const messages:AgentMessage[]=[user(req.originalMessage),
+      failure("initial",{kind:"inquiry_query_error",code:"INQUIRY_TARGET_INVALID",
+        resolution:{action:"correct_target_change"}}),failure("blocked")];
+    req.turnMessages=()=>Promise.resolve(messages);
+    req.conversationReplyRecovery={toolCallId:"tc-1",reason:"incomplete"};
+    const failed=(await ask("runtime_recovery")).details;
+    expect(failed).toMatchObject({outcome:"incomplete",error_code:"INQUIRY_TARGET_INVALID"});
+    expect(failed).toHaveProperty("public_answer",expect.stringContaining("尚未执行"));
+    messages.push(user("另一个问题"));
+    req.conversationReplyRecovery={toolCallId:"tc-1",reason:"incomplete"};
+    expect((await ask("runtime_recovery")).details).not.toHaveProperty("error_code","INQUIRY_TARGET_INVALID");
+  });
+
   it("正式资料已有依据时可直接解释，仍拦截未经核实的金额", async () => {
     const {ask,req}=setup();
     const answer="日均余额按统计期间内每日余额的平均数计算。";
