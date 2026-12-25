@@ -4,6 +4,7 @@ from copy import deepcopy
 
 import pytest
 from test_analysis_report_availability import setup_report
+from test_analysis_report_claims import evidence
 from test_analysis_report_recovery import comparison_source, summary_source
 from test_inquiry_calculation import amount_fixture
 from test_inquiry_empty_coverage import empty_period
@@ -78,6 +79,7 @@ def test_failed_checks_are_returned_together_and_corrected_draft_is_reverified()
             deliver(service, request, invalid, preview=preview)
         issues = caught.value.details["issues"]
         assert [issue["code"] for issue in issues] == ["ANALYSIS_REPORT_NUMBER"] * 2
+        assert [issue["location"] for issue in issues] == ["正文第1段", "正文第3段"]
         assert all(f"第{i}段" in item["message"] for i, item in zip([1, 3], issues, strict=True))
     corrected = f"没有查到记录，无法判断增幅。\n\n{keep}"
     assert deliver(service, request, corrected)["report"]["summary"] == corrected
@@ -85,6 +87,93 @@ def test_failed_checks_are_returned_together_and_corrected_draft_is_reverified()
     with pytest.raises(ApplicationError) as denied:
         deliver(service, request, corrected)
     assert denied.value.status_code == 403
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_complete_query_does_not_certify_another_amount_or_an_incorrect_citation(preview):
+    source = evidence()
+    source.update(execution_mode="inquiry", query_execution={
+        "status": "completed", "failed_queries": 0, "unfinished_queries": 0, "truncated": False,
+    })
+    for item in [*source["metric_descriptors"], *source["evidence_items"]]:
+        item["unit"] = "元"
+    _, service, request = setup_report("", availability=False)
+    service.authorized_evidence = lambda *_: deepcopy(source)
+    note = "请将简称统一成机构全称，核对近6个月的变化。"
+    body = "本期余额为{{total}}。\n\n" + note
+    valid = deliver(service, request, body, preview=preview)
+    assert (valid["preview_text"] if preview else valid["report"]["summary"]).endswith(note)
+    for bad in ("本期余额为9999万元{{total|cite}}。", "余额{{total}}，另有9999万元。",
+                "本期余额{{total}}，增幅9999%。", "余额为999户{{total|cite}}。",
+                "余额为60元{{total|cite}}。个人部分为{{personal}}。"):
+        with pytest.raises(ApplicationError) as caught:
+            deliver(service, request, bad + "\n\n" + note, preview=preview)
+        assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
+
+
+@pytest.mark.parametrize("unit", ["户", "笔"])
+def test_explicit_count_must_match_its_own_source_and_unbound_count_is_reviewed(unit):
+    source = evidence()
+    source.update(execution_mode="inquiry", query_execution={
+        "status": "completed", "failed_queries": 0, "unfinished_queries": 0, "truncated": False,
+    })
+    for item in [*source["metric_descriptors"], *source["evidence_items"]]:
+        item["unit"] = unit
+        if "value" in item:
+            item["display"] = item["value"] + unit
+    _, service, request = setup_report("", availability=False)
+    service.authorized_evidence = lambda *_: deepcopy(source)
+    draft = "总计100" + unit + "{{total|cite}}，其中个人{{personal}}。"
+    note = "建议抽取10" + unit + "复查。"
+    assert not deliver(service, request, draft).get("quantity_review")
+    result = deliver(service, request, draft + note)
+    assert result["report"]["summary"].endswith(note) and result["quantity_review"]
+    for preview in (True, False):
+        with pytest.raises(ApplicationError) as caught:
+            deliver(service, request, draft.replace("100", "60") + note, preview=preview)
+        assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
+
+
+def test_status_only_rechecks_empty_source_without_rebuilding_a_business_answer():
+    _, service, request, _ = empty_delivery()
+    recovery = request.model_copy(update={
+        "fallback": True, "concise_incomplete": True, "summary": "",
+    })
+    result = compose_analysis_report(service, object(), recovery)
+    assert result["answer_origin"] == "system_status" and result["partial_analysis"]
+    assert not result["narrative_repaired"] and result["report"]["sections"] == []
+    assert result["data_availability"]["status"] == "no_values"
+    service.tasks.get_task_result.side_effect = PermissionDeniedError()
+    with pytest.raises(ApplicationError) as denied:
+        compose_analysis_report(service, object(), recovery)
+    assert denied.value.status_code == 403
+
+
+def test_revisions_recheck_an_independent_recommendation_and_the_remaining_fact():
+    source = summary_source()
+    _, service, request = setup_report("", availability=False)
+    service.authorized_evidence = lambda *_: deepcopy(source)
+    body = "# 对比说明\n\n可确认余额为{{total}}。\n\n建议先把名称统一成机构全称。"
+    for preview in (True, False):
+        with pytest.raises(ApplicationError) as caught:
+            incorrect = body.replace("。\n\n建议", "，另有999万元。\n\n建议")
+            deliver(service, request, incorrect, preview=preview)
+        issue, = caught.value.details["issues"]
+        assert issue["location"] == "正文第2段" and issue["source_refs"] == ["total"]
+        source["withdrawn_refs"] = ["total"]
+        with pytest.raises(ApplicationError) as stale:
+            deliver(service, request, body, preview=preview)
+        assert stale.value.details["reason"] == "source_withdrawn"
+        source["withdrawn_refs"] = ["unrelated"]
+        result = deliver(service, request, body, preview=preview)
+        expected = body.replace("{{total}}", "100（单位未维护）")
+        assert (result["preview_text"] if preview else result["report"]["summary"]) == expected
+    with pytest.raises(ApplicationError) as mixed:
+        compose_analysis_report(service, object(), request.model_copy(update={
+            "summary": body, "narrative_contract": "model_v1",
+            "fallback": True, "preserve_valid_conclusions": True,
+        }))
+    assert mixed.value.code == "ANALYSIS_REPORT_FORMAT"
 
 
 def test_partial_values_are_preserved_and_missing_months_remain_in_receipt():
@@ -178,6 +267,27 @@ def test_empty_followup_does_not_let_history_substitute_for_current_data():
         deliver(service, request, "新期间的余额为999亿元。")
     result = deliver(service, request, "原余额{{personal}}。本轮指定日缺数。")
     assert result["data_availability"]["status"] == "partial"
+
+
+@pytest.mark.parametrize("outcome", ["matched", "no_match", "unverified"])
+@pytest.mark.parametrize("timeout", [False, True])
+def test_status_only_never_exposes_filter_candidates(outcome, timeout):
+    source = filtered_source(with_result=outcome != "unverified")
+    if outcome == "no_match":
+        observation = source["observations"][0]
+        observation["criteria"][0]["value"] = "30"
+        observation.update(count=0, matched_org_codes=[], text="没有机构符合本次条件。")
+        source["evidence_items"][-1]["display"] = observation["text"]
+    _, service, request = setup_report("", availability=False)
+    service.authorized_evidence = lambda *_: deepcopy(source)
+    status = compose_analysis_report(service, object(), request.model_copy(update={
+        "fallback": True, "fallback_summary": timeout, "concise_incomplete": True, "summary": "",
+    }))
+    assert status["answer_origin"] == "system_status" and status["partial_analysis"]
+    expected = ["甲行"] if outcome == "matched" else []
+    assert [row["org_name"] for row in status["rows"]] == expected
+    assert status["row_count"] == len(expected)
+    assert "乙行" not in status["report"]["summary"]
 
 
 def test_filter_details_only_include_confirmed_matches_and_no_extra_prose():
