@@ -128,7 +128,7 @@ const replyParameters = Type.Object({
     minItems: 1, maxItems: 100, uniqueItems: true,
     description: "只填本轮用户原文中仅作背景的机构原称。上轮提过、本轮没有出现的机构不传。",
   })),
-  summary_only: Type.Optional(Type.Boolean({description: "目录问答只要数量、只说范围或不列名单时填 true；要具体机构名称或指标示例时省略。"})),
+  summary_only: Type.Optional(Type.Boolean({description: "本轮只要汇总或不列名单时填 true。包含关系仍需直接回答，不沿用上轮只报数量的要求。"})),
   missing: Type.Optional(Type.Array(Type.Union([
     Type.Literal("metric"), Type.Literal("organization"), Type.Literal("period"), Type.Literal("definition"),
   ]), {minItems: 1, maxItems: 4, description: "仅用于clarification。分步提供时按约定顺序列出尚缺条件，后续只问未给出的部分。"})),
@@ -260,6 +260,7 @@ export function currentRecordedDates(messages: readonly AgentMessage[], request:
 // 准备回执只提供本轮已核实的事实。最后的 conversation_reply 才是可见回答。
 export const ORGANIZATION_SCOPE_READ = "organization_scope_read";
 const scopeHistory = Type.Object({
+  membership_codes: Type.Optional(Type.Array(Type.String({minLength: 1}), {minItems: 1})),
   organizationScopes: Type.Array(Type.Array(Type.String(), {minItems: 1})),
   excluded: Type.Optional(Type.Array(Type.String(), {minItems: 1, maxItems: 1000})),
   calculation: Type.Optional(calculationSchema),
@@ -382,12 +383,13 @@ function priorSets(messages: AgentMessage[]) {
   return organizationSets(turns.slice(0, -1));
 }
 
-function scopeSources(codes: string[], excluded: string[], calculation?: Calculation) {
+function scopeSources(codes: string[], excluded: string[], calculation?: Calculation, membershipCodes?: string[]) {
   // 历史回读按 resolve-field 的单次上限分批复核，汇总数量也须绑定同一范围。
   const scopes: string[][] = [];
   for (let i = 0; i < codes.length; i += 100) scopes.push(codes.slice(i, i + 100));
   // 排除对象也要参与历史鉴权，但不能混入后续追问沿用的结果集。
-  return {tasks: [], organizationScopes: scopes, ...(excluded.length ? {excluded} : {}), ...(calculation ? {calculation} : {})};
+  return {tasks: [], organizationScopes: scopes, ...(excluded.length ? {excluded} : {}),
+    ...(calculation ? {calculation} : {}), ...(membershipCodes?.length ? {membership_codes: membershipCodes} : {})};
 }
 
 const organizationGaps = {
@@ -528,7 +530,8 @@ async function organizationClarification(request: AskMetricRequestContext, param
 }
 
 function organizationAnswer(request: AskMetricRequestContext, codes: string[], items: OrgCatalogItem[],
-  names: Map<string, string>, summaryOnly: boolean, answer: string, excluded: string[] = [], calculation?: Calculation) {
+  names: Map<string, string>, summaryOnly: boolean, answer: string, excluded: string[] = [], calculation?: Calculation,
+  membershipCodes?: string[]) {
   const legacy = /\{\{|\}\}/u.test(answer);
   const list = !summaryOnly && codes.length > 0;
   const verifiedNames = [...codes,...excluded,...(calculation?.right ?? [])].map(code=>names.get(code) ?? "");
@@ -547,7 +550,8 @@ function organizationAnswer(request: AskMetricRequestContext, codes: string[], i
   const rendered = answer.replace(/\{\{org_(count|list)\}\}/gu, (_, field) =>
     field === "count" ? String(codes.length) : labels.join("、"));
   const reply = delivery(rendered, request);
-  return {...reply, details: {...reply.details, reply_type: "organization_scope", summary_only: summaryOnly, answer_origin: legacy ? "model_rendered" : "model", history_sources: scopeSources(codes, excluded, calculation)}};
+  return {...reply, details: {...reply.details, reply_type: "organization_scope", summary_only: summaryOnly,
+    answer_origin: legacy ? "model_rendered" : "model", history_sources: scopeSources(codes, excluded, calculation, membershipCodes)}};
 }
 
 async function organizationScope(request: AskMetricRequestContext, params: Static<typeof replyParameters>, signal?: AbortSignal) {
@@ -562,12 +566,14 @@ async function organizationScope(request: AskMetricRequestContext, params: Stati
     Check(scopeResult, m.details) && m.details.operation_id === request.operationId);
   const answer = params.answer?.trim();
   if (prepared?.role === "toolResult" && Check(scopeResult, prepared.details)) {
-    const {organizationScopes, excluded = [], calculation} = prepared.details.history_sources;
+    const {organizationScopes, excluded = [], calculation, membership_codes} = prepared.details.history_sources;
     const codes = organizationScopes.flat();
-    if ([...codes, ...excluded, ...(calculation?.left ?? []), ...(calculation?.right ?? [])].some(code => !names.has(code))) return unavailable();
+    if ([...codes, ...excluded, ...(membership_codes ?? []), ...(calculation?.left ?? []),
+      ...(calculation?.right ?? [])].some(code => !names.has(code))) return unavailable();
     if (!answer || params.scope_operation || (params.org_scope && params.org_scope !== prepared.details.scope) || params.org_names || params.org_context_names)
       return replyNeedsEvidence("本轮范围已核实，请只提交reply_type=organization_scope和answer，不再传范围或机构。");
-    return organizationAnswer(request, codes, catalog.items, names, prepared.details.summary_only || !!params.summary_only, answer, excluded, calculation);
+    return organizationAnswer(request, codes, catalog.items, names, prepared.details.summary_only || !!params.summary_only,
+      answer, excluded, calculation, membership_codes);
   }
 
   const orgNames = params.org_names;
@@ -693,17 +699,37 @@ async function organizationScope(request: AskMetricRequestContext, params: Stati
   }
   if (scope === "all" && answer && answer.includes("{{"))
     return organizationAnswer(request, codes, catalog.items, names, summaryOnly, answer);
+  // 点名只证明本轮对象。模型未选择集合运算时，也提供上轮原范围、结果与点名对象的
+  // 交集数量，避免把点名家数误作总数。历史范围须重新授权，不传名单，不改变用户所选集合。
+  const membership = [];
+  const participants = new Set<string>();
+  if (scope === "named" && codes.length) {
+    const history = priorSets(messages);
+    for (const left of ["h1.base", "h1.result"]) {
+      const check = resolveOperands({operator: "contains", left, right: "named"}, [...names.keys()], history, codes);
+      if (!check) continue;
+      for (const code of check.left) participants.add(code);
+      const included = calculateScope(check).common.length;
+      membership.push({
+        scope: left === "h1.base" ? "上轮运算前的范围" : "上轮运算后的范围",
+        count: check.left.length, included_count: included,
+        relation: included === codes.length ? "包含全部点名机构" : included ? "包含部分点名机构" : "不包含点名机构",
+      });
+    }
+  }
   const facts = {scope, count: codes.length, summary_only: summaryOnly,
+    ...(membership.length ? {membership} : {}),
     ...(calculation ? {calculation: scopeFacts(calculation, names, summaryOnly)} : {}),
     ...(!summaryOnly && codes.length && calculation?.operator !== "contains" && calculation?.operator !== "compare"
       ? {organizations: codes.map(code => names.get(code))} : {}),
-    instruction: summaryOnly && calculation?.operator !== "contains" && calculation?.operator !== "compare"
-      ? "count 已是所求最终家数。用户只要数量时，整条回复仅写 count 对应的阿拉伯数字和单位“家”，无需解释、名单、Markdown 或附注。"
-      : (scope === "all" ? "这是本轮账号全部有权机构。" : "家数对应所选集合，不能当成账号总数。") +
-        "权限不代表实际有数。依据结果直接用自然语言回答，不用占位符。问是否包含时只说明所问成员，不复述整份名单。"};
+    instruction: (scope === "all" ? "这是本轮账号全部有权机构。" : "count 仅为本轮所选集合的家数。") +
+      (membership.length ? "按所问范围选择对应的包含关系，首句直接回答该范围，勿混用运算前后口径。不要写内部字段名。" : "") +
+      "权限不证明实际有数。问是否包含时说明是否算入所指范围。" +
+      "若本轮明确只要数量，整条回复仅写所问家数的阿拉伯数字和单位“家”，不写其他内容。" +
+      (summaryOnly ? "不列机构名单。" : "")};
   return {content: [{type: "text" as const, text: JSON.stringify(facts)}],
     details: {kind: ORGANIZATION_SCOPE_READ, status: "succeeded", operation_id: request.operationId, scope,
-      summary_only: summaryOnly, history_sources: scopeSources(codes, excluded, calculation)}};
+      summary_only: summaryOnly, history_sources: scopeSources(codes, excluded, calculation, [...participants])}};
 }
 
 /** 权限和目录只提供依据，正式数值仍只能交给 analysis_answer。 */
@@ -767,7 +793,9 @@ export async function prepareDiscovery(
   const catalog = scope ? await orgCatalog(request, signal) : undefined;
   const names = new Map(catalog?.items.map((o) => [o.code, catalogText(o.name)]));
   const excluded = scope?.history_sources.excluded ?? [];
-  if (catalog?.status || [...codes, ...excluded, ...(scope?.history_sources.calculation?.left ?? []), ...(scope?.history_sources.calculation?.right ?? [])].some((code) => !names.has(code)))
+  const membershipCodes = scope?.history_sources.membership_codes;
+  if (catalog?.status || [...codes, ...excluded, ...(membershipCodes ?? []),
+    ...(scope?.history_sources.calculation?.left ?? []), ...(scope?.history_sources.calculation?.right ?? [])].some((code) => !names.has(code)))
     return incompleteReply(request, "当前机构范围暂时无法核实。", "ORG_SCOPE_UNAVAILABLE");
   const facts =
     pending.length && (spec.mode === "common" || spec.mode === "union")
@@ -788,7 +816,7 @@ export async function prepareDiscovery(
     request: spec,
     facts,
     pending,
-    history_sources: scopeSources(codes, excluded, scope?.history_sources.calculation),
+    history_sources: scopeSources(codes, excluded, scope?.history_sources.calculation, membershipCodes),
   };
   const data = {
     scope: proof.scope,
@@ -827,7 +855,8 @@ export async function discoveryAnswer(
   const names = new Map(catalog?.items.map((o) => [o.code, catalogText(o.name)]));
   if (
     catalog?.status ||
-    [...codes, ...(d.history_sources.excluded ?? []), ...(d.history_sources.calculation?.left ?? []), ...(d.history_sources.calculation?.right ?? [])].some((code) => !names.has(code))
+    [...codes, ...(d.history_sources.excluded ?? []), ...(d.history_sources.membership_codes ?? []),
+      ...(d.history_sources.calculation?.left ?? []), ...(d.history_sources.calculation?.right ?? [])].some((code) => !names.has(code))
   )
     return incompleteReply(request, "暂时无法复核当前机构范围。", "ORG_SCOPE_UNAVAILABLE");
   const list = codes.length > 0 && !d.summary_only;

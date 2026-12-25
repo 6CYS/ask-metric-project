@@ -6,6 +6,7 @@ import { selectAttributionConclusions } from "../src/inquiry/attributionQuery.js
 import { getPriorComparisonConclusions, previousOrganizationGroups } from "../src/inquiry/comparisonConclusions.js";
 import { inquiryPermissionDenied, withInquiryAuthorization } from "../src/inquiry/authorization.js";
 import { historySources } from "../src/historySources.js";
+import { safeWorkingHistory } from "../src/semantic-task/contextMemory.js";
 import { prepareInquiryHistory } from "../src/inquiry/history.js";
 import { inquiryAnswerAttempts, inquiryDelivered, inquiryPayload, inquiryResponse, inquiryToolAdmission } from "../src/inquiry/runtime.js";
 import { CONVERSATION_REPLY, createConversationReplyTool, previousOrganizationScope } from "../src/tools/turnContract.js";
@@ -635,6 +636,50 @@ describe("账号范围与指标概览", () => {
     expect(previousOrganizationScope([tool(CONVERSATION_REPLY, read.details)])).toBeUndefined();
     expect(historySources([read.details], () => { throw new Error("缺少权限来源"); }).organizationScopes)
       .toEqual([["A"]]);
+  });
+
+  it("点名追问即使只取汇总，也能区分上轮原范围和排除结果，权限变化后不泄露旧范围", async () => {
+    const {ask, req, backend, orgs} = setup();
+    const resolve = vi.spyOn(backend, "resolveBusinessField").mockResolvedValue({
+      status:"resolved",value:{codes:["A"],names:["甲行"]},metadata:{source_codes:["A"]},
+    });
+    req.originalMessage = "2家算上甲行了吗？";
+    const previous = {kind:"conversation_reply",status:"answered",reply_type:"organization_scope",
+      summary_only:true,answer:"1家",history_sources:{tasks:[],organizationScopes:[["B"]],excluded:["A"],
+        calculation:{operator:"difference",left:["A","B"],right:["A"]}}};
+    req.turnMessages = () => Promise.resolve([user("除甲行还剩几家，只说数量"), tool(CONVERSATION_REPLY, previous),
+      user(req.originalMessage)]);
+    const read = async () => {
+      const result = await ask("organization_scope",{org_names:["甲行"],summary_only:true});
+      expect(result.details).toMatchObject({history_sources:{organizationScopes:[["A"]]}});
+      const response = result as unknown as {content:{text:string}[]};
+      return {facts: JSON.parse(response.content[0]!.text) as Record<string, unknown>,details:result.details};
+    };
+    const {facts,details} = await read();
+    expect(facts).toMatchObject({count:1,membership:[
+      {count:2,included_count:1,relation:"包含全部点名机构"},
+      {count:1,included_count:0,relation:"不包含点名机构"},
+    ]});
+    expect(JSON.stringify(facts)).not.toMatch(/甲行|乙行/);
+    // 下一次请求不沿用本轮已缓存的权限目录。
+    delete req.orgCatalog;
+    orgs.mockResolvedValueOnce({items:[{code:"A",name:"甲行",aliases:[]}]});
+    expect((await read()).facts).not.toHaveProperty("membership");
+    delete req.orgCatalog;
+    req.turnMessages = () => Promise.resolve([user(req.originalMessage),tool(CONVERSATION_REPLY, details)]);
+    const final = await ask("organization_scope",{answer:"2家包括甲行，剔除后还剩1家。"});
+    for (const item of [details,final.details]) {
+      expect(item).toMatchObject({history_sources:{organizationScopes:[["A"]],membership_codes:["A","B"]}});
+      const history = [user(req.originalMessage),tool(CONVERSATION_REPLY,item),user("继续")];
+      const check = async (allowed:string[]) => {
+        resolve.mockImplementation((_,raw) => Promise.resolve({
+          status:"resolved", value:{codes:raw.filter(code=>allowed.includes(code))},
+        }));
+        return safeWorkingHistory(testRequestContext(backend,new MemoryCommandBridge()), history);
+      };
+      expect(await check(["A","B"])).toEqual(history);
+      expect((await check(["A"]))[1]).toMatchObject({details:undefined});
+    }
   });
 
   it("仅统计点名的机构，自动纠错的名称先确认", async () => {

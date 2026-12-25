@@ -643,14 +643,14 @@ export function inquiryPayload(
     if (scopeReady && definition.name === CONVERSATION_REPLY) {
       // 核实完毕后不再向模型提供选范围的参数，保留澄清及正式查询入口。
       const {missing, metric_choices} = originalProperties;
-      const countOnly = inputRecord(scopeReady.details).summary_only;
-      const answer = {...inputRecord(originalProperties.answer), description: countOnly
-        ? "只输出最终数字和单位，不写计算过程、名单或附加说明。"
+      const summaryOnly = inputRecord(scopeReady.details).summary_only;
+      const answer = {...inputRecord(originalProperties.answer), description: summaryOnly
+        ? "不展开名单。根据本轮提问回答包含关系或范围，仅本轮明确只要数量时只写家数。"
         : "直接回答用户所问，按本轮运算结果说明范围或包含关系，无需占位符。"};
       const reply_type = {type: "string", enum: ["organization_scope", "clarification", "metric_overview"]};
       const updated = {...definition, description: "用organization_scope和answer回应已核实的范围，仍有歧义才用clarification和missing。",
         [field]: {...schema, properties: {reply_type, answer, missing, metric_choices,metric_request:originalProperties.metric_request,
-          ...(!countOnly ? {summary_only: originalProperties.summary_only} : {})}}};
+          ...(!summaryOnly ? {summary_only: originalProperties.summary_only} : {})}}};
       return definition === fn ? {...wrapper, function: updated} : updated;
     }
     if (definition.name === CONVERSATION_REPLY && request && originalProperties.scope_operation) {

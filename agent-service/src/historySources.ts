@@ -138,6 +138,12 @@ export function historySources(values: unknown[], unavailable: () => never, sele
     }
     // 结果可能为空。参与计算但未列入结果的两侧成员也属于历史授权来源。
     for (const source of [object(node.history_sources), object(node.discovery_sources)]) {
+      // 包含关系的历史参与者只用于重新授权，不并入本轮选中的机构集合。
+      if (source?.membership_codes !== undefined) {
+        const members = source.membership_codes;
+        if (!Array.isArray(members) || !members.length) unavailable();
+        for (const code of members as unknown[]) omitted.add(text(code));
+      }
       const calc = source?.calculation;
       if (calc === undefined) continue;
       if (!Check(calculationSchema, calc) || !Array.isArray(source?.organizationScopes) ||

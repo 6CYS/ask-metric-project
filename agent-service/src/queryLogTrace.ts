@@ -251,7 +251,7 @@ export function queryLogTrace(messages: ProjectedMessage[], operation: string, h
         const calc = record(sources?.calculation) ? sources.calculation : undefined;
         if (calc && operations.has(text(calc.operator))) plans.add("机构集合 · " + operations.get(text(calc.operator)));
         if (data.reply_type === "organization_scope" && data.summary_only === true &&
-            !data.metric_request && Array.isArray(sources?.organizationScopes) &&
+            !data.metric_request && !sources?.membership_codes && Array.isArray(sources?.organizationScopes) &&
             calc?.operator !== "contains" && calc?.operator !== "compare") {
           const count = /^\s*(\d+)\s*(?:家(?:机构)?)?[。.]?\s*$/u.exec(text(data.answer).replaceAll("**", ""));
           if (!count) quality.add("汇总答复含额外内容，复核范围与数量");

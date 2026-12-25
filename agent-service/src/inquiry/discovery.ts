@@ -71,6 +71,7 @@ const proof = Type.Object({
   pending: Type.Array(Type.Object({ index: count, status: text, excerpt: Type.Optional(text) })),
   history_sources: Type.Object({
     organizationScopes: Type.Array(Type.Array(text)),
+    membership_codes: Type.Optional(Type.Array(text, {minItems: 1})),
     excluded: Type.Optional(Type.Array(text)),
     calculation: Type.Optional(calculationSchema),
   }),
