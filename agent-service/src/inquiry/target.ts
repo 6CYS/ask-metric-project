@@ -213,7 +213,7 @@ export const modelTargetChange = Type.Object({
   ])),
 }, {
   additionalProperties: false,
-  description: "新主题用new，声明topic、organizations和time。追问带base_ref。换机构用update，把organizations放在target_change内；上轮按最新取数时还须用time明确原统计日或最新策略。延续上轮筛选结果用{mode:'replace',scope:'named',group_ref:上轮分组引用}，具名比较改传names完整名单，省略外层scope和org_names。add只追加到base_ref，不包含上轮另行回读的机构。全部条件不变才用continue。同目标补查省略target_change。",
+  description: "独立问题用new，声明topic、organizations和time。追问沿用原机构换主题或写报告用update、base_ref和新topic，省略organizations。换机构时在update内声明organizations；上轮按最新取数时还须用time明确原统计日或最新策略。沿用全部命中机构用{mode:'replace',scope:'named',group_ref:上轮分组引用}，具名比较改传names完整名单，省略外层scope和org_names。add只追加到base_ref，不包含上轮另行回读的机构。全部条件不变才用continue。同目标补查省略target_change。",
 });
 
 /** 目标来自显式变更声明；查询、补查和报告的来源集合不具有目标更新权。 */

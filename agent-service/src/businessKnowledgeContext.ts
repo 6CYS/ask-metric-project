@@ -53,7 +53,7 @@ export function businessKnowledgeTrace(knowledge: TurnBusinessKnowledge): Record
 }
 
 const snapshots = new WeakMap<AskMetricRequestContext, {key: string; value: Promise<TurnBusinessKnowledge>}>();
-const REFERENCE_NOTICE = "业务参考资料提供分析方法和背景；linked_catalog为正式目录候选，按需选择binding_ref。适用且batch_query_enabled=true时可用id调用可用的topic_query。知识及目录候选均不能证明实际数值或原因。";
+const REFERENCE_NOTICE = "知识只提供方法和背景，不能证明实际数值或原因。linked_catalog是正式候选，可直接用binding_ref在metric_query一次取齐所问项。batch_query_enabled表示能执行整套方案，不代表本轮需要全部指标。单项、多项取值及专题追问按需选指标；只有完整分析范围吻合时才用id调用topic_query。";
 
 /** 仅提取所有候选完全相同的元数据。绑定、别名及各自口径始终随项展示。 */
 export function businessKnowledgeModelView(knowledge: TurnBusinessKnowledge): TurnBusinessKnowledge & {

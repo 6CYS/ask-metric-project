@@ -129,7 +129,7 @@ export function createTopicQueryTool(
     label: "按分析方案批量取数",
     parameters,
     description:
-      "业务分析主题批量取数，一次执行完整指标方案；方案与所需分析范围一致时优先使用，无需先逐项metric_search。明确限定指标或口径时用metric_query批量查询所需指标，不扩大范围。可用主题：" +
+      "本工具执行完整方案，不能只取其中几项。仅适用于整套分析。只问一项或几项数值时，直接用metric_query合查目标项；续写专题报告用analysis_read按需复用依据，不按标题扩大取数。可用主题：" +
       "以本轮业务知识中batch_query_enabled=true的条目为可执行方案，topic_id填写其id。根据标题、内容及关联指标判断是否适用；资料不足先business_knowledge_search" +
       "。主题不替换原问题确定的具体分析范围、机构和期间。输出正式引用、同日排名、完整范围分布、实际日期、缺口及执行完成标记；正常缺数不重试。完成仅表示批量取数结束，不证明解释成立；依据已有事实回答，不因缺少理想指标重新跑整题。",
     execute: async (id, raw, update, request, invocation, context) => {

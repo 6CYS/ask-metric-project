@@ -104,9 +104,11 @@ describe("已查结果的受控计算", () => {
       {...measured.evidence_items[1], value: "-0.0001", display: "负值，绝对值小于0.01万元", is_zero: false},
     ]});
     const output = await runTool(tool(), calculation, test.request) as ToolResult;
-    expect(JSON.parse(output.content[0].text)).toMatchObject({calculations: [
+    const projected: unknown = JSON.parse(output.content[0].text);
+    expect(projected).toMatchObject({calculations: [
       {ref: "e2.v1"}, {ref: "e2.v2", formula: "a-b", is_zero: false, display: "负值，绝对值小于0.01万元"},
-    ]});
+    ], limitations: [expect.stringContaining("e2.v2")]});
+    expect(projected).toMatchObject({limitations: [expect.not.stringContaining("e2.v1")]});
     expect(output.content[0].text).not.toContain("-0.0001");
   });
 

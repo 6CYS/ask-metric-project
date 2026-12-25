@@ -140,7 +140,7 @@ const queryParameters = Type.Object(
       ],
       {
         description:
-          "observe读取正式指标及变动分布；compare从同一指标的不同期间值计算变化；trend查询多个统计期的变化，structure按正式指标关系计算结构；ranking用于排名和榜内列值；按条件找机构、统计命中家数用filter，正式增减方向也是筛选条件（以0为界），多个条件用criteria取交集。先排名再筛选同时传rank_by和top_n。",
+          "observe读取正式指标及变动分布；compare从同一指标的不同期间值计算变化；trend查询多个统计期的变化，structure按正式指标关系计算结构；ranking用于排名和榜内列值；按条件找机构、统计命中家数用filter，正式增减方向也是筛选条件（以0为界），多个条件用criteria取交集。先筛后比组内极值只传筛选条件，查看matched_extrema。仅先排榜再筛选时传rank_by和top_n。",
       },
     ),
     criteria: Type.Optional(Type.Array(Type.Object({
@@ -161,7 +161,7 @@ const queryParameters = Type.Object(
       {minItems: 1, maxItems: 12, description: "一次回答多个筛选子问时，每组列出属于该子问的criteria序号（从1开始）。每个条件恰好列一次；每组独立计算一份名单和家数。单一交集可省略，沿用父目标时默认保持已执行分组。"},
     )),
     rank_by: Type.Optional(Type.String({minLength: 1, description:
-      "引用metric_refs中决定名次的指标本身，无需另找排名指标。ranking指定rank_by时，其余指标仅列榜内机构同日值，省略则各指标分别排名。filter指定rank_by时只在榜内按criteria筛选，不补位。"})),
+      "引用metric_refs中决定名次的指标本身，无需另找排名指标。ranking指定rank_by时，其余指标仅列榜内机构同日值，省略则各指标分别排名。filter指定rank_by时只在榜内按criteria筛选，不补位。求命中组内极值时省略。"})),
     comparisons: Type.Optional(
       Type.Array(Type.Union([Type.Literal("mom"), Type.Literal("yoy"), Type.Literal("ytd")]), {
         minItems: 1,
@@ -1221,10 +1221,10 @@ export function filterScopeHint(request: Pick<AskMetricRequestContext, "operatio
   if (!selection) return;
   const scope = `上轮原查询范围${base.organizations.codes.length}家，命中${selection.count}家。用户未指定范围且仅替换筛选条件（包括同一指标改查相反方向）时在原范围重筛，用 update 和新 topic，省略 organizations。`;
   const group = selection.groupRef
-    ? `用户明确指向上轮命中机构时，换指标、替换或追加条件都只查这${selection.count}家，用 update 和新 topic，organizations 填 {mode:'replace',scope:'named',group_ref:'${selection.groupRef}'}。`
+    ? `追问其中某一家时只选该行，update 的 organizations 填 {mode:'replace',scope:'named',names:[该行正式名称]}。仅指整组时才用 group_ref:'${selection.groupRef}' 替代 names，这会查询全部 ${selection.count} 家。`
     : "追问空组时用 analysis_read 回读并说明没有可分析的对象。";
   return scope + group + "指向不明请澄清。" +
-    (isLatestSelection(base.time.date_selection) ? "更新时用 time 指定原统计日或最新策略。" : "");
+    (isLatestSelection(base.time.date_selection) ? "update 必填 time，同期用 {expression:原统计日}，重新取最新用 latest。" : "");
 }
 
 // 模型只能选择平移方向和数量。主目标、专题和独立补查都从已鉴权的历史取基期。
@@ -1419,7 +1419,10 @@ async function executeWithInquiryTarget(
         if ("isError" in resolved)
           throw new InquiryTargetError(
             resolved.details.code,
-            "目标机构未能唯一解析或当前不可访问，请核对目录候选。",
+            resolved.details.code === "INQUIRY_TARGET_SCOPE_CHANGED" && change.mode === "new" &&
+              !current && scope === "named" && request.inquiryTargetContext?.baseline
+              ? "独立目标未能核实本轮点名。若确实沿用上轮范围，请用 update、base_ref=previous_target.ref，省略 organizations，按需更新主题和期间。另选对象须有本轮依据，指向不清先澄清。"
+              : "目标机构未能唯一解析或当前不可访问，请核对目录候选。",
             undefined,
             resolved.details.resolution,
           );
@@ -1844,7 +1847,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
     label: "查询指标数据",
     parameters: queryParameters,
     description:
-      "优先使用metric_search或linked_catalog的正式引用。普通observe取值无引用时，metric_refs可填正式全名、目录别名或已知编码，唯一匹配才执行。口径不清或其他方法缺少引用时先检索，不猜编码。每批回执提供实际证据和可补查候选，按尚缺证据决定后续行动。已接纳目标由target_ref绑定；其他主目标之外的参考机构用independent=true且不携带target_change。旧协议返回date_groups时按对应分组执行。",
+      "指定一项或多项数值用本工具一次observe查询。优先使用current_question_metrics、linked_catalog或metric_search的正式引用。普通observe取值无引用时，metric_refs可填正式全名、目录别名或已知编码，唯一匹配才执行。口径不清或其他方法缺少引用时先检索，不猜编码。每批回执提供实际证据和可补查候选，按尚缺证据决定后续行动。已接纳目标由target_ref绑定；其他主目标之外的参考机构用independent=true且不携带target_change。旧协议返回date_groups时按对应分组执行。",
     execute: async (_id, input, _update, request, _invocation, context) => {
       const change = input.target_change;
       const attribution = inquiryAttributionSource(change?.attribution_request, request.originalMessage);
@@ -2027,7 +2030,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
             );
           if (input.rank_by !== undefined) {
             if (input.method !== "ranking" && (input.method !== "filter" || !input.top_n))
-              return error("ANALYSIS_METHOD_INVALID", "指定排序指标用ranking，榜内筛选用filter并明确top_n。", undefined, ["method", "rank_by", "top_n"]);
+              return error("ANALYSIS_METHOD_INVALID", "单独排名用ranking。先筛选再比较命中组极值用filter，省略rank_by和top_n；仅先排榜再筛选时同时指定两者。", undefined, ["method", "rank_by", "top_n"]);
             const rankingMetric = bindings[input.rank_by] ?? bindings[`code:${input.rank_by}`];
             if (!rankingMetric || !refs.includes(rankingMetric))
               return error("ANALYSIS_BINDING_INVALID", "排名指标须属于本次查询选定的正式指标。", undefined, ["rank_by", "metric_refs"]);

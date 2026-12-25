@@ -90,7 +90,7 @@ function expandMeasurements(
 
 export function createInquiryCalculationTool(): AgentHarnessTool<AskMetricRequestContext, typeof parameters> {
   return {name: "analysis_calculate", label: "计算已有结果", parameters,
-    description: "优先用正式指标。仅用本轮已查或鉴权回读的事实。跨指标金额用bindings和formulas，同日同单位可批算多期增量，每条公式内口径一致。核对合计同时算分项和及总项减分项和，差额is_zero为true才相等，显示值相同仍可能有差额。比例用a/b（正分母，percent自带百分换算）。可续用本轮测算引用。current_ref和base_ref只比较同一指标同口径的跨期或同日跨机构差额与相对变化，source_raw_v1不换算百分数或百分点。测算注明假设，不能代替正式指标或证明因果、实际节约。",
+    description: "优先用正式指标。仅用本轮已查或鉴权回读的事实。跨指标金额用bindings和formulas，同日同单位可批算多期增量，每条公式内口径一致。已有正式增减额可解释方向与量级，无需重算。需要核对合计时按正式关系计算分项净额及总项减净额，保留各项符号。只有对应差额is_zero=true才相等，展示值相同不能证明对平。比例用a/b（正分母，percent自带百分换算）。可续用本轮测算引用。current_ref和base_ref只比较同一指标同口径的跨期或同日跨机构差额与相对变化，source_raw_v1不换算百分数或百分点。测算注明假设，不能代替正式指标或证明因果、实际节约。",
     execute: async (_id, input, _update, request, _invocation, context) => {
       let calculationKey: string | undefined;
       const inputs: Record<string, Record<string, string>> = {};
@@ -175,10 +175,15 @@ export function createInquiryCalculationTool(): AgentHarnessTool<AskMetricReques
         ))) throw new Error("INVALID_CALCULATION_RECEIPT");
         const evidenceRef = reused?.ref ?? `e${evidence.length + 1}`;
         const outputRefs = new Map([...analysisEvidenceAliases(evidenceRef, result.evidence_items)].map(([alias, ref]) => [ref, alias]));
+        // 只说明后端核实的原值状态。是否为对账差额由模型结合所选公式判断。
+        const nonzero = result.evidence_items.filter(atom => atom.formula && atom.is_zero === false)
+          .map(atom => outputRefs.get(atom.ref)).filter(Boolean);
         const view = {status: result.status, inputs: Object.fromEntries(Object.entries(result.inputs).map(([name, fact]) =>
           [name, Object.fromEntries(["metric_name", "org_name", "date", "display"].map(field => [field, fact[field]]))])),
         calculations: result.evidence_items.map(atom => ({ref: outputRefs.get(atom.ref), name: atom.name,
-          display: atom.display, formula: atom.formula, is_zero: atom.is_zero})), limitations: result.limitations};
+          display: atom.display, formula: atom.formula, is_zero: atom.is_zero})),
+        limitations: nonzero.length ? [...result.limitations,
+          `${nonzero.join("、")} 的原值非零。若用于核差，则仍有差额，不得声称一致或自行归因于舍入。`] : result.limitations};
         return {content: [{type: "text", text: JSON.stringify(view)}],
           details: reused ? {kind: "inquiry_calculation_reuse", status: "succeeded", no_new_evidence: true,
             evidence_ref: evidenceRef, execution_turn_id: request.operationId}

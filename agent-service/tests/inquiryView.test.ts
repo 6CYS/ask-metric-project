@@ -509,6 +509,105 @@ describe("调查模型紧凑证据视图", () => {
     expect(result.tables.flatMap(table => table.rows)).toHaveLength(360);
     expect(new Set(result.tables.flatMap(table => table.rows.map(row => row[0]))).size).toBe(360);
   });
+  it("单机构变动金额按同日同基期的原值绝对值排列，同量级并列，不混入余额、别日、异单位及比率", () => {
+    const changes = [
+      ["较同期", "元", "-12.02"], ["较同期", "元", "12.01"], ["较同期", "元", "12.020"],
+      ["较年初", "元", "25"], ["当日数", "元", "30"], ["较同期", "%", "100"],
+      ["较同期", "万元", "100"], ["较同期", "元", "27"],
+    ] as const;
+    const sample = {...evidence(), org_codes: ["A"], org_names: ["机构A"],
+      metric_descriptors: changes.map(([value_basis, unit], i) => ({code: "D" + i, name: "金额" + i, value_basis, unit})),
+      evidence_items: changes.map(([, unit, value], i) => ({
+        ...fact("f" + i, "D" + i, "A", "展示值"), metric_name: "金额" + i, value, unit, date: i === 7 ? "2026-06-30" : "2026-07-31",
+      }))};
+    expect(view(sample)).toHaveProperty("absolute_change_order", [[
+      [{ref: "e1.v1", metric_name: "金额0"}, {ref: "e1.v3", metric_name: "金额2"}],
+      [{ref: "e1.v2", metric_name: "金额1"}],
+    ]]);
+    expect(view({...sample, org_codes: ["A", "B"]})).not.toHaveProperty("absolute_change_order");
+    expect(view({...sample, has_fact_conflicts: true})).not.toHaveProperty("absolute_change_order");
+  });
+
+  describe("筛选判断中的组内极值", () => {
+    const date = "2026-07-31";
+    const descriptors = ["M1", "M2"].map(code => ({
+      code, name: code, binding_ref: "binding-" + code, unit: "元", value_basis: "较同期",
+    }));
+    const values = [
+      ["M1", "A", "10"], ["M1", "B", "10.0"], ["M1", "C", "-1"],
+      ["M2", "A", "9007199254740992.01"], ["M2", "B", "9007199254740992.02"], ["M2", "C", "9999999999999999"],
+    ] as const;
+    const facts = values.map(([code, org, value], i) => ({
+      ...fact("f" + i, code, org, code === "M2" ? "约九千万亿元" : value + "元"), value, unit: "元",
+    }));
+    const group = (ref: string, members: string[]) => ({
+      type: "filter", ref, date, matched_org_codes: members, count: members.length,
+      fact_refs: facts.map(f => f.fact_id), criteria: descriptors.map(m => ({metric_ref: m.binding_ref})),
+    });
+    const first = group("o1", ["A", "B"]);
+    function receipt(groups = [first]) {
+      return {...evidence(), org_codes: ["A", "B", "C"], org_names: ["机构A", "机构B", "机构C"],
+        metric_descriptors: descriptors, observations: groups, evidence_items: [...facts, ...groups.map(g => ({
+          type: "observation", judgment_kind: "filter", ref: g.ref, date, display: "已签发的筛选结论",
+          input_refs: facts.map(f => f.ref),
+        }))]};
+    }
+
+    it("同日交集按原值比较，保留并列，不混入未命中行、另一组或空组", () => {
+      const source = receipt([first, group("o2", ["C"]), group("o3", [])]);
+      const snapshot = structuredClone(source);
+      const result = view(source, "e3");
+      expect(result.findings).toMatchObject([
+        {ref: "e3.j1", matched_extrema: [
+          {metric_code: "M1", max_refs: ["e3.v1", "e3.v2"], min_refs: ["e3.v1", "e3.v2"]},
+          {metric_code: "M2", max_refs: ["e3.v5"], min_refs: ["e3.v4"]},
+        ]},
+        {ref: "e3.j2", matched_extrema: [
+          {metric_code: "M1", max_refs: ["e3.v3"], min_refs: ["e3.v3"]},
+          {metric_code: "M2", max_refs: ["e3.v6"], min_refs: ["e3.v6"]},
+        ]},
+        {ref: "e3.j3"},
+      ]);
+      expect(result.findings[2]).not.toHaveProperty("matched_extrema");
+      expect(result).toHaveProperty("finding_boundary", expect.stringContaining("{{e3.j1}}"));
+      expect(source).toEqual(snapshot);
+      expect(JSON.stringify(result)).not.toContain("9007199254740992.02");
+    });
+
+    it("同组有事实缺口、错日、不同单位或原值超出精度时不签发局部极值", () => {
+      for (const change of [{fact_id: "other"}, {date: "2026-08-31"}, {unit: "万元"}, {value: "1e500"},
+        {metadata_version: "another"}]) {
+        const source = receipt();
+        const atoms = source.evidence_items.map(item => item.ref === "f4" ? {...item, ...change} : item);
+        expect(view({...source, evidence_items: atoms}).findings[0]).not.toHaveProperty("matched_extrema");
+      }
+      expect(view(receipt([{...first, count: 3}])).findings[0]).not.toHaveProperty("matched_extrema");
+      const single = receipt([group("single", ["B"])]);
+      const atoms = single.evidence_items.map(item => item.ref === "f4" ? {...item, value: "1e500"} : item);
+      expect(view({...single, evidence_items: atoms}).findings[0]).not.toHaveProperty("matched_extrema");
+    });
+
+    it("同一百分比指标的原值编码不一致时不跨编码比较", () => {
+      const source = receipt();
+      const metrics = descriptors.map(m => m.code === "M2" ? {...m, unit: "%", value_encoding: "percent"} : m);
+      const atoms = source.evidence_items.map(item => {
+        if (item.ref === "f3") return {...item, unit: "%", value_encoding: "percent", value: "5.1"};
+        if (item.ref === "f4") return {...item, unit: "%", value_encoding: "ratio", value: "0.07"};
+        return item;
+      });
+      const result = view({...source, metric_descriptors: metrics, evidence_items: atoms});
+      expect(result.findings[0]).not.toHaveProperty("matched_extrema");
+    });
+
+    it("仅汇总不增加组内点名提示，兼容视图生成后才登记的偏好", () => {
+      const source = receipt();
+      const summary = {...source, inquiry_summary_only: true};
+      expect(view(summary).findings[0]).not.toHaveProperty("matched_extrema");
+      const projected = projectInquiryMessages([tool(view(source), summary, "metric_query")]);
+      expect(JSON.stringify(projected)).not.toContain("max_refs");
+    });
+  });
+
   it("排序及计算保留稳定判断引用和必要输入依据，不重复逐值说明", () => {
     const source = evidence(), atoms = source.evidence_items as Record<string, unknown>[];
     atoms.push({ref: "r.c1", type: "calculation", metric_code: "M1", metric_name: "差额", org_code: "A", org_name: "机构A",

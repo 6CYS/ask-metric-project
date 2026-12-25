@@ -3,6 +3,7 @@ import type { AgentMessage, AgentToolResult } from "@earendil-works/pi-agent-cor
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { BackendApiError, BackendClient } from "../src/backendClient.js";
 import { createInquiryQueryTools } from "../src/inquiry/queryTools.js";
+import { createAskMetricTools } from "../src/tools/index.js";
 import { createTopicQueryTool } from "../src/inquiry/topics/tool.js";
 import { testLoanPlan, testPlanMetrics } from "./topicPlanFixture.js";
 import {
@@ -58,6 +59,18 @@ describe("正文交付通道提示", () => {
 });
 
 describe("流式正文的模型输出协议", () => {
+  it("实际发送的工具参数均声明对象类型，保留历史回读与选图的互斥分支", () => {
+    const tools = createAskMetricTools({topicsEnabled: true}).map(({name, parameters}) => ({function: {name, parameters}}));
+    const visible = inquiryPayload({tools}, [], true).tools;
+    for (const name of ["session_history_read", "analysis_chart"]) {
+      const original = tools.find(tool => tool.function.name === name)?.function.parameters;
+      expect(original).toHaveProperty("anyOf");
+      expect(visible).toContainEqual({function: {name, parameters: {...original, type: "object"}}});
+    }
+    if (!Array.isArray(visible)) throw new Error("工具列表缺失");
+    for (const item of visible) expect(item).toHaveProperty("function.parameters.type", "object");
+  });
+
   it("只发送必填的 body，原工具仍可校验旧正文", () => {
     const {name, parameters} = createInquiryAnswerTool();
     const evidence: AgentMessage = {

@@ -2,6 +2,7 @@ import {isDeepStrictEqual} from "node:util";
 import type {AgentMessage} from "@earendil-works/pi-agent-core";
 import {analysisEvidenceAliases} from "../analysis/verifiedFindings.js";
 import {queryResultStatus} from "../queryResultStatus.js";
+import {compareDecimal} from "./topics/decimal.js";
 
 type Row = Record<string, unknown>;
 const record = (value: unknown): value is Row => !!value && typeof value === "object" && !Array.isArray(value);
@@ -91,6 +92,61 @@ export function commonDateGapRefs(evidence: Row): Map<string, string> {
   return refs;
 }
 
+type ComparableValue = {ref: string; value: string};
+
+/** 只排列事实引用，不把展示精度相同的两个金额当作并列。 */
+function descendingRefs(values: ComparableValue[]) {
+  const groups: string[][] = [];
+  try {
+    values.sort((a, b) => compareDecimal(b.value, a.value));
+    let prior: string | undefined;
+    for (const {value, ref} of values) {
+      const group = groups.at(-1);
+      // 单成员不会触发 sort 的比较器，也须经过精确十进制解析。
+      if (compareDecimal(prior ?? value, value) === 0 && group) group.push(ref);
+      else groups.push([ref]);
+      prior = value;
+    }
+  } catch {
+    // 旧回执原值超出精确比较范围时保留原始事实，省略推导顺序。
+    return [];
+  }
+  return groups;
+}
+
+/** 筛选依据也含未命中机构。只对当日已签发的完整命中组比较原值，不从展示值推算名次。 */
+function matchedExtrema(
+  observation: Row, facts: Row[], descriptors: ReadonlyMap<string, Row>, aliases: ReadonlyMap<string, string>,
+) {
+  const members = new Set(strings(observation.matched_org_codes));
+  if (!members.size || members.size !== observation.count || !text(observation.date)) return;
+  const ids = new Set(strings(observation.fact_refs));
+  const bindings = new Set(rows(observation.criteria).map(item => text(item.metric_ref)));
+  const metrics = [...descriptors.values()].filter(metric => bindings.has(text(metric.binding_ref)));
+  if (!bindings.size || bindings.has("") || metrics.length !== bindings.size) return;
+  const result = [];
+  for (const metric of metrics) {
+    const values: ComparableValue[] = [];
+    const seen = new Set<string>();
+    for (const fact of facts) {
+      const org = text(fact.org_code);
+      if (fact.metric_code !== metric.code || !members.has(org) || !ids.has(text(fact.fact_id))) continue;
+      const ref = aliases.get(text(fact.ref));
+      if (!ref || seen.has(org) || fact.date !== observation.date || !metric.unit || fact.unit !== metric.unit ||
+          fact.metadata_version !== metric.metadata_version ||
+          (fact.value_encoding ?? metric.value_encoding) !== metric.value_encoding ||
+          (fact.value_policy ?? metric.value_policy) !== metric.value_policy) return;
+      seen.add(org);
+      values.push({ref, value: text(fact.value)});
+    }
+    if (seen.size !== members.size) return;
+    const order = descendingRefs(values);
+    if (!order.length) return;
+    result.push({metric_code: metric.code, max_refs: order[0], min_refs: order.at(-1)});
+  }
+  return result;
+}
+
 /** 只改变模型读取形式；原子身份、权限、原始精度及审计记录仍由原回执维护。 */
 export function inquiryEvidenceView(
   evidence: Row, evidenceRef: string, focus?: {org_code: string; metric_codes: string[]},
@@ -139,6 +195,8 @@ export function inquiryEvidenceView(
   const tables = new Map<string, EvidenceTable>(), missing = new Map<string, UnavailableMetric>();
   const calculations: Row[] = [];
   const unknownRawScale = new Set<string>(), directionOnly = new Set<string>();
+  const changes = new Map<string, ComparableValue[]>();
+  const changeNames = new Map<string, string>();
   for (const atom of numericAtoms) {
     const {metric, unit, encoding} = metadata(atom), org = text(atom.org_code), ref = text(atom.ref);
     if (org && text(atom.org_name)) organizations[org] = text(atom.org_name);
@@ -205,6 +263,18 @@ export function inquiryEvidenceView(
       if (org && !group.org_codes.includes(org)) group.org_codes.push(org);
       group.row_count++; missing.set(id, group); continue;
     }
+    // 仅比较单机构同日、同基期和同单位的正式差额。排序本身不代表构成或因果。
+    const alias = aliases.get(ref);
+    if (codes.length === 1 && org && org === codes[0] && date && alias && !evidence.has_fact_conflicts &&
+        atom.type === "fact" && difference && !raw && usage === "magnitude" &&
+        unit === metric.unit && ["元", "万元", "亿元"].includes(unit) &&
+        atom.metadata_version === metric.metadata_version) {
+      const groupKey = JSON.stringify([date, basis, unit, metric.measurement_period]);
+      const group = changes.get(groupKey) ?? [];
+      group.push({ref: alias, value: text(atom.value).replace(/^[+-]/u, "")});
+      changes.set(groupKey, group);
+      changeNames.set(alias, header.metric_name);
+    }
     const table = tables.get(key) ?? {...header, columns: ["ref", "org", "value"], rows: [], step_ids: []} as EvidenceTable;
     table.rows.push([aliases.get(ref) ?? ref, org, text(atom.display)]);
     table.step_ids = [...new Set([...table.step_ids, ...strings(atom.step_ids)])]; tables.set(key, table);
@@ -212,6 +282,7 @@ export function inquiryEvidenceView(
       ...pick(atom, ["calculation", "formula", "method"]), input_refs: inputs(atom).map(input => aliases.get(input) ?? input)});
   }
   const byRef = new Map(atoms.map(atom => [text(atom.ref), atom])), rankingOrder = new Map<string, number>();
+  const filters = new Map(rows(evidence.observations).filter(o => o.type === "filter").map(o => [text(o.ref), o]));
   const findings = atoms.filter(atom => {
     const kind = text(atom.judgment_kind);
     const direction = kind === "comparison_direction" || kind === "baseline_divergence";
@@ -220,6 +291,12 @@ export function inquiryEvidenceView(
   })
     .map(atom => {
       const refs = inputs(atom);
+      const filter = atom.judgment_kind === "filter" && filters.get(text(atom.ref));
+      const extrema = filter && filter.date === atom.date && !evidence.inquiry_summary_only && !evidence.has_fact_conflicts
+        ? matchedExtrema(filter, refs.flatMap(ref => {
+          const fact = byRef.get(ref);
+          return fact?.type === "fact" && !unknownRawScale.has(ref) ? [fact] : [];
+        }), descriptors, aliases) : undefined;
       const ranked = atom.judgment_kind === "ranking" ? refs.map(ref => byRef.get(ref)).filter(item => item?.type === "fact"
         && item.org_code === atom.org_code && item.date === atom.date) : [];
       const subject = ranked.length === 1 ? ranked[0] : undefined;
@@ -229,6 +306,7 @@ export function inquiryEvidenceView(
         if (!rankingOrder.has(ref)) rankingOrder.set(ref, rankingOrder.size);
       }
       return {ref: aliases.get(text(atom.ref)) ?? text(atom.ref),
+        ...(extrema ? {matched_extrema: extrema} : {}),
         ...pick(atom, ["judgment_kind", "display", "rank", "position", "org_code", "date", "step_ids",
           "higher_count", "lower_count", "equal_count", "median", "difference_from_median", "mean", "difference_from_mean",
           "mean_excluding_self", "difference_from_mean_excluding_self"]),
@@ -256,6 +334,11 @@ export function inquiryEvidenceView(
   })));
   const verified = record(evidence.verified_findings) ? evidence.verified_findings : {};
   let boundary = text(verified.boundary);
+  const order = [...changes.values()].filter(group => group.length > 1).map(descendingRefs)
+    .filter(group => group.length).map(group => group.map(ties =>
+      ties.map(ref => ({ref, metric_name: changeNames.get(ref)}))));
+  if (order.length)
+    boundary += "absolute_change_order按同组变动金额绝对值从大到小排列，同列并列。仅比较量级，不代表贡献排名。解释时只比较同层分项，扣项减少形成支持。正式增量足以解释方向，无须重算总额或声称相等。";
   if (codes.length > 1 && evidence.execution_mode === "inquiry")
     boundary += "结果只含本次授权范围。不能声称已计入无权机构，缺报不补零、不排名。只问合计时不列名单。";
   if (rankingOrder.size)
@@ -284,6 +367,12 @@ export function inquiryEvidenceView(
     } else {
       recovery.push("原榜未找到对应机构和指标的排名行，已返回原有明细，不根据局部结果推算名次。");
     }
+  }
+  const filterRef = projection.findings.find((item: Row) => item.judgment_kind === "filter")?.ref;
+  if (filterRef) {
+    boundary += `直接引用对应筛选判断（如{{${filterRef}}}）已包含完整范围、条件、家数和名单（仅汇总时不列名）。不在正文另写覆盖、缺报、命中或其余家数。`;
+    if (projection.findings.some(item => item.matched_extrema))
+      boundary += "matched_extrema比较命中组内筛选指标的同日原值，多个引用表示并列。其他指标需另按命中组核实。";
   }
   if ([...tables.values()].some(table => table.measurement_period === "unconfirmed"))
     recovery.push("measurement_period=unconfirmed 表示只核实了报表日和指标值，是否为期间累计尚未确认。普通查值可直接回答；报表所属季度可按日期确定。回答期间发生额须有覆盖该期间的正式指标，或用起算口径一致的累计值减去该期间开始前的期末基数。缺少依据时说明所问期间的金额无法确定。");
@@ -336,6 +425,7 @@ export function inquiryEvidenceView(
     query_execution: queryExecution, ...(boundary ? {finding_boundary: boundary} : {}),
     ...(recovery.length ? {recovery} : {}),
     evidence_ref: evidenceRef, ...projection,
+    ...(order.length ? {absolute_change_order: order} : {}),
     ...(directionGroups.length ? {direction_groups: directionGroups} : {}),
     ...(followupMetrics.length ? {followup_metrics: followupMetrics} : {})};
 }
@@ -454,7 +544,10 @@ export function projectInquiryMessages(messages: readonly AgentMessage[], tools:
     let value: unknown;
     try {value = JSON.parse(message.content[0].text);} catch {return message;}
     const view = message.toolName === "analysis_catalog" ? inquiryCatalogView(value) : projectEvidence(value, message.details);
-    const projected = JSON.stringify(view);
+    // 仅汇总偏好可能在查询视图生成后才随回执登记，不向模型额外提示个体极值。
+    const summaryOnly = record(message.details) && message.details.inquiry_summary_only === true;
+    const projected = summaryOnly ? JSON.stringify(view, (key, item: unknown) =>
+      key === "matched_extrema" ? undefined : item) : JSON.stringify(view);
     return projected === message.content[0].text ? message : {...message, content: [{type: "text", text: projected}]};
   });
 }

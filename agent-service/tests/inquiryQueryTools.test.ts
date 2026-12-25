@@ -1802,6 +1802,36 @@ describe("从上轮比较事实下钻", () => {
 
 describe("普通追问的执行目标绑定", () => {
   const goalQuery = { purpose: "读取余额", metric_refs: ["k1"], method: "observe" };
+  it("沿用单家机构换分析主题时，独立声明失败应提示修正来源，显式更新后重新核验编码", async () => {
+    const f = fixture();
+    f.request.originalMessage = "沿用刚才那家，按同一天做风险分析";
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3, baseline: {
+      version: 1, ref: "previous", operationId: "prior", sourceQuestion: "测试分行的余额", topic: "余额",
+      organizations: {codes: ["3201"], names: ["测试分行"]},
+      time: {date_selection: "exact", start: "2026-07-31", end: "2026-07-31"},
+    }};
+    await f.call("metric_search", {keywords: ["余额"]});
+    f.resolveOrganizations.mockImplementation(([raw]) => Promise.resolve({
+      status: "resolved", value: {codes: ["3201"], names: ["测试分行"]},
+      metadata: {source_codes: [], members: [{rawValueIndex: 0, rawValue: raw, code: "3201",
+        name: "测试分行", status: "resolved", match_kind: "exact"}]},
+    }));
+    const independent = await f.call("metric_query", {...goalQuery, target_change: {
+      mode: "new", topic: "风险分析", time: {expression: "2026-07-31"},
+      organizations: {mode: "replace", scope: "named", names: ["测试分行"]},
+    }});
+    expect(independent.details.code).toBe("INQUIRY_TARGET_SCOPE_CHANGED");
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+    expect(independent.content[0].text).toContain("base_ref");
+    const corrected = await f.call("metric_query", {...goalQuery,
+      target_change: {mode: "update", base_ref: "previous", topic: "风险分析"}});
+    expect(corrected.isError).not.toBe(true);
+    expect(f.resolveOrganizations).toHaveBeenLastCalledWith(["3201"]);
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({
+      org_codes: ["3201"], start: "2026-07-31", end: "2026-07-31",
+    });
+  });
+
   it("新目标缺主题时仅反馈 topic，模型补齐后保持日期、机构和指标", async () => {
     const f = fixture();
     f.request.inquiryTargetContext = {version:1,time_contract:3};
