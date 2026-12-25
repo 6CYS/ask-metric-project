@@ -66,7 +66,7 @@ async function runScenario(scenario: Scenario) {
         : [call("metric_query", "supplemental-query", {phase: "supplemental"})]
       : scenario === "clarification-schema-invalid" || scenario === "clarification-schema-corrected"
       ? [call(CONVERSATION_REPLY, `invalid-${modelCalls}`,
-        {answer: scenario === "clarification-schema-corrected" && modelCalls === 2 ? clarification : ""})]
+        {reply_type:"clarification",missing:["metric"],answer: scenario === "clarification-schema-corrected" && modelCalls === 2 ? clarification : ""})]
       : scenario === "query-schema-varying"
       ? [call("metric_query", `varying-query-${modelCalls}`, {unknown: modelCalls})]
       : scenario === "query-schema-stalled-evidence"
@@ -89,9 +89,9 @@ async function runScenario(scenario: Scenario) {
         : [call("analysis_answer", `answer-${modelCalls}`, {body: "本期存款余额为{{e1.v1}}。"})]
       : scenario === "clarification-invalid" || scenario === "clarification-corrected"
       ? [call(CONVERSATION_REPLY, `reply-${modelCalls}`,
-          {answer: scenario === "clarification-corrected" && modelCalls === 2 ? clarification : invalidReply})]
+          {reply_type:"clarification",missing:["metric"],answer: scenario === "clarification-corrected" && modelCalls === 2 ? clarification : invalidReply})]
       : scenario === "clarification"
-      ? [call(CONVERSATION_REPLY, "clarification", {answer: clarification})]
+      ? [call(CONVERSATION_REPLY, "clarification", {reply_type:"clarification",missing:["metric"],answer: clarification})]
       : scenario === "report-fallback" && modelCalls > 1
       ? [{type: "text", text: "本期存款余额为{{e1.v1}}。"}]
       : modelCalls === 1
@@ -220,7 +220,7 @@ describe("普通调查终态与无证据回答的实际链路", () => {
   });
 
   it.each(["clarification-invalid", "clarification-schema-invalid"] as const)(
-    "普通回复%s连续两次失败后固定结束，不转交无来源报告", async scenario => {
+    "普通回复%s连续失败后不泄露内部标记，不转交无来源报告", async scenario => {
       const result = await runScenario(scenario);
       const calls = scenario === "clarification-schema-invalid" ? 3 : 2;
       expect(result.operationStatus).toBe("completed");
@@ -229,7 +229,10 @@ describe("普通调查终态与无证据回答的实际链路", () => {
       expect(result.queryPhases).toEqual([]);
       expect(result.receipts.filter(item => item.toolName === CONVERSATION_REPLY)).toHaveLength(calls);
       expect(result.receipts.at(-1)?.details).toMatchObject({kind: "runtime_delivery", status: "delivered", outcome: "incomplete"});
-      expect(result.answers).toContain("本次未能完成回答，请稍后重试。");
+      if (scenario === "clarification-invalid") {
+        expect(result.receipts.at(-1)?.details).toMatchObject({error_code:"CONVERSATION_MARKUP"});
+        expect(result.answers.at(-1)).toContain("内部标记");
+      } else expect(result.answers).toContain("本次未能完成回答，请稍后重试。");
       expect(JSON.stringify(result.answers)).not.toContain(invalidReply);
     });
 

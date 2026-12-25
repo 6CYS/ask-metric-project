@@ -222,7 +222,13 @@ describe("账号范围与指标概览", () => {
     for (const answer of ["您想确认哪笔贷款的统计口径？", "您想确认哪一笔贷款的统计口径？", "请问统计的是一户还是一笔？"]) {
       expect((await ask("clarification", {missing:["definition"], answer})).details).toMatchObject({answer,answer_origin:"model"});
     }
-    for (const answer of ["贷款发放了100笔。", "贷款一万元。", "增幅为**5%**。", "发放三十笔。", "<analysis>内部信息</analysis>"]) {
+    for (const answer of ["请将简称统一成机构全称。", "机构名称并非一成不变。", "能否提供一张报表？",
+      "请统一成“机构全称”。", "请统一成 机构全称。", "请统一成：机构全称或代码。", "请统一成一家机构的全称。"]) {
+      expect((await ask("clarification", {missing:["definition"], answer})).details)
+        .toMatchObject({answer, answer_origin:"model", quantity_review:true});
+    }
+    for (const answer of ["贷款发放了100笔。", "贷款一万元。", "增幅为**5%**。", "发放三十笔。", "<analysis>内部信息</analysis>",
+      "统一成机构全称，余额一亿元。", "一笔业务，增幅百分之一。", "一户贷款增幅一成。", "一笔，发放三十笔。"]) {
       expect((await ask("clarification", {missing:["definition"], answer})).details).not.toHaveProperty("answer",answer);
     }
     const answer = "这个问题超出了当前问数范围，我可以帮您查银行经营指标。";
@@ -239,6 +245,25 @@ describe("账号范围与指标概览", () => {
     const free = {...assistant([{type:"text",text:question}]),stopReason:"stop" as const};
     const call = inquiryResponse(free,req,[user(req.originalMessage)]).content[0];
     expect(call).toMatchObject({arguments:{reply_type:"clarification",missing:["period"],answer:question}});
+    const explicit={type:"toolCall" as const,id:"clarify",name:CONVERSATION_REPLY,
+      arguments:{reply_type:"clarification",missing:["period"],answer:question}};
+    expect(inquiryResponse({...assistant([explicit]),stopReason:"toolUse"},req,[user(req.originalMessage)]).content)
+      .toEqual([explicit]);
+  });
+
+  it.each(["clarification","capabilities"])("同批多份 %s 不消耗收到反馈之后的修订机会",reply_type=>{
+    const {req}=setup();
+    const draft=(id:string,answer:string)=>({type:"toolCall" as const,id,name:CONVERSATION_REPLY,
+      arguments:{reply_type,answer,...(reply_type==="clarification"?{missing:["metric"]}:{})}});
+    const first=draft("first","余额999元，请确认。");
+    const next=draft("second","增幅5%，请确认。");
+    const clean=draft("third","请问要看哪个指标？");
+    const response=inquiryResponse({...assistant([first,next,clean]),stopReason:"toolUse"},req,[user(req.originalMessage)]);
+    expect(response.content).toEqual([first]);
+    const retry=[user(req.originalMessage),response,{...tool(CONVERSATION_REPLY,{kind:"conversation_reply",
+      status:"ARGUMENT_ERROR",error_code:"CONVERSATION_VALUE"}),isError:true}];
+    expect(inquiryAnswerAttempts(retry)).toBe(1);
+    expect(inquiryResponse({...assistant([clean]),stopReason:"toolUse"},req,retry).content).toEqual([clean]);
   });
 
   it("一次直答纠正后出现新的机构入参错误，允许定向修正但不反复纠正无依据直答", () => {
@@ -259,6 +284,40 @@ describe("账号范围与指标概览", () => {
     expect(inquiryToolAdmission(retried,CONVERSATION_REPLY,{reply_type:"organization_scope",org_scope:"all"})).toBeUndefined();
     inquiryResponse(free,req,retried);
     expect(req.conversationReplyRecovery?.reason).toBe("incomplete");
+  });
+
+  it("纠正直答后只读了方法，允许模型确认使用说明，方法不能替代权限或核实数值", async () => {
+    const {req,ask}=setup();
+    req.originalMessage="为什么要把简称统一成机构全称？";
+    const answer="把简称统一成机构全称，有助于区分同名机构。";
+    const free={...assistant([{type:"text",text:answer}]),stopReason:"stop" as const};
+    const messages:AgentMessage[]=[user(req.originalMessage)];
+    req.turnMessages=()=>Promise.resolve(messages);
+    const correct=async()=>{
+      const call=inquiryResponse(free,req,messages);
+      const recovery=req.conversationReplyRecovery!;
+      expect(recovery.reason).toBe("route_correction");
+      const result=await runTool(createConversationReplyTool(),{reply_type:"runtime_recovery"},req,undefined,
+        recovery.toolCallId) as {details:unknown;content:{type:"text";text:string}[]};
+      expect(result).toMatchObject({details:{kind:"inquiry_route_correction",no_new_evidence:true}});
+      expect(result.content[0]?.text.includes("REPLY_TYPE_REQUIRED")).toBe(messages.length > 1);
+      messages.push(call,{...result,role:"toolResult",toolName:CONVERSATION_REPLY,toolCallId:recovery.toolCallId,
+        isError:false,timestamp:0});
+      return recovery.toolCallId;
+    };
+    const initial=await correct();
+    const method=tool("business_skill_read",{kind:"business_skill_read",status:"ok",name:"inquiry-analysis"});
+    for(const failure of [{...method,isError:true},tool("business_skill_read",{kind:"business_skill_read",status:"error"})]){
+      inquiryResponse(free,req,[...messages,failure]);
+      expect(req.conversationReplyRecovery?.reason).toBe("incomplete");
+    }
+    messages.push(method);
+    expect(await correct()).not.toBe(initial);
+    expect(inquiryToolAdmission(messages,CONVERSATION_REPLY,{reply_type:"capabilities",answer})).toBeUndefined();
+    expect((await ask("capabilities",{answer})).details).toMatchObject({answer,answer_origin:"model",quantity_review:true});
+    expect((await ask("business_explanation",{answer:"余额为三亿元。"})).details).toMatchObject({status:"ARGUMENT_ERROR"});
+    inquiryResponse(free,req,messages);
+    expect(req.conversationReplyRecovery?.reason).toBe("method_unconfirmed");
   });
 
   it("重复拒绝保留本轮未执行的目标错误，不能把上一轮错误带到新提问",async()=>{
@@ -856,7 +915,10 @@ describe("账号范围与指标概览", () => {
       .toMatchObject({status: "answered", reply_type: "clarification", missing, answer});
     const followup = "请问您要查询的是哪家机构的贷款质量？请提供机构全称或编码。";
     expect((await ask("clarification", {missing, answer: followup})).details).toHaveProperty("answer", followup);
-    for (const draft of ["{{未绑定}}", "不良率达到3%吗？", "<think>分析</think>请确认？", "不良率百分之三，想查哪家？",
+    const natural = "请把简称统一成机构全称，方便核对。";
+    expect((await ask("clarification", {missing, answer:natural})).details)
+      .toMatchObject({answer:natural,answer_origin:"model",quantity_review:true});
+    for (const draft of [natural + "贷款余额一亿元。", "{{未绑定}}", "不良率达到3%吗？", "<think>分析</think>请确认？", "不良率百分之三，想查哪家？",
       "贷款余额一亿元，您想确认哪家？"]) {
       req.turnMessages = () => Promise.resolve(messages);
       const retry = await ask("clarification", {missing, answer: draft});
@@ -865,6 +927,7 @@ describe("账号范围与指标概览", () => {
       const rejected = {...tool(CONVERSATION_REPLY, retry.details), isError: true};
       req.turnMessages = () => Promise.resolve([...messages, rejected]);
       expect((await ask("clarification", {missing, answer})).details).toHaveProperty("answer", answer);
+      expect((await ask("clarification", {missing, answer:natural})).details).toHaveProperty("answer", natural);
       const fallback = await ask("clarification", {missing, answer: draft});
       expect(fallback.details).toMatchObject({outcome:"incomplete",error_code:"ORG_CLARIFICATION_DRAFT"});
       expect(JSON.stringify(fallback)).not.toContain(draft);

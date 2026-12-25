@@ -23,6 +23,7 @@ import {
   invalidMonthOrdinal,
   needsCalendarConversion,
   isConversationRouteCorrection,
+  isFixedReplyType,
   isStandaloneReply,
   currentRecordedDates,
   type ConversationRecovery,
@@ -861,18 +862,28 @@ export function inquiryToolAdmission(
   return undefined;
 }
 
+const deliveryFailures: Record<string, string> = {
+  CONVERSATION_MARKUP: "回答中仍含有无法展示的内部标记或未展开的引用，未展示该稿。",
+  CONVERSATION_VALUE: "回答中仍有未经查询核实的业务数值，未展示该稿。请指定要查询的指标和期间。",
+  ANALYSIS_REPORT_NUMBER: "回答中的业务数值仍与已核实的依据不一致，未展示该稿。可以缩小指标或期间范围后重试。",
+  ANALYSIS_REPORT_REFERENCE: "回答引用的查询结果未能核实，请重新查询对应的指标和期间。",
+  ANALYSIS_REPORT_SCOPE: "回答依据与本轮查询范围不一致，请核对机构和统计期间。",
+  ANALYSIS_REPORT_EVIDENCE: "尚未取得可复核的查询依据，无法给出业务结论。",
+  ANALYSIS_REPORT_SUMMARY_ONLY: "回答仍包含本次汇总范围不允许披露的明细，已停止展示。",
+  ANALYSIS_REPORT_FORMAT: "回答格式未能通过检查，无法安全展示本次内容。",
+  ANALYSIS_REPORT_EMPTY_UNCONFIRMED: "未能复核所查范围的空结果，暂时不能判断是否有数据。",
+  ANALYSIS_REPORT_SUMMARY: "模型未返回可展示的正文，请重试。",
+  INQUIRY_TARGET_INCOMPLETE: "尚未查完整个目标范围，请核对机构和统计期间后重试。",
+  INQUIRY_REPORT_FAILED: "查询结果复核服务暂不可用，请稍后重试。",
+};
+
 export function inquiryIncomplete(
   request: AskMetricRequestContext,
   failure?: { error_code?: string },
 ) {
-  const answer =
-    failure?.error_code &&
-    ["ANALYSIS_REPORT_FORMAT", "ANALYSIS_REPORT_NUMBER", "ANALYSIS_REPORT_REFERENCE", "ANALYSIS_REPORT_SUMMARY_ONLY"].includes(
-      failure.error_code,
-    )
-      ? "本次回答整理未完成，请稍后重试。"
-      : INCOMPLETE;
-  return incompleteReply(request, answer, failure?.error_code);
+  const code = failure?.error_code;
+  const answer = code && Object.hasOwn(deliveryFailures, code) ? deliveryFailures[code]! : INCOMPLETE;
+  return incompleteReply(request, answer, code);
 }
 
 /** 报告工具只校验一次；运行模块依据持久回执决定最后一次事实恢复。 */
@@ -969,10 +980,10 @@ function recoveryReply(
   message: SettledMessage,
   request: AskMetricRequestContext,
   reason: ConversationRecovery["reason"],
-  afterParameterError = false,
+  progress?: "parameters" | "method",
 ): SettledMessage {
   const toolCallId = reason === "route_correction"
-    ? conversationRouteCorrectionId(request.operationId) + (afterParameterError ? "-parameters" : "")
+    ? conversationRouteCorrectionId(request.operationId) + (progress ? "-" + progress : "")
     : `inquiry-recovery-${request.operationId}`;
   request.conversationReplyRecovery = {toolCallId, reason};
   return {
@@ -1050,13 +1061,21 @@ function settleUnverifiedText(
   if (!routeCorrectionAttempted(messages, request.operationId))
     return recoveryReply(message, request, "route_correction");
 
-  // 首次直答后模型已尝试取证，不能仅因用过路由提示就终止。只在新参数错误后再引导一次，
-  // 由模型决定修正取证或提出澄清，不把未核实的直答视为权限结论。
+  // 首次纠正后确有进展才再引导一次。方法说明不能替代权限或取数，回复类型仍由模型选择。
   const turn = currentTurnMessages(messages);
-  if (saved.length < MAX_INVESTIGATION_CALLS && last?.toolName === CONVERSATION_REPLY &&
-      details.validation_stage === "prerequisite" && details.retryable === true &&
-      turn.filter(isRouteCorrectionReceipt).length === 1 && turn.at(-1) === last)
-    return recoveryReply(message, request, "route_correction", true);
+  const methodOnly = saved.length > 0 && saved.every(item => {
+    const data = inputRecord(item.details);
+    return item.toolName === "business_skill_read" && !item.isError && data.kind === "business_skill_read" &&
+      (data.status === "ok" || data.status === "succeeded");
+  }) && !request.inquiryAdmission?.targets.length && !request.pendingInquiryFields && !request.timeOverride &&
+    !request.clarificationTarget && !currentInquiryTarget(messages, request.operationId);
+  if (saved.length < MAX_INVESTIGATION_CALLS && turn.filter(isRouteCorrectionReceipt).length === 1 &&
+      turn.at(-1) === last) {
+    if (methodOnly) return recoveryReply(message, request, "route_correction", "method");
+    if (last?.toolName === CONVERSATION_REPLY && details.validation_stage === "prerequisite" && details.retryable === true)
+      return recoveryReply(message, request, "route_correction", "parameters");
+  }
+  if (methodOnly) return recoveryReply(message, request, "method_unconfirmed");
   if (last?.toolName === "metric_search" && (details.error_code ?? details.code) === "ANALYSIS_CATALOG_UNAVAILABLE")
     return recoveryReply(message, request, "catalog_unavailable");
   // 兼容只允许 auto 的网关。只有完整空页被复用且没有其他业务动作时，才说明检索缺口。
@@ -1137,6 +1156,13 @@ export function inquiryResponse(
       : saved.some(invalidMonthOrdinal) && !hasEvidence && ["period"];
     if (missing) {
       // 兼容只支持 auto 的网关。已确定缺项时保留模型澄清，仍经过同一个交付工具。
+      const clarification = calls.find(call => {
+        const fields: unknown = call.arguments.missing;
+        return call.name === CONVERSATION_REPLY && call.arguments.reply_type === "clarification" &&
+          Array.isArray(fields) && fields.length === missing.length && missing.every(field => fields.includes(field)) &&
+          typeof call.arguments.answer === "string" && call.arguments.answer.trim();
+      });
+      if (clarification) return {...message,stopReason:"toolUse",content:[clarification]};
       const answer = !calls.length && message.stopReason === "stop"
         ? message.content.filter(block => block.type === "text").map(block => block.text).join("").trim() : "";
       return {...message, stopReason: "toolUse", content: [{
@@ -1180,6 +1206,15 @@ export function inquiryResponse(
   if (scopeCall && message.content.includes(scopeCall))
     message = {...message, content: message.content.filter(block =>
       block.type !== "toolCall" || block.name !== CONVERSATION_REPLY || block === scopeCall)};
+  // 同一提案的第二份普通稿看不到第一份的校验反馈，不能把它当作修订稿。保留独立的核实动作。
+  const replies = message.content.filter(block => block.type === "toolCall" && block.name === CONVERSATION_REPLY &&
+    (isFixedReplyType(block.arguments.reply_type) ||
+      (block.arguments.reply_type === "clarification" && !isOrganizationClarification(block.name, block.arguments))));
+  if (replies.length > 1 && message.stopReason === "toolUse") {
+    const first = replies.find(block => block.type === "toolCall" && typeof block.arguments.answer === "string" &&
+      block.arguments.answer.trim()) ?? replies[0];
+    message = {...message,content:message.content.filter(block => block === first || !replies.includes(block))};
+  }
   const calls = message.content.filter((block) => block.type === "toolCall");
   const investigationClosed = saved.length >= MAX_INVESTIGATION_CALLS;
   const investigationOnly =

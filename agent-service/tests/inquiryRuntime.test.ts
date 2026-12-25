@@ -837,13 +837,17 @@ describe("连续无进展的原生工具批次", () => {
     }
     const first = empty("first", "民营企业数");
     const stalled = [...first, ...empty("alternative", "民企户数")];
-    it("给替代表达调查机会，下一批全部是已核实的空页时直接交付目录缺口", () => {
+    it("给替代表达调查机会，下一批全部是已核实的空页时直接交付目录缺口", async () => {
       expect(next(first, search(["民企户数"]))[0]).toMatchObject({name: "metric_search"});
       for (const keyword of ["民营企业数", "民企户数"]) {
         const content = next(stalled, search([keyword]));
         expect(content).toMatchObject([{name: CONVERSATION_REPLY}]);
         const call = content[0];
-        expect(call?.type === "toolCall" && call.arguments.answer).toContain("本轮检索");
+        if (call?.type !== "toolCall") throw new Error("缺少恢复请求");
+        expect(call.arguments).toEqual({reply_type:"runtime_recovery"});
+        expect(request.conversationReplyRecovery).toEqual({toolCallId:call.id,reason:"catalog_gap"});
+        const result: unknown = await runTool(createConversationReplyTool(), call.arguments, request, undefined, call.id);
+        expect(result).toHaveProperty("details.answer",expect.stringContaining("本轮检索"));
       }
     });
     it("原问的另一指标、混合批次、知识提供的新术语继续调查", () => {
@@ -1335,14 +1339,15 @@ describe("连续无进展的原生工具批次", () => {
     },
   );
 
-  it("能力介绍提供可直接提问的例子，普通回复不透传模型附带的内容", async () => {
+  it("没有正文的能力介绍仍可提供示例，有未经核实数值时交还模型修订", async () => {
     const request = testRequestContext({} as BackendClient, new MemoryCommandBridge());
     const reply = (reply_type: string): Promise<unknown> => runTool(createConversationReplyTool(),
       {reply_type, answer: "未经核实的余额123元"}, request);
-    const help = await reply("capabilities");
+    const help:unknown = await runTool(createConversationReplyTool(),{reply_type:"capabilities"},request);
     expect(help).toHaveProperty("details.answer", expect.stringMatching(/我行.*余额.*[？?]/));
-    for (const response of [help, await reply("out_of_scope")]) {
-      expect(response).toMatchObject({terminate: true, details: {status: "answered"}});
+    for (const response of [await reply("capabilities"), await reply("out_of_scope")]) {
+      expect(response).toMatchObject({isError:true, details: {status:"ARGUMENT_ERROR",error_code:"CONVERSATION_VALUE"}});
+      expect(response).not.toHaveProperty("details.answer");
       expect(JSON.stringify(response)).not.toContain("123元");
     }
   });

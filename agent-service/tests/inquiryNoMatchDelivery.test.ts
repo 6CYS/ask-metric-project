@@ -13,10 +13,10 @@ describe("目录缺口的正常交付", () => {
       ], items: [] }) }], details: { kind: "analysis_catalog", status: "succeeded" } }];
     const answer = "本次检索未找到可用于回答该机构现金股利总额的指标，因此暂时无法给出金额。";
     const request = testRequestContext({} as BackendClient, new MemoryCommandBridge(), {turnMessages: () => Promise.resolve(messages)});
-    expect(inquiryToolAdmission(messages, CONVERSATION_REPLY, {answer})).toBeUndefined();
+    expect(inquiryToolAdmission(messages, CONVERSATION_REPLY, {reply_type:"catalog_gap",answer})).toBeUndefined();
     expect(inquiryPayload({tools: [{name: CONVERSATION_REPLY}, {name: "analysis_answer"}, {name: "metric_search"}]}, messages).tools)
       .toEqual([{name: CONVERSATION_REPLY}, {name: "metric_search"}]);
-    const result: unknown = await runTool(createConversationReplyTool(), {answer}, request);
+    const result: unknown = await runTool(createConversationReplyTool(), {reply_type:"catalog_gap",answer}, request);
     expect(result).toMatchObject({terminate: true, details: {kind: "conversation_reply", status: "answered", answer},
       content: [{type: "text", text: answer}]});
     const fabricated: unknown = await runTool(createInquiryAnswerTool(), {body: "该机构本期现金股利总额为100万元。"}, request);
@@ -44,13 +44,14 @@ it("只取得目录服务错误时按执行情况交付，恢复后保留成功�
     turnMessages: async () => messages,
   });
   const answer = "目录中不存在这个指标。";
-  const unavailable = await runTool(createConversationReplyTool(), {answer}, request);
-  expect(unavailable.details.answer).toContain("检索服务暂时不可用");
-  expect(unavailable.details.answer).not.toContain("不存在");
+  const unavailable: unknown = await runTool(createConversationReplyTool(), {reply_type:"catalog_gap",answer}, request);
+  expect(unavailable).toHaveProperty("details.outcome","incomplete");
+  expect(unavailable).toHaveProperty("details.public_answer",expect.stringContaining("检索服务暂时不可用"));
+  expect(JSON.stringify(unavailable)).not.toContain("不存在");
   messages.push({...failure, isError: false, details: {kind: "analysis_catalog", status: "succeeded"}});
   const verified = "已经取得新的检索结果。";
-  const recovered = await runTool(createConversationReplyTool(), {answer: verified}, request);
-  expect(recovered.details.answer).toBe(verified);
+  const recovered: unknown = await runTool(createConversationReplyTool(), {reply_type:"catalog_gap",answer: verified}, request);
+  expect(recovered).toHaveProperty("details.answer",verified);
 });
 
 it("无关工具读取失败不能覆盖目录故障，单独成功的知识读取仍可交付", async () => {
@@ -62,13 +63,14 @@ it("无关工具读取失败不能覆盖目录故障，单独成功的知识读�
   const messages: AgentMessage[] = [skill, catalog];
   const request = testRequestContext({} as BackendClient, new MemoryCommandBridge(), {turnMessages: async () => messages});
   const answer = "目录中不存在这个指标。";
-  expect(inquiryToolAdmission(messages, CONVERSATION_REPLY, {answer})).toBeUndefined();
-  const unavailable = await runTool(createConversationReplyTool(), {answer}, request);
-  expect(unavailable.details.answer).toContain("检索服务暂时不可用");
+  expect(inquiryToolAdmission(messages, CONVERSATION_REPLY, {reply_type:"catalog_gap",answer})).toBeUndefined();
+  const unavailable: unknown = await runTool(createConversationReplyTool(), {reply_type:"catalog_gap",answer}, request);
+  expect(unavailable).toHaveProperty("details.outcome","incomplete");
+  expect(unavailable).toHaveProperty("details.public_answer",expect.stringContaining("检索服务暂时不可用"));
 
   const definition = "该指标描述期末余额。";
   messages.push({...skill, toolCallId: "known-skill", content: [{type: "text", text: definition}],
     details: {kind: "business_skill_read", status: "ok", name: "余额口径"}});
-  const recovered = await runTool(createConversationReplyTool(), {answer: definition}, request);
-  expect(recovered.details.answer).toBe(definition);
+  const recovered: unknown = await runTool(createConversationReplyTool(), {reply_type:"business_explanation",answer: definition}, request);
+  expect(recovered).toHaveProperty("details.answer",definition);
 });

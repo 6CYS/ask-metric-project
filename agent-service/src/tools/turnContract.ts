@@ -39,7 +39,7 @@ const fixedReplies = {
   capabilities: "我是智能问数助手，可以查询你有权限查看的银行指标、分析变化趋势，也可以解释已收录的指标口径。\n\n可以直接问“我行最近一个月的存款余额有什么变化？”\n\n想查其他数据，换成你关心的机构、时间和指标就行。",
   out_of_scope: "我可以帮你查询银行指标和解释指标口径。你想了解哪项指标？",
 } as const;
-function isFixedReplyType(value: unknown): value is keyof typeof fixedReplies {
+export function isFixedReplyType(value: unknown): value is keyof typeof fixedReplies {
   return typeof value === "string" && Object.hasOwn(fixedReplies, value);
 }
 
@@ -90,6 +90,8 @@ const recoveryReplies = {
   period_confirmation: "请确认要查询的统计日期或起止期间。如果要比较多个时点，请分别列出日期。",
   catalog_gap: "本轮检索未能确认符合所问业务口径的正式指标，暂时无法给出完整结果。请补充指标全称或业务口径。",
   catalog_unavailable: "指标检索服务暂时不可用，本次未能核实所问指标。请稍后重试。",
+  discovery_timeout: "已读取目录，模型响应超时，未能生成可展示的范围说明。请重试。",
+  method_unconfirmed: "本轮只读取了分析方法，未能确认可直接交付的说明，也未核实机构权限或业务数据。",
   no_result: "本次未取得可用结果，请稍后重试。",
   guidance: fixedReplies.out_of_scope,
 } as const;
@@ -148,6 +150,18 @@ function replyNeedsEvidence(reason: string, stage?: "prerequisite" | "calendar_c
     isError: true,
     details: {kind: "conversation_reply", status: "ARGUMENT_ERROR", retryable: true, ...(stage ? {validation_stage: stage} : {})},
   };
+}
+
+function reviseConversationDraft(draft: string) {
+  const code = publicTextProblem(draft) || /\{\{|\}\}/u.test(draft)
+    ? "CONVERSATION_MARKUP" : "CONVERSATION_VALUE";
+  const retry = replyNeedsEvidence(JSON.stringify({
+    action:"revise_answer", code,
+    instruction: code === "CONVERSATION_MARKUP"
+      ? "去除内部标记和未展开的引用，保留有效说明或澄清问题，重新提交完整正文。"
+      : "保留有效说明或澄清问题，删去没有依据的业务数值。要回答实际数值请先正式查询。",
+  }));
+  return {...retry, details:{...retry.details, error_code:code}};
 }
 
 /** 只接受本轮成功读取的业务资料。会话原文、权限错误和普通工具回执不会打开正文交付。 */
@@ -475,17 +489,30 @@ function hasUnboundOrganization(prose: string, items: OrgCatalogItem[], verified
 
 const organizationCount = /\p{Number}|[零〇一二三四五六七八九十百千万两]+(?:家|个机构)/u;
 // 目录与普通会话没有金额或比率取数依据。只识别明确的数值格式，不限制数量、日期和分析措辞。
-// 单独的“一”加量词也可表示泛指，不能据此否决整段澄清。金额、比率及明确计数仍须有依据。
-const businessValue = /(?:[+-]?\d+(?:[.,，]\d+)*|(?!一\s*[户笔张])[零〇一二三四五六七八九十百千万亿两]+)\s*(?:[%‰]|倍|个百分点|[万亿千百]*元|[万亿](?![\p{Number}元])|成|户|笔|张)|[百千]分之[零〇一二三四五六七八九十百千万亿两\d]+/u;
+const businessValue = /[百千]分之[零〇一二三四五六七八九十百千万亿两\d]+|(?:[+-]?\d+(?:[.,，]\d+)*|[零〇一二三四五六七八九十百千万亿两]+)\s*(?:[%‰]|倍|个百分点|[万亿千百]*元|[万亿](?![\p{Number}元])|成|户|笔|张)/u;
 const visibleText = (text: string) => text.normalize("NFKC").replace(/[*_~\x60]/gu,"");
+// 逐个检查完整词元。泛指量词及连续汉字中的“一成”没有明确的数值边界，
+// 仅供后台复核。不能跳过同一句中其他独立的金额、百分比或明确计数。
+function consultationValues(text: string) {
+  const values = [];
+  let ambiguous = false;
+  for (const match of text.matchAll(new RegExp(businessValue.source, "gu"))) {
+    const token = match[0].replace(/\s/gu, "");
+    const rest = text.slice(match.index + match[0].length).trimStart();
+    if (/^一[户笔张]$/u.test(token) ||
+        ((token === "一成" || token === "千万") && rest && !/^[。！？.!?，,、；;]/u.test(rest))) {
+      ambiguous = true;
+    } else values.push(match[0]);
+  }
+  return {values, ambiguous};
+}
 function consultationProblem(text: string, labels: string[] = [], sources: string[] = []) {
   // 已核实的完整名称和资料中的原始数量格式可以复述。金额与比率的检查按可见格式处理 Markdown。
   let prose = visibleText(text);
   for (const label of labels) if (label && businessValue.test(visibleText(label))) prose = prose.replaceAll(visibleText(label), " ");
-  const quantities = new RegExp(businessValue.source, "gu");
-  const supplied = new Set(sources.flatMap(source=>visibleText(source).match(quantities) ?? []));
+  const supplied = new Set(sources.flatMap(source=>consultationValues(visibleText(source)).values));
   return publicTextProblem(text) || /\{\{|\}\}/u.test(text) ||
-    (prose.match(quantities) ?? []).some(value=>!supplied.has(value));
+    consultationValues(prose).values.some(value=>!supplied.has(value));
 }
 const alteredCount = /[-+−负]\s*\{\{org_count\}\}|\{\{org_count\}\}\s*(?:\{\{org_count\}\}|[%％‰]|[亿万千百]?元|[亿万]|倍|个百分点)/u;
 
@@ -514,8 +541,13 @@ async function organizationClarification(request: AskMetricRequestContext, param
     ...(partial?.pending.flatMap(item=>item.excerpt?[item.excerpt]:[]) ?? [])];
   if (!rendered || consultationProblem(rendered,labels)) {
     if (currentTurnMessages(messages).some(m => isClarificationCorrection(m, request.operationId)))
-      return incompleteReply(request, CONVERSATION_INCOMPLETE, "ORG_CLARIFICATION_DRAFT");
-    const retry = replyNeedsEvidence("请结合本轮已核实部分和待确认项，直接向用户说明还需补充什么。请勿输出内部参数或占位符。");
+      return incompleteReply(request, "机构名称仍待确认，暂未得到可核实的澄清答复。请提供机构全称或编码。", "ORG_CLARIFICATION_DRAFT");
+    const retry = replyNeedsEvidence(JSON.stringify({
+      action:"revise_answer", code:"ORG_CLARIFICATION_DRAFT",
+      reason: !rendered ? "missing_body" : publicTextProblem(rendered) || /\{\{|\}\}/u.test(rendered)
+        ? "internal_markup" : "unverified_quantity",
+      instruction:"保留对已核实机构和待确认项的说明，直接向用户说明还需补充什么。不要添加没有业务取数依据的金额、比例或计数，不输出内部标记。",
+    }));
     return {...retry, details: {...retry.details, error_code: "ORG_CLARIFICATION_DRAFT", operation_id: request.operationId}};
   }
   const reply = delivery(rendered, request, rendered === answer ? "model" : "model_rendered");
@@ -892,7 +924,7 @@ export async function discoveryAnswer(
     !publicTextProblem(prose) &&
     !/\{\{|\}\}/u.test(prose) &&
     !organizationCount.test(prose) &&
-    !businessValue.test(prose) &&
+    !consultationValues(visibleText(prose)).values.length &&
     !alteredCount.test(draft) &&
     !hasUnboundOrganization(prose, catalog?.items ?? [], new Set())));
   const corrected = currentTurnMessages(messages).some(
@@ -989,8 +1021,7 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
       }
       if (isFixedReplyType(type)) {
         const draft = params.answer?.trim();
-        if (draft && !consultationProblem(draft))
-          return delivery(draft, request, "model");
+        if (draft) return consultationProblem(draft) ? reviseConversationDraft(draft) : delivery(draft, request, "model");
         return delivery(fixedReplies[type], request, "system_action");
       }
       if (type === "clarification") {
@@ -1025,6 +1056,7 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
               (previous.details as {validation_stage?: string} | undefined)?.validation_stage === "calendar_conversion")
             return unresolvedPeriod(request);
         }
+        if (draft && !prose) return reviseConversationDraft(draft);
         const lead = prose ?? question;
         const append = choices.length > 1 && !choices.every(name => lead.includes(name));
         const answer = append ? `${lead}\n\n候选指标：${choices.join("、")}。` : lead;
@@ -1057,18 +1089,23 @@ export function createConversationReplyTool(): AgentHarnessTool<AskMetricRequest
           const previous = currentTurnMessages(await request.turnMessages?.() ?? []).reverse().find(m => m.role === "toolResult");
           const correctingParameters = previous?.role === "toolResult" && previous.toolName === CONVERSATION_REPLY &&
             (previous.details as {validation_stage?: string} | undefined)?.validation_stage === "prerequisite";
+          const methodRead = id === conversationRouteCorrectionId(request.operationId) + "-method";
           // 这条回执仅指导同一轮继续使用工具，不构成交付或新的调查证据。
           return {
             content: [{type: "text", text: needsCalendarConversion(previous) ? calendarCorrection : correctingParameters
               ? "上次参数未通过，尚未核实该范围。请保留本轮目标，只修改反馈指出的参数。仍有歧义时用 clarification、missing 和 answer 直接提出需要确认的问题，不推测权限。"
-              : "保留当前问题和已核实结果，只补齐缺失依据。机构范围用 organization_scope，点名只交本轮原称，选集合用 scope_operation。已有正式取数回执用 analysis_answer，历史结果先授权回读。仅需用户补充时用 clarification、missing 和 answer 自然提问。普通交流选相应回复类型并保留自然正文。"}],
+              : methodRead ? JSON.stringify({
+                action:"select_reply", code:"REPLY_TYPE_REQUIRED",
+                instruction:"已读取分析方法。使用指导用 capabilities，解释所读方法用 business_explanation。调用 respond_without_business_action 并在 answer 保留自然说明。机构权限用 organization_scope 另行核实，业务数值先取数。",
+              }) : "保留当前问题和已核实结果，只补齐缺失依据。机构范围用 organization_scope，点名只交本轮原称，选集合用 scope_operation。已有正式取数回执用 analysis_answer，历史结果先授权回读。仅需用户补充时用 clarification、missing 和 answer 自然提问。仅问使用方法时用 capabilities 和 answer 保留自然说明。"}],
             details: {kind: CONVERSATION_ROUTE_CORRECTION, status: "retry", no_new_evidence: true},
           };
         }
         if (recovery.reason === "date_coverage")
           return coverageReply(await request.turnMessages?.() ?? [], request) ?? incompleteReply(request, CONVERSATION_INCOMPLETE);
         if (recovery.reason === "period_unresolved") return unresolvedPeriod(request);
-        if (recovery.reason === "no_result" || recovery.reason === "catalog_unavailable")
+        if (recovery.reason === "no_result" || recovery.reason === "catalog_unavailable" ||
+            recovery.reason === "discovery_timeout" || recovery.reason === "method_unconfirmed")
           return incompleteReply(request, recoveryReplies[recovery.reason]);
         if (recovery.reason === "clarification") {
           const fields = new Set(request.inquiryAdmission?.targets.flatMap(target =>
@@ -1155,6 +1192,7 @@ function coverageReply(messages: readonly AgentMessage[], request: AskMetricRequ
 function delivery(answer: string, request: AskMetricRequestContext, origin = "system_fallback") {
   return {content: [{type: "text" as const, text: answer}],
     details: {kind: "conversation_reply", status: "answered", answer, answer_origin: origin,
+      ...(consultationValues(visibleText(answer)).ambiguous ? {quantity_review: true} : {}),
       history_sources: request.replyHistorySources ?? {tasks: [], organizationScopes: []}}, terminate: true};
 }
 
