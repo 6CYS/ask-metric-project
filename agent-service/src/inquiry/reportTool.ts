@@ -33,6 +33,7 @@ import { buildInquiryChart, inquiryCharts } from "./chartTool.js";
 import { currentTurnMessages, discoveryAnswer } from "../tools/turnContract.js";
 import {preparedDiscovery} from "./discovery.js";
 import { isInquiryCalculation, type InquiryCalculation } from "./calculationTool.js";
+import { cohortDependencies, turnCohorts } from "./cohortTool.js";
 import type { TimeAlternative } from "../business-context/types.js";
 import { currentInquiryAnswerIntent, currentInquiryTarget, inquiryTargetCoverage, readInquiryTargetSnapshot } from "./target.js";
 import { hasPreviousAnswerSources } from "./comparisonConclusions.js";
@@ -71,7 +72,7 @@ const parameters = Type.Object(
         minLength: 1,
         maxLength: 24000,
         description:
-          "自然回答原问题。数值用{{e1.v1}}，单位和换算由服务端根据正式指标定义确定。用户要求原值、原单位或需引用受限指标的原始记录时，使用{{e1.v1|format=raw}}。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。正式比较按回执方向写“同比增加{{e1.v1|magnitude}}”或“同比减少{{e1.v1|magnitude}}”，零值写持平。magnitude仅展示绝对值；表格或带符号的数值用{{e1.v1|signed}}。只问升降用{{e1.v1|direction}}。{{e1.v1|cite}}只关联出处，页面不显示数值。排名行{{e1.j1|higher_count}}为严格高于本行的家数，lower_count为低于本行，equal_count为同值含本行，三者合计才是有数家数。median为中位数，mean为含本行均值，mean_excluding_self为剔除本行均值。相应差额用difference_from_median、difference_from_mean、difference_from_mean_excluding_self（本行减参照，已说明高低可加|magnitude）；筛选用{{e1.j1}}独立成段，已含条件、范围和命中家数，不再写数字家数或追加量词。未签发时说明限制，不报家数。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
+          "自然回答原问题。正式数值可用{{e1.v1}}，单位和换算由服务端根据正式指标定义确定。用户要求原值、原单位或需引用受限指标的原始记录时，使用{{e1.v1|format=raw}}。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。正式比较按回执方向写“同比增加{{e1.v1|magnitude}}”或“同比减少{{e1.v1|magnitude}}”，零值写持平。magnitude仅展示绝对值；表格或带符号的数值用{{e1.v1|signed}}。只问升降用{{e1.v1|direction}}。{{e1.v1|cite}}只关联出处，页面不显示数值。排名行{{e1.j1|higher_count}}为严格高于本行的家数，lower_count为低于本行，equal_count为同值含本行，三者合计才是有数家数。median为中位数，mean为含本行均值，mean_excluding_self为剔除本行均值。相应差额用difference_from_median、difference_from_mean、difference_from_mean_excluding_self（本行减参照，已说明高低可加|magnitude）；筛选引用{{e1.j1}}已含条件、范围和命中家数。未签发时说明限制，不报家数。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
       }),
     ),
   },
@@ -267,7 +268,12 @@ async function prepareInquiryReport(
       "ANALYSIS_REPORT_FORMAT",
     );
   const needsTargetCoverage = Boolean(request.inquiryTargetContext && !request.inquiryAdmission);
-  const messages = !preview || needsTargetCoverage || topicalReport || input.charts?.length
+  const narrative = body === undefined ? {summary: "", sections: []} : normalizeReportNarrative({ body });
+  const draftRefs = narrativeEvidenceRefs(narrative.summary);
+  // 纯文字可能依据本轮集合。只有直接引用普通事实的预览才可跳过读取本轮工具消息。
+  const messages = !preview || needsTargetCoverage || topicalReport || input.charts?.length ||
+    turnEvidence.some(item => item.analysisUse?.cohort) ||
+    !draftRefs.length || draftRefs.some(ref => /^c\d+(?:\.|$)/u.test(ref))
     ? ((await request.turnMessages?.()) ?? []) : [];
   const target = needsTargetCoverage ? currentInquiryTarget(messages, request.operationId) : undefined;
   const {attributionRequest, chartPreference, summaryOnly = request.inquirySummaryOnly} =
@@ -318,8 +324,26 @@ async function prepareInquiryReport(
     ),
   );
   const rawRef = (ref: string) => aliases.get(ref) ?? ref;
-  const narrative = body === undefined ? {summary: "", sections: []} : normalizeReportNarrative({ body });
-  const refs = [...new Set(narrativeEvidenceRefs(narrative.summary).map(rawRef))];
+  const refs = [...new Set(draftRefs.map(rawRef))];
+  const cohorts = fallback ? new Map<string, never>() : turnCohorts(messages, request.operationId, available);
+  // 无内联引用时，集合仍需复算。存在新主查询时不默认带入无关历史或辅助范围。
+  const mainRuns = new Set(available.filter(({evidence}) =>
+    isCurrentAnalysisEvidence(evidence, request.operationId) && evidence.inquiry_scope_role !== "reference",
+  ).map(({evidence}) => evidence.run_ref));
+  const citedSets = [...cohorts.values()].filter(r => r.refs.some(ref => refs.includes(ref)));
+  const citedRuns = new Set(available.filter(({evidence}) =>
+    evidence.evidence_items?.some(atom => refs.includes(atom.ref))).map(({evidence}) => evidence.run_ref));
+  const selectedSets = citedSets.length ? citedSets : [...cohorts.values()].filter(r => {
+    // 分批主查询本来就全部交付。正文引用其中一批时仍能沿用联合分析，但不借父集合带入无关历史。
+    if (!refs.length && !mainRuns.size) return true;
+    const runs = cohortDependencies(cohorts, [r.plan.set_id]).flatMap(item => item.plan.run_refs);
+    return runs.every(run => mainRuns.has(run) || citedRuns.has(run)) &&
+      (!refs.length || runs.some(run => citedRuns.has(run)));
+  });
+  const replay = cohortDependencies(cohorts, selectedSets.map(r => r.plan.set_id));
+  for (const result of selectedSets) {
+    for (const ref of result.refs) known.set(ref, {ref, type:"observation", judgment_kind:"cohort"});
+  }
   const unknownDraftRefs = refs.filter((ref) => !known.has(ref));
   const explicitSelections = summaryOnly || chartPreference === "none"
     ? [] : input.charts ?? (input.chart ? [input.chart] : undefined);
@@ -373,6 +397,7 @@ async function prepareInquiryReport(
   const focusRefs = [
     ...new Set([
       ...refs.filter((ref) => known.has(ref)),
+      ...(!citedSets.length ? replay.map(r => r.plan.set_id) : []),
       ...gapRefs,
       // 选图不扩展预览的取数范围；未写到的图表数据留到正式报告鉴权。
       ...selections
@@ -381,6 +406,8 @@ async function prepareInquiryReport(
     ]),
   ];
   const referenced = new Set(focusRefs);
+  // 直接按运行身份保留来源，不能把来源第一条事实当成模型引用。
+  const analysisRuns = new Set(replay.flatMap(r => r.plan.run_refs));
   const selectedCalculations = calculations.filter((item) =>
     item.evidence.evidence_items.some((atom) => referenced.has(atom.ref)),
   );
@@ -392,7 +419,7 @@ async function prepareInquiryReport(
     sources: usable,
     runRefs,
     contextRunRefs: contextRefs,
-  } = selectReportSources(available, request.operationId, referenced);
+  } = selectReportSources(available, request.operationId, referenced, analysisRuns);
   const historical = usable.filter((item) => contextRefs.includes(item.evidence.run_ref));
   const reuseOnly = historical.length === usable.length;
   // 已回读但正文未选用的历史不属于交付来源，也不能掩盖本次查空。
@@ -402,14 +429,17 @@ async function prepareInquiryReport(
     available.some(({ evidence }) => !isCurrentAnalysisEvidence(evidence, request.operationId))
   );
   // 同一次纠正提示格式与回读要求，避免只挪动标题就用完保留段的纠正机会。
-  if (topicalReport && !preview && !fallback && !reportHeading(narrative.summary)) {
+  const analytical = !fallback && (replay.length > 0 ||
+    usable.some(({analysisUse, evidence}) => analysisUse?.topic ||
+      ("topic_execution" in evidence && !!evidence.topic_execution)));
+  if (!analytical && topicalReport && !preview && !fallback && !reportHeading(narrative.summary)) {
     const guidance = historyAvailable && !refs.length
       ? "本次补查为空。如要保留前文数据，先用 analysis_read 回读对应来源，将手写数值改为本轮引用，再提交完整报告。"
       : "";
     throw new NarrativeReferenceError("专题报告首行使用“# 标题”，换行后填写报告正文。" + guidance);
   }
   // 缺数报告没有可引用的本期数值，交由后端核实原始快照并指出需要回读的段落。
-  if (!refs.length && ((topicalReport && !empty && !fallback) || (reuseOnly && !gapRefs.length) || (preview && !empty))) {
+  if (!analytical && !refs.length && ((topicalReport && !empty && !fallback) || (reuseOnly && !gapRefs.length) || (preview && !empty))) {
     const lengthHint = topicalReport && !preview
       ? `本稿去除空白和标记后约${[...narrative.summary.replace(/[\s*#_~|]/gu, "")].length}个字符。对照用户要求，若超限先压缩篇幅，再替换引用。未回读的旧数值须先回读或省略。`
       : "";
@@ -489,7 +519,7 @@ async function prepareInquiryReport(
     usable.some(({evidence}) => evidence.inquiry_scope_role !== "reference" &&
       evidence.evidence_items?.some(atom => atom.ref === legacyRef && atom.type === "fact"))
     ? legacyRef : undefined;
-  if (!fallback && diagnostic && directObservation && !refs.length && !gapRefs.length)
+  if (!analytical && !fallback && diagnostic && directObservation && !refs.length && !gapRefs.length)
     throw new BackendApiError(422,
       "正文没有事实引用。用回执里的实际引用替换手写数字，例如{{e1.v1}}。上文数值先用analysis_read核验，未计算的比例请省略或用analysis_calculate计算。",
       "ANALYSIS_REPORT_REFERENCE", {reason: "missing_draft_reference"});
@@ -585,7 +615,12 @@ async function prepareInquiryReport(
   // 服务端重读不可变运行并校验权限、来源、范围、数字、单位和日期。
   const payload = {
     run_refs: runRefs,
-    ...(!fallback && !legacyAdvice ? {narrative_contract: "model_v1" as const} : {}),
+    ...(replay.length ? {cohorts:{
+      plans: replay.map(r => r.plan),
+      fingerprints: Object.fromEntries(replay.map(r => [r.plan.set_id, r.fingerprint])),
+    }} : {}),
+    ...(!fallback && !legacyAdvice
+      ? {narrative_contract: analytical ? "analysis_v1" as const : "model_v1" as const} : {}),
     ...(summaryOnly ? { summary_only: true } : {}),
     context_run_refs: contextRefs,
     ...(historyAvailable ? { history_available: true } : {}),

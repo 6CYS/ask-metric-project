@@ -2,6 +2,7 @@ import { toolCallLabel, toolCallSummary, type ToolCallSummary } from "./toolCall
 
 export type ToolCallDisplay = {
   id: string
+  receiptId?: string
   tool: string
   status: "running" | "done" | "error" | "interrupted" | "unknown"
   startedAt?: number
@@ -76,6 +77,7 @@ export function projectToolReceipt(
     const summary = toolCallSummary(result, receipt.isError, summaryOnly)
     return {
       id: batch === 0 ? id : JSON.stringify([id, batch]),
+      ...(details.length > 1 ? { receiptId: id } : {}),
       tool: receipt.tool,
       status: receipt.isError || summary?.failed ? "error" : "done",
       label: toolCallLabel(receipt.tool, result),

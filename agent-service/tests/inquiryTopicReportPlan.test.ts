@@ -355,6 +355,32 @@ describe("主题报告方案执行快照", () => {
     expect(f.execute).toHaveBeenCalledOnce();
   });
 
+  it("同轮组合两个不同方案，沿用业务目标、原机构和指定统计日", async () => {
+    const f = fixture({layout:false});
+    const objective = "比较经营效率与资产质量";
+    f.request.originalMessage = "比较甲行和乙行七月末的经营效率与资产质量";
+    f.request.inquiryTargetContext = {version:1};
+    const target = {
+      ...previous, topic:objective, operationId:f.request.operationId,
+      sourceQuestion:f.request.originalMessage,
+      organizations:{codes:["A","B"],names:args.org_names},
+      time:{date_selection:"exact",start:args.date,end:args.date},
+    };
+    f.execute.mockResolvedValueOnce({content:[], details:{...f.source,inquiry_target_snapshot:target}});
+    const first = await run(f, {...args, objective});
+    expect(f.execute.mock.calls[0]?.[1]).toMatchObject({target_change:{topic:objective, date:args.date}});
+    f.messages.push(message(first.details));
+    const secondPlan = {...f.plan.entry, id:"quality", title:"资产质量", metric_codes:["Q"]};
+    f.backend.knowledgeAnalysisPlan.mockResolvedValueOnce({...f.plan, entry:secondPlan});
+    f.backend.analysisBindMetrics.mockResolvedValueOnce({items:[{...metric,code:"Q",binding_ref:"signed:Q"}]});
+    const second = await run(f, {topic_id:"quality", scope:"inherit",date:"inherit",objective:"不能覆盖主目标"});
+    expect(second.details.topic_execution).toMatchObject({topic_id:"quality", topic_name:"资产质量"});
+    expect(f.execute).toHaveBeenCalledTimes(2);
+    const supplement = f.execute.mock.calls[1]?.[1];
+    expect(supplement).toMatchObject({method:"observe",purpose:"资产质量"});
+    for (const field of ["scope","org_names","date","target_change"]) expect(supplement).not.toHaveProperty(field);
+  });
+
   it("已有主体的全辖排名只用成员作对照，保留本轮核实的查询主体", async () => {
     const f = fixture();
     f.request.originalMessage = "甲行在各行中排第几？";

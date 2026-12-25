@@ -22,6 +22,7 @@ from ask_metric.application.analysis_calculation import (
     AnalysisCalculationRequest,
     calculate_analysis_results,
 )
+from ask_metric.application.analysis_cohort import CohortRequest, analyze_cohort
 from ask_metric.application.analysis_execution import AnalysisRequest, GeneralAnalysisService
 from ask_metric.application.analysis_report import AnalysisReportRequest, compose_analysis_report
 from ask_metric.application.calculation_service import CalculationApplicationService
@@ -195,6 +196,15 @@ def present_report(
     if payload.availability_requests:
         require_query_ready(request)
     return compose_analysis_report(service, actor, payload)
+
+
+@router.post("/cohort")
+def analyze_organizations(
+    payload: CohortRequest,
+    actor: Annotated[ActorContext, Depends(require_actor)],
+    service: Annotated[GeneralAnalysisService, Depends(get_analysis_service)],
+):
+    return analyze_cohort(service, actor, payload)
 
 
 @router.post("/calculations")

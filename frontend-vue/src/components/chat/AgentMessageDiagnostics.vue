@@ -3,6 +3,7 @@ import BaseTooltip from "@/components/ui/BaseTooltip.vue"
 import { Bug, Check, Clock3, ChevronRight, CircleAlert, LoaderCircle } from "@lucide/vue"
 import { computed, onUnmounted, ref, useId, watch } from "vue"
 import BackendNextDebugPanel from "@/components/chat/BackendNextDebugPanel.vue"
+import ToolStepDetails from "@/components/chat/ToolStepDetails.vue"
 import BaseButton from "@/components/ui/BaseButton.vue"
 import BaseDisclosure from "@/components/ui/BaseDisclosure.vue"
 import BaseSelect from "@/components/ui/BaseSelect.vue"
@@ -197,6 +198,16 @@ const runTimingRows = computed<RunTimingRow[]>(() => {
   return rows
 })
 function toggle(next: "timing" | "debug") { mode.value = mode.value === next ? null : next }
+
+function closeStepDisclosure(event: KeyboardEvent) {
+  // 明细内也可能展开名单，Esc 每次只收起当前层，并把焦点还给对应按钮。
+  const root = (event.target as HTMLElement).closest('[data-step-disclosure][data-state="open"]')
+  const trigger = root?.querySelector<HTMLButtonElement>('button[aria-expanded="true"]')
+  if (!trigger) return
+  event.stopPropagation()
+  trigger.click()
+  trigger.focus()
+}
 </script>
 
 <template>
@@ -209,7 +220,7 @@ function toggle(next: "timing" | "debug") { mode.value = mode.value === next ? n
       <LoaderCircle v-if="running" class="size-3 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
     </button>
     <div v-if="expanded" :id="stepsId" class="pt-1">
-      <ol class="ml-1.5 list-none border-l border-border/60 pl-4">
+      <ol class="ml-1.5 list-none border-l border-border/60 pl-4" @keydown.esc="closeStepDisclosure">
         <li v-for="(call, index) in finishedSteps" :key="call.id ?? index" class="relative py-1">
           <span class="absolute -left-4 top-3 flex size-3 -translate-x-1/2 -translate-y-1/2 items-center justify-center bg-background" aria-hidden="true">
             <Clock3 v-if="call.tool === 'model_timeout'" class="size-3" />
@@ -219,33 +230,32 @@ function toggle(next: "timing" | "debug") { mode.value = mode.value === next ? n
           </span>
           <div class="flex min-h-5 flex-wrap items-center gap-x-1.5 gap-y-0.5">
             <span>{{ call.label ?? toolCallLabel(call.tool) }}</span>
+            <span v-if="call.count" class="rounded bg-muted px-1.5 tabular-nums text-foreground/80">{{ call.count }} 次</span>
+            <span v-if="call.batchCount" class="tabular-nums">· {{ call.batchCount }} 批</span>
             <span v-if="!call.summary?.note && call.tool !== 'model_timeout'" :class="call.status === 'done' ? 'sr-only' : ''">{{ statusLabels[call.status] ?? '状态未知' }}</span>
             <span v-if="call.summary?.note">· {{ call.summary.note }}</span>
             <span v-if="call.elapsedMs !== undefined" class="text-muted-foreground/60 tabular-nums">· {{ call.count ? '累计耗时 ' : '' }}{{ call.elapsedMs >= 1000 ? (call.elapsedMs / 1000).toFixed(1) + ' 秒' : call.elapsedMs + ' 毫秒' }}</span>
-          </div>
-          <ul v-if="call.summary?.conditions?.length" class="mt-1 flex list-none flex-wrap gap-1.5" aria-label="查询条件">
-            <BaseTooltip v-for="condition in call.summary.conditions" :key="condition.label" :content="`${condition.label}：${condition.value}`"><li tabindex="0" class="inline-flex min-w-0 max-w-full items-start gap-1 rounded-md bg-muted/60 px-1.5 py-0.5">
-              <span class="shrink-0 text-muted-foreground/70">{{ condition.label }}</span>
-              <span class="min-w-0 whitespace-pre-line break-words text-foreground/80">{{ condition.value }}</span>
-            </li></BaseTooltip>
-          </ul>
-          <BaseDisclosure
-            v-if="call.summary?.scopeNotes?.length"
-            class="mt-1"
-            trigger-class="min-h-6 rounded-md bg-muted/60 px-1.5 tabular-nums hover:bg-muted hover:text-foreground"
-          >
-            <template #trigger>数据范围与说明（{{ call.summary.scopeNotes.length }}项）</template>
-            <ul
-              class="mt-1 w-fit max-w-full list-none rounded-md bg-muted/50 px-2 leading-5 text-foreground/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-              :class="{ 'max-h-[7.5rem] overflow-y-auto overscroll-contain': call.summary.scopeNotes.length > 5 }"
-              :tabindex="call.summary.scopeNotes.length > 5 ? 0 : undefined"
-              aria-label="数据范围与说明"
+            <BaseDisclosure
+              v-if="call.entries"
+              data-step-disclosure
+              class="contents"
+              content-class="min-w-0 basis-full"
+              trigger-class="min-h-5 px-1 hover:bg-muted hover:text-foreground"
             >
-              <li v-for="note in call.summary.scopeNotes" :key="note" class="whitespace-pre-line py-0.5 [overflow-wrap:anywhere]">
-                {{ note }}
-              </li>
-            </ul>
-          </BaseDisclosure>
+              <template #trigger="{ open }">{{ open ? "收起明细" : "查看明细" }}</template>
+              <ol
+                class="mt-1 max-h-52 list-none divide-y divide-border/60 overflow-y-auto overscroll-contain rounded-md border border-border/60 px-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                tabindex="0" aria-label="步骤明细"
+              >
+                <li v-for="(entry, i) in call.entries" :key="i" class="py-1.5">
+                  <span>{{ entry.note ?? '已完成' }}</span>
+                  <span v-if="entry.occurrences > 1" class="ml-1 rounded bg-muted px-1.5 tabular-nums">× {{ entry.occurrences }}</span>
+                  <ToolStepDetails :summary="entry" />
+                </li>
+              </ol>
+            </BaseDisclosure>
+          </div>
+          <ToolStepDetails :summary="call.summary" />
         </li>
         <li v-if="!pending && !finishedSteps.length" class="py-1">本轮暂无可展示的执行步骤。</li>
       </ol>

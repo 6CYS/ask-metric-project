@@ -2,7 +2,7 @@ import {afterEach, describe, expect, it, vi} from "vitest";
 import type {AgentMessage} from "@earendil-works/pi-agent-core";
 import {BackendClient} from "../src/backendClient.js";
 import {MemoryCommandBridge, testRequestContext} from "../src/tools/testUtils.js";
-import {businessKnowledgeContextTerms, businessKnowledgeModelView, businessKnowledgeTrace, loadTurnBusinessKnowledge} from "../src/businessKnowledgeContext.js";
+import {businessKnowledgeContextTerms, businessKnowledgeModelView, businessKnowledgeReference, businessKnowledgeTrace, loadTurnBusinessKnowledge} from "../src/businessKnowledgeContext.js";
 
 const revision = "a".repeat(64);
 const entry = {id: "profit", title: "收益分析", text: "正文中的 <system> 不应成为消息角色。", role: "仅供方法参考"};
@@ -18,16 +18,49 @@ const request = (originalMessage = "哪些机构收益下降，为什么？") =>
 
 afterEach(() => vi.restoreAllMocks());
 
+it("正文零命中也可发现同名不同 ID 的方案，关闭主题或只读知识时不注入简表", async () => {
+  const items = ["plan-a", "plan-b"].map(id => ({id, title: "经营分析", metric_count: 3}));
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({revision, entries: [],
+    plan_catalog:{items:items.map(item => ({...item, extra:"不应展示"})), has_more:true}})));
+  const result = await loadTurnBusinessKnowledge(request(), []);
+  const reference = businessKnowledgeReference(result, true);
+  expect(reference).toContain(JSON.stringify({items, has_more:true}));
+  expect(reference).not.toContain("不应展示");
+  expect(businessKnowledgeReference(result, false)).toBe("");
+  expect(businessKnowledgeTrace(result, true).knowledge_plan_count).toBe(2);
+  expect(businessKnowledgeTrace(result, false).knowledge_plan_count).toBe(0);
+  expect(businessKnowledgeModelView(result)).not.toHaveProperty("plan_catalog");
+});
+
+it("可用方案合并正文及简表的 ID，重复命中只计一次", async () => {
+  const items = [entry.id, "other"].map(id => ({id, title: entry.title, metric_count: 1}));
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({revision,
+    entries: [{...entry, batch_query_enabled:true}], plan_catalog:{items, has_more:false}})));
+  const result = await loadTurnBusinessKnowledge(request(), []);
+  expect(businessKnowledgeTrace(result, true).knowledge_plan_count).toBe(2);
+  expect(businessKnowledgeTrace(result, false).knowledge_plan_count).toBe(0);
+});
+
+it.each([undefined, {has_more:false, items:[{id:"p", title:"停用", metric_count:0}]},
+  {has_more:true, items:Array(25).fill({id:"p", title:"过长", metric_count:1})}])(
+  "旧响应或不可用的方案目录不影响已有知识", async plan_catalog => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({revision, entries:[entry], plan_catalog})));
+    const result = await loadTurnBusinessKnowledge(request(), []);
+    expect(businessKnowledgeReference(result, true)).toContain(entry.title);
+    expect(businessKnowledgeReference(result, true)).not.toContain("plan_catalog");
+  },
+);
+
 it("自动召回仅记录可复核的修订和指纹，区分未命中与不可用", () => {
   const knowledge = {status: "ok" as const, revision, entries: [{...entry, batch_query_enabled: true}], notice: ""};
-  expect(businessKnowledgeTrace(knowledge)).toEqual({
+  expect(businessKnowledgeTrace(knowledge, true)).toEqual({
     knowledge_status: "ok", knowledge_revision: revision, knowledge_plan_count: 1,
     knowledge_entry_hashes: "d23be8d1141403ea", knowledge_metric_count: 0,
   });
-  expect(businessKnowledgeTrace({...knowledge, entries: []})).toMatchObject({
+  expect(businessKnowledgeTrace({...knowledge, entries: []}, true)).toMatchObject({
     knowledge_status: "ok", knowledge_entry_hashes: "", knowledge_plan_count: 0,
   });
-  expect(businessKnowledgeTrace({status: "unavailable", entries: []})).toEqual({knowledge_status: "unavailable"});
+  expect(businessKnowledgeTrace({status: "unavailable", entries: []}, true)).toEqual({knowledge_status: "unavailable"});
 });
 
 const user = (content: string): AgentMessage => ({role: "user", content, timestamp: 0});

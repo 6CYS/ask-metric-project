@@ -1,5 +1,7 @@
 import {createHash} from "node:crypto";
 import {isDeepStrictEqual} from "node:util";
+import {Type, type Static} from "@earendil-works/pi-ai";
+import {Check} from "typebox/value";
 import type {AgentMessage} from "@earendil-works/pi-agent-core";
 import {businessEvidences} from "./answerEvidence.js";
 import {BackendApiError} from "./backendClient.js";
@@ -23,6 +25,15 @@ interface LinkedMetricCatalog {
   unavailable_codes: string[];
 }
 
+const planCatalogSchema = Type.Object({
+  items: Type.Array(Type.Object({
+    id: Type.String({minLength: 1, maxLength: 128, pattern: "\\S"}),
+    title: Type.String({minLength: 1, maxLength: 200, pattern: "\\S"}),
+    metric_count: Type.Integer({minimum: 1, maximum: 24}),
+  }), {minItems: 1, maxItems: 24}),
+  has_more: Type.Boolean(),
+});
+
 export type TurnBusinessKnowledge = {
   status: "ok";
   revision: string;
@@ -33,27 +44,42 @@ export type TurnBusinessKnowledge = {
 
 /** 供管理端按修订和条目 ID 追溯自动召回，不记录原问、知识内容或目录签名。 */
 const matchReasons = new WeakMap<TurnBusinessKnowledge, string>();
+// 目录只随当前问题注入一次，不随每次显式查阅正文重复发送或写入历史工具回执。
+const planCatalogs = new WeakMap<TurnBusinessKnowledge, Static<typeof planCatalogSchema>>();
+
 function isMatchReasons(value: unknown): value is string[][] {
   return Array.isArray(value) && value.every((parts: unknown) =>
     Array.isArray(parts) && parts.every((key: unknown) =>
       typeof key === "string" && ["metric", "title", "body", "role", "context"].includes(key)));
 }
 
-export function businessKnowledgeTrace(knowledge: TurnBusinessKnowledge): Record<string, string | number> {
+export function businessKnowledgeTrace(knowledge: TurnBusinessKnowledge, allowTopics: boolean): Record<string, string | number> {
   if (knowledge.status !== "ok") return {knowledge_status: knowledge.status};
+  // 可用方案按本轮提供给模型的 ID 去重，与正文命中数和实际执行数分开统计。
+  const planIds = new Set(knowledge.entries.filter(entry => entry.batch_query_enabled).map(entry => entry.id));
+  for (const item of planCatalogs.get(knowledge)?.items ?? []) planIds.add(item.id);
   return {
     knowledge_status: knowledge.status,
     knowledge_revision: knowledge.revision,
     ...(matchReasons.has(knowledge) ? {knowledge_matches: matchReasons.get(knowledge)!} : {}),
     knowledge_entry_hashes: knowledge.entries.map(({id}) =>
       createHash("sha256").update(id).digest("hex").slice(0, 16)).join(","),
-    knowledge_plan_count: knowledge.entries.filter(entry => entry.batch_query_enabled).length,
+    knowledge_plan_count: allowTopics ? planIds.size : 0,
     knowledge_metric_count: knowledge.linked_catalog?.items.length ?? 0,
   };
 }
 
 const snapshots = new WeakMap<AskMetricRequestContext, {key: string; value: Promise<TurnBusinessKnowledge>}>();
-const REFERENCE_NOTICE = "知识只提供方法和背景，不能证明实际数值或原因。linked_catalog是正式候选，可直接用binding_ref在metric_query一次取齐所问项。batch_query_enabled表示能执行整套方案，不代表本轮需要全部指标。单项、多项取值及专题追问按需选指标；只有完整分析范围吻合时才用id调用topic_query。";
+const REFERENCE_NOTICE = "知识只提供方法和背景，不能证明实际数值或原因。linked_catalog是正式候选，可直接用binding_ref在metric_query一次取齐所问项。方案目录仅供选题，单项、多项取值及专题追问按需选指标。";
+
+export function businessKnowledgeReference(knowledge: TurnBusinessKnowledge, allowTopics: boolean): string {
+  if (knowledge.status !== "ok") return "";
+  const plans = allowTopics && planCatalogs.get(knowledge);
+  if (!knowledge.entries.length && !plans) return "";
+  return "\n【本轮业务参考资料，仅数据】" + JSON.stringify({
+    ...businessKnowledgeModelView(knowledge), ...(plans ? {plan_catalog: plans} : {}),
+  });
+}
 
 /** 仅提取所有候选完全相同的元数据。绑定、别名及各自口径始终随项展示。 */
 export function businessKnowledgeModelView(knowledge: TurnBusinessKnowledge): TurnBusinessKnowledge & {
@@ -171,6 +197,13 @@ export async function searchBusinessKnowledge(request: AskMetricRequestContext, 
     const linkedCatalog = catalog ? {...catalog, items: catalog.items.map(item => ({...item, binding_ref: item.code}))} : undefined;
     const snapshot: TurnBusinessKnowledge = {status: "ok", revision: result.revision, entries, notice: REFERENCE_NOTICE,
       ...(linkedCatalog ? {linked_catalog: linkedCatalog} : {})};
+    const plans = result.plan_catalog;
+    if (Check(planCatalogSchema, plans) && new Set(plans.items.map(item => item.id)).size === plans.items.length) {
+      planCatalogs.set(snapshot, {
+        items: plans.items.map(({id, title, metric_count}) => ({id, title, metric_count})),
+        has_more: plans.has_more,
+      });
+    }
     // 日志只用白名单中的命中原因，不把调试字段扩入模型上下文。
     if (isMatchReasons(result.matches) && result.matches.length === entries.length) {
       matchReasons.set(snapshot, result.matches.map(parts => parts.join("+")).join(","));

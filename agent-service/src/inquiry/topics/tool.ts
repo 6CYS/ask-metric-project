@@ -87,8 +87,12 @@ export function createTopicQueryTool(
     {
       topic_id: Type.String({
         minLength: 1, maxLength: 128,
-        description: "本轮业务知识中batch_query_enabled=true的条目ID；按标题和内容判断适用性，不编造ID。",
+        description: "本轮 plan_catalog.items 或 batch_query_enabled=true 的知识条目 id，按适用范围选择。",
       }),
+      objective: Type.Optional(Type.String({
+        minLength: 1, maxLength: 500, pattern: "\\S",
+        description: "首次用方案开展综合分析时填写用户委托的整体业务目标，不限于首个方案。后续补查省略。",
+      })),
       scope: Type.Optional(
         Type.Union([Type.Literal("named"), Type.Literal("all_banks"), Type.Literal("inherit")], {
           description:
@@ -129,14 +133,13 @@ export function createTopicQueryTool(
     label: "按分析方案批量取数",
     parameters,
     description:
-      "本工具执行完整方案，不能只取其中几项。仅适用于整套分析。只问一项或几项数值时，直接用metric_query合查目标项；续写专题报告用analysis_read按需复用依据，不按标题扩大取数。可用主题：" +
-      "以本轮业务知识中batch_query_enabled=true的条目为可执行方案，topic_id填写其id。根据标题、内容及关联指标判断是否适用；资料不足先business_knowledge_search" +
-      "。主题不替换原问题确定的具体分析范围、机构和期间。输出正式引用、同日排名、完整范围分布、实际日期、缺口及执行完成标记；正常缺数不重试。完成仅表示批量取数结束，不证明解释成立；依据已有事实回答，不因缺少理想指标重新跑整题。",
+      "一次执行一个完整方案，可用于综合分析的一个调查方向。根据回执选择继续其他主题或用metric_query查缺少的具体指标。范围不明确可先用business_knowledge_search查阅适用方法。只问几项值直接用metric_query合查，续写报告用analysis_read复用依据。遵守原机构、期间和排除范围。方案完成只表示批量取数结束，不能替代总体结论。正常缺数不重试。",
     execute: async (id, raw, update, request, invocation, context) => {
       if (request.agentRuntime && !request.agentRuntime.topicQueryEnabled)
         return declined("TOPIC_QUERY_DISABLED", "本轮主题批量查询未启用，请使用正式指标查询。");
       const input = raw as {
         topic_id: string;
+        objective?: string;
         scope?: "named" | "all_banks" | "inherit";
         org_names?: string[];
         scope_source?: string;
@@ -472,7 +475,8 @@ export function createTopicQueryTool(
                       mode: "new",
                       organizations: { mode: "replace", ...selection },
                     }),
-                topic: topic.title,
+                // 方案名称只标记本次执行，首次建立的业务目标由后续各主题和普通补查共用。
+                topic: input.objective?.trim() || topic.title,
                 ...targetTime,
                 ...(input.attribution_request ? { attribution_request: input.attribution_request } : {}),
               },
@@ -483,16 +487,37 @@ export function createTopicQueryTool(
       };
       const result = await query.execute(id, queryInput, update, request, invocation, context);
       const details = record(result.details);
+      const identity = {
+        key, topic_id: topic.id, topic_name: topic.title, version, source: "business_knowledge",
+        date_policy: datePolicy, requested_date: input.date, selected_date: selectedDate ?? null,
+        analysis_guidance: topic.text,
+      };
+      if (details.kind === "semantic_results") {
+        // 重叠方案只查差集。保留原回执的复用引用和新增证据，方案进度不可由首个来源代替。
+        const progress = record(details.query_progress);
+        const done = new Set(Array.isArray(progress.completed_metric_codes) ? progress.completed_metric_codes : []);
+        const execution = {
+          ...identity,
+          completed: details.status === "succeeded" && !details.unresolved_org_notice &&
+            [...selected].every(code => done.has(code)),
+          completed_metric_codes: topic.metric_codes.filter(code => done.has(code)),
+          pending_metric_codes: topic.metric_codes.filter(code => !done.has(code)),
+        };
+        return {
+          ...result,
+          content: result.content.map(block => block.type === "text"
+            ? {...block, text: JSON.stringify({...record(JSON.parse(block.text)), topic_execution: execution})}
+            : block),
+          details: {...details, topic_execution: execution},
+        };
+      }
       if (details.kind === "inquiry_query_reuse") {
         const body = {
           ...details,
           topic_execution: {
-            key,
-            topic_id: topic.id,
-            topic_name: topic.title,
-            version,
+            ...identity,
             completed: !details.unresolved_org_notice,
-            analysis_guidance: topic.text,
+            pending_metric_codes: missing,
           },
           notice: details.unresolved_org_notice ?? "主题所需证据已在本轮取得；复用原引用，不重复注入结果或重新取数。",
         };
@@ -510,15 +535,8 @@ export function createTopicQueryTool(
       );
       const offset = ((await request.answerEvidence?.()) ?? []).length;
       const execution = {
-        key,
-        topic_id: topic.id,
-        topic_name: topic.title,
-        source: "business_knowledge",
-        date_policy: datePolicy,
-        version,
+        ...identity,
         completed: !details.unresolved_org_notice,
-        requested_date: input.date,
-        selected_date: selectedDate ?? null,
         completed_metric_codes: matched.map((item) => item.code),
         pending_metric_codes: missing,
         data_status: records(details.evidence_items).some((atom) => atom.type === "fact")
@@ -528,7 +546,6 @@ export function createTopicQueryTool(
         ...(input.selection && selectedDate ? {
           date_notice: "该日期为全部指标共同有记录的最近统计日；若实际查询有缺项，无法确认最近的全部指标有效日。",
         } : {}),
-        analysis_guidance: topic.text,
       };
       const body = topicEvidenceView(details, `e${offset + 1}`, topic, execution);
       return {

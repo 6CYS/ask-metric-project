@@ -133,7 +133,7 @@ const replyParameters = Type.Object({
   summary_only: Type.Optional(Type.Boolean({description: "本轮只要汇总或不列名单时填 true。包含关系仍需直接回答，不沿用上轮只报数量的要求。"})),
   missing: Type.Optional(Type.Array(Type.Union([
     Type.Literal("metric"), Type.Literal("organization"), Type.Literal("period"), Type.Literal("definition"),
-  ]), {minItems: 1, maxItems: 4, description: "仅用于clarification。分步提供时按约定顺序列出尚缺条件，后续只问未给出的部分。"})),
+  ]), {minItems: 1, maxItems: 4, description: "仅用于clarification。只列必须由用户确认的条件；委托分析时可自行选取的观察指标、评价方法不算缺项。分步提供时按约定顺序列出尚缺条件，后续只问未给出的部分。"})),
   metric_choices: Type.Optional(Type.Array(Type.String({minLength: 1, maxLength: 128}), {
     minItems: 2, maxItems: 4,
     description: "仅用于clarification。多个指标或口径待选择时，传入本轮正式候选的binding_ref，由服务端显示名称。",

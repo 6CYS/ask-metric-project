@@ -51,7 +51,7 @@ describe("正文交付通道提示", () => {
       expect(prompt).toContain("analysis_answer只提交一份body");
       expect(prompt).not.toContain("diagnosis");
       expect(prompt.includes("attribution_request=true")).toBe(targetContext);
-      expect(prompt).toContain("正文引用已签发的筛选结论");
+      expect(prompt).toContain("筛选以实际回执的范围和名单为准");
       expect(prompt).toContain("没有筛选结论不能推断零命中");
       expect(prompt).not.toContain("report_layout");
       expect(prompt).toContain("charts");

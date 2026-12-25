@@ -438,6 +438,10 @@ export class BackendClient {
     return this.request("/api/v1/analysis/report", {method: "POST", body: JSON.stringify(payload)}, options);
   }
 
+  analysisCohort(payload: Record<string, unknown>, options?: CallOptions): Promise<Record<string, unknown>> {
+    return this.request("/api/v1/analysis/cohort", {method: "POST", body: JSON.stringify(payload)}, options);
+  }
+
   analysisCalculate(payload: Record<string, unknown>, key: string, options?: CallOptions): Promise<Record<string, unknown>> {
     return this.request("/api/v1/analysis/calculations", {method: "POST", body: JSON.stringify(payload)},
       {...options, idempotencyKey: key});

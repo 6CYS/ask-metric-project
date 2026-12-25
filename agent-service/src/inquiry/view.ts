@@ -531,10 +531,48 @@ function validationFailures(messages: readonly AgentMessage[], tools: ToolSchema
   return failures;
 }
 
+/** 只合并发送副本末尾连续的单次集合调用，避免长串同形调用诱导模型继续重复筛选。
+ * 保留最后一对真实调用和回执。中间夹有其他取证、纠正、失败或并行调用时不跨越。 */
+function compactCohortTrail(messages: AgentMessage[]): AgentMessage[] {
+  const last = messages.at(-1);
+  if (last?.role !== "toolResult" || last.toolName !== "analysis_cohort" || !record(last.details) ||
+      typeof last.details.execution_turn_id !== "string") return messages;
+  const results: Row[] = [];
+  let start = messages.length;
+  while (start >= 2) {
+    const request = messages[start - 2], response = messages[start - 1];
+    if (request?.role !== "assistant" || request.content.length !== 1 || request.stopReason !== "toolUse" ||
+        response?.role !== "toolResult" || response.toolName !== last.toolName || response.isError ||
+        !record(response.details) || response.details.execution_turn_id !== last.details.execution_turn_id ||
+        response.details.status !== "succeeded" || response.content.length !== 1) break;
+    const call = request.content[0], block = response.content[0];
+    if (call?.type !== "toolCall" || call.name !== last.toolName || call.id !== response.toolCallId ||
+        block?.type !== "text") break;
+    let view: unknown;
+    try { view = JSON.parse(block.text); } catch { break; }
+    if (!record(view) || !["analysis_cohort", "cohort_reuse"].includes(text(view.kind))) break;
+    // 只取模型已经可见的数据。口径和统计由原回执给出，不从内部计划补名单或数值。
+    const result = {...view};
+    delete result.notice;
+    // 同名指标可能分次按不同编码筛选。保留公开调用参数以便分辨口径、重现分页。
+    results.unshift({...result, request: pick(call.arguments, [
+      "sources", "parents", "day", "metrics", "ratios", "criteria", "min_pass",
+      "order_by", "direction", "group_by", "limit", "offset",
+    ])});
+    start -= 2;
+  }
+  if (results.length < 2) return messages;
+  const content = JSON.stringify({
+    results,
+    notice: "以上为连续分析的请求和结果。复用项沿用原编号，分页只影响明细展示。",
+  });
+  return [...messages.slice(0, start), messages.at(-2)!, {...last, content: [{type: "text", text: content}]}];
+}
+
 /** 历史只沿用每条回执签发时的别名，不以本轮证据顺序重新编号。宿主先筛选可访问历史。 */
 export function projectInquiryMessages(messages: readonly AgentMessage[], tools: ToolSchemas = []): AgentMessage[] {
   const failures = validationFailures(messages, tools);
-  return messages.map(message => {
+  return compactCohortTrail(messages.map<AgentMessage>(message => {
     if (message.role === "assistant" && message.content.some(block => block.type === "toolCall" && failures.has(block.id)))
       return {...message, content: message.content.map(block => block.type === "toolCall" && failures.has(block.id)
         ? {...block, arguments: {}} : block)};
@@ -549,5 +587,5 @@ export function projectInquiryMessages(messages: readonly AgentMessage[], tools:
     const projected = summaryOnly ? JSON.stringify(view, (key, item: unknown) =>
       key === "matched_extrema" ? undefined : item) : JSON.stringify(view);
     return projected === message.content[0].text ? message : {...message, content: [{type: "text", text: projected}]};
-  });
+  }));
 }

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { Type, type Static } from "@earendil-works/pi-ai";
 import { Check } from "typebox/value";
 import type {
@@ -740,10 +741,8 @@ function reusableTopicObservations(
     const topic = record(record(evidence).topic_execution);
     if (evidence.execution_turn_id !== request.operationId || topic.completed !== true ||
       !orgs.codes.every(code => evidence.inquiry_scope?.codes.includes(code))) continue;
-    const sameDate = JSON.stringify(evidence.inquiry_date) === JSON.stringify(date) ||
-      date.date_selection === "latest_snapshot" && topic.requested_date === "latest" &&
-      typeof topic.selected_date === "string" && evidence.inquiry_date?.start === topic.selected_date && evidence.inquiry_date.end === topic.selected_date;
-    if (!sameDate) continue;
+    // 两个方案都请求 latest 时，一个已按共同日落到固定日期，不能据此证明另一个指标的最新日。
+    if (!isDeepStrictEqual(evidence.inquiry_date, date)) continue;
     const completed = new Set(strings(topic.completed_metric_codes));
     const sourceRefs = new Set((evidence.plan?.steps ?? []).flatMap(step => strings(record(step).metric_refs)));
     const covered = refs.filter(ref => !reusedRefs.has(ref) && sourceRefs.has(ref) && candidates.some(item => bindings[item.binding_ref] === ref && completed.has(item.code)));
@@ -1542,10 +1541,31 @@ async function executeWithInquiryTarget(
         signal?.aborted
       )
         throw cause;
-      result = error(cause.code ?? "INQUIRY_QUERY_FAILED", "查询暂未完成；已保留本轮查询条件。", {
-        retryable: cause.status >= 500,
-        http_status: cause.status,
-      });
+      if (cause.status === 422 && cause.code === "ANALYSIS_SCOPE_TOO_LARGE") {
+        // 共同日组合上限在执行前由后端判定。只传计数和可选策略，不能代用户改变期间或范围。
+        const counts = Object.fromEntries(Object.entries(record(cause.details)).filter(([key, n]) =>
+          ["organization_count", "metric_count", "max_combinations"].includes(key) &&
+          typeof n === "number" && Number.isSafeInteger(n) && n > 0));
+        const editable = !declared && !request.timeOverride && target.time.date_selection === "latest_common";
+        const guidance = editable
+          ? "如果共同日是自选口径，用户只需近期比较，可保留机构和所需指标，改用各自最新有数期，分析时核对同日可比样本。"
+          : "";
+        result = error(cause.code,
+          "全员全指标均有值的最近共同日查询超过机构数×指标数上限，未执行取数。不要原样重试。" +
+          guidance + "用户指定的共同日和范围必须保留，不能用分批得到的不同日期充当共同日。", {
+            retryable: false, http_status: cause.status, ...counts,
+            ...(editable ? { optional_target_change: {
+              mode: "update", base_ref: target.ref,
+              ...(request.inquiryTargetContext.time_contract === 3
+                ? { time: "latest" } : { time: null, selection: "latest" }),
+            } } : {}),
+          });
+      } else {
+        result = error(cause.code ?? "INQUIRY_QUERY_FAILED", "查询暂未完成；已保留本轮查询条件。", {
+          retryable: cause.status >= 500,
+          http_status: cause.status,
+        });
+      }
     }
   }
   // 与历史结论矛盾的机构或日期尚未成为本轮有效目标，允许模型纠正选择。

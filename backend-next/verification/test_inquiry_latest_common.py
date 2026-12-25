@@ -186,6 +186,16 @@ def test_date_selection_preserves_metric_scope_and_cutoff(monkeypatch, selection
         assert values == {"0", "23"}
 
 
+def test_common_limit_returns_only_authorized_dimensions(monkeypatch):
+    monkeypatch.setattr(analysis_execution, "MAX_COMMON_COMBINATIONS", 1)
+    with pytest.raises(ApplicationError) as exc:
+        run_query(monkeypatch, RECORDS)
+    assert exc.value.code == "ANALYSIS_SCOPE_TOO_LARGE"
+    assert exc.value.details == {
+        "organization_count": 1, "metric_count": 2, "max_combinations": 1,
+    }
+
+
 def test_latest_common_needs_a_value_for_every_metric_and_organization(monkeypatch):
     records = {day: {**pairs, ("B", "m1"): "3", ("B", "m2"): "4"}
                for day, pairs in RECORDS.items()}

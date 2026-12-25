@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest"
 import { createSSRApp, type Component } from "vue"
 import { renderToString } from "vue/server-renderer"
 import AgentMessageDiagnostics from "../src/components/chat/AgentMessageDiagnostics.vue"
-import { toolCallSummary, type ToolCallStep } from "../src/lib/toolCallSummary"
-import { projectToolReceipt } from "../src/lib/chatToolProgress"
+import { toolCallLabel, toolCallSummary, type ToolCallStep } from "../src/lib/toolCallSummary"
+import { projectToolReceipt, type ToolCallDisplay } from "../src/lib/chatToolProgress"
 import type { RoundExecutionSnapshot } from "../src/types/roundExecution"
 
 function render(tools: ToolCallStep[], props: Record<string, unknown> = {}) {
@@ -35,6 +35,94 @@ const execution: RoundExecutionSnapshot = {
 }
 
 describe("执行过程展示", () => {
+  it.each([true, false])("合并连续集合分析并折叠长名单，实时和历史一致（回答中 %s）", async pending => {
+    const names = Array.from({ length: 55 }, (_, i) => `样本机构${i + 1}`)
+    const tools: ToolCallStep[] = [{ tool: "analysis_read", status: "done", summary: toolCallSummary({
+      kind: "analysis_evidence", status: "succeeded", org_names: names, actual_dates: ["2026-07-31"],
+    }) }]
+    for (let i = 0; i < 15; i++) {
+      tools.push({ id: String(i), tool: "analysis_cohort", status: "done", elapsedMs: 100,
+        summary: toolCallSummary({ kind: i > 12 ? "cohort_reuse" : "cohort_result", status: "succeeded" }) })
+    }
+    const html = await render(tools, { pending })
+    expect(html.match(/分析机构集合/g)).toHaveLength(1)
+    expect(html).toContain("15 次")
+    expect(html).toContain("其中复用 2 次")
+    expect(html).toContain("累计耗时 1.5 秒")
+    expect(html).toContain("55 家")
+    expect(html).toContain("查看名单")
+    expect(html).not.toContain("样本机构")
+    expect(html).toContain("2026-07-31")
+    expect(tools[0]?.summary?.conditions?.[0]?.organizations).toEqual(names)
+    expect(tools).toHaveLength(16)
+  })
+
+  it("仅汇总不挂载名单，按编号去重，隐藏的失败不拆行也不计入成功次数", async () => {
+    const data = { kind: "analysis_evidence", status: "succeeded",
+      org_codes: ["a", "b", "c", "a"], org_names: ["同名机构", "同名机构", "甲、乙", "同名机构"] }
+    expect(toolCallSummary(data)?.conditions?.[0]?.organizations).toEqual(["同名机构", "同名机构", "甲、乙"])
+    const one = { tool: "analysis_cohort", status: "done", elapsedMs: 12 }
+    const html = await render([{ tool: "analysis_read", status: "done", summary: toolCallSummary(data, false, true) },
+      one, { tool: "analysis_cohort", status: "error" }, one])
+    expect(html).not.toMatch(/查看名单|同名机构/)
+    expect(html).toContain("3 家机构")
+    expect(html.match(/分析机构集合/g)).toHaveLength(1)
+    expect(html).toContain("2 次")
+    expect(html).toContain("累计耗时 24 毫秒")
+  })
+
+  it("旧步骤按实际展示名合并，未记录用时不虚构累计耗时", async () => {
+    const html = await render([{ tool: "old_a", status: "done", elapsedMs: 1 },
+      { tool: "old_a", status: "done" }, { tool: "old_b", status: "done" }])
+    expect(html.match(/执行查询步骤/g)).toHaveLength(1)
+    expect(html).toContain("3 次")
+    expect(html).not.toContain("累计耗时")
+  })
+
+  it.each([true, false])("同名回读跨工具、跨步骤归并，复用与取数保持独立（回答中 %s）", async pending => {
+    let calls: ToolCallDisplay[] = []
+    const receipts = [
+      { tool: "analysis_read", details: { kind: "analysis_evidence", result_reused: true, row_count: 40 } },
+      { tool: "metric_query", details: { kind: "analysis_evidence", row_count: 10 } },
+      { tool: "metric_query", details: { kind: "inquiry_query_reuse" } },
+      { tool: "metric_availability", details: { kind: "data_availability" } },
+      { tool: "data_availability", details: { kind: "data_availability" } },
+    ]
+    for (const [i, receipt] of receipts.entries()) {
+      const id = String(i)
+      if (pending) calls.push({ id, tool: receipt.tool, status: "running" })
+      const event = { ...receipt, tool_call_id: id, elapsed_ms: 10, isError: false,
+        details: { ...receipt.details, status: "succeeded" } }
+      calls = projectToolReceipt(calls, event, () => id)!.toolCalls
+      expect(projectToolReceipt(calls, event, () => id)).toBeUndefined()
+    }
+    const html = await render(calls, {pending})
+    expect(html.match(/读取已有查询结果/g)).toHaveLength(1)
+    expect(html.match(/查看数据可用范围/g)).toHaveLength(1)
+    expect(html.match(/2 次/g)).toHaveLength(2)
+    expect(html).toContain("已取得 10 条数据")
+    expect(html).toContain("查看明细")
+    expect(calls).toHaveLength(5)
+  })
+
+  it("一次工具多批结果共计一次，默认收起各批查询条件", async () => {
+    const results = ["机构甲", "机构乙"].map(org_name => ({
+      kind: "analysis_evidence", status: "succeeded", org_name, row_count: 1,
+    }))
+    const receipt = projectToolReceipt([], {
+      tool: "metric_query", details: { kind: "semantic_results", status: "succeeded", results },
+      elapsed_ms: 100, isError: false,
+    }, () => "batch")
+    const calls = receipt!.toolCalls
+    const html = await render(calls)
+    expect(html.match(/查询指标数据/g)).toHaveLength(1)
+    expect(html).toContain("1 次")
+    expect(html).toContain("2 批")
+    expect(html).toContain("100 毫秒")
+    expect(html).not.toMatch(/机构甲|机构乙/)
+    expect(calls.map(call => call.summary?.conditions?.[0]?.value)).toEqual(["机构甲", "机构乙"])
+  })
+
   it.each([true, false])("执行过程合并两张柱状图，保留原始回执（回答中 %s）", async pending => {
     const calls = [["a", "b"], ["c", "d"]].flatMap((refs, index) => {
       const receipt = { tool: "analysis_chart", tool_call_id: String(index), isError: false,
@@ -243,7 +331,7 @@ describe("执行过程展示", () => {
     expect(noModel).not.toContain("本轮总耗时")
   })
 
-  it("只归并相邻目录步骤，内部重试隔开归并", async () => {
+  it("同轮目录查找跨内部重试计数，保留已有命中", async () => {
     const search = (id: string, candidateCount: number) => ({
       id,
       tool: "metric_search",
@@ -273,10 +361,11 @@ describe("执行过程展示", () => {
     ]
     const html = await render(tools)
     expect(html).toContain("找到可能相关的指标")
-    expect(html).toContain("暂未找到符合问题的指标")
-    expect(html).toContain("累计耗时 20 毫秒")
+    expect(html).not.toContain("暂未找到符合问题的指标")
+    expect(html).toContain("3 次")
+    expect(html).toContain("累计耗时 30 毫秒")
     expect(html).not.toContain("指标查找未完成")
-    expect(html.match(/<li class="relative py-1">/g)).toHaveLength(2)
+    expect(html.match(/<li class="relative py-1">/g)).toHaveLength(1)
     expect(tools).toHaveLength(4)
   })
 
@@ -321,6 +410,7 @@ describe("执行过程展示", () => {
       const evidence = { kind: "analysis_evidence", status: "succeeded", row_count: 60 }
       const query = (details: object, status = "done") => ({
         tool: "metric_query",
+        label: toolCallLabel("metric_query", details),
         status,
         summary: toolCallSummary(details, status === "error"),
       })

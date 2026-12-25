@@ -173,6 +173,7 @@ function fixture(initial: AgentMessage[] = []) {
     answerEvidence: () => Promise.resolve(currentTurnEvidence(messages)),
   });
   const tools = createInquiryQueryTools();
+  tools.push(createTopicQueryTool(tools.find(tool => tool.name === "metric_query")!));
   const call = async (name: string, input: unknown) => {
     const result = (await runTool(
       tools.find((tool) => tool.name === name)!,
@@ -276,6 +277,41 @@ describe("普通取值直接使用正式指标名称", () => {
     const result = await f.call("metric_query", query);
     expect(result.details.status).toBe("succeeded");
     expect(f.backend.analysisBindMetrics).not.toHaveBeenCalled();
+  });
+
+  it("共同日超过组合上限只返回实际计数和可选改法，保留原目标直至模型显式更新", async () => {
+    const f = fixture();
+    f.request.inquiryTargetContext = { version: 1, time_contract: 3 };
+    f.resolveDate.mockResolvedValue({ status: "resolved", value: { preset: "latest" } });
+    f.backend.analysisBindMetrics.mockResolvedValue({
+      term_matches: [{ term: "测试余额", code: "M1" }], items: [descriptor],
+    });
+    f.backend.analysisExecute.mockRejectedValueOnce(new BackendApiError(
+      422, "内部错误文本", "ANALYSIS_SCOPE_TOO_LARGE",
+      { organization_count: 55, metric_count: 6, max_combinations: 100, internal: "内部信息" },
+    ));
+    const queryInput = { ...initialQuery, metric_refs: ["测试余额"] };
+    const failure = await f.call("metric_query", {
+      ...queryInput, target_change: { ...initialQuery.target_change, selection: "latest_common" },
+    });
+    expect(failure.details).toMatchObject({
+      code: "ANALYSIS_SCOPE_TOO_LARGE",
+      inquiry_target_snapshot: {time: {date_selection: "latest_common"}},
+      resolution: {retryable: false, organization_count: 55, metric_count: 6, max_combinations: 100,
+        optional_target_change: {mode: "update", time: "latest"}},
+    });
+    expect(JSON.stringify(failure)).not.toContain("内部");
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(1);
+    const feedback = JSON.parse(failure.content[0].text) as {
+      resolution: { optional_target_change: Record<string, unknown> };
+    };
+    const corrected = normalizeInquiryArguments("metric_query", {
+      ...queryInput, target_change: feedback.resolution.optional_target_change,
+    }, f.request, f.messages);
+    const updated = await f.call("metric_query", corrected.args);
+    expect(updated.details).toMatchObject({status: "succeeded",
+      inquiry_target_snapshot: {time: {date_selection: "latest_snapshot"}, organizations: {codes: ["3200"]}},
+    });
   });
 
   it("目录服务失败保留可重试状态，不按无匹配或查空处理", async () => {
@@ -3336,6 +3372,74 @@ describe("普通追问的执行目标绑定", () => {
       end: "2026-07-31",
     });
   });
+  it("切换到各指标最新时，不把前一方案的共同日复用为最新事实", async () => {
+    const f = fixture();
+    const other = {...descriptor, code:"M2", name:"测试利润", binding_ref:"signed:M2"};
+    f.request.backend.knowledgeAnalysisPlan = id => Promise.resolve({
+      version:"a".repeat(64),
+      entry:{id,title:id,text:"经营分析",enabled:true,batch_query_enabled:true,
+        metric_codes:id === "common" ? ["M1","M2"] : ["M1"],
+        ...(id === "common" ? {query_policy:{date_policy:"common_core_snapshot",
+          core_metric_codes:["M1","M2"],rank_metric_codes:[],compare_pairs:[]}} : {})},
+    });
+    f.backend.analysisBindMetrics.mockResolvedValueOnce({items:[descriptor,other]}).mockResolvedValue({items:[descriptor]});
+    f.backend.resolveBusinessField.mockImplementation(async (entity, values) =>
+      entity === "organization" ? f.resolveOrganizations(values) : {
+        status:"resolved",value:values[0] === "latest" ? {preset:"latest"} : {start:values[0],end:values[0]},
+      });
+    const available = f.backend.dataAvailability.getMockImplementation()!;
+    f.backend.dataAvailability.mockImplementation(async spec => {
+      const data = await available(spec);
+      return {...data, has_more:false, groups:data.groups.map(group => ({...group,has_more:false}))};
+    });
+    f.backend.analysisExecute.mockImplementation((payload,key) => {
+      const date = payload.start ?? "2026-08-27";
+      const metrics = payload.start ? [descriptor, other] : [descriptor];
+      return Promise.resolve(evidence({plan:payload.plan, run_ref:"analysis:" + key, complete:true,
+        analysis_date:date, metric_descriptors:metrics, evidence_items:metrics.map(m => ({
+          ...evidence().evidence_items[0], ref:"fact-" + m.code, metric_code:m.code, date,
+        }))}));
+    });
+    const scope = {scope:"named",org_names:["3200"],date:"latest"};
+    const first = await f.call("topic_query", {...scope,topic_id:"common"});
+    expect(first.details).toMatchObject({topic_execution:{selected_date:"2026-04-29"}});
+    const second = await f.call("topic_query", {...scope,topic_id:"individual"});
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(2);
+    expect(second.details).toMatchObject({inquiry_date:{date_selection:"latest_snapshot"},analysis_date:"2026-08-27",
+      topic_execution:{topic_id:"individual",selected_date:null}});
+  });
+
+  it.each([false, true])("重叠主题仅补查新增指标并保留各自的说明、缺口与原目标，补查失败=%s", async failed => {
+    const f = fixture();
+    f.request.inquiryTargetContext = {version:1};
+    const metrics = [descriptor, {...descriptor, code:"M2", name:"测试利润", binding_ref:"signed:M2"}];
+    f.request.backend.knowledgeAnalysisPlan = id => Promise.resolve({
+      version:"a".repeat(64), entry:{id, title:id, text:id + "的适用边界", enabled:true, batch_query_enabled:true,
+        metric_codes:id === "balance" ? ["M1"] : ["M1","M2","M3"]},
+    });
+    f.backend.analysisBindMetrics.mockImplementation(codes => Promise.resolve({items:metrics.filter(m => codes.includes(m.code))}));
+    f.backend.analysisExecute.mockImplementation((payload, key) => {
+      const plan = payload.plan as AnalysisPlan;
+      const selected = metrics.filter(m => plan.steps.some(step => step.metric_refs.includes(m.binding_ref)));
+      if (failed && selected.includes(metrics[1]!)) return Promise.reject(new BackendApiError(503, "不可用", "TEMP_UNAVAILABLE"));
+      return Promise.resolve(evidence({plan, complete:true, run_ref:"analysis:" + key, metric_descriptors:selected,
+        evidence_items:selected.map(m => ({...evidence().evidence_items[0],metric_code:m.code,date:"2026-07-31"}))}));
+    });
+    const objective = "综合分析规模和收益";
+    const first = await f.call("topic_query", {topic_id:"balance",objective, date:"2026-07-31", scope:"named", org_names:["3200"]});
+    expect(first.details).toMatchObject({topic_execution:{topic_id:"balance"},inquiry_target_snapshot:{topic:objective}});
+    const second = await f.call("topic_query", {topic_id:"income",scope:"inherit",date:"inherit"});
+    expect(f.backend.analysisExecute).toHaveBeenCalledTimes(2);
+    expect(f.backend.analysisExecute.mock.calls[1]?.[0]).toMatchObject({plan:{steps:[{metric_refs:["signed:M2"]}]}});
+    const execution = {topic_id:"income",analysis_guidance:"income的适用边界",completed:!failed,
+      pending_metric_codes:failed ? ["M2","M3"] : ["M3"], completed_metric_codes:failed ? ["M1"] : ["M1","M2"]};
+    expect(second.details).toMatchObject({kind:"semantic_results",status:failed ? "partial" : "succeeded",topic_execution:execution});
+    const body: unknown = JSON.parse(second.content[0].text);
+    expect(body).toMatchObject({topic_execution:execution,results:[{kind:"inquiry_query_reuse",evidence_ref:"e1"},
+      failed ? {status:"failed"} : {evidence_ref:"e2"}]});
+    expect(currentTurnEvidence(f.messages).filter(item => item.evidence.status === "succeeded")).toHaveLength(failed ? 1 : 2);
+  });
+
   it.each([undefined, 2] as const)("主题批量查询转发同一日期换算并按规范期间执行：%s", async (timeContract) => {
     const f = fixture();
     f.request.inquiryTargetContext = { version: 1 };

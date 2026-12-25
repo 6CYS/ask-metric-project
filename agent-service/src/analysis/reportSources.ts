@@ -10,6 +10,7 @@ export function selectReportSources<T extends Source>(
   available: T[],
   operationId: string,
   referenced: ReadonlySet<string> = new Set(),
+  analysisRuns: ReadonlySet<string> = new Set(),
 ) {
   const atoms = available.flatMap(({ evidence }) => evidence.evidence_items ?? []);
   const dependencies = findingDependencies(atoms);
@@ -40,7 +41,7 @@ export function selectReportSources<T extends Source>(
   );
   const sources = available.filter(
     ({ evidence }) =>
-      currentRuns.has(evidence.run_ref) ||
+      currentRuns.has(evidence.run_ref) || analysisRuns.has(evidence.run_ref) ||
       evidence.evidence_items?.some((atom) => selected.has(atom.ref)),
   );
   // 重读同一运行保留模型短引用，但后端只鉴权一次；本轮运行不能同时被标为历史。

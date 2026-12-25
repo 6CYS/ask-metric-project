@@ -10,6 +10,7 @@ import { createInquiryAnswerTool } from "../inquiry/runtime.js";
 import { createInquiryChartTool } from "../inquiry/chartTool.js";
 import { createInquiryKnowledgeTool } from "../inquiry/knowledgeTool.js";
 import { createInquiryCalculationTool } from "../inquiry/calculationTool.js";
+import { createCohortTool } from "../inquiry/cohortTool.js";
 import { createTopicQueryTool } from "../inquiry/topics/tool.js";
 
 export function createAskMetricTools(
@@ -24,6 +25,7 @@ export function createAskMetricTools(
     createSessionHistoryReadTool(),
     createInquiryKnowledgeTool(),
     createInquiryCalculationTool(),
+    createCohortTool(),
     createInquiryChartTool(),
     createInquiryAnswerTool(),
     createPartialAnalysisTool(),

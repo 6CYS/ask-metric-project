@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from ask_metric.api.dependencies import require_actor
 from ask_metric.api.router import api_router
 from ask_metric.application import business_overview
+from ask_metric.application.business_knowledge import BusinessKnowledgeStore
 from ask_metric.application.requests import ActorContext
 from ask_metric.core.errors import ApplicationError, install_exception_handlers
 
@@ -344,8 +345,6 @@ def test_runtime_search_uses_question_and_context_without_requiring_admin(enviro
     ),
 ])
 def test_configured_methods_are_retrievable(query, context_terms, expected_id):
-    from ask_metric.application.business_knowledge import BusinessKnowledgeStore
-
     path = Path(__file__).resolve().parents[1] / "config/business-knowledge.json"
     before = path.read_bytes()
     entries = BusinessKnowledgeStore(path).search(query, context_terms)["entries"]
@@ -374,6 +373,43 @@ def test_runtime_search_is_bounded_and_does_not_cut_usage_boundaries(environment
     ]}, ensure_ascii=False), encoding="utf-8")
     short = client.post("/api/v1/business-knowledge/search", json={"query": "存款"}).json()
     assert len(short["entries"]) == 3
+
+
+def test_plan_catalog_is_separate_from_full_text_recall(environment):
+    client, path, _ = environment
+    plans = [
+        {"id": key, "title": title, "text": "分析说明", "batch_query_enabled": True,
+         "metric_codes": [key]}
+        for key, title in (("small", "同名方案"), ("quality", "同名方案"))
+    ]
+    path.write_text(json.dumps({"entries": [
+        *plans, {**plans[0], "id": "hidden", "enabled": False},
+        {"id": "note", "title": "分析说明", "text": "口径"},
+    ]}, ensure_ascii=False), encoding="utf-8")
+    url = "/api/v1/business-knowledge/search"
+    unmatched = client.post(url, json={"query": "探索"}).json()
+    assert unmatched["entries"] == []
+    assert "linked_catalog" not in unmatched
+    assert unmatched["plan_catalog"] == {
+        "items": [{"id": p["id"], "title": p["title"], "metric_count": 1} for p in plans],
+        "has_more": False,
+    }
+    snapshot = BusinessKnowledgeStore(path).search("分析说明", [])
+    assert snapshot["plan_catalog"] == unmatched["plan_catalog"]
+    assert len([item for item in snapshot["entries"] if item["batch_query_enabled"]]) == 1
+    assert "note" in {item["id"] for item in snapshot["entries"]}
+
+
+def test_plan_catalog_bounds_large_sets_and_keeps_matching_plans_first(environment):
+    _, path, _ = environment
+    plans = [{"id": str(i), "title": "经营分析" if i < 40 else "专项费用",
+              "text": "方法", "batch_query_enabled": True, "metric_codes": ["M"]}
+             for i in range(41)]
+    path.write_text(json.dumps({"entries": plans}, ensure_ascii=False), encoding="utf-8")
+    catalog = BusinessKnowledgeStore(path).search("专项费用", [])["plan_catalog"]
+    assert catalog["has_more"] is True
+    assert len(catalog["items"]) == 24
+    assert catalog["items"][0]["id"] == "40"
 
 
 def test_runtime_search_observes_edits_and_disabled_entries_immediately(environment):
@@ -487,7 +523,7 @@ def test_stale_revision_and_missing_entry(environment):
 
 
 def test_parallel_writes_with_same_revision_allow_only_one(environment):
-    from ask_metric.application.business_knowledge import BusinessKnowledgeStore, KnowledgeFields
+    from ask_metric.application.business_knowledge import KnowledgeFields
 
     client, path, _ = environment
     revision = client.get(URL).json()["revision"]

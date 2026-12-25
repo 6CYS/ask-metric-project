@@ -251,6 +251,38 @@ describe("账号范围与指标概览", () => {
       .toEqual([explicit]);
   });
 
+  it.each(["business_skill_read", "business_knowledge_search", "metric_search"])(
+    "同批的澄清先等 %s 的依据，单独复核后仍能追问", name => {
+      const {req} = setup();
+      const read = {type: "toolCall" as const, id: "read", name, arguments: {name: "inquiry-analysis"}};
+      const ask = {type: "toolCall" as const, id: "ask", name: CONVERSATION_REPLY,
+        arguments: {reply_type: "clarification", missing: ["definition", "period"]}};
+      const history = [user("找出规模不大但经营特别好的银行")];
+      const result = inquiryResponse({...assistant([read, ask]), stopReason:"toolUse"}, req, history);
+      expect(result.content).toEqual([read]);
+      const later = [...history, result, tool(name, {kind:name, status:"ok"})];
+      expect(inquiryResponse({...assistant([ask]), stopReason:"toolUse"}, req, later).content).toEqual([ask]);
+      req.pendingInquiryFields = ["period"];
+      expect(inquiryResponse({...assistant([ask, read]), stopReason:"toolUse"}, req, history).content)
+        .toMatchObject([{name:CONVERSATION_REPLY, arguments:{missing:["period"]}}]);
+    },
+  );
+
+  it("查阅新方向前不交付预写的澄清，原样重复时保留必要追问", () => {
+    const {req} = setup();
+    const search = (id:string, query:string) => ({type:"toolCall" as const, id,
+      name:"business_knowledge_search", arguments:{query}});
+    const ask = {type:"toolCall" as const, id:"ask", name:CONVERSATION_REPLY,
+      arguments:{reply_type:"clarification",missing:["definition"]}};
+    const first = search("read-1","盈利");
+    const history = [user("经营表现如何"),assistant([first]),
+      {...tool(first.name,{kind:first.name,status:"ok"}), toolCallId:first.id}];
+    const another = search("read-2","资产质量");
+    const review = (call:typeof first) => inquiryResponse({...assistant([ask,call]),stopReason:"toolUse"},req,history);
+    expect(review(another).content).toEqual([another]);
+    expect(review(search("read-3","盈利")).content).toEqual([ask]);
+  });
+
   it.each(["clarification","capabilities"])("同批多份 %s 不消耗收到反馈之后的修订机会",reply_type=>{
     const {req}=setup();
     const draft=(id:string,answer:string)=>({type:"toolCall" as const,id,name:CONVERSATION_REPLY,

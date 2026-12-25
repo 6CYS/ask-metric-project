@@ -86,7 +86,7 @@ describe("工具回执进度摘要", () => {
     expect(groupCompletedSteps([searchStep("one", 0), searchStep("two", 0)])[0]?.summary?.note).toBe("暂未找到符合问题的指标")
   })
 
-  it("失败、运行中、不同动作和查询阶段隔开目录归并，不隐藏失败", () => {
+  it("跨其他步骤合并已完成的查找，原始分组保留失败与运行中记录", () => {
     for (const separator of [
       { tool: "metric_search", status: "error" },
       { tool: "metric_search", status: "running" },
@@ -95,7 +95,10 @@ describe("工具回执进度摘要", () => {
       { tool: "metric_search", status: "done", summary: { failed: true, note: "指标查找未完成" } },
     ]) {
       const steps = [searchStep("one", 0), separator, searchStep("two", 0)]
-      expect(groupCompletedSteps(steps)).toEqual(steps)
+      const grouped = groupCompletedSteps(steps)
+      expect(grouped).toHaveLength(2)
+      expect(grouped[0]).toMatchObject({id: "one", count: 2, elapsedMs: 20})
+      expect(grouped[1]).toEqual(separator)
     }
   })
 
@@ -110,6 +113,41 @@ describe("工具回执进度摘要", () => {
     expect(groupCompletedSteps([
       { tool: "metric_search", status: "done", summary: { note: "找到匹配指标" } }, searchStep("two", 0),
     ])[0]?.summary?.note).toBe("已完成指标查找")
+  })
+
+  it("按显示标题稳定汇总，混合主题、查询、活动和回读不丢失各自明细", () => {
+    const topic = (name: string) => ({tool: "topic_query", status: "done",
+      label: toolCallLabel("topic_query", {topic_execution: {topic_name: name}})})
+    const query = (name: string, n: number) => ({ tool: "metric_query", status: "done", summary:
+      toolCallSummary({kind: "analysis_evidence", status: "succeeded", metric_names: [name], row_count: n}) })
+    const steps = [topic("经营"), query("资产", 11), topic("盈利"),
+      {tool: "", label: "理解问题", status: "done"}, topic("经营"),
+      {tool: "", label: "理解问题", status: "done"}, query("净利润", 13)]
+    const before = JSON.stringify(steps)
+    const grouped = groupBusinessSteps(steps)
+    expect(grouped.map(s => [s.label ?? toolCallLabel(s.tool), s.count])).toEqual([
+      ["执行分析方案：经营", 2], ["查询指标数据", 2], ["执行分析方案：盈利", undefined], ["理解问题", 2],
+    ])
+    expect(grouped[1]?.entries).toMatchObject([
+      { note: "已取得 11 条数据", conditions: [{label: "指标", value: "资产"}] },
+      { note: "已取得 13 条数据", conditions: [{label: "指标", value: "净利润"}] },
+    ])
+    expect(grouped[1]?.summary).toBeUndefined()
+    expect(JSON.stringify(steps)).toBe(before)
+  })
+
+  it("折叠明细中相同说明只出现一次，条件或缺口不同则分别保留", () => {
+    const read = (note: string, name?: string, gap?: string) => ({
+      tool: "analysis_read", status: "done", summary: { note,
+        conditions: name ? [{label: "指标", value: name}] : undefined, scopeNotes: gap ? [gap] : undefined },
+    })
+    const steps = [read("已读取"), read("已读取", "资产"), read("已读取"),
+      read("已读取", "资产", "本月缺报"), read("已读取", "利润"), read("已读取", "资产")]
+    const [step] = groupBusinessSteps(steps)
+    expect(step?.count).toBe(6)
+    expect(step?.entries?.map(e => e.occurrences)).toEqual([2, 2, 1, 1])
+    expect(step?.entries?.[2]?.scopeNotes).toEqual(["本月缺报"])
+    expect(steps[0]?.summary).not.toHaveProperty("occurrences")
   })
 
   it("分析查询按当前回执行数展示，不能将不存在的旧字段当成零条", () => {
@@ -180,7 +218,9 @@ describe("工具回执进度摘要", () => {
       { tool: "metric_query", status: "done" },
     ]) {
       const visible = groupBusinessSteps([first, separator, repeat])
-      expect(visible.filter(call => call.summary?.note === "1 张柱状图")).toHaveLength(2)
+      expect(visible.filter(call => call.summary?.note === "1 张柱状图")).toHaveLength(1)
+      expect(visible[0]).toMatchObject({count: 2, elapsedMs: 16})
+      if (separator.summary?.permissionDenied) expect(visible).toContain(separator)
       if (separator.status === "done") expect(visible).toContain(separator)
     }
   })

@@ -486,10 +486,13 @@ class GeneralAnalysisService:
             if resolved.get("scope_gap"):
                 raise _analysis_scope_changed()
             metric_codes = {metric["code"] for metric in bindings.values()}
-            if len(set(org_codes)) * len(metric_codes) > MAX_COMMON_COMBINATIONS:
+            org_count = len(set(org_codes))
+            if org_count * len(metric_codes) > MAX_COMMON_COMBINATIONS:
                 raise ApplicationError(
                     "ANALYSIS_SCOPE_TOO_LARGE", "共同日期查询超过机构与指标组合上限，请缩小范围。",
                     status_code=422,
+                    details={"organization_count": org_count, "metric_count": len(metric_codes),
+                             "max_combinations": MAX_COMMON_COMBINATIONS},
                 )
         run_id, lease, state = self._claim(
             payload, actor, key, org_codes,

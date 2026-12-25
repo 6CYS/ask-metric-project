@@ -122,7 +122,12 @@ export function activeEvidence(evidences: BusinessEvidence[]): BusinessEvidence[
   return [...unique.values()];
 }
 
-export interface EvidenceReference { ref: string; evidence: BusinessEvidence }
+export interface EvidenceReference {
+  ref: string;
+  evidence: BusinessEvidence;
+  /** 本轮实际使用该运行的分析工具。只辅助选择原始回执，不作授权或计算依据。 */
+  analysisUse?: { topic: boolean; cohort: boolean };
+}
 
 export function currentTurnMessages<T extends {role?: string}>(messages: readonly T[]): T[] {
   let start = messages.length - 1;
@@ -132,9 +137,33 @@ export function currentTurnMessages<T extends {role?: string}>(messages: readonl
 
 /** 引用由当前原生用户回合投影，压缩/重开不另存状态，也不能引用上一轮结果。 */
 export function currentTurnEvidence(
-  messages: { role?: string; details?: unknown }[],
+  messages: { role?: string; details?: unknown; toolName?: string; isError?: boolean }[],
 ): EvidenceReference[] {
   const receipts = currentTurnMessages(messages).filter((message) => message.role === "toolResult");
+  // 复用不产生新 e 编号，批量取证的主题标记只在外层。按运行身份关联，不修改历史原件。
+  const topicRuns = new Set<string>();
+  const cohortRuns = new Set<string>();
+  for (const message of receipts) {
+    if (message.isError) continue;
+    const item = message.details as {
+      status?: string; kind?: string; run_ref?: string; topic_execution?: { completed?: boolean };
+      inquiry_primary_run_refs?: unknown; results?: unknown; plan?: { run_refs?: unknown };
+    } | undefined;
+    if (item?.status !== "succeeded") continue;
+    if (message.toolName === "topic_query" && item.topic_execution?.completed === true) {
+      if (typeof item.run_ref === "string") topicRuns.add(item.run_ref);
+      if (Array.isArray(item.inquiry_primary_run_refs))
+        for (const run of item.inquiry_primary_run_refs) if (typeof run === "string") topicRuns.add(run);
+      if (Array.isArray(item.results))
+        for (const child of item.results as unknown[]) {
+          const result = child as {status?: unknown; run_ref?: unknown} | null;
+          if (result?.status === "succeeded" && typeof result.run_ref === "string") topicRuns.add(result.run_ref);
+        }
+    }
+    if (message.toolName === "analysis_cohort" && item.kind === "cohort_result" &&
+        Array.isArray(item.plan?.run_refs))
+      for (const run of item.plan.run_refs) if (typeof run === "string") cohortRuns.add(run);
+  }
   const primaryRuns = new Set(
     receipts.flatMap(({ details }) => {
       const value = details as
@@ -165,7 +194,13 @@ export function currentTurnEvidence(
       delete projected.inquiry_scope_role;
       return projected;
     })
-    .map((evidence, index) => ({ ref: `e${index + 1}`, evidence }));
+    .map((evidence, index) => {
+      const ref = `e${index + 1}`;
+      const run = evidence.kind === "analysis_evidence" && "run_ref" in evidence && evidence.run_ref;
+      if (typeof run !== "string") return {ref, evidence};
+      const topic = topicRuns.has(run), cohort = cohortRuns.has(run);
+      return topic || cohort ? {ref, evidence, analysisUse: {topic, cohort}} : {ref, evidence};
+    });
 }
 
 export interface PresentedAnswer {

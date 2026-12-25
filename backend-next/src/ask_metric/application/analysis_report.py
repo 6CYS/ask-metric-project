@@ -12,6 +12,7 @@ from ask_metric.application.analysis_calculation import (
     CalculationReference,
     attach_calculation_sources,
 )
+from ask_metric.application.analysis_cohort import CohortReplay, attach_cohorts
 from ask_metric.application.analysis_filter_report import (
     companion_refs,
     filter_narrative,
@@ -122,9 +123,10 @@ class AnalysisReportRequest(BaseModel):
     attribution_refs: list[str] = Field(default_factory=list, max_length=100)
     lineage_ref: str | None = Field(default=None, min_length=1, max_length=200)
     calculation_refs: list[CalculationReference] = Field(default_factory=list, max_length=16)
+    cohorts: CohortReplay | None = None
     summary: str = Field(default="", max_length=32000)
     # 旧调用方只交片段并依靠后端成文。新 Agent 提交的是已根据回执撰写的完整原稿。
-    narrative_contract: Literal["model_v1"] | None = None
+    narrative_contract: Literal["model_v1", "analysis_v1"] | None = None
     summary_only: bool = Field(default=False, strict=True)
     missing_inputs: str = Field(default="", max_length=1000)
     fact_bindings: list[ReportFactBinding] = Field(default_factory=list, max_length=300)
@@ -711,6 +713,25 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         request.calculation_refs,
         semantics=semantics,
     )
+    cohort_results = []
+    implicit_cohorts = False
+    if request.cohorts:
+        if not request.narrative_contract or request.fallback:
+            raise ApplicationError("COHORT_INVALID", "集合判断须随模型正文核实。", status_code=422)
+        cited = {ref for ref, _ in REFERENCE_TOKEN.findall(request.summary)}
+        # 纯文字可以依据本轮集合。集合编号只用于重算、聚焦历史来源，不补到正文或段落引用中。
+        implicit_cohorts = request.narrative_contract == "analysis_v1" and not any(
+            ref.split(".", 1)[0] == plan.set_id for ref in cited for plan in request.cohorts.plans
+        )
+        if implicit_cohorts:
+            set_ids = {plan.set_id for plan in request.cohorts.plans}
+            cited.update(set_ids)
+            # 图表或普通引用可以有独立焦点，仍由 focused_sources 核验归属和完整输入。
+            if reuse_view and not set_ids.issubset(request.focus_refs):
+                raise ApplicationError("COHORT_SCOPE", "历史焦点与本次集合不符。", status_code=422)
+        sources, cohort_results = attach_cohorts(
+            sources, request.cohorts, cited, request.summary_only,
+        )
     atoms = validated_report_atoms(sources)
 
     def expanded_refs(references):
@@ -750,7 +771,12 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         )
 
     # 只有新协议的正式原稿可以走自然表达；撤权、失败恢复和历史兼容入口仍独立处理。
-    model_draft = request.narrative_contract == "model_v1" and not request.fallback
+    model_draft = request.narrative_contract is not None and not request.fallback
+    # 分析原文与显式签发的事实分开处理。此协议只改变撰写方式，不能凭空增加来源。
+    # 主题执行信息由 Agent 持有，后端的运行快照只存正式取数。不能依赖快照中的主题标记。
+    analytical = model_draft and (
+        bool(cohort_results) or request.narrative_contract == "analysis_v1"
+    )
     quantity_review = False
     # 历史事实不能改变本轮补查是否查空，先按本轮实际执行判断，再分别核验缺口和引用。
     empty_followup = (
@@ -858,6 +884,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 ]
                 current = [source for source in sources if source["run_ref"] not in context_refs]
                 first = (current or sources)[0]
+    original_scope = {code for source in sources for code in source["org_codes"]}
     if reuse_view:
         sources = focused_sources(sources, request.focus_refs)
         first = sources[0]
@@ -892,7 +919,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         chosen = list(dict.fromkeys(
             request.focus_refs if request.fallback else prose_refs(request.summary)
         ))
-        if not chosen and validate_draft:
+        if not chosen and validate_draft and not analytical:
             raise ApplicationError("ANALYSIS_REPORT_REFERENCE", "请引用本轮已核验的观察值。", status_code=422,
                                    details={"reason": "missing_body_reference"})
         if all(ref in atoms and atoms[ref]["type"] == "fact" and atoms[ref].get("value") is not None for ref in chosen):
@@ -1209,7 +1236,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         displays, _ = reference_displays(text)
         # 筛选判断的输入包含未入选机构，绘图只取本段展示值和程序名单中的命中行。
         if any(
-            mode in {"cite", "direction", "finding"} or atoms[ref].get("judgment_kind") == "filter"
+            mode in {"cite", "direction", "finding"}
+            or atoms[ref].get("judgment_kind") in {"filter", "cohort"}
             for ref, mode in displays.items()
         ):
             values = {ref for ref, mode in displays.items() if mode not in {"cite", "direction", "finding"}
@@ -1439,6 +1467,9 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         literal_refs: set[str] = set()
         signed_table_cells = []
         for header, cells in report_table_rows(checked_text if model_draft else value_text):
+            if free_prose and not any(REFERENCE_TOKEN.search(c[0]) for c in cells):
+                # 未绑定的分析表格只展示模型原稿，不作为正式数据或图表来源。
+                continue
             cell_texts = [
                 plain_cell(re.sub(r"\{\{[^{}|]+\|cite\}\}", "", cell[0])) for cell in cells
             ]
@@ -1461,6 +1492,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                     signed_table_cells.append(cells[index][1:])
                 # 表格的精确展示值有明确单元格边界，只核对本格显式关联的事实。
                 literal = re.sub(r"\{\{[^{}]+\}\}", lambda match: " " * len(match[0]), cell)
+                if free_prose and not cell_refs:
+                    continue
                 for quantity in re.finditer(QUANTITY_PATTERN, literal):
                     citation = re.match(
                         r"(?:\*\*|__|\*|_)?[ \t]*(?:[（(][ \t]*)?\{\{([^{}|]+)\|cite\}\}",
@@ -1700,6 +1733,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             fragments.append(text[offset:bound.start() if verified else match.start()])
             offset = match.end()
         fragments.append(text[offset:])
+        if free_prose:
+            return
         remaining = refer_to_inputs(" ".join(fragments), amounts)
         if model_draft:
             # 只核验有明确量纲的业务值。自然周期、范围个数等不构成金额或比率断言。
@@ -1808,6 +1843,10 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         if empty_followup and not empty_inquiry else ""
     )
     followup_amounts = requested_quantities() if followup_gap else set()
+    free_prose = (analytical and completed_query and not empty_inquiry and not empty_followup
+                  and not strict_reference and not any(s.get("withdrawn_refs") for s in sources)
+                  and any(a["type"] == "fact" and a.get("value") is not None
+                          for a in atoms.values()))
     if (model_draft or status_only) and empty_inquiry:
         _verify_empty_inquiry(service, actor, sources, verified_coverages, verify_only=True)
     if model_draft and strict_reference:
@@ -1935,7 +1974,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                 # 明细始终按签发的命中集合投影。原稿自行安排结论及解释的位置。
                 issued = {item["ref"] for item in source["observations"]
                           if item["type"] == "filter"}
-                if issued - displayed:
+                if not free_prose and issued - displayed:
                     raise ApplicationError(
                         "ANALYSIS_REPORT_PROSE_COVERAGE",
                         "请用对应的筛选结果引用展示已核实的命中情况。候选行或出处引用不代表名单。",
@@ -2167,7 +2206,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
                         status_code=422,
                     )
                 claim_unscaled_refs = unscaled_facts(claim_refs) if claim_refs else unscaled_draft_refs
-                if claim_unscaled_refs:
+                if claim_unscaled_refs and (claim_refs or not free_prose):
                     # 数字须由本段引用的已知展示值支持，不能借用其他段落的方向判断赋予它单位。
                     for match in re.finditer(QUANTITY_PATTERN, text):
                         literal = match[0]
@@ -2312,7 +2351,8 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             "ANALYSIS_REPORT_SUMMARY", "正文没有可见内容，请根据核验结果写出回答或说明限制。",
             status_code=422,
         )
-    dates = sorted({day for source in sources for day in source["actual_dates"]})
+    dates = sorted({day for source in sources for day in source["actual_dates"]}
+                   | {item.day for item in cohort_results})
     # 文案先通过原事实校验，再精简共同时点；不同截至日不能相互替代。
     if not strict_reference and not model_draft:
         summary = shared_date_text(summary, dates)
@@ -2353,13 +2393,18 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             }]
             change_anchors.clear()
             delivery_recovery_incomplete = True
+    cohort_gaps = [
+        f"集合分析第{i}步有{item.view['excluded_missing_count']}家缺值或分母为零，"
+        "未纳入该步及其后续分组。"
+        for i, item in enumerate(cohort_results, 1) if item.view["excluded_missing_count"]
+    ]
     if request.preview:
         # 流式前缀共用来源、引用和结构化展示校验；全题覆盖与正式展示等正文完成后再处理。
         return {
             "kind": "analysis_report_preview",
             "status": "succeeded",
             "preview_text": summary,
-            **({"requires_full_summary": True} if diagnostic else {}),
+            **({"requires_full_summary": True} if diagnostic or cohort_results else {}),
             "body_evidence": body_evidence,
             **({"value_presentations": presentations} if presentations else {}),
         }
@@ -2455,6 +2500,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             len(requirements) > 1
             and related_atoms
             and not titles
+            and not free_prose
             and not request.fallback
         ):
             raise ApplicationError(
@@ -2489,6 +2535,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             cleaned
             for item in [
                 *(item for source in coverage_sources for item in source["gaps"]),
+                *cohort_gaps,
                 *request.planning_gaps,
                 *companion_gaps,
                 *([table_notice] if omitted_tables else []),
@@ -2542,6 +2589,29 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             report_orgs.update(zip(source["org_codes"], source["org_names"], strict=True))
     scope = (f"{len(report_orgs)}家机构" if request.summary_only or len(report_orgs) > 5
              else "、".join(report_orgs.values()))
+    # 只读历史的投影仅代表所选明细，不能以此改变原始范围或声称整组均参与比较。
+    if (cohort_results and reuse_view and not request.summary_only
+            and len(original_scope) > len(report_orgs)):
+        scope = f"引用来源共{len(original_scope)}家 · 明细涉及{len(report_orgs)}家"
+    if cohort_results and not implicit_cohorts:
+        # 条件和比较范围属于报告元数据，正文引用整组时不用重复列出完整条件。
+        shown = {ref for ref, mode in REFERENCE_TOKEN.findall(request.summary) if not mode}
+        subset_scope = " · ".join(
+            (f"第{i}步 " if len(cohort_results) > 1 else "") +
+            (f"分析总体{len(item.population)}家，可比{item.view['comparable_count']}家，"
+             f"命中{len(item.matched)}家" if item.plan.set_id in shown else item.view["summary"])
+            for i, item in enumerate(cohort_results, 1)
+        )
+        if (len(cohort_results) > 1 and len({item.day for item in cohort_results}) == 1
+                and all(item.plan.set_id in shown and item.population == original_scope
+                        and item.view["comparable_count"] == len(original_scope)
+                        and not item.plan.parents for item in cohort_results)):
+            # 各项命中数和条件已经在正文展开。独立计划不标作递进步骤。
+            scope = f"分析总体{len(original_scope)}家，全部同日可比"
+        elif any(item.population != original_scope for item in cohort_results):
+            scope += f" · 其中集合分析：{subset_scope}"
+        else:
+            scope = subset_scope
     requested_start, requested_end = first["requested_start"], first["requested_end"]
     separate_snapshots = len(dates) > 1 and all(
         source.get("execution_mode") == "inquiry" and len(source["actual_dates"]) == 1
@@ -2579,7 +2649,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             scope += " · 存在取值冲突"
         if execution_uncertain or execution["status"] in {"partial", "failed", "not_executed"}:
             scope += " · 查询未全部完成"
-        elif request.planning_gaps or (
+        elif request.planning_gaps or cohort_gaps or (
             any(not item["complete"] for item in coverage_sources) and not empty_inquiry
         ):
             scope += " · 部分范围未覆盖"
@@ -2813,6 +2883,7 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         **({"answer_origin": "system_status"} if status_only else {}),
         **({"quantity_review": True} if quantity_review else {}),
         "partial_analysis": bool(request.fallback and current and context_refs)
+        or bool(cohort_gaps)
         or delivery_recovery_incomplete
         or execution_uncertain
         or bool(companion_gaps)
@@ -2831,7 +2902,9 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
             )
             for source in coverage_sources
         )
-        or any(item["status"] != "covered" for item in requirement_coverage),
+        # 完整取得的事实没有段落锚点时，仍保留 facts_only，不将其当作缺数或已核实正文。
+        or any(item["status"] != "covered" and not (free_prose and item["status"] == "facts_only")
+               for item in requirement_coverage),
         "narrative_repaired": not status_only and bool(
             repaired or omitted_tables or (strict_reference and not model_draft)
         ),
@@ -2840,6 +2913,13 @@ def compose_analysis_report(service, actor, request: AnalysisReportRequest):
         if reuse_view
         else None,
         "org_codes": list(report_orgs),
+        **({"cohort_scopes": [
+            {k: item.view[k] for k in (
+                "set_id", "day", "population_count", "pool_count", "comparable_count",
+                "matched_count", "excluded_missing_count",
+            )}
+            for item in cohort_results
+        ]} if cohort_results else {}),
         "tasks": list(
             {
                 item["task_id"]: item for source in coverage_sources for item in source["tasks"]

@@ -1,6 +1,7 @@
 /** 执行过程中每个步骤的用户可读摘要：已确定的查询条件与一句结果说明。 */
 export type ToolCallSummary = {
-  conditions?: { label: string; value: string }[]
+  conditions?: { label: string; value: string; organizations?: string[] }[]
+  cohortReuse?: boolean
   /** 本轮可见的数据范围说明，按回执条目计数，单条说明可能包含换行。 */
   scopeNotes?: string[]
   note?: string
@@ -23,12 +24,16 @@ type CatalogSearchSummary = {
 
 export type ToolCallStep = {
   id?: string
+  /** 一次调用可能展开多批结果。批次共享回执身份，独立保留各自条件。 */
+  receiptId?: string
   tool: string
   status: string
   elapsedMs?: number
   summary?: ToolCallSummary
   label?: string
   count?: number
+  batchCount?: number
+  entries?: (ToolCallSummary & { occurrences: number })[]
   occurredAt?: number
 }
 
@@ -37,6 +42,7 @@ const toolLabels: Record<string, string> = {
   metric_query: "查询指标数据",
   metric_availability: "查看数据可用范围",
   analysis_read: "读取已有查询结果",
+  analysis_cohort: "分析机构集合",
   analysis_answer: "生成回答",
   analysis_partial_present: "说明已取得的部分结果",
   analysis_chart: "准备分析图表",
@@ -211,50 +217,80 @@ const chartLabels = new Map([
   ["bar", "柱状图"], ["grouped_bar", "分组柱状图"], ["line", "折线图"], ["pie", "饼图"],
 ])
 
-function groupedNote(steps: ToolCallStep[]) {
-  if (steps[0]?.tool === "analysis_chart") {
+function summarizeSteps(steps: ToolCallStep[]): ToolCallStep {
+  const first = steps[0]!
+  if (steps.length === 1) return first
+  // 查询的多批明细共享一次调用；只有每次调用都记录了耗时才给出累计值。
+  const receipts = new Map<string | number, number | undefined>()
+  steps.forEach((step, i) => {
+    const id = step.receiptId ?? step.id ?? i
+    if (!receipts.has(id) || step.elapsedMs !== undefined) receipts.set(id, step.elapsedMs)
+  })
+  const times = [...receipts.values()]
+  const result: ToolCallStep = {
+    ...first,
+    count: receipts.size,
+    ...(receipts.size < steps.length ? { batchCount: steps.length } : {}),
+    elapsedMs: times.every(time => time !== undefined) ? times.reduce((sum, time) => sum + time, 0) : undefined,
+  }
+  if (first.summary?.permissionDenied || first.summary?.answerIncomplete || first.tool === "model_timeout")
+    return result
+
+  let note: string | undefined
+  if (steps.every(step => step.tool === "analysis_cohort")) {
+    const reused = steps.filter(step => step.summary?.cohortReuse).length
+    if (reused) note = `其中复用 ${reused} 次`
+  } else if (steps.every(step => step.summary?.chart)) {
     const charts = steps.flatMap(step => step.summary?.chart ?? [])
     const labels = new Set(charts.map(chart => chart.label))
     const count = new Set(charts.map(chart => chart.key ?? chart)).size
-    return `${count} 张${labels.size === 1 ? charts[0]?.label : "图表"}`
+    note = `${count} 张${labels.size === 1 ? charts[0]?.label : "图表"}`
+  } else if (steps.every(step => ["metric_search", "analysis_catalog", "metric_catalog_search"].includes(step.tool))) {
+    // 多次检索可能返回同一候选，不累加候选数。
+    const searches = steps.map(step => step.summary?.catalogSearch)
+    note = searches.some(search => search?.outcome === "matched") ? "找到可能相关的指标"
+      : searches.every(search => search?.outcome === "empty") ? "暂未找到符合问题的指标" : "已完成指标查找"
+  } else {
+    // 标题相同并不表示查询范围一致。各自的行数、条件与缺口只在对应明细中展示。
+    const entries = new Map<string, ToolCallSummary & { occurrences: number }>()
+    for (const { summary } of steps) {
+      // 仅按可见摘要去重，不能把同名机构或相同行数当作同一批数据。
+      const key = JSON.stringify([summary?.note, summary?.conditions, summary?.scopeNotes])
+      const entry = entries.get(key)
+      if (entry) entry.occurrences++
+      else entries.set(key, { ...summary, occurrences: 1 })
+    }
+    if (entries.size === 1 && !first.summary?.conditions?.length && !first.summary?.scopeNotes?.length)
+      note = first.summary?.note
+    else result.entries = [...entries.values()]
   }
-  const summaries = steps.map(call => call.summary?.catalogSearch)
-  // 多次检索可能返回同一候选，合并时只保留是否命中，不累加候选数。
-  if (summaries.some(summary => summary?.outcome === "matched")) return "找到可能相关的指标"
-  return summaries.every(summary => summary?.outcome === "empty") ? "暂未找到符合问题的指标" : "已完成指标查找"
+  result.summary = note ? { note } : undefined
+  return result
 }
 
-/** 只归并连续成功的同类检索或选图，原始工具事件仍供历史与调试使用。 */
+function stepKind(step: ToolCallStep) {
+  if (step.summary?.permissionDenied) return "denied"
+  if (step.summary?.answerIncomplete) return "incomplete"
+  if (step.tool === "model_timeout" && step.status === "info") return "timeout"
+  return step.status === "done" && !step.summary?.failed ? "done" : undefined
+}
+
+/** 每轮按页面实际标题汇总，位置沿用首次出现顺序。权限拒绝、未完成和超时单独呈现。 */
 export function groupCompletedSteps(steps: readonly ToolCallStep[]): ToolCallStep[] {
-  const grouped: ToolCallStep[] = []
-  let batch: ToolCallStep[] = []
-  const flush = () => {
-    const first = batch[0]
-    if (!first) return
-    if (batch.length === 1) grouped.push(first)
-    else grouped.push({ ...first, count: batch.length, summary: { note: groupedNote(batch) },
-      elapsedMs: batch.every(call => call.elapsedMs !== undefined)
-        ? batch.reduce((total, call) => total + (call.elapsedMs ?? 0), 0) : undefined })
-    batch = []
-  }
+  const groups = new Map<string | number, ToolCallStep[]>()
   for (const step of steps) {
-    const mergeable = step.status === "done" && !step.summary?.failed &&
-      (["metric_search", "analysis_catalog", "metric_catalog_search"].includes(step.tool) ||
-        (step.tool === "analysis_chart" && step.summary?.chart))
-    if (!mergeable || (batch.length && batch[0]?.tool !== step.tool)) flush()
-    if (mergeable) batch.push(step)
-    else grouped.push(step)
+    const kind = stepKind(step)
+    const key = kind ? `${kind}:${step.label ?? toolCallLabel(step.tool)}` : groups.size
+    const group = groups.get(key)
+    if (group) group.push(step)
+    else groups.set(key, [step])
   }
-  flush()
-  return grouped
+  return Array.from(groups.values(), summarizeSteps)
 }
 
-/** 保留有效进展、权限拒绝和明确未完成的交付，隐藏内部失败与重试。 */
 export function groupBusinessSteps(steps: readonly ToolCallStep[]): ToolCallStep[] {
-  // 先按真实调用顺序分组，不能跨越被隐藏的重试和失败。
-  return groupCompletedSteps(steps).filter(step => step.summary?.permissionDenied || step.summary?.answerIncomplete ||
-    step.tool === "model_timeout" && step.status === "info" ||
-    step.status === "done" && !step.summary?.failed)
+  // 内部重试不计入可见进度，不能把两个同名成功步骤隔成两行。
+  return groupCompletedSteps(steps.filter(stepKind))
 }
 
 const permissionCodes = new Set(["INQUIRY_FORBIDDEN", "ANALYSIS_FORBIDDEN", "ORG_SCOPE_FORBIDDEN",
@@ -304,7 +340,6 @@ function queryConditions(details: Details, summaryOnly = false) {
   const descriptors = Array.isArray(details.metric_descriptors) ? details.metric_descriptors : []
   const metrics = stringsOf(descriptors.map(item => (item as { name?: unknown } | null)?.name))
   const names = metrics.length ? metrics : stringsOf(details.metric_names)
-  const orgs = stringsOf(details.org_names)
   const dates = stringsOf(details.actual_dates)
   const conditions: NonNullable<ToolCallSummary["conditions"]> = []
   function add(label: string, values: string[]) {
@@ -315,7 +350,17 @@ function queryConditions(details: Details, summaryOnly = false) {
     const count = stringsOf(details.org_codes).length ||
       (typeof details.org_count === "number" && Number.isSafeInteger(details.org_count) && details.org_count > 0 ? details.org_count : 0)
     if (count) add("查询范围", [`${count} 家机构`])
-  } else add("机构", orgs.length ? orgs : stringsOf([details.org_name]))
+  } else {
+    // 同名机构按编号区分。只使用回执中已有的机构列表，不从拼接后的文案反推家数。
+    const raw = Array.isArray(details.org_names) ? details.org_names : []
+    const codes = details.org_codes
+    const orgs = Array.isArray(codes) && codes.length === raw.length &&
+      raw.every((v): v is string => typeof v === "string" && !!v.trim()) &&
+      codes.every((v): v is string => typeof v === "string" && !!v.trim())
+      ? [...new Map(codes.map((code, i) => [code, raw[i]!])).values()] : stringsOf(raw)
+    if (orgs.length > 2) conditions.push({ label: "机构", value: `${orgs.length} 家`, organizations: orgs })
+    else add("机构", orgs.length ? orgs : stringsOf([details.org_name]))
+  }
   add("数据日期", dates.length ? dates : stringsOf([details.analysis_date]))
   if (!dates.length && !details.analysis_date) add("请求日期", stringsOf([details.requested_date]))
   return conditions.length ? conditions : summaryOnly ? undefined : conditionsOf(details)
@@ -457,6 +502,9 @@ export function toolCallSummary(details: unknown, isError = false, summaryOnly =
     }
   }
   else if (kind === "semantic_results") note = batchResultNote(value)
+  else if (kind === "cohort_reuse" && !isError && value.status === "succeeded")
+    return { cohortReuse: true, note: "复用已有结果" }
+  else if (kind === "cohort_result" && value.status === "error") note = "集合分析未完成"
   else if (kind === "tool_schema_error") note = "查询条件正在调整"
   else if (kind === "inquiry_query_error") {
     note = (typeof value.code === "string" ? queryFailureNotes.get(value.code) : undefined)

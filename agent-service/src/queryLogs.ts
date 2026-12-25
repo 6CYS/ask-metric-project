@@ -116,6 +116,7 @@ const toolNames: Record<string, string> = {
   analysis_execute: "执行分析查询",
   analysis_query: "执行分析查询",
   analysis_calculate: "结果计算",
+  analysis_cohort: "机构集合分析",
   analysis_report: "整理分析结果",
   business_skill_read: "读取业务知识",
   inquiry_context: "确认查询条件",

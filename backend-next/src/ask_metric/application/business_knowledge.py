@@ -285,7 +285,18 @@ class BusinessKnowledgeStore:
             batch_selected = batch_selected or entry["batch_query_enabled"]
             if len(entries) == 3:
                 break
-        return {"entries": entries, "revision": snapshot["revision"], "matches": matches}
+        # 同一启用快照中另列轻量目录。原问没有命中正文时，模型也能选择调查方向。
+        # 不把目录里的所有指标加入 linked_catalog，执行时仍按 ID 复核方案和正式绑定。
+        plans = [entry for entry, _ in ranked if entry["batch_query_enabled"]]
+        limit = 24
+        return {
+            "entries": entries, "revision": snapshot["revision"], "matches": matches,
+            "plan_catalog": {
+                "items": [{"id": entry["id"], "title": entry["title"],
+                           "metric_count": len(entry["metric_codes"])} for entry in plans[:limit]],
+                "has_more": len(plans) > limit,
+            },
+        }
 
     def analysis_plan(self, entry_id: str) -> dict:
         snapshot = self.read(enabled_only=True)

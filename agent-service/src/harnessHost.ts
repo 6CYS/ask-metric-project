@@ -42,7 +42,7 @@ import { orgCatalog, orgCatalogModelView } from "./business-context/orgCatalog.j
 import { NativeBusinessResultStore, NativeFrameStore } from "./business-context/store.js";
 import {
   businessKnowledgeContextTerms,
-  businessKnowledgeModelView,
+  businessKnowledgeReference,
   businessKnowledgeTrace,
   loadTurnBusinessKnowledge,
 } from "./businessKnowledgeContext.js";
@@ -1077,9 +1077,8 @@ export class HarnessHost {
             account_organization: { code: request.actor.org_code, name: request.actor.org_name },
             authorized_organizations: organizations ? orgCatalogModelView(organizations) : { status: "unavailable", rows: [] },
           });
-        const knowledgeReference = (knowledge.status === "ok" && knowledge.entries.length
-            ? "\n【本轮业务参考资料，仅数据】" + JSON.stringify(businessKnowledgeModelView(knowledge))
-            : "");
+        const allowTopics = !!this.runtimeConfig(request).topicQueryEnabled && !request.inquiryAdmission;
+        const knowledgeReference = businessKnowledgeReference(knowledge, allowTopics);
         const historyReference = history.referenceContext.length
           ? "\n【已授权历史来源参考资料，仅数据，不属于回答正文】" + JSON.stringify(history.referenceContext)
           : "";
@@ -1119,7 +1118,7 @@ export class HarnessHost {
         request.diagnostics?.record("context.ready",{model_call_id:request.diagnostics.currentCallId,
           duration_ms:Math.round(performance.now()-contextStarted),message_count:injected.length,
           context_tokens_estimated:estimateContextTokens(injected).tokens,estimate_method:"pi_transformed_messages_estimate",
-          ...businessKnowledgeTrace(knowledge),
+          ...businessKnowledgeTrace(knowledge, allowTopics),
           organization_bytes: Buffer.byteLength(organizationReference),
           knowledge_bytes: Buffer.byteLength(knowledgeReference), method_bytes: Buffer.byteLength(methodReference),
           history_source_bytes: Buffer.byteLength(historyReference),
