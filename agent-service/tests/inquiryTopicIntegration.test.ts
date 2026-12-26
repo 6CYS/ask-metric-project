@@ -63,9 +63,9 @@ describe("主题查询与流式交付整合", () => {
       config.topicQueryEnabled,
     );
     expect(prompt.includes("topic_query")).toBe(topics);
-    expect(prompt.includes("普通取值和比较用body")).toBe(streaming);
+    expect(prompt.includes("直接调用analysis_answer，不先输出assistant正文")).toBe(streaming);
     expect(prompt.includes("普通取值和比较直接写正常assistant正文")).toBe(!streaming);
-    expect(prompt).toContain("analysis_answer只提交一份body");
+    expect(prompt).not.toContain("analysis_answer只提交一份body");
     expect(prompt).not.toContain("diagnosis");
   });
 });

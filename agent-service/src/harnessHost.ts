@@ -47,7 +47,7 @@ import {
   loadTurnBusinessKnowledge,
 } from "./businessKnowledgeContext.js";
 import { BUILTIN_PROMPT, preferenceInstructions } from "./inquiry/promptPreferences.js";
-import { createBusinessSkillReadTool, inquiryBusinessSkills, projectBusinessSkillContext } from "./businessSkills.js";
+import { createBusinessSkillReadTool, inquiryBusinessSkills, inquirySkillContext } from "./businessSkills.js";
 import type { BusinessSkillSnapshot } from "./databaseBusinessSkills.js";
 import type { AgentServiceConfig } from "./config.js";
 import { historySources, resolveHistoryOrganizationScopes } from "./historySources.js";
@@ -56,7 +56,7 @@ import { prepareInquiryHistory } from "./inquiry/history.js";
 import { ORGANIZATION_CHECK, organizationConfirmationSource, partialOrganizations } from "./tools/turnContract.js";
 import {preparedDiscovery} from "./inquiry/discovery.js";
 import { freezeInquiryTargetContext, inquiryTargetReference } from "./inquiry/targetContext.js";
-import { inquirySourceContext, readInquiryTargetSnapshot } from "./inquiry/target.js";
+import { currentInquiryAttributionRequest, inquirySourceContext, readInquiryTargetSnapshot } from "./inquiry/target.js";
 import {
   INQUIRY_TOOLS,
   inquiryAfterTool,
@@ -1038,11 +1038,21 @@ export class HarnessHost {
           ),
           typeof request.backend.orgCatalog === "function" ? orgCatalog(request, context.abortSignal) : undefined,
         ]);
-        const messages = projectBusinessSkillContext(
+        const { messages, instructions, reference: methodReference, supplied, attached } = inquirySkillContext(
           projectInquiryMessages(history.messages, sessionTools),
           currentSkills,
-          "tool",
-        ).messages;
+          Boolean(currentInquiryAttributionRequest(history.authorizedMessages, request.operationId)),
+          request.operationId,
+        );
+        const previous = request.businessSkillsInContext;
+        request.businessSkillsInContext = supplied;
+        if (!previous || attached.some(name => !previous.has(name))) {
+          request.diagnostics?.record("skill.context", {
+            catalog: currentSkills.map(skill => skill.name).join(","),
+            attached: attached.join(","),
+            model_call_id: request.diagnostics.currentCallId,
+          });
+        }
         const sources = historySources(
           history.authorizedMessages.flatMap((message): unknown[] =>
             message.role === "toolResult" ? [message.details] : [],
@@ -1083,7 +1093,7 @@ export class HarnessHost {
         const historyReference = history.referenceContext.length
           ? "\n【已授权历史来源参考资料，仅数据，不属于回答正文】" + JSON.stringify(history.referenceContext)
           : "";
-        const reference = organizationReference + knowledgeReference + historyReference +
+        const reference = organizationReference + knowledgeReference + methodReference + historyReference +
           (request.inquiryAdmission
             ? "\n【用户已确认的查询目标，仅数据】" +
               JSON.stringify(request.inquiryAdmission.targets)
@@ -1106,16 +1116,6 @@ export class HarnessHost {
                     ...(suffix ? [{ type: "text" as const, text: suffix }] : []),
                   ],
           };
-        const methods = currentSkills
-          .map(({ name, description }) => ({ name, description }));
-        const methodReference = methods.length
-          ? "\n可用业务方法（business_skill_read按name读取）：" + JSON.stringify(methods)
-          : "";
-        request.diagnostics?.record("skill.context", {
-          catalog: currentSkills.map(skill => skill.name).join(","),
-          attached: "",
-          model_call_id: request.diagnostics.currentCallId,
-        });
         request.diagnostics?.record("context.ready",{model_call_id:request.diagnostics.currentCallId,
           duration_ms:Math.round(performance.now()-contextStarted),message_count:injected.length,
           context_tokens_estimated:estimateContextTokens(injected).tokens,estimate_method:"pi_transformed_messages_estimate",
@@ -1135,7 +1135,7 @@ export class HarnessHost {
               this.runtimeConfig(request).answerStreaming,
               this.runtimeConfig(request).topicQueryEnabled,
             ) +
-            preferenceInstructions(request.inquiryPrompt, date) + methodReference,
+            preferenceInstructions(request.inquiryPrompt, date) + instructions,
         };
       } catch (error) {
         // 原生变换钩子会捕获异常并沿用原文；必须同时撤销提供方授权并清空发送副本。

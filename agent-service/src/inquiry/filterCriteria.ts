@@ -233,9 +233,10 @@ function statedThresholds(question: string, criteria: AnalysisCriterion[], names
 
 type CriterionSource = {
   kind: "quantity" | "positive_change" | "negative_change" | "inherit";
-  excerpt: string;
+  excerpt?: string;
 };
 type SourcedCriterion = AnalysisCriterion & {source?: CriterionSource};
+const isDirection = (c: SourcedCriterion) => c.source?.kind === "positive_change" || c.source?.kind === "negative_change";
 const valueKey = (c: AnalysisCriterion) => quantityKey(c.value, c.unit);
 const criterionKey = (c: AnalysisCriterion) => JSON.stringify([c.metric_ref, c.operator, valueKey(c)]);
 const upper = (op: Operator) => op === "lt" || op === "lte";
@@ -282,26 +283,25 @@ export function planFilterCriteria(
   function supports(t: Threshold, c: SourcedCriterion) {
     if (!matches(t, c)) return false;
     return t.metric || c.source?.kind === "quantity" || criteria.every(other =>
-      other.source?.kind === "positive_change" || other.source?.kind === "negative_change" ||
-      other.source?.kind === "inherit" || dimension(canonicalFilterUnit(other.unit)) !== t.family ||
+      isDirection(other) || other.source?.kind === "inherit" || dimension(canonicalFilterUnit(other.unit)) !== t.family ||
       c.metric_ref === other.metric_ref);
   }
   for (const c of criteria) {
     const inherited = previousKeys.has(criterionKey(c));
     if (c.source) {
       const {kind, excerpt} = c.source;
-      const verbatim = question.includes(excerpt);
-      if (!excerpt.trim() || (!verbatim && kind !== "quantity")) {
-        onInvalid?.("source.excerpt 必须逐字摘录本轮问题的连续原文，可取整句，不补写目录名称或期间。仅观察变化分布可用 observe 查询正式差额。");
+      // 增减方向由模型声明。零是正式变动值的符号边界，兼容旧调用的摘录不参与计算。
+      if (isDirection(c)) {
+        if (!question.trim() || !comparisonMetrics.has(c.metric_ref) || c.value !== "0" ||
+            c.operator !== (kind === "positive_change" ? "gt" : "lt")) return undefined;
+        continue;
+      }
+      if (!excerpt?.trim() || (kind === "inherit" && !question.includes(excerpt))) {
+        onInvalid?.("source.excerpt 请摘录本轮原文中对应的数值门槛或沿用条件的依据。");
         return undefined;
       }
       if (kind === "inherit") {
         if (!inherited) return undefined;
-        continue;
-      }
-      if (kind !== "quantity") {
-        if (!comparisonMetrics.has(c.metric_ref) || c.value !== "0" ||
-            c.operator !== (kind === "positive_change" ? "gt" : "lt")) return undefined;
         continue;
       }
       const quoted = statedThresholds(excerpt, criteria, names, scope)?.filter(t => matches(t, c));
@@ -313,7 +313,7 @@ export function planFilterCriteria(
       // 同量纲多指标以各自的原文摘录和正式目录核对。单一指标允许复述本题已有的共同名称。
       if (!soleMetric && !quoted.some(t => t.metric) && stated.some(t => t.family === family && t.metric))
         return undefined;
-      if (!verbatim && !(soleMetric && (names.get(c.metric_ref) ?? []).some(term =>
+      if (!question.includes(excerpt) && !(soleMetric && (names.get(c.metric_ref) ?? []).some(term =>
         term && excerpt.startsWith(term) && question.includes(excerpt.slice(term.length))))) return undefined;
       // 重申父条件可以沿用原数；只摘一个旧数字时，不能遗漏本轮尚无条件承接的新值。
       if (inherited && !quoted.some(t => t.metric || t.operator) &&
@@ -349,8 +349,11 @@ export function planFilterCriteria(
     }
   } else result = [criteria];
 
-  // 续问中旧值可以作为背景出现，沿用或修改由上面的已执行条件与原文摘录核对。
-  const required = stated.filter(t => t.operator || (!previous.length && (t.metric || !criteria.some(c => c.source))));
+  // 纯方向筛选没有数值摘录，只有已执行的旧值可作为背景，不能用零边界代替新增门槛。
+  const directionOnly = criteria.every(isDirection);
+  const required = stated.filter(t => t.operator || (directionOnly
+    ? !previous.some(old => matches(t, old))
+    : !previous.length && (t.metric || !criteria.some(c => c.source))));
   const used = new Set<string>();
   for (const t of required) {
     const binding = criteria.find(c => supports(t, c) && !used.has(criterionKey(c)));
@@ -364,8 +367,9 @@ export function planFilterCriteria(
       !group.some(other => other.metric_ref === c.metric_ref && valueKey(other) === t.pairedKey &&
         upper(other.operator) !== upper(c.operator))))) return undefined;
   }
-  return result.map(group => group.map(({metric_ref, operator, value, unit, basis, source}) => {
-    if (basis === "sign" || source?.kind === "positive_change" || source?.kind === "negative_change")
+  return result.map(group => group.map(item => {
+    const {metric_ref, operator, value, unit, basis} = item;
+    if (basis === "sign" || isDirection(item))
       return {metric_ref, operator, value, unit: "原值", basis: "sign"};
     return {metric_ref, operator, value, unit};
   }));

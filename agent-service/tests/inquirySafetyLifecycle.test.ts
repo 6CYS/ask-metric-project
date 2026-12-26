@@ -24,7 +24,7 @@ const confirmed = "本期存款余额为10元。";
 const clarification = "请确认截至2026年8月27日需要查询个人有效贷款客户数，还是商户有效收单客户数？";
 const invalidReply = "<analysis>这段内部规划不能作为回答交付。</analysis>";
 type Scenario = "forbidden" | "delivered" | "batched-delivery" | "clarification" | "cancelled"
-  | "clarification-invalid" | "clarification-schema-invalid" | "clarification-corrected" | "report-fallback"
+  | "clarification-invalid" | "clarification-schema-invalid" | "clarification-corrected" | "report-fallback" | "report-revision"
   | "clarification-schema-corrected" | "query-schema-invalid" | "query-schema-corrected"
   | "schema-evidence-progress" | "schema-batched-corrected" | "query-schema-late-corrected"
   | "query-schema-varying" | "query-schema-stalled-evidence"
@@ -47,7 +47,7 @@ async function runScenario(scenario: Scenario) {
       : ["query-schema-varying", "query-schema-invalid", "query-schema-stalled-evidence"].includes(scenario) ? 17
       : scenario === "query-schema-late-corrected" ? 5
       : scenario === "calculation-stalled-query" ? 5
-      : scenario.startsWith("calculation-stalled-") || scenario === "report-fallback" ? 4
+      : scenario.startsWith("calculation-stalled-") || scenario === "report-fallback" || scenario === "report-revision" ? 4
       : ["clarification-schema-invalid", "query-schema-invalid", "query-schema-corrected", "schema-batched-corrected"].includes(scenario) ? 3 : 2;
     if (modelCalls > maxCalls)
       throw new Error("UNEXPECTED_INQUIRY_CONTINUATION");
@@ -92,6 +92,12 @@ async function runScenario(scenario: Scenario) {
           {reply_type:"clarification",missing:["metric"],answer: scenario === "clarification-corrected" && modelCalls === 2 ? clarification : invalidReply})]
       : scenario === "clarification"
       ? [call(CONVERSATION_REPLY, "clarification", {reply_type:"clarification",missing:["metric"],answer: clarification})]
+      : scenario === "report-revision" && modelCalls > 1
+      ? [call("analysis_answer", "draft-" + modelCalls, {
+          body: "限当期观察。\n\n本期存款余额为" +
+            (modelCalls === 2 ? "999元" : modelCalls === 3 ? "888元" : "{{e1.v1}}") + "。\n\n建议核实结构。",
+          charts: [],
+        })]
       : scenario === "report-fallback" && modelCalls > 1
       ? [{type: "text", text: modelCalls < 4 ? "本期存款余额为999元。" : "本期存款余额为{{e1.v1}}。"}]
       : modelCalls === 1
@@ -137,13 +143,25 @@ async function runScenario(scenario: Scenario) {
   ];
   const backend = {analysisReport: (payload: Record<string, unknown>) => {
     reportCalls++;
+    if (scenario === "report-revision") {
+      const amount = reportCalls === 1 ? "999元" : reportCalls === 2 ? "888元" : "{{run.f1}}";
+      expect(payload).toMatchObject({narrative_contract:"model_v1",run_refs:["run"],
+        summary:"限当期观察。\n\n本期存款余额为"+amount+"。\n\n建议核实结构。"});
+      if (reportCalls <= 2) throw new BackendApiError(422,"数值无依据","ANALYSIS_REPORT_NUMBER",{
+        issues:[{code:"ANALYSIS_REPORT_NUMBER",message:"数值无依据",location:"正文第2段"}],
+      });
+      const summary = "限当期观察。\n\n"+confirmed+"\n\n建议核实结构。";
+      return Promise.resolve({kind:"business_report",status:"succeeded",answer_policy:"verified_report_v1",
+        public_answer:summary,partial_analysis:false,org_codes:[TEST_ACTOR.org_code],tasks:[],gaps:[],
+        report:{summary,sections:[],body_evidence:[{paragraph:2,evidence_refs:["run.f1"]}]}});
+    }
     if (scenario === "report-fallback" && reportCalls <= 2)
       throw new BackendApiError(422, "草稿数字无依据", "ANALYSIS_REPORT_NUMBER");
     if (scenario === "report-fallback") expect(payload).toMatchObject({narrative_contract:"model_v1"});
     expect(payload).toMatchObject({run_refs: ["run"], ...(scenario === "query-schema-stalled-evidence"
       ? {summary: "", sections: [], fallback: true} : {summary: "本期存款余额为{{run.f1}}。"})});
     return Promise.resolve({kind: "business_report", status: "succeeded", answer_policy: "verified_report_v1", public_answer: confirmed,
-      org_codes: [TEST_ACTOR.org_code], tasks: [], gaps: [],
+      org_codes: [TEST_ACTOR.org_code], tasks: [], gaps: [], partial_analysis: false,
       report: {summary: confirmed, sections: [], body_evidence: [{paragraph: 1, evidence_refs: ["run.f1"]}]}});
   }} as unknown as BackendClient;
   const config = loadConfig({AGENT_MODEL_API_KEY: "unused", AGENT_MODEL_BASE_URL: model.baseUrl,
@@ -195,6 +213,14 @@ describe("普通调查终态与无证据回答的实际链路", () => {
       (item.details as {kind?: string})?.kind === "business_report")).toBe(true);
   });
 
+  it("模型按同一契约提交修正后的正文，后端每次复核全文，历史只交付核验终稿", async () => {
+    const result = await runScenario("report-revision");
+    expect(result).toMatchObject({operationStatus:"completed",modelCalls:4,reportCalls:3,queryPhases:["initial"]});
+    expect(result.receipts.at(-1)?.details).toMatchObject({answer_origin:"model_limited",partial_analysis:false});
+    expect(result.answers.at(-1)).toBe("限当期观察。\n\n"+confirmed+"\n\n建议核实结构。");
+    expect(result.answers.join("")).not.toMatch(/999元|888元/);
+  });
+
   it("正文两次数值退修后模型按原回执交付，最后一次只修正文不重复取数", async () => {
     const result = await runScenario("report-fallback");
     expect(result.operationStatus).toBe("completed");
@@ -203,7 +229,7 @@ describe("普通调查终态与无证据回答的实际链路", () => {
     expect(result.queryPhases).toEqual(["initial"]);
     expect(result.receipts.filter(item => item.toolName === "analysis_answer")).toHaveLength(3);
     expect(result.receipts.at(-1)?.details).toMatchObject({kind: "business_report", status: "succeeded",
-      answer_origin:"model_limited", partial_analysis:true});
+      answer_origin:"model_limited", partial_analysis:false});
     expect(result.answers.at(-1)).toBe(confirmed);
     expect(result.answers.join("")).not.toContain("999元");
     expect(result.answers).not.toContain("本次未能完成回答，请稍后重试。");

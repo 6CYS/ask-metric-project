@@ -190,19 +190,21 @@ const periodFields = {
       {additionalProperties: false, description: "明确指定多个日期或各月末时列出日期。"}),
   ], {description: "按语义直接提交换算。相对期间优先用unit和count，日期用YYYY-MM-DD。"})),
 };
+const inheritedTime = Type.Literal("inherit", {description: "沿用已确认的固定期间或上轮唯一核实的实际统计日，不重新取最新。"});
 export const modelTopicTime = Type.Union([
-  Type.Literal("latest"), Type.Literal("latest_common"), Type.Literal("inherit"),
+  Type.Literal("latest"), Type.Literal("latest_common"), inheritedTime,
   Type.Object(periodFields, {additionalProperties:false}),
-], {description:"具体期间用expression和calendar。最近有数用latest，明确全部同日有数用latest_common，沿用上轮固定期间用inherit。"});
+], {description:"具体期间用expression和calendar。最近有数用latest，明确全部同日有数用latest_common。"});
 export const monthWindow = Type.Object({
   months: monthCount,
   end: Type.Optional(Type.String({pattern: "^\\d{4}-\\d{2}-\\d{2}$", description: "仅指定固定截止日时填 YYYY-MM-DD"})),
 }, {additionalProperties: false, description: "按最新有值日往前看若干月的趋势只填月数，截止日由系统核实。"});
-export const modelTargetChange = Type.Object({
+export const modelTargetChange = (canInheritTime: boolean) => Type.Object({
   ...targetFields.properties,
   time: Type.Optional(Type.Union([
     Type.Literal("latest", {description: "最近有数或最近可比期，排名按同日有效样本。"}),
     Type.Literal("latest_common", {description: "明确要求全部机构、全部指标均有值的最近共同日。"}),
+    ...(canInheritTime ? [inheritedTime] : []),
     monthWindow,
     Type.Object({months: yearWindow}, {additionalProperties: false}),
     Type.Object({

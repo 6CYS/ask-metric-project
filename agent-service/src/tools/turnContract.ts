@@ -983,7 +983,7 @@ export async function discoveryAnswer(
             organization_selection: { codes, pending: d.pending, metric_request: d.request },
           }
         : {}),
-      ...(pending || d.facts.limitation || failures >= 2 || unfinished ? { partial: true } : {}),
+      ...(pending || d.facts.limitation || unfinished ? { partial: true } : {}),
       metric_request: d.request,
       history_sources: d.history_sources,
     },

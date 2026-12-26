@@ -71,6 +71,14 @@ describe("普通问数目标的原生分支与恢复", () => {
   let session: HostedSession;
   let config: ReturnType<typeof loadConfig>;
   let calls: number, issueCurrentTarget: boolean;
+  let attributionRequest: string | undefined;
+  const method = {
+    name: "inquiry-analysis",
+    description: "隔离分析方法",
+    filePath: "database:test",
+    content: "隔离方法正文，仅用于本轮参考",
+    disableModelInvocation: false,
+  };
   let failModel: boolean;
   let modelGate: Promise<void> | undefined;
   let modelStarted: (() => void) | undefined;
@@ -108,6 +116,7 @@ describe("普通问数目标的原生分支与恢复", () => {
     toolRequests.length = 0;
     calls = 0;
     issueCurrentTarget = false;
+    attributionRequest = undefined;
     failModel = false;
     modelGate = undefined;
     modelStarted = undefined;
@@ -216,6 +225,7 @@ describe("普通问数目标的原生分支与恢复", () => {
             details: {
               status: "error",
               inquiry_target_snapshot: target("current", ["O3"], request.operationId),
+              ...(attributionRequest ? { inquiry_attribution_request: attributionRequest } : {}),
             },
           }),
       },
@@ -248,7 +258,9 @@ describe("普通问数目标的原生分支与恢复", () => {
       AGENT_COMPACTION_ENABLED: "false",
       AGENT_MODEL_RETRY_ENABLED: "false",
     });
-    host = new HarnessHost(config, () => ({ models, model }), store, tools);
+    host = new HarnessHost(config, () => ({ models, model }), store, tools, {
+      getSkills: () => attributionRequest ? [method] : [],
+    });
     session = await host.createSession(TEST_ACTOR);
   });
   afterEach(async () => {
@@ -887,6 +899,21 @@ describe("普通问数目标的原生分支与恢复", () => {
     expect(retry.request.inquiryTargetContext).toBeUndefined();
   });
 
+  it("归因声明后只在本轮参考中提供一次当前分析方法，下一轮不继承", async () => {
+    issueCurrentTarget = true;
+    attributionRequest = "解释本轮变动";
+    await host.runPrompt(session, input(), deps);
+    expect(userTexts[0]).not.toContain(method.content);
+    expect(systemPrompts[0]).toContain(method.description);
+    expect(userTexts[1]?.split(method.content)).toHaveLength(2);
+    expect(systemPrompts[1]).not.toContain(method.content);
+    expect(systemPrompts[1]).not.toContain(method.description);
+    expect(requests[0]?.businessSkillsInContext?.has(method.name)).toBe(true);
+    await host.runPrompt(session, input("later"), deps);
+    expect(userTexts[2]).not.toContain(method.content);
+    expect(systemPrompts[2]).toContain(method.description);
+  });
+
   it("本轮失败工具已提交的声明优先于冻结基线进入模型上下文", async () => {
     await appendTurn(target("prior"));
     issueCurrentTarget = true;
@@ -994,7 +1021,7 @@ describe("普通问数目标的原生分支与恢复", () => {
     await host.drivePrompt(session, admitted);
     expect(answerStreamSnapshots[0]).toEqual({ callSeq: 1, mode: "text" });
     expect(requests[0]?.answerStream?.mode).toBe("none");
-    expect(systemPrompts[0]).toContain("普通取值和比较用body");
+    expect(systemPrompts[0]).toContain("直接调用analysis_answer，不先输出assistant正文");
     expect(calls).toBe(1);
   });
 

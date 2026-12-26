@@ -325,6 +325,25 @@ describe("机构组合回复", () => {
       : {outcome:"incomplete",error_code:"DISCOVERY_DRAFT"});
     expect(JSON.stringify(safe)).not.toMatch(/900|丙行|共0/);
   });
+  it.each([false, true])("两次退修后的目录回答按实际资料缺口判断完成度，目录不可用为 %s", async unavailable => {
+    const f = setup();
+    f.req.originalMessage = "甲行和乙行能问哪些指标？";
+    f.messages[0] = user(f.req.originalMessage);
+    if (unavailable) f.overview.mockRejectedValue(new BackendApiError(503, "unavailable"));
+    await f.ask({ ...mixed, org_names: ["甲行", "乙行"], metric_request: { mode: "examples" } });
+    const bad = { ...answer, answer: "甲行存款余额为900元。" };
+    expect((await f.ask(bad)).details).toMatchObject({ error_code: "DISCOVERY_DRAFT" });
+    expect((await f.ask(bad)).details).toMatchObject({ final_revision: true });
+    const draft = unavailable
+      ? "甲行和乙行均在授权范围内，指标目录暂时无法核实。"
+      : "甲行和乙行均在授权范围内。全局目录有存款余额，具体记录覆盖需另行核实。";
+    const result = await f.ask({ ...answer, answer: draft });
+    expect(result.details).toMatchObject({ status: "answered", answer: draft });
+    if (unavailable) expect(result.details).toHaveProperty("partial", true);
+    else expect(result.details).not.toHaveProperty("partial");
+    expect(f.overview).toHaveBeenCalledOnce();
+    expect(f.lookup).not.toHaveBeenCalled();
+  });
   it("空的点名范围和排除缺项不能执行全量扫描", async () => {
     for (const org_scope of ["named", "exclude"]) {
       const f = setup();

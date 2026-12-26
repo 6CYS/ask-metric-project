@@ -1482,7 +1482,14 @@ class GeneralAnalysisService:
                         "metadata_version": metric["metadata_version"],
                     }
                 )
-                fact_atoms[fact["fact_id"]] = atoms[-1]
+                atom = atoms[-1]
+                # 旧明细按 display 关联原行。问数只给模型另带正文的默认金额展示，不改行身份。
+                if (payload.execution_mode == "inquiry" and atom["unit"] in MONEY_UNIT_SCALES
+                        and atom["value_policy"] != "source_raw_v1"):
+                    shown = format_value(atom, metric, None, user_display=True)
+                    if shown:
+                        atom["report_display"] = shown["display"]
+                fact_atoms[fact["fact_id"]] = atom
                 rows.append(
                     {
                         "metric_code": fact["metric_code"],

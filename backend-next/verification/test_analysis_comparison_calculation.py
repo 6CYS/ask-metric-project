@@ -194,6 +194,28 @@ def test_saved_calculation_replay_keeps_original_receipt_and_precision():
     assert len(saved) == 1
 
 
+@pytest.mark.parametrize("unit,value", [
+    ("元", "123456789.987654"), ("万元", "-98765.4321"), ("亿元", "2.718281828"),
+    ("元", "-0.000001"), ("元", "0"),
+])
+def test_inquiry_amount_display_matches_its_report_without_rounding_the_fact(unit, value):
+    service, context, _, facts, _ = comparison_fixture(value, "1", unit=unit, encoding=None)
+    context["state"]["completed_steps"]["s1"] = {
+        "step_id": "s1", "answers": ["q1"], "facts": facts, "calculations": [],
+        "observations": [], "tasks": [{"task_id": "test-task"}], "gaps": [],
+    }
+    evidence = service._finish(context)
+    atom = evidence["evidence_items"][0]
+    shown = report("余额为{{" + atom["ref"] + "}}。", source=evidence,
+                   explicit_comparison_values=True)["report"]["summary"]
+    assert shown == "余额为" + atom["report_display"] + "。"
+    assert "万元" in atom["report_display"]
+    if unit == "元" and Decimal(value) > 100000000:
+        assert "亿元" in atom["display"]
+    assert evidence["rows"][0]["metric_value"] == atom["display"]
+    assert (atom["value"], atom["unit"]) == (value, unit)
+
+
 def test_compare_step_and_report_atoms_use_the_same_percentage_difference():
     service, context, _, facts, _ = comparison_fixture("0.035", "0.01")
     context["deadline"] = float("inf")

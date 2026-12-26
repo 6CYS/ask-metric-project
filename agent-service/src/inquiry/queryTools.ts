@@ -150,8 +150,8 @@ const queryParameters = Type.Object(
       unit: Type.String({minLength: 1, maxLength: 12}),
       source: Type.Optional(Type.Object({
         kind: Type.Union([Type.Literal("quantity"), Type.Literal("positive_change"), Type.Literal("negative_change"), Type.Literal("inherit")]),
-        excerpt: Type.String({minLength: 1, maxLength: 500}),
-      }, {additionalProperties: false, description: "本轮新增或调整条件，摘录该指标新阈值的原文（共用单位摘录整个区间）；继承条件用inherit并摘录授权沿用或本轮仅改变其他条件的原文；原操作、指标、数值与单位必须和父目标一致。正式比较指标仅表述增减方向时，用positive_change或negative_change并引用对应原文，边界为0。"})),
+        excerpt: Type.Optional(Type.String({minLength: 1, maxLength: 500})),
+      }, {additionalProperties: false, description: "正式变动指标只按增减筛选时，增加用positive_change和gt，减少用negative_change和lt，value填0，无需excerpt。明确数值门槛用quantity，excerpt摘录该指标门槛原文，共用单位摘录整个区间。沿用原条件用inherit，excerpt摘录本轮沿用依据，保持已执行条件不变。"})),
     }, {additionalProperties: false}), {
       minItems: 1, maxItems: 12,
       description: "filter的全部条件；同一组同时满足，仅作排序的指标无需条件。阈值使用十进制字符串和用户原单位，不自行缩放。例如低于1.8%为lt、1.8、%。",
@@ -2326,7 +2326,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               });
             if (!filterGroups)
               return error("ANALYSIS_FILTER_SOURCE_REQUIRED", correction ??
-                "按原问题核对完整条件。明确数值用quantity；仅表述增减时用positive_change或negative_change、边界0，source.excerpt逐字引用本轮原文。沿用条件核对上次已查询的范围。",
+                "核对正式指标、方向和门槛。明确数值用quantity，仅增减用positive_change或negative_change配合零边界。沿用条件核对上次已查询的范围。",
                 undefined, preserve && previous.length ? ["target_change", "criteria", "filter_groups"] : ["criteria", "filter_groups"]);
             // 分组序号按原参数顺序解释。执行请求与复用键只保存核验后的正式条件。
             input = {...input, criteria: filterGroups.flat().sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))};
@@ -2336,7 +2336,7 @@ export function createInquiryQueryTools(): AgentHarnessTool<AskMetricRequestCont
               const symbols = {gt: ">", gte: "≥", lt: "<", lte: "≤"} as const;
               const subquestions = filterGroups.map((group, index) => ({
                 id: `q${index + 1}`,
-                question: group.map(c => `${names.get(c.metric_ref)?.[0] ?? c.metric_ref}${symbols[c.operator]}${c.value}${c.unit}`).join("且") + "的机构名单及家数",
+                question: group.map(c => `${names.get(c.metric_ref)?.[0] ?? c.metric_ref}${symbols[c.operator]}${c.value}${c.unit}`).join("且"),
               }));
               const individualRequirements = subquestions.length <= PLAN_REQUIREMENT_LIMIT;
               const requirements = individualRequirements && subquestions.length > 1 ? subquestions : [{id: "q1", question: question.slice(0, 8000)}];

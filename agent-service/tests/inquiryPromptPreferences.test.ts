@@ -2,6 +2,7 @@ import type { AgentMessage, Skill } from "@earendil-works/pi-agent-core";
 import { describe, expect, it } from "vitest";
 import { inquiryBusinessSkills, inquirySkillContext } from "../src/businessSkills.js";
 import { preferenceInstructions, validateInquiryPrompt } from "../src/inquiry/promptPreferences.js";
+import { inquiryPayload } from "../src/inquiry/runtime.js";
 
 describe("问数快照和方法正文", () => {
   const method: Skill = {
@@ -34,6 +35,23 @@ describe("问数快照和方法正文", () => {
           "current",
         ),
       ).toThrow();
+  });
+  it("只有方法正文仍在本次发送上下文时，才省去重复读取入口", () => {
+    const tools = [
+      { name: "business_skill_read", parameters: { properties: { name: { type: "string" } } } },
+      { name: "metric_query" },
+    ];
+    const payload = (attribution: boolean) =>
+      inquiryPayload({ tools }, [], true, "native", {
+        operationId: "op",
+        businessSkills: [method],
+        businessSkillsInContext: inquirySkillContext([], [method], attribution, "op").supplied,
+      }).tools;
+    expect(payload(false)).toMatchObject([
+      { parameters: { properties: { name: { enum: [method.name] } } } },
+      { name: "metric_query" },
+    ]);
+    expect(payload(true)).toEqual([{ name: "metric_query" }]);
   });
   it("简单取值只给目录，禁用或未接入的方法不可见", () => {
     expect(

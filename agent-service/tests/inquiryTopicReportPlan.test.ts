@@ -177,6 +177,25 @@ describe("主题报告方案执行快照", () => {
     expect(normalizeInquiryArguments("topic_query", {...args, time}, f.request, []).fields).toEqual([]);
   });
 
+  it("专题沿用唯一统计日时保留原机构，也不覆盖明确选择的新范围", async () => {
+    const f = fixture();
+    const day = "2026-07-31";
+    const baseline = {version: 1 as const, ref: "previous", operationId: "prior", topic: "余额",
+      sourceQuestion: "最近一期余额", organizations: {codes: ["A", "B"], names: ["甲行", "乙行"]},
+      time: {date_selection: "latest_snapshot", anchor_date: "2026-08-28"}};
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3, baseline, baseline_day: day};
+    const convert = (scope: object) => normalizeInquiryArguments("topic_query",
+      {topic_id: args.topic_id, time: "inherit", ...scope}, f.request, []).args;
+    expect(convert({scope: "named", org_names: ["甲行"]})).toMatchObject({
+      scope: "named", org_names: ["甲行"], date: day,
+    });
+    await run(f, convert({}));
+    expect(f.execute.mock.calls[0]?.[1]).toMatchObject({
+      target_change: {mode: "update", base_ref: baseline.ref, time: {expression: day}}, date: day,
+    });
+    expect(f.execute.mock.calls[0]?.[1]).not.toHaveProperty("target_change.organizations");
+  });
+
   it("方案单位快照过时仍使用本次签发的指标绑定", async () => {
     const f = fixture();
     f.backend.analysisBindMetrics.mockResolvedValue({items: [{...metric, unit: "万元"}]});

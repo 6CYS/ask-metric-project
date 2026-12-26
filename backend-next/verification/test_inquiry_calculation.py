@@ -248,7 +248,8 @@ def amount_fixture(*, denominator="30000", basis="当日数"):
         method="observe", comparisons=[], metric_refs=["test-binding", "test-second"],
     )
     source.update(org_codes=["A", "B"], org_names=["甲行", "乙行"])
-    template = source["evidence_items"][0]
+    # 此处构造不同金额的历史事实，不能沿用模板金额的正文展示。
+    template = {k: v for k, v in source["evidence_items"][0].items() if k != "report_display"}
     facts = []
     for index, (value, metric, org, name) in enumerate([
         ("10000", first, "A", "甲行"), (denominator, second, "A", "甲行"),
@@ -322,8 +323,12 @@ def test_saved_formula_rechecks_current_bases_on_replay_and_attach():
 
 def test_formula_uses_unrounded_amounts_and_attaches_only_relevant_fact_refs():
     service, actor, data, source, saved = amount_fixture()
+    source["evidence_items"][0]["report_display"] = "1万元"
     request = AnalysisCalculationRequest.model_validate(data)
     result = calculate_analysis_results(service, actor, request, "amounts")
+    assert result["inputs"]["a"]["display"] == "1万元"
+    assert result["inputs"]["a"]["value"] == "10000"
+    assert result["inputs"]["b"]["display"] == "30000.00元"
     assert result == calculate_analysis_results(service, actor, request, "amounts")
     assert len(saved) == 1
     ratio, estimate, difference = result["evidence_items"]

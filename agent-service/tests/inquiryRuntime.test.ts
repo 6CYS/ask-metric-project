@@ -39,7 +39,7 @@ describe("正文交付通道提示", () => {
     const prompt = inquirySystemPrompt("2026-10-28");
     expect(prompt).toBe(inquirySystemPrompt("2026-10-28", false, false));
     expect(prompt).toContain("普通取值和比较直接写正常assistant正文");
-    expect(prompt).toContain("analysis_answer只提交一份body");
+    expect(prompt).not.toContain("analysis_answer只提交一份body");
     expect(prompt).not.toContain("diagnosis");
   });
 
@@ -47,11 +47,11 @@ describe("正文交付通道提示", () => {
     "流式开启后统一使用一份正文，目标协议开关仍独立：%s",
     (targetContext) => {
       const prompt = inquirySystemPrompt("2026-10-28", targetContext, true);
-      expect(prompt).toContain("普通取值和比较用body");
-      expect(prompt).toContain("analysis_answer只提交一份body");
+      expect(prompt).toContain("直接调用analysis_answer，不先输出assistant正文");
+      expect(prompt).not.toContain("analysis_answer只提交一份body");
       expect(prompt).not.toContain("diagnosis");
       expect(prompt.includes("attribution_request=true")).toBe(targetContext);
-      expect(prompt).toContain("正文引用已签发的筛选结论");
+      expect(prompt).not.toContain("source.excerpt逐字摘录");
       expect(prompt).toContain("没有筛选结论不能推断零命中");
       expect(prompt).not.toContain("report_layout");
       expect(prompt).toContain("charts");
@@ -91,12 +91,12 @@ describe("流式正文的模型输出协议", () => {
     expect(visible).toMatchObject([{function: {parameters: schema}}, {input_schema: schema}, {parameters: schema}]);
     expect(JSON.stringify(visible)).not.toContain("diagnosis");
     expect(parameters.properties).toHaveProperty("diagnosis");
-    for (const instructions of [inquirySystemPrompt("2026-10-28"), JSON.stringify(visible)]) {
-      expect(instructions).toContain("同比减少{{e1.v1|magnitude}}");
-      expect(instructions).toContain("{{e1.v1|signed}}");
-      expect(instructions).toContain("{{e1.v1|direction}}");
-      expect(instructions).not.toContain("|change");
-    }
+    const description = JSON.stringify(visible);
+    expect(description).toContain("{{e1.v1|change}}");
+    expect(description).toContain("{{e1.v1|signed}}");
+    expect(description).toContain("{{e1.v1|direction}}");
+    expect(description).toContain("{{e1.v1|format=raw}}");
+    expect(inquirySystemPrompt("2026-10-28")).not.toContain("同比减少{{e1.v1|magnitude}}");
   });
 
   it.each([false, true])("SSE=%s 保持可用动作不变，只约束输出通道", (streaming) => {
@@ -2106,6 +2106,17 @@ describe("调查预算关闭后的目标缺口恢复", () => {
       answerEvidence: () => Promise.resolve([{ ref: "e1", evidence: source }]),
     });
 
+  it("退稿后仍使用完整正文入口，旧退稿信息不会改变本轮提交契约", () => {
+    const draft: AgentMessage = {...answer, content:[{type:"toolCall", name:"analysis_answer",
+      id:"analysis_answer-receipt", arguments:{body:"核实范围。\n\n余额为999元。"}}]};
+    const error = {kind:"analysis_answer", status:"ARGUMENT_ERROR", error_code:"ANALYSIS_REPORT_NUMBER",
+      revision:{operation_id:"op-1", paragraphs:[2]}};
+    const messages = [...queried(1), draft, receipt("analysis_answer",error,true)];
+    const tool = {name:"analysis_answer",parameters:{properties:{body:{type:"string"}}}};
+    const result = inquiryPayload({tools:[tool]},messages,true,"native",requestFor(messages));
+    expect(result.tools).toMatchObject([{parameters:{required:["body"],properties:{body:{type:"string"}}}}]);
+  });
+
   it("终稿机会受持久回执约束，只能提交一个回答，仍有数值错误时重验本轮来源且不复用失败正文", async () => {
     const error = {kind:"analysis_answer",status:"ARGUMENT_ERROR",error_code:"ANALYSIS_REPORT_NUMBER",retryable:true};
     const first = [...queried(),receipt("analysis_answer", error, true)];
@@ -2147,6 +2158,53 @@ describe("调查预算关闭后的目标缺口恢复", () => {
     expect(JSON.stringify(final)).not.toContain("999");
     expect(inquiryBudgetExhausted([...messages,receipt("analysis_answer",error,true)])).toBe(true);
     expect(inquiryBudgetExhausted([...messages,{role:"user",content:"换个问题",timestamp:1}])).toBe(false);
+  });
+
+  function finalRevisionRequest() {
+    const error = { kind: "analysis_answer", status: "ARGUMENT_ERROR", error_code: "ANALYSIS_REPORT_NUMBER", retryable: true };
+    const evidence = {
+      ...source,
+      inquiry_target_snapshot: { ...target, sourceQuestion: "甲机构余额", organizations: { codes: ["A"], names: ["甲机构"] } },
+      evidence_items: [{ type: "fact", ref: "run-current.f1", org_code: "A", metric_code: "M", date: time.end, value: "10", unit: "元" }],
+    };
+    const request = requestFor([
+      receipt("metric_query", evidence),
+      receipt("analysis_answer", error, true),
+      receipt("analysis_answer", { ...error, final_revision: true }, true),
+    ]);
+    request.answerEvidence = () => Promise.resolve([{ ref: "e1", evidence }]);
+    return request;
+  }
+
+  it.each([false, true])("终稿重验后沿用实际交付状态，部分交付为 %s", async partial => {
+    const request = finalRevisionRequest();
+    const summary = "# 余额分析\n\n甲机构余额为10元。";
+    const gaps = partial ? ["同期余额缺失，无法比较。"] : [];
+    const report = vi.spyOn(request.backend, "analysisReport").mockResolvedValue({
+      kind: "business_report", status: "succeeded", public_answer: summary, partial_analysis: partial, gaps,
+      report: { summary, presentation: { document_title: "余额分析" } },
+    });
+    const result: unknown = await runTool(createInquiryAnswerTool(), {
+      document_kind: "report", body: "# 余额分析\n\n甲机构余额为{{e1.v1}}。",
+    }, request);
+    expect(report).toHaveBeenCalledOnce();
+    expect(report.mock.calls[0]?.[0]).toMatchObject({
+      narrative_contract: "model_v1", run_refs: ["run-current"], summary: "# 余额分析\n\n甲机构余额为{{run-current.f1}}。",
+    });
+    expect(result).toMatchObject({ terminate: true, details: {
+      status: "succeeded", public_answer: summary, partial_analysis: partial, gaps,
+      report: { presentation: { document_kind: partial ? "answer" : "report" } },
+    } });
+  });
+
+  it("终稿的事实来源未通过核验时不能交付成功", async () => {
+    const request = finalRevisionRequest();
+    const report = vi.spyOn(request.backend, "analysisReport")
+      .mockRejectedValue(new BackendApiError(422, "来源失效", "ANALYSIS_REPORT_EVIDENCE"));
+    const result: unknown = await runTool(createInquiryAnswerTool(), { body: "甲机构余额为{{e1.v1}}。" }, request);
+    expect(report).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ terminate: false, details: { status: "ARGUMENT_ERROR", error_code: "ANALYSIS_REPORT_EVIDENCE" } });
+    expect(result).not.toHaveProperty("details.public_answer");
   });
 
   it("仅汇总的异常恢复保留披露边界并传递真实超时原因", async () => {

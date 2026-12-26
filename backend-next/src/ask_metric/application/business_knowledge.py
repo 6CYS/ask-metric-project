@@ -228,38 +228,39 @@ class BusinessKnowledgeStore:
         snapshot = self.read(enabled_only=True)
         question = _search_terms(query)
         context = set().union(*(_search_terms(term) for term in context_terms))
-        explicit_terms = question | context | {
-            part for term in [query, *context_terms]
+        question_codes = question | set(unicodedata.normalize("NFKC", query).casefold().split())
+        context_codes = context | {
+            part for term in context_terms
             for part in unicodedata.normalize("NFKC", term).casefold().split()
         }
         documents = [(_search_terms(entry["title"]), _search_terms(entry["text"]),
                       _search_terms(entry["role"])) for entry in snapshot["items"]]
         frequency = Counter(term for parts in documents for term in set().union(*parts))
 
-        def score(parts):
-            total = 0.0
-            for terms, weight in zip(parts, (3, 1, 2), strict=True):
-                for term in terms & (question | context):
-                    relevance = 1 if term in question else 0.25
-                    total += weight * relevance * math.log1p(
-                        len(documents) / frequency[term],
-                    )
-            return total
+        def score(parts, terms: set[str]) -> float:
+            return math.fsum(
+                weight * math.log1p(len(documents) / frequency[term])
+                for words, weight in zip(parts, (3, 1, 2), strict=True)
+                for term in words & terms
+            )
 
-        def has_metric_match(entry: dict) -> bool:
-            return any(unicodedata.normalize("NFKC", code).casefold() in explicit_terms
-                       for code in entry["metric_codes"])
-
-        # 正式编码命中优先召回；关联只提供相关性，未绑定知识仍按正文参与检索。
-        ranked = sorted(zip(snapshot["items"], documents, strict=True),
-                        key=lambda item: (has_metric_match(item[0]), score(item[1])),
-                        reverse=True)
+        # 原问的编码与文字决定优先级，补查指标只在同等相关时排序或补足空位。
+        supplemental = context - question
+        ranked = []
+        for entry, parts in zip(snapshot["items"], documents, strict=True):
+            codes = {
+                unicodedata.normalize("NFKC", code).casefold() for code in entry["metric_codes"]
+            }
+            direct = not codes.isdisjoint(question_codes)
+            linked = not codes.isdisjoint(context_codes)
+            rank = (direct, score(parts, question), linked, score(parts, supplemental))
+            if any(rank):
+                ranked.append((rank, entry, parts))
+        ranked.sort(key=lambda item: item[0], reverse=True)
         entries, remaining = [], 8000
         matches = []
         batch_selected = False
-        for entry, parts in ranked:
-            if not has_metric_match(entry) and score(parts) <= 0:
-                break
+        for (direct, _, linked, _), entry, parts in ranked:
             # 保留完整正文，不能为节省上下文截掉末尾的适用条件或使用边界。
             if len(entry["text"]) > remaining:
                 continue
@@ -273,7 +274,7 @@ class BusinessKnowledgeStore:
             )}
             entries.append(selected)
             # 仅返回真实参与召回的依据类别，不复制用户检索词或分数。
-            reasons = ["metric"] if has_metric_match(entry) else []
+            reasons = ["metric"] if direct or linked else []
             reasons.extend(
                 name for name, terms in zip(("title", "body", "role"), parts, strict=True)
                 if question.intersection(terms)

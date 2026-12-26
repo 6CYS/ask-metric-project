@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from ask_metric.api.dependencies import require_actor
 from ask_metric.api.router import api_router
 from ask_metric.application import business_overview
+from ask_metric.application.business_knowledge import BusinessKnowledgeStore
 from ask_metric.application.requests import ActorContext
 from ask_metric.core.errors import ApplicationError, install_exception_handlers
 
@@ -172,10 +173,37 @@ def test_explicit_metric_context_recalls_links_without_filtering_other_knowledge
     result = client.post("/api/v1/business-knowledge/search", json={
         "query": "存款变化", "context_terms": [context_term],
     }).json()
-    assert {item["id"] for item in result["entries"]} == {"linked", "general"}
-    assert result["entries"][0]["id"] == "linked"
+    assert [item["id"] for item in result["entries"]] == ["general", "linked"]
     plain = client.post("/api/v1/business-knowledge/search", json={"query": "存款变化"})
     assert [item["id"] for item in plain.json()["entries"]] == ["general"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_context_metrics_do_not_displace_question_knowledge(tmp_path, reverse):
+    path = tmp_path / "knowledge.json"
+    entries = [
+        {"id": "cost", "title": "资金成本", "text": "核实计息口径。"},
+        {"id": "term", "title": "期限风险", "text": "核实到期结构。"},
+        *[
+            {"id": code, "title": "规模概览", "text": "参考余额。", "metric_codes": [code]}
+            for code in ("M_A", "M_B", "M_C")
+        ],
+    ]
+    path.write_text(json.dumps({"entries": entries}), encoding="utf-8")
+    store = BusinessKnowledgeStore(path)
+    context = ["M_A 余额", "M_B 余额", "M_C 余额"]
+    if reverse:
+        context.reverse()
+    result = store.search("资金成本和期限风险", context)
+    assert {item["id"] for item in result["entries"][:2]} == {"cost", "term"}
+    assert result["matches"][2] == ["metric", "context"]
+
+    # 原问明确给出的编码即使在标题、正文和适用范围中都没出现，也要保留。
+    explicit = store.search("资金成本和期限风险，ｍ＿ｃ", ["M_A", "M_B"])
+    assert explicit["entries"][0]["id"] == "M_C"
+    assert explicit["matches"][0] == ["metric"]
+    assert {item["id"] for item in explicit["entries"][1:]} == {"cost", "term"}
+    assert store.search("规模概览", ["M_B"])["entries"][0]["id"] == "M_B"
 
 
 def test_runtime_links_supply_only_formal_enabled_candidates(metric_catalog, monkeypatch):
@@ -344,8 +372,6 @@ def test_runtime_search_uses_question_and_context_without_requiring_admin(enviro
     ),
 ])
 def test_configured_methods_are_retrievable(query, context_terms, expected_id):
-    from ask_metric.application.business_knowledge import BusinessKnowledgeStore
-
     path = Path(__file__).resolve().parents[1] / "config/business-knowledge.json"
     before = path.read_bytes()
     entries = BusinessKnowledgeStore(path).search(query, context_terms)["entries"]

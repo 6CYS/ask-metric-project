@@ -71,7 +71,7 @@ const parameters = Type.Object(
         minLength: 1,
         maxLength: 24000,
         description:
-          "自然回答原问题。数值用{{e1.v1}}，单位和换算由服务端根据正式指标定义确定。用户要求原值、原单位或需引用受限指标的原始记录时，使用{{e1.v1|format=raw}}。单位未维护、百分比编码未确认时说明该项限制。引用已含单位，不额外附单位或手写换算。正式比较按回执方向写“同比增加{{e1.v1|magnitude}}”或“同比减少{{e1.v1|magnitude}}”，零值写持平。magnitude仅展示绝对值；表格或带符号的数值用{{e1.v1|signed}}。只问升降用{{e1.v1|direction}}。{{e1.v1|cite}}只关联出处，页面不显示数值。排名行{{e1.j1|higher_count}}为严格高于本行的家数，lower_count为低于本行，equal_count为同值含本行，三者合计才是有数家数。median为中位数，mean为含本行均值，mean_excluding_self为剔除本行均值。相应差额用difference_from_median、difference_from_mean、difference_from_mean_excluding_self（本行减参照，已说明高低可加|magnitude）；筛选用{{e1.j1}}独立成段，已含条件、范围和命中家数，不再写数字家数或追加量词。未签发时说明限制，不报家数。机构、指标、日期按引用归属表述。按本轮问题自由组织；缺口影响结论时如实说明，口径未确认的比例暂不用于分析。",
+          "按原问自然作答。{{e1.v1}}显示正式值和单位，原值原单位用{{e1.v1|format=raw}}。正式增减用“同比{{e1.v1|change}}”，引用自身显示增加、减少或持平。已写方向时只取幅度用{{e1.v1|magnitude}}。带符号差额用{{e1.v1|signed}}，只问方向用{{e1.v1|direction}}。{{e1.v1|cite}}仅标出处。排名行{{e1.j1|higher_count}}为严格高于本行的家数，lower_count为低于本行，equal_count为同值含本行，三者合计才是有数家数。median为中位数，mean为含本行均值，mean_excluding_self为剔除本行均值。相应差额用difference_from_median、difference_from_mean、difference_from_mean_excluding_self（本行减参照，已说明高低可加|magnitude）；筛选每组直接用 body_reference 独立成段，已包含范围、条件和家数，无需手写家数。",
       }),
     ),
   },

@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import pytest
 from test_analysis_report_availability import setup_report
-from test_analysis_report_claims import evidence
+from test_analysis_report_claims import deposit_change_source, evidence
 from test_analysis_report_recovery import comparison_source, summary_source
 from test_inquiry_calculation import amount_fixture
 from test_inquiry_empty_coverage import empty_period
@@ -89,6 +89,49 @@ def test_failed_checks_are_returned_together_and_corrected_draft_is_reverified()
     assert denied.value.status_code == 403
 
 
+def test_summary_only_correction_locates_the_draft_without_disclosing_sources():
+    _, service, request = setup_report("", availability=False)
+    service.authorized_evidence = lambda *_: filtered_source()
+    request.summary_only = True
+    body = "\n\n{{matched}}\n\n另有23家。{{A|cite}}"
+    with pytest.raises(ApplicationError) as caught:
+        deliver(service, request, body)
+    (issue,) = caught.value.details["issues"]
+    assert issue["location"] == "正文第3段"
+    assert issue["code"] == "ANALYSIS_REPORT_NUMBER"
+    assert "source_refs" not in issue
+    assert "23家" not in issue["message"]
+
+
+def test_table_and_section_corrections_keep_distinct_locations():
+    _, service, request = setup_report("", availability=False)
+    service.authorized_evidence = lambda *_: summary_source()
+    request = AnalysisReportRequest.model_validate(
+        {
+            **request.model_dump(),
+            "sections": [
+                {"title": "核实情况", "text": "尚有777万元。", "evidence_refs": ["total"]}
+            ],
+        }
+    )
+    table = "|项目|金额|\n|---|---|\n|余额|999万元{{total|cite}}|"
+    with pytest.raises(ApplicationError) as caught:
+        deliver(service, request, f"先核实期间。\n\n{table}\n\n建议核对来源。")
+    table_issue, section_issue = caught.value.details["issues"]
+    assert table_issue["location"] == "正文第2段"
+    assert section_issue["location"] == "章节第1项"
+
+
+def test_truncated_corrections_keep_the_first_twelve_original_draft_positions():
+    _, service, request, _ = empty_delivery()
+    body = "\n\n".join(["建议核实。"] + ["余额为999万元。"] * 13)
+    with pytest.raises(ApplicationError) as caught:
+        deliver(service, request, body)
+    assert caught.value.details["truncated"]
+    issues = caught.value.details["issues"]
+    assert [item["location"] for item in issues] == [f"正文第{i}段" for i in range(2, 14)]
+
+
 @pytest.mark.parametrize("preview", [False, True])
 def test_complete_query_does_not_certify_another_amount_or_an_incorrect_citation(preview):
     source = evidence()
@@ -109,6 +152,22 @@ def test_complete_query_does_not_certify_another_amount_or_an_incorrect_citation
         with pytest.raises(ApplicationError) as caught:
             deliver(service, request, bad + "\n\n" + note, preview=preview)
         assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_negative_comparison_requires_a_deliberate_display_in_prose(preview):
+    _, service, request = setup_report("", availability=False)
+    service.authorized_evidence = lambda *_: deposit_change_source("-30000")
+    with pytest.raises(ApplicationError) as caught:
+        deliver(service, request, "较上月减少{{total_mom}}。", preview=preview)
+    assert caught.value.code == "ANALYSIS_REPORT_NUMBER"
+    for draft, expected in (
+        ("较上月{{total_mom|change}}。", "较上月减少3万元。"),
+        ("较上月减少{{total_mom|magnitude}}。", "较上月减少3万元。"),
+        ("环比增量为{{total_mom|signed}}。", "环比增量为-3万元。"),
+    ):
+        result = deliver(service, request, draft, preview=preview)
+        assert (result["preview_text"] if preview else result["report"]["summary"]) == expected
 
 
 @pytest.mark.parametrize("unit", ["户", "笔"])
@@ -307,6 +366,23 @@ def test_filter_details_only_include_confirmed_matches_and_no_extra_prose():
         deliver(service, request, "0家符合。{{B|cite}}")
     incomplete = deliver(service, request, "未取得完整结果，暂不能判断。{{g1|cite}}")
     assert incomplete["rows"] == [] and incomplete["partial_analysis"]
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_filter_result_does_not_certify_unrelated_counts(preview):
+    source = filtered_source()
+    source["query_execution"] = {
+        "status": "completed", "failed_queries": 0, "unfinished_queries": 0, "truncated": False,
+    }
+    _, service, request = setup_report("", availability=False)
+    service.authorized_evidence = lambda *_: deepcopy(source)
+    body = "{{matched}}\n\n建议复核资金来源。"
+    verified = deliver(service, request, body, preview=preview)
+    text = verified["preview_text"] if preview else verified["report"]["summary"]
+    assert text.endswith("建议复核资金来源。")
+    for extra in ("共查询1家。", "缺报机构为1家。", "另有1家满足条件。{{B|cite}}"):
+        with pytest.raises(ApplicationError, match="筛选家数"):
+            deliver(service, request, body + "\n\n" + extra, preview=preview)
 
 
 @pytest.mark.parametrize("kind", ["composition", "classification"])

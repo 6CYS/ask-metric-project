@@ -3117,6 +3117,56 @@ describe("普通追问的执行目标绑定", () => {
       expect(f.resolveDate).toHaveBeenCalledOnce();
     }
   });
+  it.each(["latest_snapshot", "latest_common", "exact"])("显式沿用 %s 时只继承确认的期间，换机构仍重新鉴权", async strategy => {
+    const f = fixture();
+    const day = "2026-07-31";
+    const fixed = {date_selection: "exact", start: "2026-03-31", end: day, dates: ["2026-03-31", day]};
+    const baseline = {version: 1 as const, ref: "previous", operationId: "prior", topic: "余额",
+      sourceQuestion: "余额", organizations: {codes: ["3200"], names: ["测试机构"]},
+      time: strategy === "exact" ? fixed : {date_selection: strategy, anchor_date: "2026-08-28"}};
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3, baseline,
+      ...(strategy === "exact" ? {} : {baseline_day: day})};
+    await f.call("metric_search", {keywords: ["余额"]});
+    const tool = createInquiryQueryTools().find(item => item.name === "metric_query");
+    if (!tool) throw new Error("缺少查询工具");
+    const tools = [{function: {name: tool.name, description: tool.description, parameters: tool.parameters}}];
+    const projected = inquiryPayload({tools}, f.messages, false, "native", f.request).tools as typeof tools;
+    const visible = projected[0]?.function;
+    if (!visible) throw new Error("缺少模型可见的查询工具");
+    const input = {...goalQuery, target_change: {mode: "update", base_ref: baseline.ref, time: "inherit",
+      organizations: {mode: "replace", scope: "named", names: ["测试分行"]}}};
+    const call = {type: "toolCall" as const, id: "same-period", name: tool.name, arguments: input};
+    expect(() => { validateToolArguments(visible, call); }).not.toThrow();
+    const normalized = normalizeInquiryArguments(tool.name, input, f.request, f.messages);
+    const result = await f.call(tool.name, validateToolArguments(tool, {...call, arguments: normalized.args}));
+    const time = strategy === "exact" ? fixed : {date_selection: "exact", start: day, end: day};
+    expect(result.details.inquiry_target_snapshot).toMatchObject({time, parentRef: baseline.ref});
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({...time, org_codes: ["3201"]});
+    expect(f.resolveDate).toHaveBeenCalledTimes(strategy === "exact" ? 0 : 1);
+  });
+
+  it("显式沿用不能猜测最新统计日、覆盖冲突或借用其他目标", () => {
+    const f = fixture();
+    const baseline = {version: 1 as const, ref: "previous", operationId: "prior", topic: "余额",
+      sourceQuestion: "最近一期的余额", organizations: {codes: ["3200"], names: ["测试机构"]},
+      time: {date_selection: "latest_snapshot", anchor_date: "2026-08-28"}};
+    const change = {mode: "update", base_ref: baseline.ref, time: "inherit"};
+    const input = {...goalQuery, target_change: change};
+    const normalize = (args: Record<string, unknown>) => normalizeInquiryArguments("metric_query", args, f.request, []).args;
+    f.request.inquiryTargetContext = {version: 1, time_contract: 3, baseline};
+    expect(normalize(input)).toEqual(input);
+    f.request.inquiryTargetContext.baseline_day = "2026-07-31";
+    f.request.inquiryTargetContext.baseline = {...baseline, time: {...baseline.time, trend_months: 6}};
+    expect(normalize(input)).toEqual(input);
+    f.request.inquiryTargetContext.baseline = baseline;
+    for (const conflict of [{date: "latest"}, {independent: true}, {target_change: {...change, mode: "new"}},
+      {target_change: {...change, base_ref: "other"}}, {target_change: {...change, selection: "latest"}}]) {
+      expect(normalize({...input, ...conflict})).toEqual({...input, ...conflict});
+    }
+    f.request.timeOverride = {start: "2026-04-30", end: "2026-04-30"};
+    expect(normalize(input)).toEqual(input);
+  });
+
   it.each([undefined, "2026-07-31"])("连续追问继承唯一已核实的统计日，兼容局部同日 %s", async date => {
     const f = fixture();
     const baseline = {version: 1 as const, ref: "previous", operationId: "previous-turn", topic: "存款",
@@ -4884,6 +4934,34 @@ describe("机构阈值筛选", () => {
     });
   });
 
+  it("按同一比较指标分别筛选增减，方向无需重复摘录，旧式整句与新调用复用同一取数结果", async () => {
+    const f = fixture();
+    f.request.originalMessage = "7月末测试余额同比减少和增加的分别有几家？";
+    f.backend.analysisCatalog.mockResolvedValueOnce({ items: [{ ...descriptor, value_basis: "较同期" }], total: 1 });
+    await f.call("metric_search", { keywords: ["测试余额"] });
+    const criteria = [
+      { ...balance, operator: "lt", value: "0", source: { kind: "negative_change" } },
+      { ...balance, operator: "gt", value: "0", source: { kind: "positive_change" } },
+    ];
+    const input = { ...args, metric_refs: ["k1"], criteria, filter_groups: [[1], [2]] };
+    const tool = createInquiryQueryTools().find(item => item.name === "metric_query");
+    if (!tool) throw new Error("缺少查询工具");
+    const validated: unknown = validateToolArguments(tool, { type: "toolCall", name: tool.name, id: "filter", arguments: input });
+    expect((await f.call("metric_query", validated)).isError).not.toBe(true);
+    const conditions = ["测试余额<0原值", "测试余额>0原值"];
+    expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({ plan: {
+      objective: f.request.originalMessage,
+      requirements: conditions.map(question => ({question})),
+      steps: ["lt", "gt"].map((operator, index) => ({
+        method: "filter", rationale: conditions[index],
+        criteria: [{ metric_ref: "signed:M1", operator, value: "0", unit: "原值", basis: "sign" }],
+      })),
+    } });
+    const legacy = criteria.map(item => ({ ...item, source: { ...item.source, excerpt: f.request.originalMessage } }));
+    expect((await f.call("metric_query", { ...input, criteria: legacy })).isError).not.toBe(true);
+    expect(f.backend.analysisExecute).toHaveBeenCalledOnce();
+  });
+
   it("正式同比差额的下降按零边界执行，普通金额指标不能借此编造阈值", async () => {
     const f = fixture();
     f.request.originalMessage = "净利润超过1亿元，但同比减少了的机构有哪些？";
@@ -4894,8 +4972,13 @@ describe("机构阈值筛选", () => {
       criteria:[{...balance, metric_ref:first,value:"1"},{...change,metric_ref:ref}]});
     expect((await run("k1","k2")).details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
     expect((await run("k2","k1",{...sign,value:"10"})).details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
-    expect((await run("k2","k1",{...sign,source:{...sign.source,excerpt:"同比上升"}})).details.code).toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
-    await run("k2","k1");
+    const legacy = { ...sign, source: { ...sign.source, excerpt: "同比上升" } };
+    expect((await run("k2", "k1", { ...legacy, source: { ...legacy.source, kind: "positive_change" } })).details.code)
+      .toBe("ANALYSIS_FILTER_SOURCE_REQUIRED");
+    expect(f.backend.analysisExecute).not.toHaveBeenCalled();
+    expect((await run("k2", "k1", legacy)).isError).not.toBe(true);
+    expect((await run("k2", "k1")).isError).not.toBe(true);
+    expect(f.backend.analysisExecute).toHaveBeenCalledOnce();
     expect(f.backend.analysisExecute.mock.calls[0]?.[0]).toMatchObject({plan:{steps:[{criteria:[
       {...balance,value:"1",metric_ref:"signed:M1"},{metric_ref:"signed:M2",operator:"lt",value:"0",unit:"原值",basis:"sign"},
     ]}]}});

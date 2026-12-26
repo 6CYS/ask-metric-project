@@ -40,7 +40,7 @@ const parameters = Type.Object({
   base_ref: Type.Optional(Type.String({minLength: 1, maxLength: 200, description: "同指标比较的基准事实引用。"})),
   bindings: Type.Optional(Type.Record(Type.String({pattern: "^[A-Za-z][A-Za-z0-9_]{0,31}$"}),
     Type.String({minLength: 1, maxLength: 200}), {minProperties: 2, maxProperties: 20, additionalProperties: false,
-      description: '原始事实或本轮金额测算的引用，如 {"a":"e1.v1","b":"e1.v2"}。测算总量情景必须绑定正式总项和变化分项。缺少总项时先回读含总项的来源或补查，分项之和不能代替实绩。'})),
+      description: '原始事实或本轮金额测算的引用，如 {"a":"e1.v1","b":"e1.v2"}。一次最多绑定20个原始事实，续算也按展开后的原始事实计数。分批小计不能代表全组合计。情景测算绑定正式总项和变化分项，分项之和不能代替实绩。'})),
   formulas: Type.Optional(Type.Array(Type.Object({
     expression: Type.String({minLength: 1, maxLength: 512, description: "只用绑定变量、括号、四则、abs/sum/avg/min/max，不填数字。只改变一项时用 actual-original+assumed，原贡献变为零时用 actual-original。实绩直接引用，不另算。"}),
     display: Type.Union([Type.Literal("percent"), Type.Literal("decimal")], {description: "比值用percent，金额用decimal。"}),
@@ -183,7 +183,7 @@ export function createInquiryCalculationTool(): AgentHarnessTool<AskMetricReques
         calculations: result.evidence_items.map(atom => ({ref: outputRefs.get(atom.ref), name: atom.name,
           display: atom.display, formula: atom.formula, is_zero: atom.is_zero})),
         limitations: nonzero.length ? [...result.limitations,
-          `${nonzero.join("、")} 的原值非零。若用于核差，则仍有差额，不得声称一致或自行归因于舍入。`] : result.limitations};
+          `${nonzero.join("、")} 的原值非零。引用会展开完整显示值和精度范围。核差以 is_zero 为准，不能据展示精度推断原因。`] : result.limitations};
         return {content: [{type: "text", text: JSON.stringify(view)}],
           details: reused ? {kind: "inquiry_calculation_reuse", status: "succeeded", no_new_evidence: true,
             evidence_ref: evidenceRef, execution_turn_id: request.operationId}

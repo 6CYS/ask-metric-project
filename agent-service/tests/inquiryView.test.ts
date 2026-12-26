@@ -25,6 +25,20 @@ const view = (value: Record<string, unknown>, ref = "e1") => inquiryEvidenceView
   unavailable_metrics: Array<{metric_code: string; reason: string; row_count: number; data_notice: string}>;
   findings: Array<{ref: string; input_refs: string[]}>; calculations: Array<{ref: string; input_refs: string[]; calculation: unknown}>;
 };
+it("问数表格沿用正式正文的金额展示，旧回执保留原展示和引用", () => {
+  const source = evidence();
+  const atoms = source.evidence_items as Record<string, unknown>[];
+  const first = atoms[0];
+  if (!first) throw Error("缺少金额事实");
+  first.report_display = "12,345.68万元";
+  const snapshot = structuredClone(source);
+  const result = view(source);
+  expect(result.tables[0]?.rows).toEqual([
+    ["e1.v1", "A", "12,345.68万元"], ["e1.v3", "B", "2.34亿元"],
+  ]);
+  expect(source).toEqual(snapshot);
+});
+
 interface ExecutionTable {columns: string[]; rows: unknown[][]}
 type ExecutionProjection = Array<ExecutionTable | Record<string, unknown>>;
 function executionRows(tables: ExecutionProjection | undefined): Record<string, unknown>[] {
@@ -569,7 +583,14 @@ describe("调查模型紧凑证据视图", () => {
         {ref: "e3.j3"},
       ]);
       expect(result.findings[2]).not.toHaveProperty("matched_extrema");
-      expect(result).toHaveProperty("finding_boundary", expect.stringContaining("{{e3.j1}}"));
+      expect(result).toHaveProperty("finding_boundary", expect.stringContaining("matched_extrema"));
+      expect(result.findings).toMatchObject([
+        {body_reference: "{{e3.j1}}", count: 2, matched_org_codes: ["A","B"],
+          criteria: [{metric_code:"M1"}, {metric_code:"M2"}]},
+        {body_reference: "{{e3.j2}}", count: 1, matched_org_codes: ["C"]},
+        {body_reference: "{{e3.j3}}", count: 0, matched_org_codes: []},
+      ]);
+      expect(JSON.stringify(result)).not.toContain("已签发的筛选结论");
       expect(source).toEqual(snapshot);
       expect(JSON.stringify(result)).not.toContain("9007199254740992.02");
     });
@@ -599,12 +620,64 @@ describe("调查模型紧凑证据视图", () => {
       expect(result.findings[0]).not.toHaveProperty("matched_extrema");
     });
 
-    it("仅汇总不增加组内点名提示，兼容视图生成后才登记的偏好", () => {
+    it("仅汇总按各组签发的家数展示，兼容视图生成后才登记的偏好，原回执仍可用于取证", () => {
+      const source = receipt([first, group("o2", ["C"])]);
+      const observations = source.observations.map((item, index) => ({...item, count_text: ["条件甲命中2家。", "条件乙命中1家。"][index]}));
+      const initial = view(source, "e3");
+      const snapshot = structuredClone(initial);
+      const summary = {...source, observations: observations.reverse(), inquiry_summary_only: true};
+      const displayed = [{ref: "e3.j1", body_reference: "{{e3.j1}}", count: 2},
+        {ref: "e3.j2", body_reference: "{{e3.j2}}", count: 1}];
+      const early = view(summary, "e3");
+      expect(early.findings).toMatchObject(displayed);
+      expect(early.findings[0]).not.toHaveProperty("matched_extrema");
+      expect(early.findings[0]).not.toHaveProperty("matched_org_codes");
+      const projected = projectInquiryMessages([tool(initial, summary, "metric_query")])[0];
+      if (projected?.role !== "toolResult" || projected.content[0]?.type !== "text") throw Error("缺少筛选回执");
+      expect(JSON.parse(projected.content[0].text)).toMatchObject({findings: displayed});
+      expect(projected.content[0].text).not.toContain("max_refs");
+      expect(projected.content[0].text).not.toContain("matched_org_codes");
+      expect(projected.content[0].text).not.toContain("已签发的筛选结论");
+      expect(initial).toEqual(snapshot);
+      expect(initial.findings[0]).toMatchObject({matched_org_codes: ["A", "B"]});
+      expect(initial.findings[0]).toHaveProperty("matched_extrema");
+    });
+
+    it("旧筛选未签发家数文案时仅汇总不回退展示名单，也不从成员推算", () => {
       const source = receipt();
       const summary = {...source, inquiry_summary_only: true};
-      expect(view(summary).findings[0]).not.toHaveProperty("matched_extrema");
-      const projected = projectInquiryMessages([tool(view(source), summary, "metric_query")]);
-      expect(JSON.stringify(projected)).not.toContain("max_refs");
+      expect(view(summary).findings[0]).not.toHaveProperty("display");
+      const projected = projectInquiryMessages([tool(view(source), summary, "analysis_read")])[0];
+      if (projected?.role !== "toolResult" || projected.content[0]?.type !== "text") throw Error("缺少筛选回执");
+      expect(projected.content[0].text).not.toContain("已签发的筛选结论");
+      expect(projected.content[0].text).not.toContain("max_refs");
+    });
+
+    it("按签发条件区分覆盖、缺数和命中，错日不拼接另一份结论", () => {
+      const source = receipt();
+      const result = {...first, covered_org_codes: ["A", "B"], missing_org_codes: ["C"],
+        criteria: [{metric_ref:"binding-M1", operator:"gt", value:"0", unit:"元", basis:"较同期"}]};
+      const finding = view({...source, observations: [result]}).findings[0];
+      expect(finding).toMatchObject({count: 2, covered_count: 2, missing_count: 1,
+        criteria: [{metric_code:"M1", operator:"gt", value:"0", unit:"元", basis:"较同期"}]});
+      const other = view({...source, observations: [{...result, date:"2026-06-30"}]}).findings[0];
+      expect(other).not.toHaveProperty("count");
+      expect(other).not.toHaveProperty("body_reference");
+    });
+
+    it("汇总批次跨来源复用判断编号时，已投影视图和原始回执各自使用本来源的家数", () => {
+      const source = receipt();
+      const left = {...source, run_ref: "left"};
+      const right = {...receipt([group("o1", ["C"])]), run_ref: "right"};
+      const body = {kind: "semantic_results", results: [view(left, "e3"), {...right, evidence_ref: "e4"}]};
+      const details = {kind: "semantic_results", inquiry_summary_only: true, results: [right, left]};
+      const message = projectInquiryMessages([tool(body, details, "metric_query")])[0];
+      if (message?.role !== "toolResult" || message.content[0]?.type !== "text") throw Error("缺少筛选回执");
+      expect(JSON.parse(message.content[0].text)).toMatchObject({results: [
+        {findings: [{ref: "e3.j1", body_reference:"{{e3.j1}}", count:2}]},
+        {findings: [{ref: "e4.j1", body_reference:"{{e4.j1}}", count:1}]},
+      ]});
+      expect(message.content[0].text).not.toContain("max_refs");
     });
   });
 

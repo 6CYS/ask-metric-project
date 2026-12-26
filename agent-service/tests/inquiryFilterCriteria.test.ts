@@ -12,17 +12,65 @@ const rate: AnalysisCriterion = { metric_ref: "N", operator: "lt", value: "2", u
 const check = (text: string, criteria: AnalysisCriterion[], previous: AnalysisCriterion[] = []) =>
   planFilterCriteria(criteria, text, [previous], true, names) !== undefined;
 describe("筛选条件对应各自的原文与已核实条件", () => {
-  it("原文不匹配和分组冲突分别反馈出错字段，修正后仍须按正式差额筛选", () => {
+  it("同一正式差额分组统计，补全省略的主语和引用整句得到相同执行条件", () => {
+    const question = "7月末全省各行有多少家净利润同比增长、多少家下降？";
+    const up = { metric_ref: "P", operator: "gt" as const, value: "0", unit: "元" };
+    const down = { ...up, operator: "lt" as const };
+    const plan = (positive: string, negative: string) => planFilterCriteria([
+      { ...up, source: { kind: "positive_change", excerpt: positive } },
+      { ...down, source: { kind: "negative_change", excerpt: negative } },
+    ], question, [], false, new Map([["P", ["净利润较同期", "净利润"]]]), [[1], [2]], new Set(["P"]));
+    const grouped = [up, down].map(item => [{ ...item, unit: "原值", basis: "sign" }]);
+    expect(plan("净利润同比增长", "净利润同比下降")).toEqual(grouped);
+    expect(plan("增长", "多少家下降")).toEqual(grouped);
+    expect(plan(question, question)).toEqual(grouped);
+  });
+
+  it("增减方向不能替代正式数值门槛，来源方向与操作符必须一致", () => {
+    const criterion = { ...deposit, value: "0", source: { kind: "positive_change" as const, excerpt: "存款增加" } };
+    const plan = (question: string, item = criterion) =>
+      planFilterCriteria([item], question, [], false, names, undefined, new Set(["D"]));
+    expect(plan("存款增加超过5亿元")).toBeUndefined();
+    expect(plan("同比增加超过5亿元")).toBeUndefined();
+    expect(plan("存款增加", { ...criterion, operator: "lt" })).toBeUndefined();
+    expect(plan("存款增加", { ...criterion, operator: "gte" })).toBeUndefined();
+  });
+
+  it("追问原有筛选时只能把已执行门槛当作背景，新增金额不能被方向取代", () => {
+    const growth = { ...deposit, value: "0", unit: "原值", basis: "sign" as const };
+    const plan = (question: string, previous: AnalysisCriterion) => planFilterCriteria(
+      [{ ...growth, source: { kind: "positive_change" } }], question, [[previous]], false, names, undefined, new Set(["D"]),
+    );
+    expect(plan("改看同比增加超过5亿元的机构", growth)).toBeUndefined();
+    expect(plan("改看存款增加超过6亿元的机构", deposit)).toBeUndefined();
+    expect(plan("原来存款超过5亿元，改看同比增加", deposit)).toEqual([[growth]]);
+  });
+
+  it("沿用依据不匹配和分组冲突分别反馈出错字段，方向筛选仍须按正式差额执行", () => {
     const message: string[] = [];
     const sign = {...deposit, value: "0", source: {kind: "positive_change" as const, excerpt: "存款增长"}};
-    const plan = (question: string, groups?: number[][]) => planFilterCriteria(
-      [sign], question, [], false, names, groups, new Set(["D"]), undefined, reason => message.push(reason),
+    const plan = (question: string, groups?: number[][], item = sign) => planFilterCriteria(
+      [item], question, [], false, names, groups, new Set(["D"]), undefined, reason => message.push(reason),
     );
-    expect(plan("存款增加的行")).toBeUndefined();
+    const inherited = { ...deposit, source: { kind: "inherit" as const, excerpt: "沿用原条件" } };
+    expect(planFilterCriteria([inherited], "重新筛选", [[deposit]], true, names, undefined, undefined, undefined,
+      reason => message.push(reason))).toBeUndefined();
     expect(plan("存款增长的行", [[1], [1]])).toBeUndefined();
     expect(message[0]).toContain("source.excerpt");
     expect(message[1]).toContain("filter_groups");
-    expect(plan("存款增长的行")).toEqual([[{metric_ref:"D", operator:"gt", value:"0", unit:"原值", basis:"sign"}]]);
+    const expected = [[{metric_ref:"D", operator:"gt", value:"0", unit:"原值", basis:"sign"}]];
+    expect(plan("存款增长的行")).toEqual(expected);
+    expect(plan("存款增加的行")).toEqual(expected);
+    expect(plan("存款增加的行", undefined, { ...sign, operator: "lt" })).toBeUndefined();
+  });
+  it("明确门槛与沿用条件仍要求本轮摘录，不能借方向的简写绕过来源核验", () => {
+    for (const kind of ["quantity", "inherit"] as const) {
+      const item = { ...deposit, source: { kind } };
+      expect(planFilterCriteria([item], "存款超过5亿元", [[deposit]], true, names)).toBeUndefined();
+    }
+    const inherited = { ...deposit, source: { kind: "inherit" as const, excerpt: "沿用" } };
+    expect(planFilterCriteria([inherited], "沿用", [], false, names)).toBeUndefined();
+    expect(planFilterCriteria([inherited], "沿用", [[deposit]], true, names)).toEqual([[deposit]]);
   });
   it.each(["不能低于", "不应低于", "不是低于", "不低于"])("自然语言方向由模型提交：%s", wording => {
     const question = `存款${wording}5亿元的机构`;

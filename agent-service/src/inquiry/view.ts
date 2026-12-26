@@ -147,6 +147,32 @@ function matchedExtrema(
   return result;
 }
 
+function evidenceAliases(owner: string, atoms: Row[]) {
+  return analysisEvidenceAliases(owner, atoms.map(atom => ({ref: text(atom.ref), type: text(atom.type),
+    judgment_kind: text(atom.judgment_kind), topic_alias: text(atom.topic_alias)})));
+}
+
+function filtersByRef(source: Row | undefined) {
+  return new Map(rows(source?.observations).filter(o => o.type === "filter").map(o => [text(o.ref), o]));
+}
+
+// 模型据结构化条件选组。完整句子只在交付时从同一份正式回执展开。
+function filterFinding(filter: Row | undefined, date: unknown, alias: string | undefined,
+  metrics: Row[], summaryOnly: boolean) {
+  if (!filter || !alias || !date || filter.date !== date) return {};
+  return {
+    body_reference: "{{" + alias + "}}",
+    ...pick(filter, ["count", "ranking_step_id"]),
+    criteria: rows(filter.criteria).map(item => ({
+      metric_code: metrics.find(metric => metric.binding_ref === item.metric_ref)?.code,
+      ...pick(item, ["operator", "value", "unit", "basis"]),
+    })),
+    ...(Array.isArray(filter.covered_org_codes) ? {covered_count: filter.covered_org_codes.length} : {}),
+    ...(Array.isArray(filter.missing_org_codes) ? {missing_count: filter.missing_org_codes.length} : {}),
+    ...(!summaryOnly ? pick(filter, ["matched_org_codes"]) : {}),
+  };
+}
+
 /** 只改变模型读取形式；原子身份、权限、原始精度及审计记录仍由原回执维护。 */
 export function inquiryEvidenceView(
   evidence: Row, evidenceRef: string, focus?: {org_code: string; metric_codes: string[]},
@@ -164,8 +190,7 @@ export function inquiryEvidenceView(
   if (evidence.status !== "succeeded") return {...scope, ...pick(evidence, ["error_code", "retryable"])};
   const atoms = rows(evidence.evidence_items);
   // 必须从完整集合建立别名；不可用值仍占原编号，后面的可用事实不能前移。
-  const aliases = new Map([...analysisEvidenceAliases(evidenceRef, atoms.map(atom => ({ref: text(atom.ref), type: text(atom.type),
-    judgment_kind: text(atom.judgment_kind), topic_alias: text(atom.topic_alias)})))].map(([alias, ref]) => [ref, alias]));
+  const aliases = new Map([...evidenceAliases(evidenceRef, atoms)].map(([alias, ref]) => [ref, alias]));
   const descriptors = new Map(rows(evidence.metric_descriptors).map(metric => [text(metric.code), metric]));
   const byFact = new Map(atoms.filter(atom => typeof atom.fact_id === "string").map(atom => [text(atom.fact_id), text(atom.ref)]));
   const inputs = (atom: Row) => [...new Set([...strings(atom.input_refs), ...strings(atom.input_fact_refs)].map(ref => byFact.get(ref) ?? ref))];
@@ -276,13 +301,13 @@ export function inquiryEvidenceView(
       changeNames.set(alias, header.metric_name);
     }
     const table = tables.get(key) ?? {...header, columns: ["ref", "org", "value"], rows: [], step_ids: []} as EvidenceTable;
-    table.rows.push([aliases.get(ref) ?? ref, org, text(atom.display)]);
+    table.rows.push([aliases.get(ref) ?? ref, org, text(atom.report_display) || text(atom.display)]);
     table.step_ids = [...new Set([...table.step_ids, ...strings(atom.step_ids)])]; tables.set(key, table);
     if (atom.type === "calculation") calculations.push({ref: aliases.get(ref) ?? ref,
       ...pick(atom, ["calculation", "formula", "method"]), input_refs: inputs(atom).map(input => aliases.get(input) ?? input)});
   }
   const byRef = new Map(atoms.map(atom => [text(atom.ref), atom])), rankingOrder = new Map<string, number>();
-  const filters = new Map(rows(evidence.observations).filter(o => o.type === "filter").map(o => [text(o.ref), o]));
+  const filters = filtersByRef(evidence);
   const findings = atoms.filter(atom => {
     const kind = text(atom.judgment_kind);
     const direction = kind === "comparison_direction" || kind === "baseline_divergence";
@@ -291,7 +316,7 @@ export function inquiryEvidenceView(
   })
     .map(atom => {
       const refs = inputs(atom);
-      const filter = atom.judgment_kind === "filter" && filters.get(text(atom.ref));
+      const filter = atom.judgment_kind === "filter" ? filters.get(text(atom.ref)) : undefined;
       const extrema = filter && filter.date === atom.date && !evidence.inquiry_summary_only && !evidence.has_fact_conflicts
         ? matchedExtrema(filter, refs.flatMap(ref => {
           const fact = byRef.get(ref);
@@ -305,9 +330,13 @@ export function inquiryEvidenceView(
         const ref = aliases.get(text(subject.ref)) ?? text(subject.ref);
         if (!rankingOrder.has(ref)) rankingOrder.set(ref, rankingOrder.size);
       }
-      return {ref: aliases.get(text(atom.ref)) ?? text(atom.ref),
+      const alias = aliases.get(text(atom.ref));
+      return {ref: alias ?? text(atom.ref),
         ...(extrema ? {matched_extrema: extrema} : {}),
-        ...pick(atom, ["judgment_kind", "display", "rank", "position", "org_code", "date", "step_ids",
+        ...(atom.judgment_kind === "filter"
+          ? filterFinding(filter, atom.date, alias, rows(evidence.metric_descriptors), !!evidence.inquiry_summary_only)
+          : pick(atom, ["display"])),
+        ...pick(atom, ["judgment_kind", "rank", "position", "org_code", "date", "step_ids",
           "higher_count", "lower_count", "equal_count", "median", "difference_from_median", "mean", "difference_from_mean",
           "mean_excluding_self", "difference_from_mean_excluding_self"]),
         ...(subject ? {metric_code: subject.metric_code} : pick(atom, ["metric_code"])),
@@ -338,7 +367,7 @@ export function inquiryEvidenceView(
     .filter(group => group.length).map(group => group.map(ties =>
       ties.map(ref => ({ref, metric_name: changeNames.get(ref)}))));
   if (order.length)
-    boundary += "absolute_change_order按同组变动金额绝对值从大到小排列，同列并列。仅比较量级，不代表贡献排名。解释时只比较同层分项，扣项减少形成支持。正式增量足以解释方向，无须重算总额或声称相等。";
+    boundary += "absolute_change_order按变动金额绝对值降序排列，同列并列。可能同时含总项、分项和交叉项，不能直接当作贡献排名。";
   if (codes.length > 1 && evidence.execution_mode === "inquiry")
     boundary += "结果只含本次授权范围。不能声称已计入无权机构，缺报不补零、不排名。只问合计时不列名单。";
   if (rankingOrder.size)
@@ -368,12 +397,8 @@ export function inquiryEvidenceView(
       recovery.push("原榜未找到对应机构和指标的排名行，已返回原有明细，不根据局部结果推算名次。");
     }
   }
-  const filterRef = projection.findings.find((item: Row) => item.judgment_kind === "filter")?.ref;
-  if (filterRef) {
-    boundary += `直接引用对应筛选判断（如{{${filterRef}}}）已包含完整范围、条件、家数和名单（仅汇总时不列名）。不在正文另写覆盖、缺报、命中或其余家数。`;
-    if (projection.findings.some(item => item.matched_extrema))
-      boundary += "matched_extrema比较命中组内筛选指标的同日原值，多个引用表示并列。其他指标需另按命中组核实。";
-  }
+  if (projection.findings.some(item => item.matched_extrema))
+    boundary += "matched_extrema比较命中组内筛选指标的同日原值，多个引用表示并列。其他指标需另按命中组核实。";
   if ([...tables.values()].some(table => table.measurement_period === "unconfirmed"))
     recovery.push("measurement_period=unconfirmed 表示只核实了报表日和指标值，是否为期间累计尚未确认。普通查值可直接回答；报表所属季度可按日期确定。回答期间发生额须有覆盖该期间的正式指标，或用起算口径一致的累计值减去该期间开始前的期末基数。缺少依据时说明所问期间的金额无法确定。");
   if (evidence.common_date_status === "missing" || evidence.common_date_status === "unverified")
@@ -456,16 +481,30 @@ export function inquiryCatalogView(value: unknown): unknown {
   return {...metadata, items: [...items.values()].map(compactInquiryMetric), results: output};
 }
 
-function projectEvidence(value: unknown, full: unknown): unknown {
+function projectEvidence(value: unknown, full: unknown, batchSummaryOnly = false): unknown {
   if (!record(value)) return value;
+  const summaryOnly = batchSummaryOnly || (record(full) && full.inquiry_summary_only === true);
   if (value.protocol_version === 2 && record(value.state)) {
     const raw = record(full) && record(full.state) ? full.state.evidence : undefined;
-    return {...value, state: {...value.state, evidence: projectEvidence(value.state.evidence, raw)}};
+    return {...value, state: {...value.state, evidence: projectEvidence(value.state.evidence, raw, summaryOnly)}};
   }
   if (value.kind === "semantic_results" && Array.isArray(value.results)) {
     const sources = record(full) ? rows(full.results) : [];
     return {...value, results: value.results.map(item => projectEvidence(item,
-      record(item) ? sources.find(source => source.run_ref === item.run_ref) : undefined))};
+      record(item) ? sources.find(source => source.run_ref === item.run_ref) : undefined, summaryOnly))};
+  }
+  // 查询视图可能早于汇总偏好登记。只投影已展示的筛选引用，不重建可能经过聚焦的表格。
+  if (summaryOnly && rows(value.findings).some(item => item.judgment_kind === "filter")) {
+    const source = record(full) && text(value.run_ref) && full.run_ref === value.run_ref ? full : undefined;
+    const refs = evidenceAliases(text(value.evidence_ref), rows(source?.evidence_items));
+    const filters = filtersByRef(source);
+    return {...value, findings: rows(value.findings).map(item => {
+      if (item.judgment_kind !== "filter") return item;
+      const ref = refs.get(text(item.ref));
+      return {...pick(item, ["ref", "judgment_kind", "date", "step_ids", "input_refs"]),
+        ...filterFinding(ref ? filters.get(ref) : undefined, item.date, text(item.ref),
+          rows(source?.metric_descriptors), true)};
+    })};
   }
   if (value.kind !== "analysis_evidence" || value.status !== "succeeded" || Array.isArray(value.tables)) return value;
   const body = rows(value.payloads).find(payload => payload.kind === value.kind && typeof payload.evidence_ref === "string");
@@ -474,7 +513,7 @@ function projectEvidence(value: unknown, full: unknown): unknown {
   const source = record(full) && full.kind === value.kind && full.run_ref === value.run_ref ? full : value;
   // 老历史可能只保存已过滤的短引用正文；没有完整原子集合时不能重新签发编号。
   if (rows(source.evidence_items).some(atom => /^e[1-9]\d*\.[vj][1-9]\d*$/u.test(text(atom.ref)))) return value;
-  return inquiryEvidenceView(source, ref);
+  return inquiryEvidenceView(summaryOnly ? {...source, inquiry_summary_only: true} : source, ref);
 }
 
 type ToolSchemas = readonly {name: string; parameters: unknown}[];
@@ -544,10 +583,7 @@ export function projectInquiryMessages(messages: readonly AgentMessage[], tools:
     let value: unknown;
     try {value = JSON.parse(message.content[0].text);} catch {return message;}
     const view = message.toolName === "analysis_catalog" ? inquiryCatalogView(value) : projectEvidence(value, message.details);
-    // 仅汇总偏好可能在查询视图生成后才随回执登记，不向模型额外提示个体极值。
-    const summaryOnly = record(message.details) && message.details.inquiry_summary_only === true;
-    const projected = summaryOnly ? JSON.stringify(view, (key, item: unknown) =>
-      key === "matched_extrema" ? undefined : item) : JSON.stringify(view);
+    const projected = JSON.stringify(view);
     return projected === message.content[0].text ? message : {...message, content: [{type: "text", text: projected}]};
   });
 }

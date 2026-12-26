@@ -259,7 +259,8 @@ def _receipt(request, result, inputs, items, limitations):
         "run_refs": request.run_refs,
         "evidence_items": items,
         "inputs": {
-            name: {**result["inputs"][name], "ref": fact["ref"], "display": fact["display"]}
+            name: {**result["inputs"][name], "ref": fact["ref"],
+                   "display": fact.get("report_display", fact["display"])}
             for name, fact in inputs.items()
         },
         "limitations": limitations,
